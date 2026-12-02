@@ -302,3 +302,110 @@ test('control settings validate and are written to the bridge root', async (t) =
   assert.deepEqual(merged.modelNames, expected.modelNames);
   assert.deepEqual(merged.modelHidden, expected.modelHidden);
 });
+
+test('update check forces past the cache', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+
+  const realFetch = global.fetch;
+  let tag = 'v0.2.48';
+  let calls = 0;
+  global.fetch = async () => {
+    calls += 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        tag_name: tag,
+        html_url: `https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/tag/${tag}`,
+        name: tag,
+        published_at: '2026-12-02T00:00:00Z'
+      })
+    };
+  };
+  t.after(() => { global.fetch = realFetch; });
+
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+
+  const first = JSON.parse((await request(port, {path: '/api/update', headers})).body);
+  assert.equal(first.ok, true);
+  assert.equal(first.latest, '0.2.48');
+  assert.equal(first.current, '9.9.9');
+
+  // The plain GET keeps its ten-minute answer...
+  tag = 'v0.2.49';
+  const cached = JSON.parse((await request(port, {path: '/api/update', headers})).body);
+  assert.equal(cached.latest, '0.2.48');
+  assert.equal(calls, 1);
+
+  // ...while the button's forced check asks GitHub again.
+  const forced = JSON.parse((await request(port, {path: '/api/update?force=1', headers})).body);
+  assert.equal(forced.latest, '0.2.49');
+  assert.equal(calls, 2);
+
+  // A second forced check within seconds reuses that answer, so a held-down
+  // button cannot spend GitHub's unauthenticated quota.
+  const held = JSON.parse((await request(port, {path: '/api/update?force=1', headers})).body);
+  assert.equal(held.latest, '0.2.49');
+  assert.equal(calls, 2);
+});
+
+test('update check falls back to the release redirect when the API is rate-limited', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+
+  const realFetch = global.fetch;
+  const tagUrl = 'https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/tag/v0.2.48';
+  global.fetch = async (url, options = {}) => {
+    if (String(url).startsWith('https://api.github.com/')) {
+      return {ok: false, status: 403, json: async () => ({message: 'API rate limit exceeded'})};
+    }
+    assert.equal(options.method, 'HEAD');
+    return {ok: true, status: 200, url: tagUrl};
+  };
+  t.after(() => { global.fetch = realFetch; });
+
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const data = JSON.parse((await request(port, {
+    path: '/api/update?force=1',
+    headers: {'x-magpiebridge-token': token}
+  })).body);
+  assert.equal(data.ok, true);
+  assert.equal(data.latest, '0.2.48');
+  assert.equal(data.latestTag, 'v0.2.48');
+  assert.equal(data.url, tagUrl);
+});
+
+test('update check reports every result in a modal, not the notice bar', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  assert.match(html, /id="updateDialog"/);
+  assert.match(html, /id="updateTitle"/);
+  assert.match(html, /id="updateRun"[^>]*>立即升级并重启/);
+  assert.doesNotMatch(html, /id="updateCard"/);
+  assert.doesNotMatch(html, /id="updateCopy"/);
+  assert.doesNotMatch(html, /id="updateChecked"/);
+  assert.doesNotMatch(html, /id="updateMarket"/);
+  assert.match(ui, /api\('\/api\/update\?force=1'\)/);
+  assert.match(ui, /openUpdateDialog/);
+  assert.doesNotMatch(ui, /copyUpdateCommand/);
+  assert.doesNotMatch(ui, /updateChecked/);
+  assert.doesNotMatch(ui, /market/);
+});

@@ -54,17 +54,6 @@
 
   <section class="grid" id="overview" aria-live="polite"></section>
 
-  <section id="updateCard" class="card" hidden>
-    <div class="card-head"><h2>版本更新</h2><span class="hint" id="updateVersion"></span></div>
-    <p class="hint" id="updateHint"></p>
-    <div class="form-actions">
-      <button id="updateRun" class="primary" type="button" hidden>升级并重启</button>
-      <button id="updateCopy" class="ghost" type="button" hidden>复制升级命令</button>
-      <a id="updateLink" class="hint" target="_blank" rel="noreferrer" hidden>Release 页面</a>
-      <span id="updateState" class="hint"></span>
-    </div>
-  </section>
-
   <details id="settingsCard" class="card settings-card">
     <summary>
       <span class="settings-title"><h2>可编辑参数</h2><span class="hint">写入 bridge-settings.json</span></span>
@@ -543,6 +532,36 @@
     <button id="storeDialogClose" class="ghost" type="button">关闭</button>
   </div>
   <pre id="storeDialogBody" class="store-pre"></pre>
+</dialog>
+
+<dialog id="updateDialog" class="update-dialog" tabindex="-1">
+  <div class="update-head">
+    <div class="update-heading">
+      <strong id="updateTitle">发现新版本</strong>
+      <span class="update-subtitle" id="updateSubtitle" hidden></span>
+    </div>
+    <button id="updateClose" class="update-close" type="button" aria-label="关闭">×</button>
+  </div>
+  <div class="update-body">
+    <div id="updateVersions" class="update-versions">
+      <div class="update-version">
+        <span class="update-version-label">当前版本</span>
+        <strong id="updateCurrent">—</strong>
+      </div>
+      <span id="updateArrow" class="update-arrow" aria-hidden="true">→</span>
+      <div id="updateLatestWrap" class="update-version latest">
+        <span class="update-version-label">最新版本</span>
+        <strong id="updateLatest">—</strong>
+      </div>
+    </div>
+    <p id="updateHint" class="update-hint"></p>
+    <a id="updateLink" class="update-link" target="_blank" rel="noreferrer" hidden>查看 Release 说明 →</a>
+    <p id="updateState" class="update-state"></p>
+  </div>
+  <div class="update-foot">
+    <button id="updateLater" class="ghost" type="button">稍后</button>
+    <button id="updateRun" class="primary" type="button" hidden>立即升级并重启</button>
+  </div>
 </dialog>
 </main>
 <script>window.__BRIDGE_TOKEN__="__CONTROL_TOKEN__";window.__BRIDGE_PORT__=__CONTROL_PORT__;window.__BRIDGE_REPO__=__REPO_URL__;</script>

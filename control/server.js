@@ -567,6 +567,13 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
   let overviewCache = {at: 0, data: null, pending: null};
   let settingsQueue = Promise.resolve();
   let updateCache = {at: 0, data: null};
+  // 「检查更新」forces a GitHub lookup, but a held-down button must not burn
+  // the unauthenticated 60/hour quota: reuse the last forced answer for a
+  // few seconds. A forced check after the normal 10-minute cache still goes
+  // to GitHub.
+  let updateForcedAt = 0;
+  const FORCE_MIN_GAP = 10 * 1000;
+
   function cachedOverview() {
     if (overviewCache.data && Date.now() - overviewCache.at < 2000) {
       return Promise.resolve(overviewCache.data);
@@ -624,36 +631,66 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
     return match ? `${match[1]}/${match[2]}` : null;
   }
 
+  async function latestRelease(slug) {
+    const headers = {'accept': 'application/vnd.github+json', 'user-agent': `cursor-magpie-bridge/${version}`};
+    try {
+      const response = await fetch(`https://api.github.com/repos/${slug}/releases/latest`, {
+        headers,
+        signal: AbortSignal.timeout(8000)
+      });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(body?.message || `GitHub API HTTP ${response.status}`);
+      const latestTag = String(body?.tag_name || '');
+      if (!latestTag) throw new Error('GitHub Release 缺少版本号');
+      return {
+        latestTag,
+        url: typeof body?.html_url === 'string' ? body.html_url : null,
+        name: typeof body?.name === 'string' ? body.name : null,
+        published: typeof body?.published_at === 'string' ? body.published_at : null
+      };
+    } catch (apiError) {
+      // GitHub's unauthenticated API allows 60 requests an hour per IP, and a
+      // NAT or proxy shares that count with everyone behind it. The release
+      // page's redirect answers the same question without the API quota; only
+      // the release name and date are missing.
+      const response = await fetch(`https://github.com/${slug}/releases/latest`, {
+        method: 'HEAD',
+        redirect: 'follow',
+        headers: {'user-agent': `cursor-magpie-bridge/${version}`},
+        signal: AbortSignal.timeout(8000)
+      }).catch(() => null);
+      const match = response?.ok ? /\/releases\/tag\/([^/?#]+)/.exec(response.url || '') : null;
+      if (!match) throw apiError;
+      return {latestTag: decodeURIComponent(match[1]), url: response.url, name: null, published: null};
+    }
+  }
+
   async function updateStatus({force = false} = {}) {
-    if (!force && updateCache.data && Date.now() - updateCache.at < 10 * 60 * 1000) return updateCache.data;
+    const now = Date.now();
+    if (!force && updateCache.data && now - updateCache.at < 10 * 60 * 1000) return updateCache.data;
+    if (force && updateCache.data && now - updateForcedAt < FORCE_MIN_GAP) return updateCache.data;
     const slug = repositorySlug();
     if (!slug) throw new Error('package.json 中没有可识别的 GitHub 仓库地址');
-    const response = await fetch(`https://api.github.com/repos/${slug}/releases/latest`, {
-      headers: {'accept': 'application/vnd.github+json', 'user-agent': `cursor-magpie-bridge/${version}`},
-      signal: AbortSignal.timeout(8000)
-    });
-    const body = await response.json().catch(() => null);
-    if (!response.ok) throw new Error(body?.message || `GitHub API HTTP ${response.status}`);
-    const latestTag = String(body?.tag_name || '');
+    const release = await latestRelease(slug);
+    const latestTag = release.latestTag;
     const latest = latestTag.replace(/^v/, '');
     if (!latest) throw new Error('GitHub Release 缺少版本号');
     const p = paths(repoRoot);
     const installation = readJson(p.installation);
     const current = String(installation?.version || version);
     const source = installation?.source || repoRoot;
-    // A one-click upgrade is only safe for a clean source checkout whose
-    // origin is this repository. Magpie-managed or edited installs get the
-    // exact command instead of a surprising rewrite.
+    // A one-click upgrade needs a source checkout whose origin is this
+    // repository. Uncommitted edits do not block it: `git merge --ff-only`
+    // refuses instead of overwriting when they would collide, and the POST
+    // handler reports that refusal verbatim.
     const hasEntry = fs.existsSync(path.join(source, 'setup.command')) || fs.existsSync(path.join(source, 'install.js'));
     const mode = hasEntry ? 'source' : 'unknown';
     let canUpgrade = false;
     let command = '';
     if (mode === 'source' && fs.existsSync(path.join(source, '.git'))) {
-      const status = await run('git', ['-C', source, 'status', '--porcelain'], {timeout: 8000});
       const origin = await run('git', ['-C', source, 'remote', 'get-url', 'origin'], {timeout: 8000});
-      const clean = status.ok && !status.stdout.trim();
       const matches = origin.ok && String(origin.stdout).includes(slug);
-      canUpgrade = compareVersions(latest, current) > 0 && clean && matches;
+      canUpgrade = compareVersions(latest, current) > 0 && matches;
       const setup = platform.IS_WIN ? `node "${path.join(source, 'install.js')}" setup` : `bash "${path.join(source, 'setup.command')}"`;
       command = `git -C "${source}" fetch --tags origin && git -C "${source}" merge --ff-only ${latestTag} && ${setup}`;
     } else {
@@ -666,14 +703,15 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
       latest,
       latestTag,
       updateAvailable: compareVersions(latest, current) > 0,
-      url: typeof body?.html_url === 'string' ? body.html_url : null,
-      name: typeof body?.name === 'string' ? body.name : `v${latest}`,
-      published: typeof body?.published_at === 'string' ? body.published_at : null,
+      url: release.url,
+      name: release.name || `v${latest}`,
+      published: release.published,
       mode,
       canUpgrade,
       command
     };
     updateCache = {at: Date.now(), data};
+    if (force) updateForcedAt = Date.now();
     return data;
   }
 
@@ -1081,7 +1119,7 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
 
       if (req.method === 'GET' && url.pathname === '/api/update') {
         try {
-          return sendJson(res, 200, await updateStatus());
+          return sendJson(res, 200, await updateStatus({force: url.searchParams.get('force') === '1'}));
         } catch (error) {
           return sendJson(res, 200, {ok: false, error: String(error.message || error)});
         }

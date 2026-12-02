@@ -26,7 +26,6 @@
   let lastOverview = null;
   let dbData = null;
   let dbLoading = false;
-  let updateCommand = '';
   let agentModels = {at: 0, models: null};
   let pendingClean = null;
   let cleaning = false;
@@ -2089,70 +2088,88 @@
 
   async function checkUpdate() {
     const button = $('updateCheck');
+    const label = button.textContent;
     button.disabled = true;
-    $('updateState').textContent = '正在检查…';
+    button.textContent = '检查中…';
     try {
-      const data = await api('/api/update');
+      // force=1 skips the server's 10-minute cache, so the button really asks
+      // GitHub. A repeated click within seconds reuses that answer instead.
+      const data = await api('/api/update?force=1');
       if (!data.ok) {
-        $('updateState').textContent = '检查失败';
-        notice(`检查更新失败：${data.error}`, 'error');
+        openUpdateDialog({title: '检查更新失败', hint: data.error || '请稍后再试', failed: true});
         return;
       }
-      if (!data.updateAvailable) {
-        $('updateCard').hidden = true;
-        notice(`已是最新版本 v${data.current}`, 'ok');
-        return;
-      }
-      updateCommand = data.command || '';
-      $('updateCard').hidden = false;
-      $('updateVersion').textContent = `v${data.current} → v${data.latest}`;
-      $('updateHint').textContent = data.canUpgrade
-        ? `发现新版本 v${data.latest}；当前为干净源码安装，可直接升级并重启后台。`
-        : `发现新版本 v${data.latest}；当前安装方式需手动升级${updateCommand ? `：${updateCommand}` : ''}`;
-      $('updateRun').hidden = !data.canUpgrade;
-      $('updateRun').dataset.version = data.latest;
-      $('updateCopy').hidden = !updateCommand;
-      $('updateLink').hidden = !data.url;
-      if (data.url) $('updateLink').href = data.url;
-      $('updateState').textContent = '';
-      notice(`发现新版本 v${data.latest}`, 'warning');
+      const subtitle = data.updateAvailable && data.published && !Number.isNaN(new Date(data.published).getTime())
+        ? `发布于 ${timeText(data.published).slice(0, 10)}`
+        : '';
+      const hint = data.updateAvailable
+        ? (data.canUpgrade
+            ? '升级会自动重启桥接后台，当前对话可能中断一次。'
+            : '当前安装方式不支持一键升级，请打开 Release 页面按说明升级。')
+        : '当前已是 GitHub 上的最新版本。';
+      openUpdateDialog({
+        title: data.updateAvailable ? '发现新版本' : '已是最新版本',
+        subtitle,
+        current: `v${data.current}`,
+        latest: `v${data.latest}`,
+        hint,
+        upgradeable: data.updateAvailable,
+        canUpgrade: data.canUpgrade,
+        url: data.url
+      });
     } catch (error) {
-      $('updateState').textContent = '检查失败';
-      notice(`检查更新失败：${error.message}`, 'error');
+      openUpdateDialog({title: '检查更新失败', hint: error.message, failed: true});
     } finally {
       button.disabled = false;
+      button.textContent = label;
     }
   }
 
-  async function copyUpdateCommand() {
-    if (!updateCommand) return;
-    try {
-      await navigator.clipboard.writeText(updateCommand);
-      notice('升级命令已复制', 'ok');
-    } catch {
-      notice(`请手动复制：${updateCommand}`, 'warning');
+  // Every check result, "already current" included, lands in this one dialog;
+  // the top notice bar stays for actions such as start/stop.
+  function openUpdateDialog({title, subtitle = '', current = '', latest = '', hint = '', upgradeable = false, canUpgrade = false, url = null, failed = false}) {
+    $('updateTitle').textContent = title;
+    $('updateSubtitle').textContent = subtitle;
+    $('updateSubtitle').hidden = !subtitle;
+    $('updateVersions').hidden = failed;
+    $('updateCurrent').textContent = current;
+    $('updateLatest').textContent = latest;
+    $('updateLatestWrap').hidden = !upgradeable;
+    $('updateArrow').hidden = !upgradeable;
+    $('updateHint').textContent = hint;
+    $('updateLink').hidden = !url || !upgradeable;
+    if (url) $('updateLink').href = url;
+    $('updateRun').hidden = !canUpgrade;
+    $('updateRun').dataset.version = latest;
+    $('updateLater').textContent = upgradeable ? '稍后' : '关闭';
+    $('updateState').textContent = '';
+    const dialog = $('updateDialog');
+    if (!dialog.open) {
+      dialog.showModal();
+      // showModal() focuses the first control, which paints the global
+      // focus-visible ring on the close button; the dialog itself is the
+      // neutral place to start.
+      dialog.focus();
     }
   }
 
   async function runUpdate() {
     const target = $('updateRun').dataset.version;
     if (!target) return;
-    if (!confirm(`升级到 v${target} 并重启后台？当前对话可能中断一次。`)) return;
     busy = '升级';
     setBusy(true);
     $('updateState').textContent = '正在升级…';
     try {
       const data = await api('/api/update', {method: 'POST', body: {confirm: true}});
       if (!data.updated) {
-        notice(data.message || '已是最新版本', 'ok');
+        $('updateState').textContent = data.message || '已是最新版本';
         return;
       }
-      $('updateState').textContent = '升级完成';
+      $('updateState').textContent = '升级完成，正在重新加载控制台…';
       notice(`已升级到 v${data.to}，后台已重启；请刷新页面或重启 Magpie 加载新控制台。`, 'ok');
       setTimeout(() => location.reload(), 2500);
     } catch (error) {
-      $('updateState').textContent = '升级失败';
-      notice(`升级失败：${error.message}`, 'error');
+      $('updateState').textContent = `升级失败：${error.message}`;
     } finally {
       busy = null;
       setBusy(false);
@@ -2219,7 +2236,8 @@
     $('refresh').addEventListener('click', () => loadStatus());
     $('updateCheck').addEventListener('click', checkUpdate);
     $('updateRun').addEventListener('click', runUpdate);
-    $('updateCopy').addEventListener('click', copyUpdateCommand);
+    $('updateLater').addEventListener('click', () => $('updateDialog').close());
+    $('updateClose').addEventListener('click', () => $('updateDialog').close());
     $('reload').addEventListener('click', () => location.reload());
     $('dbCard').addEventListener('toggle', () => {
       if ($('dbCard').open && !dbData && !cleaning) loadDatabase();
