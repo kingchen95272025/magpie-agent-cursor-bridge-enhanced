@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner} from '../lib/install.js';
+import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask} from '../lib/install.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
 const source=fileURLToPath(new URL('..',import.meta.url));
@@ -181,7 +181,7 @@ test('release pruning keeps only the activated release',t=>{
  assert.equal(pruneReleases(p,path.join(dir,'keep')),2);
  assert.deepEqual(fs.readdirSync(dir),['keep']);
 });
-test('windows activation writes a Startup launcher and starts the supervisor once',{skip:!IS_WIN},async t=>{
+test('windows activation writes a Startup launcher and falls back when the scheduled task is unavailable',{skip:!IS_WIN},async t=>{
  const p=fakePaths(t);
  fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});
  fs.writeFileSync(path.join(p.root,'supervisor.lock/pid'),'999999');
@@ -190,15 +190,75 @@ test('windows activation writes a Startup launcher and starts the supervisor onc
  fs.writeFileSync(path.join(release,'bridge.js'),'// bridge');
  fs.writeFileSync(path.join(release,'bin',runtimeName),'fake');
  let launched=0;
- const exec=()=>({status:0});
+ // The scheduled task is not available in this test; activation must fall
+ // back to the detached spawn instead of waiting for a task process.
+ const exec=(cmd,args)=>({status:['/Create','/Run'].includes(args[0])?1:0});
  const launch=(releaseDir)=>{launched++;fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});fs.writeFileSync(path.join(p.root,'supervisor.lock/pid'),String(process.pid));};
  const activation=await activate(p,release,'',exec,launch);
  assert.equal(launched,1);
+ assert.equal(activation.launch,'process');
  assert.equal(activation.autostart.kind,'startup');
  const text=fs.readFileSync(p.autostart,'utf8');
  assert.match(text,/bridge\.js/);
  assert.match(text,/, 0, False/);
  assert.equal(fs.readFileSync(path.join(p.root,'supervisor.lock/pid'),'utf8'),String(process.pid));
+});
+test('windows activation prefers the scheduled task so Magpie host swaps cannot kill the bridge',{skip:!IS_WIN},async t=>{
+ const p=fakePaths(t);
+ const release=path.join(p.target,'releases','test');
+ fs.mkdirSync(path.join(release,'bin'),{recursive:true});
+ fs.writeFileSync(path.join(release,'bridge.js'),'// bridge');
+ fs.writeFileSync(path.join(release,'bin',runtimeName),'fake');
+ let launched=0;
+ const exec=(cmd,args)=>{
+  if(args[0]==='/Run') {
+   // Task Scheduler starts the supervisor outside this process tree; simulate
+   // the resulting lock so activation can observe the live process.
+   fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});
+   fs.writeFileSync(path.join(p.root,'supervisor.lock/pid'),String(process.pid));
+  }
+  return {status:0};
+ };
+ const launch=()=>{launched++;};
+ const activation=await activate(p,release,'',exec,launch);
+ assert.equal(activation.launch,'task');
+ assert.equal(launched,0,'no direct spawn when the task started the supervisor');
+});
+test('windows task XML runs the hidden launcher on demand without a time limit',{skip:!IS_WIN},()=>{
+ const launcher='C:\\Users\\A & B\\magpie-cursor-bridge\\supervise-task.vbs';
+ const xml=windowsSuperviseTaskXml(launcher);
+ assert.match(xml,/LogonType>InteractiveToken/);
+ assert.match(xml,/RunLevel>LeastPrivilege/);
+ assert.match(xml,/ExecutionTimeLimit>PT0S/);
+ assert.match(xml,/AllowStartOnDemand>true/);
+ assert.match(xml,/MultipleInstancesPolicy>IgnoreNew/);
+ assert.match(xml,/wscript\.exe/);
+ assert.match(xml,/\/\/B \/\/Nologo "C:\\Users\\A &amp; B\\magpie-cursor-bridge\\supervise-task\.vbs"/);
+ assert.doesNotMatch(xml,/<Triggers>.+/,'an on-demand task needs no trigger');
+ const script=windowsTaskLauncherScript('C:\\Users\\A & B\\releases\\v1','C:\\Program Files\\bridge\\runtime.exe');
+ assert.match(script,/""C:\\Program Files\\bridge\\runtime\.exe""/);
+ assert.match(script,/supervise", 0, True/,'the hidden launch waits so the task lives as long as the supervisor');
+});
+test('windows task registration writes a UTF-16 XML file and keeps a hidden launcher',{skip:!IS_WIN},t=>{
+ const p=fakePaths(t);
+ let seen=null;
+ const exec=(cmd,args)=>{
+  const file=args[args.indexOf('/XML')+1];
+  seen={args,bytes:fs.readFileSync(file)};
+  return {status:0};
+ };
+ const result=registerWindowsTask(p,'C:\\releases\\v1','C:\\runtime.exe',exec);
+ assert.equal(result.ok,true);
+ assert.deepEqual(seen.args.slice(0,2),['/Create','/XML']);
+ assert.equal(seen.args.at(-1),'/F');
+ assert.equal(seen.args[seen.args.indexOf('/TN')+1],windowsSuperviseTaskName());
+ assert.equal(seen.bytes[0],0xFF);assert.equal(seen.bytes[1],0xFE);
+ assert.match(seen.bytes.toString('utf16le'),/supervise-task\.vbs/);
+ assert.equal(fs.existsSync(path.join(p.root,'supervise-task.xml')),false);
+ const launcher=windowsTaskLauncherFile(p);
+ assert.match(fs.readFileSync(launcher,'utf8'),/, 0, True/);
+ deleteWindowsTask(p,()=>({status:0}));
+ assert.equal(fs.existsSync(launcher),false,'uninstall removes the task launcher');
 });
 test('windows autostart falls back to the Run key when the Startup folder is blocked',{skip:!IS_WIN},t=>{
  const p=fakePaths(t);

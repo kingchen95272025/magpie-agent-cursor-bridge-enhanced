@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.50（修复 Windows 切换系统代理导致后台桥接停止）
+
+- **现象**（issue #18，Windows）：切换 Clash 的「系统代理」开关后桥接自动停止；控制台显示「后台监视器未运行」「后台服务 stopped」，需要手动再点「启动」。0.2.49 修复了启动链路后「启动失败」不再出现，但切换代理仍会结束桥接。
+- **根因**：Magpie 会监测系统代理，代理变化时更换自己的插件宿主进程（`%LOCALAPPDATA%\magpie\logs\app.log` 中的 `the proxy moved … a new host takes over`）。Windows 控制台的「启动」由插件宿主执行 setup，supervisor 作为插件宿主的子进程被派生；Magpie 更换宿主时 Windows 会结束旧宿主的整棵进程树，supervisor 与原生引擎随之退出。macOS 的 supervisor 归 launchd 管理，不在插件宿主进程树内，因此不受影响（这正是 macOS 已修复而 Windows 仍复现的平台差异）。
+- **修复**：Windows 的启动/重启改为先注册按需计划任务（`local.magpie.cursor-bridge.supervise.<用户名>`），再用 `schtasks /Run` 拉起 supervisor。计划任务由 Task Scheduler 服务托管，不属于 Magpie 插件宿主的进程树，代理切换导致宿主更换时桥接继续运行。任务动作经隐藏窗口的 WScript 启动器执行（无控制台窗口），启动器等待 supervisor 退出，任务生命周期与后台保持一致；`MultipleInstancesPolicy=IgnoreNew` 防止重复实例，`ExecutionTimeLimit=PT0S` 避开默认 72 小时限制。
+- **回退**：计划任务不可用（安全软件、组策略、任务名冲突）时仍按原方式直接启动，并在 setup 输出中说明原因；登录自启动不变，仍是启动文件夹 VBS（被拦截时回退 `HKCU` Run）。卸载会删除计划任务与启动脚本。
+- **升级提示**：已有安装需要重新运行一次 setup，或在控制台点一次「启动」，新启动链路才会生效。
+- 新增 3 项测试（计划任务优先启动、计划任务不可用时回退、任务 XML 与隐藏启动器、注册/卸载清理），全量 191 项，178 通过、13 项按平台跳过。原生引擎不变（`engineVersion` 0.2.20）。
+- 版本号升至 0.2.50。
+
 ## 0.2.49（修复代理切换后后台桥接无法启动）
 
 - **现象**（issue #18）：切换 Clash 代理开关后后台桥接停止；控制台显示「后台监视器未运行」「后台服务 stopped」，手动「启动」报「命令退出码 1」，需要反复操作才能恢复。

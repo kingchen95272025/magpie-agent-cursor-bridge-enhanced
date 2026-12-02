@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {atomic,restoreProxy} from './lib/settings.js';
-import {paths,run,verifyPackage,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,acquireInstallerLock,releaseInstallerLock} from './lib/install.js';
+import {paths,run,verifyPackage,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock} from './lib/install.js';
 import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix} from './lib/cursor-agent.js';
 import {removeOrca,reconcileOrca} from './lib/orca.js';
 import {read as readBridgeSettings} from './lib/bridge-settings.js';
@@ -37,7 +37,7 @@ try {
       if(command==='uninstall') {
         if(magpieReady) run(magpie,['cursor-bridge','default'],{optional:true});
         await stopJob(p,domain);restoreProxy(path.join(p.root,'settings-journal.json'));
-        if(platform.IS_WIN) removeWindowsAutostart(p);
+        if(platform.IS_WIN) {removeWindowsAutostart(p);deleteWindowsTask(p);}
         if(platform.IS_LINUX) {
           const unit=p.systemdUnit||platform.current.systemdUnit(p.home);
           if(unit&&fs.existsSync(unit)) {
