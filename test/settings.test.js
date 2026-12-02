@@ -21,6 +21,14 @@ test('external proxy change is not silently overwritten',t=>{
  const [s,j]=setup(t);applyProxy(s,j,'http://127.0.0.1:1234');const data=document(s).data;data['http.proxy']='http://localhost:8888';fs.writeFileSync(s,JSON.stringify(data));
  assert.throws(()=>applyProxy(s,j,'http://127.0.0.1:1234'),/externally/);assert.equal(document(s).data['http.proxy'],'http://localhost:8888');
 });
+test('external proxy change names the key and both values',t=>{
+ const [s,j]=setup(t);applyProxy(s,j,'http://127.0.0.1:1234');const data=document(s).data;data['http.noProxy']=['127.0.0.1'];fs.writeFileSync(s,JSON.stringify(data));
+ assert.throws(()=>applyProxy(s,j,'http://127.0.0.1:1234'),(error)=>{
+  assert.match(error.message,/http\.noProxy/);
+  assert.match(error.message,/127\.0\.0\.1/);
+  return true;
+ });
+});
 test('malformed settings stay intact and retain crash recovery journal',t=>{
  const [s,j]=setup(t);applyProxy(s,j,'http://127.0.0.1:1234');fs.writeFileSync(s,'{"broken"');
  assert.throws(()=>restoreProxy(j),/invalid/);assert.ok(fs.existsSync(j));assert.equal(fs.readFileSync(s,'utf8'),'{"broken"');

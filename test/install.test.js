@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname} from '../lib/install.js';
+import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner} from '../lib/install.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
 const source=fileURLToPath(new URL('..',import.meta.url));
@@ -253,9 +253,63 @@ test('windows launcher hides the console window and doubles embedded quotes',()=
 });
 test('failed activation restores previous launch configuration and restarts previous release',{skip:!IS_DARWIN,timeout:15000},async t=>{
  const p=fakePaths(t);fs.mkdirSync(path.dirname(p.plist),{recursive:true});fs.writeFileSync(p.plist,'previous');
- let bootstraps=0;const exec=(cmd,args)=>{if(args[0]==='bootstrap'){bootstraps++;return {status:bootstraps<=5?1:0};}return {status:1};};
+ let bootstraps=0;const exec=(cmd,args)=>{
+  if(args[0]==='bootstrap'){
+   bootstraps++;
+   if(bootstraps>5) {
+    // activate() now waits for the supervisor to appear, as Windows and
+    // Linux already did; a successful bootstrap must leave a live lock.
+    fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});
+    fs.writeFileSync(path.join(p.root,'supervisor.lock','pid'),String(process.pid));
+    return {status:0};
+   }
+   return {status:1};
+  }
+  return {status:1};
+ };
  await assert.rejects(activate(p,'/new/release','gui/999',exec),/未能启动/);
  assert.equal(fs.readFileSync(p.plist,'utf8'),'previous');assert.equal(bootstraps,6);
+});
+test('bootstrap kickstarts a registered job that launchd kept without a process',{skip:!IS_DARWIN,timeout:15000},async t=>{
+ const p=fakePaths(t);
+ const calls=[];
+ const exec=(cmd,args)=>{
+  calls.push(args[0]);
+  if(args[0]==='bootstrap') return {status:5,stdout:'',stderr:''};
+  if(args[0]==='print') return {status:0,stdout:'state = stopped\n'};
+  if(args[0]==='kickstart') return {status:0,stdout:'',stderr:''};
+  return {status:1};
+ };
+ await bootstrap(p,'gui/999',exec);
+ assert.equal(calls.filter((name)=>name==='bootstrap').length,5);
+ assert.ok(calls.includes('kickstart'),'a registered-job bootstrap failure falls back to kickstart');
+});
+test('bootstrap fails clearly when launchd does not know the job',{skip:!IS_DARWIN,timeout:15000},async t=>{
+ const p=fakePaths(t);
+ const calls=[];
+ const exec=(cmd,args)=>{calls.push(args[0]);return {status:1};};
+ await assert.rejects(bootstrap(p,'gui/999',exec),/未能启动/);
+ assert.ok(!calls.includes('kickstart'),'kickstart is only tried for a registered job');
+});
+test('stopJob does not wait for a stopped registration without a pid',{skip:!IS_DARWIN,timeout:5000},async t=>{
+ const p=fakePaths(t);
+ const started=Date.now();
+ const exec=()=>({status:0,stdout:'state = stopped\n'});
+ await stopJob(p,'gui/999',exec);
+ assert.ok(Date.now()-started<2000,'a stopped job must not block setup for the 20s registration window');
+});
+test('a stale installer lock is reclaimed while a live owner still blocks',t=>{
+ const dir=temp(t);
+ const lock=path.join(dir,'installer.lock');
+ fs.mkdirSync(lock);
+ fs.writeFileSync(path.join(lock,'pid'),'99999999');
+ acquireInstallerLock(lock);
+ assert.equal(installerLockOwner(lock),process.pid,'the stale lock is taken over');
+ releaseInstallerLock(lock);
+ assert.equal(fs.existsSync(lock),false);
+ fs.mkdirSync(lock);
+ fs.writeFileSync(path.join(lock,'pid'),String(process.pid));
+ assert.throws(()=>acquireInstallerLock(lock),/另一个安装程序/);
 });
 
 test('GitHub installation stages the vendored JSONC parser without npm install',t=>{

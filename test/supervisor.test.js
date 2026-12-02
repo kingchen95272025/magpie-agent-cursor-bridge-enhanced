@@ -90,6 +90,23 @@ function harness(options={}) {
   return {supervisor,state,events,clock:()=>clock};
 }
 
+test('a malformed settings file on startup does not crash the supervisor',async()=>{
+ let restores=0;
+ const h=harness({
+  maxTicks:1,
+  restoreProxy:()=>{restores+=1;if(restores===1) throw new Error('invalid settings JSONC');},
+  connection:()=>'{}'
+ });
+ await h.supervisor.run();
+ assert.equal(restores,3,'startup, the disconnect path and the exit path each restore');
+ assert.ok(h.state.publishes.some(entry=>entry.state==='disconnected'));
+ assert.ok(h.state.publishes.some(entry=>entry.state==='stopped'),'the supervisor reaches its normal exit');
+});
+test('a failing restore during shutdown still publishes stopped',async()=>{
+ const h=harness({maxTicks:1,restoreProxy:()=>{throw new Error('invalid settings JSONC');}});
+ await h.supervisor.run();
+ assert.ok(h.state.publishes.some(entry=>entry.state==='stopped'));
+});
 test('a valid connection starts the engine and publishes the proxy',async()=>{
   const h=harness({maxTicks:1});
   await h.supervisor.run();
