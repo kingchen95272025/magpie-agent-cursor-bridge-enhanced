@@ -411,7 +411,7 @@ test('update check reports every result in a modal, not the notice bar', () => {
   assert.doesNotMatch(ui, /market/);
 });
 
-test('hook install reports corrupt rc markers instead of claiming success', async (t) => {
+test('hook install reports corrupt rc markers instead of claiming success', {skip: process.platform === 'win32'}, async (t) => {
   const home = fakeHome(t);
   const previousShell = process.env.SHELL;
   const previousZdotdir = process.env.ZDOTDIR;
