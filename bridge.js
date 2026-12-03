@@ -12,6 +12,7 @@ import {createSupervisor} from './lib/supervisor.js';
 import {pruneDatabase} from './control/database.js';
 import {runRetentionWorker} from './lib/retention.js';
 import {writeAgentEnv,removeAgentEnv,installEnvHook} from './lib/cursor-agent.js';
+import {installWindowsLaunchEntry} from './lib/windows-launch.js';
 import {reconcileOrca} from './lib/orca.js';
 import {version} from './version.js';
 
@@ -37,6 +38,15 @@ function syncAgentEnv(extra) {
 // untouched, so this is safe to run unconditionally.
 function ensureAgentsWindowHook() {
   try {
+    if(platform.IS_WIN) {
+      // Windows has no shell rc hook: install/repair the process-level Start
+      // Menu launcher so a later Grok Build launch inherits the proxy and CA.
+      const home=process.env.CURSOR_BRIDGE_HOME||os.homedir();
+      const result=installWindowsLaunchEntry({root,home});
+      if(result.changed) console.log(`agents-window windows launch entry installed: ${result.launcher}`);
+      else if(!result.installed) console.log(`agents-window windows launch entry skipped: ${result.reason||'unknown'}`);
+      return;
+    }
     const result=installEnvHook({root});
     if(result.changed) console.log(`agents-window environment hook installed: ${result.path}`);
   } catch(error) {

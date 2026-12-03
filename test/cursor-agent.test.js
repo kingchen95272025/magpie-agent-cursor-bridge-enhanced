@@ -329,7 +329,19 @@ test('Statsig cache candidates cover both Grok Build layouts and the override di
   assert.ok(plain.includes('/home/u/.molten-glass/cloud-blobs/statsig-bootstrap.json'));
   const custom = statsigBootstrapCandidates({home, environment: {MOLTEN_GLASS_DAEMON_DIR: '/custom/daemon'}, plat: 'darwin'});
   assert.equal(custom[0], '/custom/daemon/cloud-blobs/statsig-bootstrap.json');
-  assert.deepEqual(statsigBootstrapCandidates({home, plat: 'win32'}), []);
+  // Windows uses the same layouts; the hosted build appends /build-desktop
+  // when MOLTEN_GLASS_DAEMON_DIR is set (gl() in the engine).
+  const windows = statsigBootstrapCandidates({home: 'C:\\Users\\u', environment: {}, plat: 'win32'});
+  assert.ok(windows.includes(path.win32.join('C:', 'Users', 'u', '.grok', 'build-desktop', 'cloud-blobs', 'statsig-bootstrap.json')));
+  assert.ok(windows.includes(path.win32.join('C:', 'Users', 'u', '.molten-glass', 'cloud-blobs', 'statsig-bootstrap.json')));
+  // The Windows workbench uses its own nested cache instead of a ~/.grok tree.
+  assert.ok(windows.includes(path.win32.join('C:', 'Users', 'u', '.cursor', 'statsig-cache.json')));
+  const hostedCustom = statsigBootstrapCandidates({
+    home: 'C:\\Users\\u',
+    environment: {MOLTEN_GLASS_DAEMON_DIR: 'D:\\daemon', MOLTEN_GLASS_HOSTED: '1'},
+    plat: 'win32'
+  });
+  assert.equal(hostedCustom[0], path.win32.join('D:', 'daemon', 'build-desktop', 'cloud-blobs', 'statsig-bootstrap.json'));
 });
 
 test('the Statsig cache exposes local-loop under either the literal or hashed key', (t) => {
@@ -343,6 +355,12 @@ test('the Statsig cache exposes local-loop under either the literal or hashed ke
   assert.equal(write({gates: {[LOCAL_LOOP_HASH]: false}}), false);
   assert.equal(write({gates: {[LOCAL_LOOP_GATE]: {value: false}}}), false);
   assert.equal(write({gates: {}}), null);
+  // The Windows workbench keeps a stringified payload under `data` and keys
+  // the gates only by the hashed name.
+  const payload = {feature_gates: {[LOCAL_LOOP_HASH]: {name: LOCAL_LOOP_HASH, value: true}}};
+  assert.equal(write({data: JSON.stringify(payload), userID: 'u'}), true);
+  payload.feature_gates[LOCAL_LOOP_HASH].value = false;
+  assert.equal(write({data: JSON.stringify(payload), userID: 'u'}), false);
   fs.writeFileSync(file, '{');
   assert.equal(statsigLocalLoop(file), null);
 });
@@ -386,6 +404,22 @@ test('Agents Window health names the layer that is actually wrong', () => {
   assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, env: {HTTPS_PROXY: 'http://127.0.0.1:58160'}}), 'ok');
 });
 
+test('Agents Window health knows when the Windows launch entry is the missing layer', () => {
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: false}), 'entry-missing');
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: true}), 'daemon-stopped');
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: true, statsig: {localLoop: true}}), 'local-loop-cached');
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: true, pid: 1, command: 'x --local-loop'}), 'local-loop-on');
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: true, pid: 1, connections: {viaProxy: 1, direct: 0}}), 'ok');
+  // Windows cannot read the daemon's environment; no socket is a hint, not a
+  // proven proxy failure.
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: true, pid: 1, connections: {viaProxy: 0, direct: 1}}), 'connection-unverified');
+  // Current builds host the agent inside the app instead of a separate daemon;
+  // the app's own socket to the bridge is equally good evidence.
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: true, connections: {viaProxy: 2, direct: 0}}), 'ok');
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: true, connections: {viaProxy: 0, direct: 1}}), 'connection-unverified');
+  assert.equal(agentsWindowHealth({plat: 'win32', entryInstalled: true, connections: {viaProxy: 0, direct: 0}}), 'daemon-stopped');
+});
+
 test('local-loop repair merges the override, backs it up and restores it', (t) => {
   const {base} = workspace(t);
   const daemon = path.join(base, 'daemon');
@@ -424,6 +458,18 @@ test('local-loop repair removes a file it created on its own', (t) => {
   assert.equal(removeAgentsWindowLocalLoopFix({home: base, environment, plat: 'darwin'}).removed, true);
   assert.equal(fs.existsSync(override), false);
   assert.equal(fs.existsSync(`${override}.cursor-bridge-created`), false);
+});
+
+test('local-loop repair refuses the Windows workbench cache layout', {skip: process.platform !== 'win32'}, (t) => {
+  const {base} = workspace(t);
+  const file = path.join(base, '.cursor', 'statsig-cache.json');
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  fs.writeFileSync(file, JSON.stringify({data: JSON.stringify({feature_gates: {}}), userID: 'u'}));
+  const result = fixAgentsWindowLocalLoop({home: base, environment: {}, plat: 'win32'});
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'unsupported-layout');
+  // Writing an override next to the host's cache would have no effect.
+  assert.equal(fs.existsSync(path.join(base, '.cursor', GATE_OVERRIDE_FILE)), false);
 });
 
 test('cursor-agent compatibility uses its own tested build', () => {

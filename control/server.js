@@ -10,6 +10,7 @@ import {atomic, restoreProxy} from '../lib/settings.js';
 import {cursorCompatibility, compareVersions} from '../lib/compatibility.js';
 import {cursorNetworkFor} from '../lib/cursor-network.js';
 import {agentStatus, installWrapper, removeWrapper, installShellHook, removeShellHook, installEnvHook, installEntry, removeEntry, agentsWindowStatus, fixAgentsWindowLocalLoop} from '../lib/cursor-agent.js';
+import {installWindowsLaunchEntry, removeWindowsLaunchEntry} from '../lib/windows-launch.js';
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls, cleanDatabase} from './database.js';
@@ -1295,7 +1296,7 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           // Live state of the Agents Window daemon (command line, proxy
           // variables, Statsig cache). Read-only; the actions below only run
           // when the user presses a button.
-          agentsWindow: agentsWindowStatus({home: p.home, proxy}),
+          agentsWindow: agentsWindowStatus({root: p.root, home: p.home, proxy}),
           orca: orcaStatus({root: p.root, home: p.home, takeover})
         });
       }
@@ -1325,11 +1326,30 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           }
           if (body.action === 'env-hook-install') {
             // Setup is not re-run by `magpie plugin update`; this action lets
-            // the console repair the missing block without touching the CLI
-            // takeover switch it used to be attached to.
+            // the console repair the missing injection without touching the
+            // CLI takeover switch it used to be attached to. Windows has no
+            // rc hook, so the same button installs/repairs the launch entry.
+            if (platform.IS_WIN) {
+              const result = installWindowsLaunchEntry({root: p.root, home: p.home});
+              log(`agents-window windows launch entry: ${result.launcher || result.reason}`);
+              const error = result.installed ? undefined
+                : (result.reason === 'exe-missing'
+                  ? '未找到 Grok Build 安装位置；请先安装并启动一次 Grok Build，再重试'
+                  : (result.error || 'Windows 启动入口创建失败；请检查安全软件是否拦截 PowerShell/VBS'));
+              return sendJson(res, result.installed ? 200 : 400, {ok: result.installed, ...result, error});
+            }
             const result = installEnvHook({root: p.root, home: p.home});
             log(`agents-window environment hook installed: ${result.path}`);
             return sendJson(res, 200, {ok: true, ...result});
+          }
+          if (body.action === 'windows-entry-remove') {
+            const result = removeWindowsLaunchEntry({root: p.root, home: p.home});
+            log(`agents-window windows launch entry removed: ${result.launcher || result.reason}`);
+            return sendJson(res, result.removed ? 200 : 400, {
+              ok: result.removed,
+              ...result,
+              error: result.removed ? undefined : (result.error || result.reason || 'Windows 启动入口恢复失败')
+            });
           }
           if (body.action === 'env-fix-local-loop') {
             // Explicit repair for a beta build that kept agent_host_local_loop

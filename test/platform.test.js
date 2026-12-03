@@ -13,6 +13,8 @@ import {
   cursorArgvFor,
   nssDatabaseFor,
   cursorDirFor,
+  cursorDirCandidatesFor,
+  cursorExeFor,
   cursorVersionFrom,
   sqlite3For,
   bashFor
@@ -140,6 +142,30 @@ test('cursor settings and install directory follow each platform', () => {
     win.join('C:', 'Local', 'Programs', 'cursor')
   );
   assert.equal(cursorDirFor('/home/u', 'linux', {}), 'cursor');
+});
+
+test('Windows installation discovery checks Program Files before LocalAppData', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-programfiles-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const local = path.join(dir, 'Local');
+  const programFiles = path.join(dir, 'Program Files');
+  const environment = {ProgramFiles: programFiles, LOCALAPPDATA: local};
+  const candidates = cursorDirCandidatesFor('C:\\Users\\u', 'win32', environment);
+  assert.equal(candidates[0], win.join(programFiles, 'cursor'));
+  assert.ok(candidates.includes(win.join(local, 'Programs', 'cursor')));
+  assert.ok(candidates.includes(win.join(local, 'Programs', 'Grok Build')));
+  // cursorDirFor picks the first directory that exists.
+  fs.mkdirSync(win.join(local, 'Programs', 'Grok Build'), {recursive: true});
+  assert.equal(cursorDirFor('C:\\Users\\u', 'win32', environment), win.join(local, 'Programs', 'Grok Build'));
+  // cursorExeFor accepts the names Grok Build has shipped under.
+  fs.writeFileSync(win.join(local, 'Programs', 'Grok Build', 'Grok Build.exe'), '');
+  assert.equal(
+    cursorExeFor('C:\\Users\\u', 'win32', environment),
+    win.join(local, 'Programs', 'Grok Build', 'Grok Build.exe')
+  );
+  // Other platforms have no Windows executable probe.
+  assert.equal(cursorExeFor('/Users/u', 'darwin', {}), null);
+  assert.equal(cursorExeFor('/home/u', 'linux', {}), null);
 });
 
 test('cursor version is read from the macOS and Windows/Linux layouts', (t) => {

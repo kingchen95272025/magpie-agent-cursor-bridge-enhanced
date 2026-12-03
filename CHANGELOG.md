@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.51（Windows 支持 Agents Window 代理注入与诊断）
+
+- **现象**（issue #19，Windows）：Grok Build 的 Agents Window 选择 Magpie 模型后报 `Model Not Available / Unknown model ID: <hash>`，同一安装的 IDE 窗口正常；控制台「Agents Window」在 Windows 上一直显示「当前平台不支持」。
+- **根因**：VS Code / Grok Build 在 Windows 不解析登录 shell 环境（日志中的 `resolveShellEnv(): skipped (Windows)`），POSIX rc 钩子永远不会执行；Agents Window 的 `grok-agents` daemon 只继承父进程环境，Windows 上 `--environment-file` 又明确不受支持；主进程的 `http.proxy` 仅覆盖主进程。三者叠加后 daemon 始终直连上游，模型哈希不被识别。
+- **修复（进程级启动入口）**：Windows 上把当前用户「开始」菜单中的 Grok Build 快捷方式接管为 `wscript.exe` + 隐藏启动器（原快捷方式先备份为 `.cursor-bridge.bak`）。启动器每次启动时以 UTF-8 读取桥接维护的 `agent-env.cmd`，只把 `HTTPS_PROXY` / `HTTP_PROXY` / `NODE_EXTRA_CA_CERTS` / `NODE_USE_ENV_PROXY` / `NO_PROXY` 写入自身进程环境后启动 Cursor.exe；存在代理时强制 `NODE_USE_ENV_PROXY=1`，并把 `127.0.0.1,localhost,::1` 补进 `NO_PROXY`。原快捷方式的命令行参数会原样转发。没有可接管的每用户快捷方式时，创建一个明确命名的「Grok Build (Magpie Bridge)」兜底入口。不改系统代理、不改全局用户环境、不需要管理员权限、不改官方二进制。
+- **修复（Windows 诊断）**：控制台改为读取真实 `grok-agents` daemon（pid 文件 + WMI 命令行）、按 PID 统计 TCP 连接（代理端口与 443 分类）、读取 Windows 版 Statsig 缓存（workbench 的 `~/.cursor/statsig-cache.json`，兼容 `~/.grok/build-desktop/cloud-blobs`、`~/.molten-glass/cloud-blobs` 与托管模式 `MOLTEN_GLASS_DAEMON_DIR/build-desktop`）。健康状态分为 `未安装启动入口` / `等待 Agents Window` / `local-loop 未关闭` / `local-loop 缓存待重启` / 连接未验证 / 已生效；「修复 local-loop」在 Windows 上同样可用。实机（Grok Build 3.32.25）确认新版本把 agent host 托管在应用自身的 Node 服务内，不再单独启动 `grok-agents` daemon；因此没有 daemon 进程时会回退为统计 Grok Build 自身进程到桥接端口的 TCP 连接，观测到连接同样判定「已生效」。
+- **修复（自愈与卸载）**：supervisor 每次启动幂等检查并修复启动入口（应用升级覆盖快捷方式后自动重建）；控制台提供「安装/修复 Windows 启动入口」与「恢复 Windows 官方入口」。卸载按清单恢复备份、删除桥接创建的入口和启动器；若 PowerShell 枚举失败则保留现状并在 setup 输出中说明，绝不盲删。
+- **边界**：只接管每用户「开始」菜单入口；任务栏固定项、桌面快捷方式与所有用户（ProgramData）入口不会被改写（检测到会提示）。安全软件拦截 VBS/PowerShell 时入口不可用，setup 会报告原因。首次使用需从「开始」菜单启动 Grok Build；从任务栏固定项或旧快捷方式启动仍不会注入。
+- 新增 13 项测试（Windows 启动器文本/编码/参数透传、快捷方式接管与恢复、兜底入口与修复状态、真实 cscript 环境注入、Program Files 安装目录发现）；全量 207 项，Windows 上 171 通过、36 项按平台跳过。原生引擎不变（`engineVersion` 0.2.20）。
+- 版本号升至 0.2.51。
+
 ## 0.2.50（修复 Windows 切换系统代理导致后台桥接停止）
 
 - **现象**（issue #18，Windows）：切换 Clash 的「系统代理」开关后桥接自动停止；控制台显示「后台监视器未运行」「后台服务 stopped」，需要手动再点「启动」。0.2.49 修复了启动链路后「启动失败」不再出现，但切换代理仍会结束桥接。

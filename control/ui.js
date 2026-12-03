@@ -1869,27 +1869,58 @@
 
   // The daemon is the only Grok Build process that ignores settings.json, so
   // the console reports what it observes on the live process instead of what
-  // the bridge intended to configure.
-  function agentsWindowView(envHook, state) {
-    if (!envHook.supported) return {text: '当前平台不支持', tone: 'warn', title: '仅支持 macOS / Linux 的 zsh / bash'};
-    if (!envHook.installed) return {text: '未注入 · 需修复', tone: 'warn', title: '升级插件不会重跑 setup；点「重新注入 Agents Window 环境」后完全退出并重开 Grok Build'};
-    if (!state || !state.supported) return {text: '已注入 · 无法检测 daemon', tone: '', title: envHook.path || ''};
+  // the bridge intended to configure. Windows has a process-level launch
+  // entry instead of a shell hook; both speak the same `entry` shape here.
+  function agentsWindowView(entry, state) {
+    const windows = entry?.kind === 'windows-launch';
+    if (!entry?.supported) return {text: '当前平台不支持', tone: 'warn', title: '仅支持 macOS / Linux 的 zsh / bash'};
+    if (!entry.installed) {
+      return {
+        text: windows ? '启动入口未安装 · 需修复' : '未注入 · 需修复',
+        tone: 'warn',
+        title: windows
+          ? '点「安装/修复 Windows 启动入口」；完全退出 Grok Build 后从开始菜单该入口启动'
+          : '升级插件不会重跑 setup；点「重新注入 Agents Window 环境」后完全退出并重开 Grok Build'
+      };
+    }
+    if (!state || !state.supported) {
+      return {text: windows ? '已安装 · 无法检测 daemon' : '已注入 · 无法检测 daemon', tone: '', title: entry.launcher || entry.path || ''};
+    }
     const cache = state.statsig ? `Statsig：${state.statsig.file} → local_loop=${state.statsig.localLoop}` : '未找到 Statsig 缓存';
     const pid = state.pid ? `grok-agents PID ${state.pid}` : '';
+    const allUsers = windows && state.entry?.allUsers?.length
+      ? `；检测到全用户开始菜单入口（${state.entry.allUsers.map((item) => item.path).join('、')}），无管理员权限无法接管`
+      : '';
     switch (state.health) {
-      case 'daemon-stopped': return {text: '已注入 · 等待 Agents Window', tone: 'ok', title: 'grok-agents 未运行；打开 Agents Window 后自动检测'};
-      case 'proxy-missing': return {text: 'daemon 未走代理', tone: 'warn', title: `${pid} 的环境没有 HTTPS_PROXY；完全退出（Cmd+Q）并重开 Grok Build，仅关闭窗口不够`};
-      case 'local-loop-on': return {text: 'local-loop 未关闭 · 需修复', tone: 'warn', title: `${pid} 启动参数含 --local-loop；点「修复 local-loop」后完全退出并重开 Grok Build`};
+      case 'daemon-stopped':
+        return {text: windows ? '已安装 · 等待 Agents Window' : '已注入 · 等待 Agents Window', tone: 'ok', title: windows
+          ? `尚未观测到 Grok Build 到桥接端口的连接；打开 Agents Window 并发起一次对话后自动检测。${cache}${allUsers}`
+          : `grok-agents 未运行；打开 Agents Window 后自动检测。${cache}${allUsers}`};
+      case 'local-loop-cached':
+        return {text: 'local-loop 缓存未修复 · 需修复', tone: 'warn', title: `daemon 尚未运行，但 Statsig 缓存仍为 true；点「修复 local-loop」后完全退出并重开 Grok Build。${cache}`};
+      case 'entry-missing':
+        return {text: '启动入口未安装 · 需修复', tone: 'warn', title: '点「安装/修复 Windows 启动入口」后完全退出 Grok Build，从开始菜单该入口启动'};
+      case 'proxy-missing':
+        return {text: 'daemon 未走代理', tone: 'warn', title: `${pid} 的环境没有 HTTPS_PROXY；完全退出（Cmd+Q）并重开 Grok Build，仅关闭窗口不够`};
+      case 'local-loop-on':
+        return {text: 'local-loop 未关闭 · 需修复', tone: 'warn', title: `${pid} 启动参数含 --local-loop；点「修复 local-loop」后完全退出并重开 Grok Build`};
+      case 'connection-unverified': {
+        const hint = windows
+          ? `已安装启动入口，但当前没有观测到 Grok Build 到桥接端口的连接。请完全退出 Grok Build 后从该入口启动；若已启动，打开 Agents Window 并发起一次对话后再看。${cache}${allUsers}`
+          : `${pid} 当前未见桥接连接；若模型仍不可用，重新注入并完全退出重开 Grok Build。${cache}`;
+        return {text: windows ? '已安装 · 未见桥接连接' : '已注入 · 未见代理连接', tone: '', title: hint};
+      }
       case 'ok': {
         // Direct 443 sockets are normal: only the Cursor API domains are
         // MITM'd, so this is a hint, not a failure. It matters when the model
         // request never reached the proxy while other traffic kept flowing.
         const quiet = state.connections && state.connections.viaProxy === 0 && state.connections.direct > 0;
         return quiet
-          ? {text: '已注入 · 未见代理连接', tone: '', title: `${pid} 当前有 ${state.connections.direct} 条直连、未见桥接连接；若模型仍不可用，重新注入并完全退出重开 Grok Build。${cache}`}
-          : {text: `已生效${state.pid ? ` · ${state.pid}` : ''}`, tone: 'ok', title: `${pid} 已通过桥接代理；${cache}`};
+          ? {text: windows ? '已安装 · 未见代理连接' : '已注入 · 未见代理连接', tone: '', title: `${pid} 当前有 ${state.connections.direct} 条直连、未见桥接连接；若模型仍不可用，完全退出后从 Windows 启动入口重开。${cache}${allUsers}`}
+          : {text: `已生效${state.pid ? ` · ${state.pid}` : ''}`, tone: 'ok', title: `${pid ? `${pid} ` : ''}已通过桥接代理；${cache}${allUsers}`};
       }
-      default: return {text: '状态未知', tone: '', title: cache};
+      default:
+        return {text: '状态未知', tone: '', title: `${cache}${allUsers}`};
     }
   }
 
@@ -1897,7 +1928,11 @@
     const compat = agent.compatibility || {};
     const hook = agent.shellHook || {};
     const envHook = agent.envHook || {};
-    const windowView = agentsWindowView(envHook, agentsWindow);
+    const windowsLaunch = agent.windowsLaunch || {};
+    // Windows has no shell rc hook; its process-level launch entry fills the
+    // same role in the status row and the repair button.
+    const windowEntry = windowsLaunch.supported ? windowsLaunch : envHook;
+    const windowView = agentsWindowView(windowEntry, agentsWindow);
     const orcaState = orcaView(orca, agent.entry);
     const versionText = agent.version
       ? `${agent.version}${compat.tested ? ' · 已实测' : ' · 未验证'}`
@@ -1926,10 +1961,26 @@
     $('agentCliState').textContent = agent.wrapperInstalled || hook.installed ? '已启用' : (agent.installed ? '可启用' : '未检测到');
     $('agentCliInstall').disabled = !agent.installed;
     $('agentCliRemove').disabled = !agent.wrapperInstalled;
-    $('agentCliEnvInstall').disabled = !envHook.supported;
+    $('agentCliEnvInstall').disabled = !windowEntry.supported;
+    $('agentCliEnvInstall').textContent = windowEntry.kind === 'windows-launch'
+      ? '安装/修复 Windows 启动入口'
+      : '重新注入 Agents Window 环境';
+    const windowsEntryRemove = $('agentCliWindowsEntryRemove');
+    if (windowsEntryRemove) {
+      windowsEntryRemove.hidden = !windowsLaunch.supported;
+      windowsEntryRemove.disabled = !windowsLaunch.installed;
+    }
     // The override is only useful when the daemon (or its cache) still says
     // local-loop; offering it in the healthy state would invite pointless edits.
-    $('agentCliLocalLoopFix').disabled = !(agentsWindow?.statsig?.localLoop === true || agentsWindow?.health === 'local-loop-on');
+    // The Windows workbench cache is owned by the host and has no override
+    // file, so the repair stays disabled there.
+    const localLoopRepairable = agentsWindow?.statsig?.repairable !== false;
+    $('agentCliLocalLoopFix').disabled = !(localLoopRepairable
+      && (agentsWindow?.statsig?.localLoop === true
+        || ['local-loop-on', 'local-loop-cached'].includes(agentsWindow?.health)));
+    $('agentCliLocalLoopFix').title = localLoopRepairable
+      ? ''
+      : '当前 Statsig 缓存由 Windows 主机维护，桥接无法写入覆盖；请更新 Grok Build 或等待其自行刷新';
     $('agentCliEntryInstall').disabled = !agent.entry?.supported || !agent.entry?.entryPresent || agent.entry?.installed;
     $('agentCliEntryRemove').disabled = !agent.entry?.installed;
     // Both buttons reflect the saved intent, not the file's momentary state:
@@ -1964,6 +2015,7 @@
       'hook-install': '已启用直接接管，重新打开终端或执行 source ~/.zshrc 后生效',
       'hook-remove': '已停用直接接管',
       'env-hook-install': '已重新注入 Agents Window 环境；请完全退出（Cmd+Q）并重开 Grok Build',
+      'windows-entry-remove': '已恢复 Windows 官方开始菜单入口',
       'env-fix-local-loop': '已写入 local-loop 覆盖；请完全退出并重开 Grok Build',
       'entry-install': '已接管官方 cursor-agent 入口：Orca 聊天等直接调用会走桥接',
       'entry-remove': '已恢复官方 cursor-agent 入口',
@@ -1972,11 +2024,14 @@
     };
     try {
       const data = await api('/api/cursor-agent', {method: 'POST', body: {action}});
-      const label = labels[action] || '操作完成';
+      const label = data.kind === 'windows-launch' && action === 'env-hook-install'
+        ? '已安装/修复 Windows 启动入口；请完全退出 Grok Build 后从开始菜单该入口启动'
+        : (labels[action] || '操作完成');
       const pending = data.pending === 'running' ? '；Orca 退出后自动生效' : '';
       const missing = data.reason === 'missing' ? '（未检测到 Orca，安装后自动生效）' : '';
       const noWrapper = data.reason === 'wrapper-missing' ? '（未安装 cursor-agent 包装器，已跳过）' : '';
-      notice(`${label}${pending}${missing}${noWrapper}${data.path ? `：${data.path}` : ''}`, 'ok');
+      const detail = data.path || data.launcher;
+      notice(`${label}${pending}${missing}${noWrapper}${detail ? `：${detail}` : ''}`, 'ok');
       // The two Orca controls share one stored intent. Keep the editable
       // parameter in step with the button, otherwise a later "save" in the
       // other form would post the stale value and silently undo this action.
@@ -2335,6 +2390,8 @@
     $('agentCliInstall').addEventListener('click', () => changeAgentCli('install'));
     $('agentCliRemove').addEventListener('click', () => changeAgentCli('remove'));
     $('agentCliEnvInstall').addEventListener('click', () => changeAgentCli('env-hook-install'));
+    const windowsEntryRemove = $('agentCliWindowsEntryRemove');
+    if (windowsEntryRemove) windowsEntryRemove.addEventListener('click', () => changeAgentCli('windows-entry-remove'));
     $('agentCliLocalLoopFix').addEventListener('click', () => changeAgentCli('env-fix-local-loop'));
     $('agentCliEntryInstall').addEventListener('click', () => changeAgentCli('entry-install'));
     $('agentCliEntryRemove').addEventListener('click', () => changeAgentCli('entry-remove'));
