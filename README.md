@@ -443,7 +443,7 @@ Orca 自己的 `agentCmdOverrides.cursor` 作为兼容兜底，由控制台「�
 
 ### 3.11 Agents Window（Molten）代理环境
 
-Grok Build 的 Agents Window（Molten）由 `grok-agents` 守护进程执行模型回合（3.32.x 实机确认也可能由应用自身的 Node 服务托管，不再单独起进程）。它不读取 IDE 的 `settings.json`，也不认 `MOLTEN_GLASS_PROXY_ROUTES`，因此 `http.proxy` 对它无效；POSIX 平台桥接必须在 Grok Build 解析登录 shell 环境时，把 `HTTPS_PROXY` / `NODE_EXTRA_CA_CERTS` 注入到主进程；Windows 不解析登录 shell 环境，0.2.51 起改用进程级启动入口（见下文）。
+Grok Build 的 Agents Window（Molten）由 `grok-agents` 守护进程执行模型回合；3.32.x 实机确认 Beta 模式会单独启动该 daemon，Default 模式则由应用自身的 Node 服务托管。它不读取 IDE 的 `settings.json`，也不认 `MOLTEN_GLASS_PROXY_ROUTES`，因此 `http.proxy` 对它无效；POSIX 平台桥接必须在 Grok Build 解析登录 shell 环境时，把 `HTTPS_PROXY` / `NODE_EXTRA_CA_CERTS` 注入到主进程；Windows 不解析登录 shell 环境，0.2.51 起改用进程级启动入口（见下文）。
 
 0.2.46 起 setup 会在同一个 shell rc 文件中写入第二个**独立**标记块：
 
@@ -479,7 +479,7 @@ Windows 的 Grok Build 不会解析登录 shell 环境（日志中的 `resolveSh
 - 启动器每次启动时读取 `agent-env.cmd`（UTF-8），只注入 `HTTPS_PROXY` / `HTTP_PROXY` / `NODE_EXTRA_CA_CERTS` / `NODE_USE_ENV_PROXY` / `NO_PROXY`；存在代理时强制 `NODE_USE_ENV_PROXY=1`，并把 `127.0.0.1,localhost,::1` 补进 `NO_PROXY`。
 - 没有可接管的每用户快捷方式时，创建「Grok Build (Magpie Bridge)」兜底入口；控制台提供「安装/修复 Windows 启动入口」与「恢复 Windows 官方入口」。卸载按清单恢复备份并删除启动器。
 - 不改系统代理、不改全局用户环境、不需要管理员权限、不改官方二进制。任务栏固定项、桌面快捷方式与 ProgramData 下的所有用户入口不会被改写；从这些位置启动 Grok Build 不会注入（检测到所有用户入口时控制台会提示）。安全软件拦截 VBS/PowerShell 时入口不可用，setup 会报告原因。
-- Windows 的「Agents Window」运行态诊断读取 daemon pid 文件与命令行、按 PID 统计 TCP 连接（代理端口 vs 443），并读取 Windows 版 Statsig 缓存（`~/.cursor/statsig-cache.json`、`~/.grok/build-desktop/cloud-blobs`、`~/.molten-glass/cloud-blobs`）。当前实机版本由应用内的 Node 服务托管 agent host，没有独立 `grok-agents` 进程时按 Grok Build 自身进程的连接统计，观测到桥接连接同样显示「已生效」；「修复 local-loop」同样可用，修复后仍需完全退出并重开 Grok Build。
+- Windows 的「Agents Window」运行态诊断读取 daemon pid 文件与命令行、按 PID 统计 TCP 连接（代理端口 vs 443），并读取 Windows 版 Statsig 缓存（`~/.cursor/statsig-cache.json`、`~/.grok/build-desktop/cloud-blobs`、`~/.molten-glass/cloud-blobs`）。Beta 模式读取独立的 `grok-agents` daemon；Default 模式由应用内 Node 服务托管 agent host，没有独立进程时按 Grok Build 自身进程的连接统计，观测到桥接连接同样显示「已生效」；「修复 local-loop」同样可用，修复后仍需完全退出并重开 Grok Build。
 
 ---
 
