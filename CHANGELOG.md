@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.53（控制台卡片标题加深）
+
+- **界面**：控制台所有卡片与折叠面板标题（可编辑参数、Grok CLI 接管、Cursor CLI 接管、模型显示名、数据库管理、Grok Build（Cursor）存储、最近调用、日志与诊断、快捷入口等）由灰色 `muted` 改为正文前景色 `fg`：浅色主题下为深黑 `#1c1c1e`，深色主题下自动取近白 `#f4f4f5`，两个主题都保持对比。仅调整标题本身，副标题（`.hint`）与折叠箭头仍为灰色，信息层级不变。
+- 原生引擎不变（`engineVersion` 0.2.20）。
+- 版本号升至 0.2.53。
+
 ## 0.2.52（新增 Grok CLI 接管、Cursor CLI 改名与操作区整理）
 
 - **新增「Grok CLI 接管」卡片**：接管 `grok` 命令，让 Grok Build TUI 的模型菜单直接使用 Magpie 模型。实现方式与 Cursor CLI 不同：实测 Grok 2.0.9 会过滤桥接注入的 BYOK 模型（直连与经代理的 `grok models` 输出完全一致，只有 `grok-4.7`），因此改为在 `~/.grok/config.toml` 写入带标记的 `[model."magpie-*"]` 自定义模型块，`base_url` 指向 Magpie 网关、`api_backend = "chat_completions"`。7 个 Magpie 模型全部出现在菜单，`grok -p -m magpie-group-opus` 对话、工具调用与 stream-json 均已实测通过。
