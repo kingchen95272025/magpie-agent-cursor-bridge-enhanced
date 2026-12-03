@@ -154,15 +154,24 @@ test('Windows installation discovery checks Program Files before LocalAppData', 
   assert.equal(candidates[0], win.join(programFiles, 'cursor'));
   assert.ok(candidates.includes(win.join(local, 'Programs', 'cursor')));
   assert.ok(candidates.includes(win.join(local, 'Programs', 'Grok Build')));
-  // cursorDirFor picks the first directory that exists.
-  fs.mkdirSync(win.join(local, 'Programs', 'Grok Build'), {recursive: true});
-  assert.equal(cursorDirFor('C:\\Users\\u', 'win32', environment), win.join(local, 'Programs', 'Grok Build'));
-  // cursorExeFor accepts the names Grok Build has shipped under.
-  fs.writeFileSync(win.join(local, 'Programs', 'Grok Build', 'Grok Build.exe'), '');
-  assert.equal(
-    cursorExeFor('C:\\Users\\u', 'win32', environment),
-    win.join(local, 'Programs', 'Grok Build', 'Grok Build.exe')
-  );
+  // cursorDirFor picks the first directory that exists. On non-Windows hosts a
+  // win32 join turns the POSIX temp path into a relative one, so run the probe
+  // from inside the temp directory: the leftovers stay there and t.after
+  // removes them instead of dropping them into the repository.
+  const previous = process.cwd();
+  process.chdir(dir);
+  try {
+    fs.mkdirSync(win.join(local, 'Programs', 'Grok Build'), {recursive: true});
+    assert.equal(cursorDirFor('C:\\Users\\u', 'win32', environment), win.join(local, 'Programs', 'Grok Build'));
+    // cursorExeFor accepts the names Grok Build has shipped under.
+    fs.writeFileSync(win.join(local, 'Programs', 'Grok Build', 'Grok Build.exe'), '');
+    assert.equal(
+      cursorExeFor('C:\\Users\\u', 'win32', environment),
+      win.join(local, 'Programs', 'Grok Build', 'Grok Build.exe')
+    );
+  } finally {
+    process.chdir(previous);
+  }
   // Other platforms have no Windows executable probe.
   assert.equal(cursorExeFor('/Users/u', 'darwin', {}), null);
   assert.equal(cursorExeFor('/home/u', 'linux', {}), null);
