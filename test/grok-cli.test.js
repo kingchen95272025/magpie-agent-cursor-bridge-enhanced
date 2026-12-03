@@ -109,6 +109,39 @@ test('installGrokConfig is idempotent and removable', (t) => {
   assert.equal(removeGrokConfig({home, plat: 'darwin', environment: {}}).removed, false);
 });
 
+test('installGrokConfig tightens an existing config.toml to 0600', {skip: process.platform === 'win32'}, (t) => {
+  // The generated block carries the Magpie api_key; an existing 0644 file must
+  // not stay readable to other users just because the target already existed.
+  const {home} = workspace(t);
+  const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});
+  fs.mkdirSync(path.dirname(configPath), {recursive: true});
+  fs.writeFileSync(configPath, '[cli]\nchannel = "unified"\n');
+  fs.chmodSync(configPath, 0o644);
+  const result = installGrokConfig({home, plat: 'darwin', environment: {}, connection});
+  assert.equal(result.ok, true);
+  assert.equal(fs.statSync(configPath).mode & 0o777, 0o600 & ~process.umask());
+});
+
+test('installGrokConfig replaces a symlinked config instead of writing the key through it', {skip: process.platform === 'win32'}, (t) => {
+  // A config.toml linked into a dotfiles repository must not receive the
+  // Magpie API key merely because grok is configured through a symlink.
+  const {base, home} = workspace(t);
+  const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});
+  fs.mkdirSync(path.dirname(configPath), {recursive: true});
+  const real = path.join(base, 'dotfiles', 'config.toml');
+  fs.mkdirSync(path.dirname(real), {recursive: true});
+  fs.writeFileSync(real, '[cli]\nchannel = "unified"\n');
+  fs.symlinkSync(real, configPath);
+  const result = installGrokConfig({
+    home, plat: 'darwin', environment: {},
+    connection: {...connection, key: 'SECRET-MAGPIE-KEY'}
+  });
+  assert.equal(result.ok, true);
+  assert.doesNotMatch(fs.readFileSync(real, 'utf8'), /SECRET-MAGPIE-KEY/, 'the linked dotfile never sees the key');
+  assert.equal(fs.lstatSync(configPath).isSymbolicLink(), false, 'the link is replaced, not written through');
+  assert.match(fs.readFileSync(configPath, 'utf8'), /SECRET-MAGPIE-KEY/);
+});
+
 test('installGrokConfig refuses to collide with a user-owned magpie model', (t) => {
   const {home} = workspace(t);
   const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});

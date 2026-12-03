@@ -66,7 +66,7 @@ try {
         const orca=removeOrca({root:p.root});
         const entry=removeEntry();
         const grok=removeGrokConfig({home:p.home});
-        console.log(`后台已卸载，Grok Build 代理已还原${wrapper.removed?'，Cursor CLI 包装器已移除':''}${hook.removed?'，Cursor 直接接管已关闭':''}${envHook.removed?'，Agents Window 代理环境注入已移除':''}${launchEntry?.restored?.length?'，Windows 开始菜单入口已恢复':''}${gateFix.removed?'，local-loop 覆盖已恢复':''}${orca.ok&&orca.removed?'，Orca 配置已清理':''}${entry.removed?'，官方 cursor-agent 入口已恢复':''}${grok.removed?'，grok 自定义模型配置已移除':''}。若从 Magpie 插件页安装，请同时移除该插件。证书、数据及恢复记录保留。`);
+        console.log(`后台已卸载，Grok Build 代理已还原${wrapper.removed?'，Cursor CLI 包装器已移除':''}${hook.removed?'，Cursor 直接接管已关闭':''}${envHook.removed?'，Agents Window 代理环境注入已移除':''}${launchEntry?.restored?.length?'，Windows 开始菜单入口已恢复':''}${gateFix.removed?'，local-loop 覆盖已恢复':''}${orca.ok&&orca.removed?'，Orca 配置已清理':''}${entry.removed?(entry.reason==='missing-backup'?'，已删除 cursor-agent 包装器（官方备份缺失，请重新安装 CLI）':'，官方 cursor-agent 入口已恢复'):''}${grok.removed?'，grok 自定义模型配置已移除':''}。若从 Magpie 插件页安装，请同时移除该插件。证书、数据及恢复记录保留。`);
       } else {
         verifyPackage(source);
         initializeCertificate(platform.enginePathFor(source),p);

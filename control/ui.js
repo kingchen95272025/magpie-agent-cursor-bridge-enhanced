@@ -1842,7 +1842,7 @@
     try {
       const result = await api('/api/database/cleanup', {
         method: 'POST',
-        body: {scope: plan.scope, olderThanDays: plan.days, vacuum: plan.vacuum, backup: plan.backup}
+        body: {scope: plan.scope, olderThanDays: plan.days, vacuum: plan.vacuum, backup: plan.backup, confirm: true}
       });
       const cleanup = result.cleanup;
       const released = cleanup.reclaimed > 0 ? `，释放 ${bytes(cleanup.reclaimed)}` : '';
@@ -2177,7 +2177,9 @@
       const data = await api('/api/cursor-agent', {method: 'POST', body: {action}});
       const label = data.kind === 'windows-launch' && action === 'env-hook-install'
         ? '已安装/修复 Windows 启动入口；请完全退出 Grok Build 后从开始菜单该入口启动'
-        : (labels[action] || '操作完成');
+        : (action === 'entry-remove' && data.reason === 'missing-backup'
+          ? '官方 cursor-agent 备份缺失，已删除包装器（本机可能没有官方启动器）'
+          : (labels[action] || '操作完成'));
       const pending = data.pending === 'running' ? '；Orca 退出后自动生效' : '';
       const missing = data.reason === 'missing' ? '（未检测到 Orca，安装后自动生效）' : '';
       const noWrapper = data.reason === 'wrapper-missing' ? '（未安装 cursor-agent 包装器，已跳过）' : '';

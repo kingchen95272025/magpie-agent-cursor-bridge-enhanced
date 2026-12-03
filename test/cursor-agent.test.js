@@ -83,6 +83,21 @@ test('writeAgentEnv and removeAgentEnv round-trip', (t) => {
   assert.equal(fs.existsSync(file), false);
 });
 
+test('writeAgentEnv skips an identical rewrite', (t) => {
+  // The supervisor calls this every few seconds to follow the proxy port;
+  // an unchanged env file must not churn its mtime on every round.
+  const {root} = workspace(t);
+  const env = {proxy: 'http://127.0.0.1:58160', caPath: '/tmp/ca.crt'};
+  const file = writeAgentEnv(root, env);
+  const frozen = new Date('2000-01-01T00:00:00Z');
+  fs.utimesSync(file, frozen, frozen);
+  assert.equal(writeAgentEnv(root, env), file);
+  assert.equal(Math.floor(fs.statSync(file).mtimeMs), frozen.getTime());
+  // A port switch still rewrites the file.
+  assert.equal(writeAgentEnv(root, {...env, proxy: 'http://127.0.0.1:58161'}), file);
+  assert.match(fs.readFileSync(file, 'utf8'), /58161/);
+});
+
 test('wrapperText sources the env file and execs the official CLI', () => {
   const text = wrapperText({root: '/tmp/root', plat: 'darwin'});
   assert.match(text, new RegExp(MARKER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -203,6 +218,127 @@ test('installEntry replaces the official cursor-agent entry and removeEntry rest
   assert.equal(fs.readlinkSync(entry), officialTarget);
 });
 
+test('installEntry restores a stranded official launcher before installing', (t) => {
+  // A crash between the two renames leaves the official launcher under the
+  // backup name and no entry; install must self-heal instead of reporting
+  // the CLI as missing.
+  if (process.platform === 'win32') return;
+  const {base, home} = workspace(t);
+  const bin = path.join(home, '.local', 'bin');
+  fs.mkdirSync(bin, {recursive: true});
+  const officialTarget = path.join(base, 'official.js');
+  fs.writeFileSync(officialTarget, '#!/bin/sh\necho official\n');
+  fs.chmodSync(officialTarget, 0o755);
+  fs.symlinkSync(officialTarget, path.join(bin, 'cursor-agent-official'));
+  const root = path.join(base, 'root');
+
+  const installed = installEntry({root, home, environment: {}});
+  assert.equal(installed.installed, true);
+  assert.equal(installed.changed, true);
+  assert.match(fs.readFileSync(path.join(bin, 'cursor-agent'), 'utf8'), /Managed by Cursor Bridge/);
+  assert.equal(fs.readlinkSync(path.join(bin, 'cursor-agent-official')), officialTarget);
+
+  const removed = removeEntry({home, environment: {}});
+  assert.equal(removed.removed, true);
+  assert.equal(fs.readlinkSync(path.join(bin, 'cursor-agent')), officialTarget);
+});
+
+test('removeEntry drops the wrapper when the official launcher is missing', (t) => {
+  // The wrapper falls back to `exec cursor-agent`; with no backup and the
+  // wrapper itself on PATH that resolves to the wrapper again.
+  if (process.platform === 'win32') return;
+  const {home} = workspace(t);
+  const bin = path.join(home, '.local', 'bin');
+  fs.mkdirSync(bin, {recursive: true});
+  const entry = path.join(bin, 'cursor-agent');
+  fs.writeFileSync(entry, `#!/bin/sh\n${MARKER}\n`);
+  assert.deepEqual(removeEntry({home, environment: {}}), {
+    supported: true,
+    removed: true,
+    path: entry,
+    reason: 'missing-backup'
+  });
+  assert.equal(fs.existsSync(entry), false);
+});
+
+function officialEntry(t) {
+  const {base, home} = workspace(t);
+  const bin = path.join(home, '.local', 'bin');
+  fs.mkdirSync(bin, {recursive: true});
+  const officialTarget = path.join(base, 'official.js');
+  fs.writeFileSync(officialTarget, '#!/bin/sh\necho official\n');
+  fs.chmodSync(officialTarget, 0o755);
+  const entry = path.join(bin, 'cursor-agent');
+  fs.symlinkSync(officialTarget, entry);
+  return {base, home, bin, entry, officialTarget};
+}
+
+test('installEntry keeps the official launcher when staging the wrapper fails', (t) => {
+  if (process.platform === 'win32') return;
+  const {base, home, bin, entry, officialTarget} = officialEntry(t);
+  const originalOpen = fs.openSync;
+  fs.openSync = (file, flags, mode) => {
+    if (String(file).endsWith('.tmp')) {
+      const error = new Error('no space left on device');
+      error.code = 'ENOSPC';
+      throw error;
+    }
+    return originalOpen(file, flags, mode);
+  };
+  try {
+    assert.throws(() => installEntry({root: path.join(base, 'root'), home, environment: {}}), (error) => error.code === 'ENOSPC');
+  } finally {
+    fs.openSync = originalOpen;
+  }
+  assert.equal(fs.readlinkSync(entry), officialTarget, 'the official launcher is untouched');
+  assert.equal(fs.existsSync(path.join(bin, 'cursor-agent-official')), false, 'no backup was created');
+  assert.equal(fs.readdirSync(bin).some((name) => name.endsWith('.tmp')), false, 'the temp file was cleaned up');
+});
+
+test('installEntry keeps the official launcher when the entry swap fails', (t) => {
+  if (process.platform === 'win32') return;
+  const {base, home, bin, entry, officialTarget} = officialEntry(t);
+  const originalRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(from) === entry) {
+      const error = new Error('permission denied');
+      error.code = 'EACCES';
+      throw error;
+    }
+    return originalRename(from, to);
+  };
+  try {
+    assert.throws(() => installEntry({root: path.join(base, 'root'), home, environment: {}}), (error) => error.code === 'EACCES');
+  } finally {
+    fs.renameSync = originalRename;
+  }
+  assert.equal(fs.readlinkSync(entry), officialTarget, 'the official launcher is untouched');
+  assert.equal(fs.existsSync(path.join(bin, 'cursor-agent-official')), false, 'no backup was created');
+  assert.equal(fs.readdirSync(bin).some((name) => name.endsWith('.tmp')), false, 'the temp file was cleaned up');
+});
+
+test('installEntry rolls the backup back when the wrapper rename fails', (t) => {
+  if (process.platform === 'win32') return;
+  const {base, home, bin, entry, officialTarget} = officialEntry(t);
+  const originalRename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (String(from).endsWith('.tmp')) {
+      const error = new Error('i/o error');
+      error.code = 'EIO';
+      throw error;
+    }
+    return originalRename(from, to);
+  };
+  try {
+    assert.throws(() => installEntry({root: path.join(base, 'root'), home, environment: {}}), (error) => error.code === 'EIO');
+  } finally {
+    fs.renameSync = originalRename;
+  }
+  assert.equal(fs.readlinkSync(entry), officialTarget, 'the backup was moved back to the entry');
+  assert.equal(fs.existsSync(path.join(bin, 'cursor-agent-official')), false, 'the backup is gone after the rollback');
+  assert.equal(fs.readdirSync(bin).some((name) => name.endsWith('.tmp')), false, 'the temp file was cleaned up');
+});
+
 test('agentStatus reports a missing CLI without throwing', (t) => {
   const {home, root} = workspace(t);
   const status = agentStatus({root, home, environment: {PATH: ''}});
@@ -249,6 +385,77 @@ test("shell hook is idempotent and keeps the user's rc content", (t) => {
   const second = installShellHook({root: '/tmp/root', file});
   assert.equal(second.changed, false);
   assert.equal((text.match(/# >>> cursor-bridge >>>/g) || []).length, 1);
+});
+
+test('shell hook install leaves an identical rc file untouched', (t) => {
+  // setup runs installShellHook on every start; an unchanged rc file must not
+  // be rewritten just because the supervisor restarted.
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  fs.writeFileSync(file, '# user config\n');
+  assert.equal(installShellHook({root: '/tmp/root', file}).changed, true);
+  const frozen = new Date('2000-01-01T00:00:00Z');
+  fs.utimesSync(file, frozen, frozen);
+  assert.equal(installShellHook({root: '/tmp/root', file}).changed, false);
+  assert.equal(Math.floor(fs.statSync(file).mtimeMs), frozen.getTime());
+});
+
+test('rc hooks keep the mode of an existing file and create a new one 0644', (t) => {
+  if (process.platform === 'win32') return;
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  fs.writeFileSync(file, '# user config\n', {mode: 0o640});
+  fs.chmodSync(file, 0o640);
+  installShellHook({root: '/tmp/root', file});
+  assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+  installEnvHook({root: '/tmp/root', file, plat: 'darwin'});
+  assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+  removeShellHook({file});
+  assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+
+  // A fresh rc file gets the conventional dotfile mode instead of 0600.
+  const fresh = path.join(base, 'freshrc');
+  installShellHook({root: '/tmp/root', file: fresh});
+  assert.equal(fs.statSync(fresh).mode & 0o777, 0o644 & ~process.umask());
+});
+
+test('rc hook install writes in place when the rc directory is read-only', {skip: process.platform === 'win32'}, (t) => {
+  // A directory that forbids temp entries but a file the user can still write:
+  // the old in-place write worked here, and the hook install must not regress.
+  const {base} = workspace(t);
+  const dir = path.join(base, 'readonly');
+  fs.mkdirSync(dir);
+  const file = path.join(dir, 'shellrc');
+  fs.writeFileSync(file, '# user config\n');
+  fs.chmodSync(dir, 0o555);
+  try {
+    const result = installShellHook({root: '/tmp/root', file});
+    assert.equal(result.installed, true);
+    assert.match(fs.readFileSync(file, 'utf8'), /# >>> cursor-bridge >>>/);
+  } finally {
+    fs.chmodSync(dir, 0o755);
+  }
+});
+
+test('rc hooks write through a symlinked rc file and keep the link', (t) => {
+  // Dotfile managers link .zshrc into a repository; the atomic replace must
+  // land on the real file instead of turning the link into a regular file.
+  if (process.platform === 'win32') return;
+  const {base} = workspace(t);
+  const real = path.join(base, 'dotfiles', 'zshrc');
+  fs.mkdirSync(path.dirname(real), {recursive: true});
+  fs.writeFileSync(real, '# user config\n');
+  const link = path.join(base, 'zshrc');
+  const relative = path.relative(base, real);
+  fs.symlinkSync(relative, link);
+  const installed = installShellHook({root: '/tmp/root', file: link});
+  assert.equal(installed.installed, true);
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+  assert.equal(fs.readlinkSync(link), relative);
+  assert.match(fs.readFileSync(real, 'utf8'), /# >>> cursor-bridge >>>/);
+  assert.equal(removeShellHook({file: link}).removed, true);
+  assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+  assert.doesNotMatch(fs.readFileSync(real, 'utf8'), /cursor-bridge/);
 });
 
 test('removeShellHook deletes only the managed block', (t) => {
@@ -603,6 +810,33 @@ test('local-loop repair merges the override, backs it up and restores it', (t) =
   assert.equal(restored.removed, true);
   assert.equal(restored.restored, true);
   assert.deepEqual(JSON.parse(fs.readFileSync(override, 'utf8')), {other: {value: true}});
+});
+
+test('local-loop repair does not follow a symlinked override into the dotfile', {skip: process.platform === 'win32'}, (t) => {
+  // The backup is taken beside the link while the write replaces the link, so
+  // the real dotfile must never receive the bridge's gate override.
+  const {base} = workspace(t);
+  const daemon = path.join(base, 'daemon');
+  const statsig = path.join(daemon, 'cloud-blobs', 'statsig-bootstrap.json');
+  fs.mkdirSync(path.dirname(statsig), {recursive: true});
+  fs.writeFileSync(statsig, JSON.stringify({gates: {}}));
+  const real = path.join(base, 'dotfiles', 'overrides.json');
+  fs.mkdirSync(path.dirname(real), {recursive: true});
+  fs.writeFileSync(real, JSON.stringify({other: {value: true}}));
+  const override = path.join(path.dirname(statsig), GATE_OVERRIDE_FILE);
+  fs.symlinkSync(real, override);
+  const environment = {MOLTEN_GLASS_DAEMON_DIR: daemon};
+
+  const fixed = fixAgentsWindowLocalLoop({home: base, environment, plat: 'darwin'});
+  assert.equal(fixed.ok, true);
+  assert.equal(fs.lstatSync(override).isSymbolicLink(), false, 'the write replaces the link instead of following it');
+  assert.deepEqual(JSON.parse(fs.readFileSync(real, 'utf8')), {other: {value: true}}, 'the linked dotfile stays untouched');
+  assert.deepEqual(JSON.parse(fs.readFileSync(override, 'utf8'))[LOCAL_LOOP_GATE], {value: false, expiresAt: null});
+
+  const restored = removeAgentsWindowLocalLoopFix({home: base, environment, plat: 'darwin'});
+  assert.equal(restored.restored, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(override, 'utf8')), {other: {value: true}});
+  assert.deepEqual(JSON.parse(fs.readFileSync(real, 'utf8')), {other: {value: true}}, 'restoring never touches the dotfile either');
 });
 
 test('local-loop repair removes a file it created on its own', (t) => {

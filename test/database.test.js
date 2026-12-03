@@ -374,10 +374,10 @@ test('control console exposes database stats and cleanup routes', {skip: SKIP}, 
   assert.equal(calls.calls[0].model, 'Sonnet');
   assert.doesNotMatch(calls.calls[0].error, /fake-secret/);
 
-  const bad = await call('POST', '/api/database/cleanup', JSON.stringify({scope: 'nope'}));
+  const bad = await call('POST', '/api/database/cleanup', JSON.stringify({scope: 'nope', confirm: true}));
   assert.equal(bad.status, 400);
 
-  const cleaned = await call('POST', '/api/database/cleanup', JSON.stringify({scope: 'traces', vacuum: false}));
+  const cleaned = await call('POST', '/api/database/cleanup', JSON.stringify({scope: 'traces', vacuum: false, confirm: true}));
   assert.equal(cleaned.status, 200);
   const result = JSON.parse(cleaned.body);
   assert.equal(result.ok, true);
@@ -387,7 +387,7 @@ test('control console exposes database stats and cleanup routes', {skip: SKIP}, 
   assert.equal(result.restart, null);
 
   const backed = await call('POST', '/api/database/cleanup', JSON.stringify({
-    scope: 'sessions', olderThanDays: 5, vacuum: false, backup: true
+    scope: 'sessions', olderThanDays: 5, vacuum: false, backup: true, confirm: true
   }));
   assert.equal(backed.status, 200);
   const backedResult = JSON.parse(backed.body);

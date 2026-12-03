@@ -486,19 +486,42 @@ function runStatus(repoRoot) {
 
 async function stopBridge(repoRoot) {
   const p = paths(repoRoot);
+  const failures = [];
+  const serviceErrors = [];
+  // A manually started bridge has no service unit. Asking the manager anyway
+  // fails with "not loaded" while nothing is running, which must not read as a
+  // failed stop; only involve it when this installation registered one.
   if (platform.IS_WIN) {
-    await run('schtasks', ['/End', '/TN', platform.serviceName], {timeout: 15000});
+    if (p.autostart && fs.existsSync(p.autostart)) {
+      const result = await run('schtasks', ['/End', '/TN', platform.serviceName], {timeout: 15000});
+      if (!result.ok) serviceErrors.push(`停止计划任务失败：${result.error || result.stderr || result.stdout}`);
+    }
   } else if (platform.IS_LINUX) {
     const systemctl = platform.current.systemctl();
-    if (systemctl) await run(systemctl, ['--user', 'stop', LABEL], {timeout: 30000});
-  } else if (platform.serviceSupported) {
-    await run('/bin/launchctl', ['bootout', `gui/${process.getuid()}/${LABEL}`], {timeout: 15000});
+    if (systemctl && p.systemdUnit && fs.existsSync(p.systemdUnit)) {
+      const result = await run(systemctl, ['--user', 'stop', LABEL], {timeout: 30000});
+      if (!result.ok) serviceErrors.push(`停止 systemd 服务失败：${result.error || result.stderr || result.stdout}`);
+    }
+  } else if (platform.serviceSupported && p.plist && fs.existsSync(p.plist)) {
+    const result = await run('/bin/launchctl', ['bootout', `gui/${process.getuid()}/${LABEL}`], {timeout: 15000});
+    if (!result.ok) serviceErrors.push(`停止 launchd 服务失败：${result.error || result.stderr || result.stdout}`);
   }
+  const targets = [];
   const supervisorPid = readPid(p.supervisorPid);
-  if (supervisorPid) await stopProcess(supervisorPid, 'bridge.js', 10000);
+  if (supervisorPid) targets.push({pid: supervisorPid, marker: 'bridge.js', graceMs: 10000, label: '监管进程'});
   const runtime = readJson(p.status);
   const enginePid = Number(runtime?.pid) || null;
-  if (enginePid) await stopProcess(enginePid, 'cursor-magpie-bridge', 5000);
+  if (enginePid) targets.push({pid: enginePid, marker: 'cursor-magpie-bridge', graceMs: 5000, label: '引擎进程'});
+  for (const target of targets) {
+    // stopProcess refuses to signal a pid whose command no longer matches the
+    // marker. That is a safety guard, not proof of success: alive() decides.
+    const stopped = await stopProcess(target.pid, target.marker, target.graceMs);
+    if (!stopped && alive(target.pid)) failures.push(`${target.label}未能终止（pid ${target.pid}）`);
+  }
+  // A service-manager error only explains a stop that actually left a recorded
+  // process behind; otherwise it is noise from a service that was never loaded.
+  if (serviceErrors.length && targets.some((target) => alive(target.pid))) failures.push(...serviceErrors);
+  return {stopped: failures.length === 0, failures};
 }
 
 function sendJson(res, status, body) {
@@ -528,25 +551,48 @@ function corsHeaders(req) {
   };
 }
 
-function readBody(req) {
+function readBody(req, {limit = MAX_BODY} = {}) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let settled = false;
     const chunks = [];
+    const fail = (message, statusCode) => {
+      if (settled) return;
+      settled = true;
+      const error = new Error(message);
+      error.statusCode = statusCode;
+      reject(error);
+    };
     req.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
-      if (size > MAX_BODY) {
-        reject(new Error('请求体过大'));
-        req.destroy();
+      if (size > limit) {
+        // Keep draining instead of destroying the request: the 413 is written
+        // on this same connection, and a reset socket would hide it.
+        req.resume();
+        fail('请求体过大', 413);
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
-      if (!chunks.length) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-      catch { reject(new Error('请求不是合法的 JSON')); }
+      if (settled) return;
+      if (!chunks.length) {
+        settled = true;
+        return resolve({});
+      }
+      let parsed;
+      try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+      catch { return fail('请求不是合法的 JSON', 400); }
+      settled = true;
+      // A literal `null` body would crash every caller that reads a field.
+      resolve(parsed === null ? {} : parsed);
     });
-    req.on('error', reject);
+    req.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
   });
 }
 
@@ -787,7 +833,9 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
       }
 
       if (req.method === 'POST' && url.pathname === '/api/settings') {
-        const body = await readBody(req);
+        // Model display names can list up to 200 entries; the default 16 KiB
+        // body cap would reject a legitimate save.
+        const body = await readBody(req, {limit: 256 * 1024});
         // Serialise writes so two panels saving at once cannot interleave
         // read-modify-write and leave the file with the older payload.
         const job = settingsQueue.then(() => {
@@ -880,6 +928,7 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
 
       if (req.method === 'POST' && url.pathname === '/api/database/cleanup') {
         const body = await readBody(req);
+        if (body.confirm !== true) return sendJson(res, 400, {ok: false, error: '清理需要显式确认'});
         const scope = String(body.scope || '');
         if (!['traces', 'sessions', 'all', 'vacuum'].includes(scope)) {
           return sendJson(res, 400, {ok: false, error: `未知的清理范围：${scope || '空'}`});
@@ -906,6 +955,7 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           const wasRunning = (!!enginePid && alive(enginePid)) || (!!supervisorPid && alive(supervisorPid));
           let cleanup = null;
           let restart = null;
+          let stop = null;
           let failure = '';
           try {
             // Let an in-flight statistics read close its read transaction
@@ -916,15 +966,19 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
               try { await databasePending.promise; } catch { /* the cache is dropped below */ }
             }
             // The engine keeps the database open in WAL mode; stop it so
-            // deletes and VACUUM cannot race a live writer.
-            if (wasRunning) await stopBridge(repoRoot);
-            cleanup = await cleanDatabase(p.database, {
-              scope,
-              olderThanDays,
-              vacuum,
-              backup,
-              backupDir: path.join(p.data, 'backups')
-            });
+            // deletes and VACUUM cannot race a live writer. A partial stop is
+            // not good enough: the writer may still be alive, so refuse instead
+            // of touching the database.
+            if (wasRunning) stop = await stopBridge(repoRoot);
+            if (!stop || stop.failures.length === 0) {
+              cleanup = await cleanDatabase(p.database, {
+                scope,
+                olderThanDays,
+                vacuum,
+                backup,
+                backupDir: path.join(p.data, 'backups')
+              });
+            }
           } catch (error) {
             failure = String(error?.message || error);
           } finally {
@@ -939,6 +993,16 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
             databaseCache = {at: 0, data: null, deep: false};
             databasePending = null;
             overviewCache = {at: 0, data: null, pending: null};
+          }
+          if (stop && stop.failures.length) {
+            // The restart above may have recovered some of the processes, but
+            // until we know the writer is gone the database stays untouched.
+            return sendJson(res, 409, {
+              ok: false,
+              error: `后台未能完全停止，未执行清理：${stop.failures.join('；')}`,
+              stop,
+              restart
+            });
           }
           if (failure) {
             return sendJson(res, 500, {ok: false, error: `清理失败：${failure}`, restart});
@@ -1059,6 +1123,11 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           }
           return sendJson(res, 404, {ok: false, error: '未知的 Grok Build 存储接口'});
         } catch (error) {
+          // readBody rejects with 413/400 before any store work happens; the
+          // store-specific 500 mapping must not mask those statuses.
+          if (error?.statusCode) {
+            return sendJson(res, error.statusCode, {ok: false, error: String(error.message || error)});
+          }
           // A WAL database without its -shm file is handled inside sqlite()
           // (query_only fallback), so a CANTOPEN here means the file or its
           // directory is genuinely inaccessible. The other common failure is a
@@ -1194,17 +1263,27 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           if (action === 'status') {
             result = await runStatus(repoRoot);
           } else if (action === 'stop') {
-            await stopBridge(repoRoot);
+            const stopped = await stopBridge(repoRoot);
             const p = paths(repoRoot);
             // A force-killed supervisor cannot run its finally block; restore the
             // journal explicitly and leave a stopped status the panel can show.
             restoreProxy(path.join(p.root, 'settings-journal.json'));
-            const current = readJson(p.status) || {};
-            atomic(p.status, JSON.stringify({...current, state: 'stopped', updated: new Date().toISOString()}, null, 2));
-            result = {ok: true, code: 0, stdout: '后台已停止，Grok Build 代理已还原。', stderr: '', error: ''};
+            if (stopped.failures.length) {
+              // Recording "stopped" here would lie to the next status poll and
+              // hide the processes that survived; report them instead.
+              result = {ok: false, code: null, stdout: '', stderr: '', error: `后台未能完全停止：${stopped.failures.join('；')}`, stop: stopped};
+            } else {
+              const current = readJson(p.status) || {};
+              atomic(p.status, JSON.stringify({...current, state: 'stopped', updated: new Date().toISOString()}, null, 2));
+              result = {ok: true, code: 0, stdout: '后台已停止，Grok Build 代理已还原。', stderr: '', error: ''};
+            }
           } else if (action === 'restart') {
-            await stopBridge(repoRoot);
-            result = await runSetup(repoRoot);
+            const stopped = await stopBridge(repoRoot);
+            // Starting on top of a live engine would replace its port/state
+            // under it; a failed stop must abort the restart.
+            result = stopped.failures.length
+              ? {ok: false, code: null, stdout: '', stderr: '', error: `后台未能完全停止，未执行重启：${stopped.failures.join('；')}`, stop: stopped}
+              : await runSetup(repoRoot);
           } else {
             result = await runSetup(repoRoot);
           }
@@ -1437,7 +1516,9 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           }
           if (body.action === 'entry-remove') {
             const result = removeEntry({home: p.home});
-            log(`cursor-agent entry restored: ${result.path}`);
+            log(result.reason === 'missing-backup'
+              ? `cursor-agent wrapper removed (official backup missing): ${result.path}`
+              : `cursor-agent entry restored: ${result.path}`);
             return sendJson(res, 200, {ok: true, ...result});
           }
           if (body.action === 'orca-install' || body.action === 'orca-remove') {
@@ -1504,7 +1585,7 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
       res.end('not found');
     } catch (error) {
       log(`control request failed: ${error?.stack || error}`);
-      if (!res.headersSent) sendJson(res, 500, {ok: false, error: String(error?.message || error)});
+      if (!res.headersSent) sendJson(res, error?.statusCode || 500, {ok: false, error: String(error?.message || error)});
       else res.end();
     }
   });

@@ -212,6 +212,38 @@ test('an external proxy change pauses and restores Cursor settings',async()=>{
   assert.ok(h.state.restores>=2);
 });
 
+test('a failing restore after an apply failure still pauses instead of restarting every pass',async()=>{
+  const h=harness({
+    maxTicks:4,
+    wait:async()=>{},
+    applyProxy:(proxy,state)=>{
+      if(state.proxies.length>=3) throw new Error('Cursor proxy settings changed externally');
+    },
+    restoreProxy:()=>{throw new Error('settings and the journal are unreadable');}
+  });
+  await h.supervisor.run();
+  assert.equal(h.state.spawns.length,1,'the paused state holds even when restore throws');
+  assert.ok(h.state.publishes.some(entry=>entry.state==='paused'));
+  assert.equal(h.state.children[0].kills.length,1,'the engine was stopped once');
+});
+
+test('a proxy write that fails while starting pauses instead of respawning every pass',async()=>{
+  const h=harness({
+    maxTicks:4,
+    wait:async()=>{},
+    applyProxy:(proxy,state)=>{
+      // The first call happens inside start(), after the engine is ready.
+      if(state.proxies.length===1) throw new Error('Cursor proxy settings changed externally');
+    },
+    restoreProxy:()=>{throw new Error('settings and the journal are unreadable');}
+  });
+  await h.supervisor.run();
+  assert.equal(h.state.spawns.length,1,'the failed start is not retried while the connection is unchanged');
+  assert.equal(h.state.children[0].kills.length,1,'the engine spawned for that start is stopped once');
+  assert.ok(h.state.publishes.some((entry)=>entry.state==='paused'));
+  assert.ok(h.state.publishes.some((entry)=>entry.state==='error'));
+});
+
 test('an engine crash is restarted in place without touching Cursor\'s proxy',async()=>{
   const h=harness({
     isEnding:(state)=>state.spawns.length>=2,
@@ -253,6 +285,9 @@ test('a sustained catalogue outage keeps the running engine and the proxy',async
   assert.equal(h.state.spawns.length,1,'the engine is never torn down');
   assert.equal(h.state.publishes.some((entry)=>entry.state==='error'),false);
   assert.equal(h.state.children[0].kills.length,1,'only the final shutdown terminated the engine');
+  const warnings=h.state.publishes.filter((entry)=>entry.warning).map((entry)=>entry.warning);
+  assert.equal(new Set(warnings).size,1,'the warning text is stable across polls so status.json is not rewritten');
+  assert.match(warnings[0],/gateway down/);
 });
 
 test('a connection file caught mid-write does not stop the running engine',async()=>{
@@ -347,6 +382,48 @@ test('retention is skipped in lite mode',async()=>{
   await h.supervisor.run();
   await new Promise((resolve)=>setImmediate(resolve));
   assert.equal(ran,0);
+});
+
+test('a failing retention recorder cannot surface as an unhandled rejection',async()=>{
+  const rejections=[];
+  const pruned=[];
+  let calls=0;
+  const onUnhandled=(reason)=>{rejections.push(reason);};
+  process.on('unhandledRejection',onUnhandled);
+  try {
+    const h=harness({
+      maxTicks:2,
+      retentionInitialDelayMs:0,
+      retentionIntervalMs:1000,
+      configure:()=>({...BASE_SETTINGS,tracesRetentionDays:7,sessionsRetentionDays:0}),
+      pruneDatabase:async()=>{
+        calls+=1;
+        if(calls===1) throw new Error('database is locked');
+        return {at:'2026-01-02T00:00:00.000Z',calls:1,traces:0,sessions:0};
+      },
+      onPrune:(result)=>{
+        pruned.push(result);
+        if(result.error) throw new Error('retention.json is not writable');
+      },
+      // The failed prune is retried an hour later; let the pruning chain settle
+      // first, then move the clock so the second run actually starts.
+      wait:async(ms,state,{advance})=>{
+        await new Promise((resolve)=>setImmediate(resolve));
+        advance(60*60*1000);
+      }
+    });
+    await h.supervisor.run();
+    // unhandledRejection is emitted on a later turn of the event loop.
+    await new Promise((resolve)=>setTimeout(resolve,50));
+    assert.equal(calls,2,'the failed prune is retried and the second run succeeds');
+    assert.equal(pruned.length,2);
+    assert.match(pruned[0].error,/database is locked/);
+    assert.equal(pruned[1].calls,1,'the successful result is still recorded');
+    assert.ok(h.state.publishes.some((entry)=>entry.state==='stopped'),'the supervisor reaches its normal exit');
+  } finally {
+    process.off('unhandledRejection',onUnhandled);
+  }
+  assert.deepEqual(rejections,[],'the retention failure is contained');
 });
 
 test('an engine that exits before ready reports an error',async()=>{

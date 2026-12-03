@@ -4,12 +4,14 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {createControlServer, paths, readConnection} from '../control/server.js';
 import {HOOK_BEGIN} from '../lib/cursor-agent.js';
 import platformModule from '../lib/platform.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SQLITE = platformModule.current.sqlite3();
 
 function fakeHome(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-control-'));
@@ -445,4 +447,195 @@ test('hook install reports corrupt rc markers instead of claiming success', {ski
   const text = fs.readFileSync(rc, 'utf8');
   assert.match(text, /user notes without an end marker/);
   assert.equal(text.split(HOOK_BEGIN).length - 1, 1);
+});
+
+test('settings accept a full model list and reject oversized or malformed bodies', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  // 200 entries of 80 characters cross the default 16 KiB cap but stay well
+  // inside the 256 KiB allowance the settings route now asks for.
+  const modelNames = {};
+  for (let index = 0; index < 200; index += 1) {
+    modelNames[`group/model-${String(index).padStart(3, '0')}`] = 'x'.repeat(80);
+  }
+  const large = JSON.stringify({modelNames});
+  assert.ok(Buffer.byteLength(large) > 16 * 1024, 'fixture must exceed the default limit');
+  const saved = await request(port, {method: 'POST', path: '/api/settings', headers, body: large});
+  assert.equal(saved.status, 200, saved.body);
+  assert.equal(Object.keys(JSON.parse(saved.body).settings.modelNames).length, 200);
+
+  // A literal `null` body is normalised to an empty merge, not a crash.
+  const nullBody = await request(port, {method: 'POST', path: '/api/settings', headers, body: 'null'});
+  assert.equal(nullBody.status, 200, nullBody.body);
+
+  const huge = await request(port, {
+    method: 'POST', path: '/api/settings', headers,
+    body: JSON.stringify({modelNames: {}, padding: 'x'.repeat(300 * 1024)})
+  });
+  assert.equal(huge.status, 413);
+  assert.match(JSON.parse(huge.body).error, /请求体过大/);
+
+  const malformed = await request(port, {method: 'POST', path: '/api/settings', headers, body: '{"refreshSeconds":'});
+  assert.equal(malformed.status, 400);
+  assert.match(JSON.parse(malformed.body).error, /合法的 JSON/);
+});
+
+test('cursor-store write routes keep the readBody 413 and 400 statuses', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  for (const pathname of ['/api/cursor-store/delete', '/api/cursor-store/vacuum']) {
+    const huge = await request(port, {
+      method: 'POST', path: pathname, headers,
+      body: JSON.stringify({confirm: true, padding: 'x'.repeat(20 * 1024)})
+    });
+    assert.equal(huge.status, 413, `${pathname}: ${huge.body}`);
+    assert.match(JSON.parse(huge.body).error, /请求体过大/);
+
+    const malformed = await request(port, {method: 'POST', path: pathname, headers, body: '{"confirm":'});
+    assert.equal(malformed.status, 400, `${pathname}: ${malformed.body}`);
+    assert.match(JSON.parse(malformed.body).error, /合法的 JSON/);
+  }
+});
+
+test('cleanup is refused without an explicit confirmation', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const denied = await request(port, {
+    method: 'POST', path: '/api/database/cleanup', headers,
+    body: JSON.stringify({scope: 'vacuum'})
+  });
+  assert.equal(denied.status, 400);
+  assert.match(JSON.parse(denied.body).error, /显式确认/);
+});
+
+test('cleanup with confirmation reaches a temporary database', {skip: SQLITE ? false : '需要 sqlite3 可执行文件'}, async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const root = platformModule.pathsFor(home).config;
+  // A dead pid keeps wasRunning false, so the route never stops a real bridge
+  // or asks the user's service manager anything.
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({
+    version: '9.9.9', state: 'stopped', pid: 2147483647, updated: new Date().toISOString()
+  }));
+  const dbPath = paths(repoRoot).database;
+  fs.mkdirSync(path.dirname(dbPath), {recursive: true});
+  execFileSync(SQLITE, [dbPath], {input: 'CREATE TABLE seed(id INTEGER);\nINSERT INTO seed VALUES (1);\n'});
+
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const response = await request(port, {
+    method: 'POST', path: '/api/database/cleanup', headers,
+    body: JSON.stringify({scope: 'vacuum', confirm: true})
+  });
+  assert.equal(response.status, 200, response.body);
+  const body = JSON.parse(response.body);
+  assert.equal(body.ok, true, response.body);
+  assert.equal(body.cleanup.scope, 'vacuum');
+  assert.equal(body.cleanup.vacuumed, true);
+  assert.ok(fs.existsSync(dbPath));
+});
+
+test('cleanup stops at 409 when a recorded bridge process cannot be terminated', {skip: SQLITE ? false : '需要 sqlite3 可执行文件'}, async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  // An alive process whose command line does not carry the engine marker: the
+  // killer refuses to signal it, and alive() is what records the refusal.
+  const standIn = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {stdio: 'ignore'});
+  t.after(() => { try { standIn.kill('SIGKILL'); } catch { /* already gone */ } });
+  const root = platformModule.pathsFor(home).config;
+  const statusFile = path.join(root, 'status.json');
+  fs.writeFileSync(statusFile, JSON.stringify({
+    version: '9.9.9', state: 'connected', model: 'group/opus', pid: standIn.pid, updated: new Date().toISOString()
+  }));
+  // The cleanup finally block restarts the bridge; a stub setup keeps the test
+  // away from the real installer and the developer's own service.
+  const fakeRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-control-repo-'));
+  t.after(() => fs.rmSync(fakeRepo, {recursive: true, force: true}));
+  fs.writeFileSync(path.join(fakeRepo, 'setup.command'), '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  fs.writeFileSync(path.join(fakeRepo, 'install.js'), 'process.exit(0);\n');
+  // A real SQLite file proves the 409 guard skipped cleanDatabase entirely: a
+  // plain missing file would also stay missing if the route never ran cleanup.
+  const dbPath = paths(fakeRepo).database;
+  fs.mkdirSync(path.dirname(dbPath), {recursive: true});
+  execFileSync(SQLITE, [dbPath], {input: 'CREATE TABLE seed(id INTEGER);\nINSERT INTO seed VALUES (1);\n'});
+  const beforeBytes = fs.readFileSync(dbPath);
+  const beforeInfo = fs.statSync(dbPath);
+
+  const {server, port} = await createControlServer({repoRoot: fakeRepo, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const blocked = await request(port, {
+    method: 'POST', path: '/api/database/cleanup', headers,
+    body: JSON.stringify({scope: 'vacuum', confirm: true})
+  });
+  assert.equal(blocked.status, 409, blocked.body);
+  const body = JSON.parse(blocked.body);
+  assert.equal(body.ok, false);
+  assert.match(body.error, /后台未能完全停止/);
+  assert.ok(body.stop.failures.length > 0);
+  assert.match(body.stop.failures.join('；'), /引擎进程/);
+  assert.deepEqual(fs.readFileSync(dbPath), beforeBytes, 'no cleanup ran without a full stop');
+  assert.equal(fs.statSync(dbPath).size, beforeInfo.size);
+  assert.equal(fs.statSync(dbPath).mtimeMs, beforeInfo.mtimeMs, 'the database was not even opened for a rewrite');
+  assert.equal(body.restart.ok, true, 'the finally block still restarts the bridge');
+
+  // The manual stop route must report the same failure and keep the previous
+  // status instead of writing a reassuring "stopped" state.
+  const stopped = await request(port, {
+    method: 'POST', path: '/api/action', headers,
+    body: JSON.stringify({action: 'stop'})
+  });
+  const stoppedBody = JSON.parse(stopped.body);
+  assert.equal(stoppedBody.ok, false);
+  assert.match(stoppedBody.error, /后台未能完全停止/);
+  assert.ok(stoppedBody.stop.failures.length > 0);
+  assert.equal(JSON.parse(fs.readFileSync(statusFile, 'utf8')).state, 'connected');
 });

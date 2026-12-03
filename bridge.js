@@ -9,6 +9,7 @@ import {gatewayModels} from './lib/config.js';
 import {read as readBridgeSettings,applyModelPreferences} from './lib/bridge-settings.js';
 import platform from './lib/platform.js';
 import {createSupervisor} from './lib/supervisor.js';
+import {acquireSupervisorLock} from './lib/supervisor-lock.js';
 import {pruneDatabase} from './control/database.js';
 import {runRetentionWorker} from './lib/retention.js';
 import {writeAgentEnv,removeAgentEnv,installEnvHook} from './lib/cursor-agent.js';
@@ -171,15 +172,21 @@ function appendEngineLog(chunk) {
   } catch { /* logging must never take the supervisor down */ }
 }
 // A reused pid must not look like a live supervisor: match the command line too.
+// "unknown" means the pid exists but its command line could not be inspected; a
+// transient probe failure must not be mistaken for a dead owner and reclaimed.
 function isLiveSupervisor(pid) {
   if(!Number.isInteger(pid)||pid<=0||pid===process.pid) return false;
-  try {process.kill(pid,0);} catch {return false;}
+  try {process.kill(pid,0);} catch(error) {
+    // ESRCH: the pid no longer exists. Anything else (EPERM) means the process
+    // is there but cannot be signalled; let the command-line probe decide.
+    if(error?.code==='ESRCH') return false;
+  }
   try {
     const probe=platform.current.processCommand(pid);
-    if(!probe) return false;
+    if(!probe) return 'unknown';
     const line=execFileSync(probe.command,probe.args,{encoding:'utf8',stdio:['ignore','pipe','ignore'],windowsHide:true}).trim();
     return line.includes('bridge.js')&&line.includes('supervise');
-  } catch {return false;}
+  } catch {return 'unknown';}
 }
 const command=process.argv[2]||'status';
 if(command==='status') {
@@ -200,13 +207,9 @@ if(command==='status') {
   if(platform.IS_WIN) mirrorConsoleToFiles();
   ensureAgentsWindowHook();
   const lock=file('supervisor.lock');
-  try {fs.mkdirSync(lock);} catch(error) {
-    let live=false;
-    try {live=isLiveSupervisor(Number(fs.readFileSync(path.join(lock,'pid'),'utf8')));} catch {}
-    if(live) throw new Error('bridge supervisor already running');
-    fs.rmSync(lock,{recursive:true,force:true}); fs.mkdirSync(lock);
-  }
-  fs.writeFileSync(path.join(lock,'pid'),String(process.pid));
+  // mkdir is the atomic claim; the helper writes our pid right after it, waits
+  // out a lock that is still initializing, and reclaims only a dead owner.
+  const lockHandle=await acquireSupervisorLock(lock,{isLive:isLiveSupervisor});
   let ending=false;
   // Lite mode starts from an empty in-memory database, so the proxy port cannot
   // be read back from SQLite. Carry the last port across restarts: Cursor does
@@ -254,6 +257,6 @@ if(command==='status') {
   try {
     await supervisor.run();
   } finally {
-    fs.rmSync(lock,{recursive:true,force:true});
+    lockHandle.release();
   }
 } else {throw new Error('usage: node bridge.js status|supervise|restore|retain');}
