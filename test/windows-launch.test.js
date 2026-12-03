@@ -260,7 +260,9 @@ test('Windows takeover rewrites the official shortcut, is idempotent, and restor
   assert.deepEqual(removed.restored, [official]);
   assert.deepEqual(removed.stranded, []);
   const restored = readShortcutFile(official);
-  assert.equal(restored.target.toLowerCase(), target.toLowerCase());
+  // PowerShell may store the long path even when the shortcut was created
+  // with an 8.3 short path, so compare the resolved files rather than strings.
+  assert.equal(fs.realpathSync.native(restored.target).toLowerCase(), fs.realpathSync.native(target).toLowerCase());
   assert.equal(restored.arguments, '--existing-flag');
   assert.equal(fs.existsSync(`${official}${WINDOWS_SHORTCUT_BACKUP}`), false);
   assert.equal(fs.existsSync(paths.launcher), false);
