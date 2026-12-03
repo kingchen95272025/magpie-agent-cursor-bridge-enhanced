@@ -2,11 +2,11 @@
 
 **无需 Grok Build（Cursor）订阅也能用**：本插件把 **Magpie** 中配置的模型与路由组接入 Grok Build 的模型菜单，默认隐藏 Grok Build Auto 入口，保留 Grok Build 原有登录与 Tab 补全；也可开启「显示 Grok Build 官方模型」，让官方模型与 Magpie 模型同时可选。
 
-- **当前版本**：`0.2.56`（本地增强版）
+- **当前版本**：`0.2.57`（本地增强版）
 - **适配范围**：Grok Build（Cursor）3.28.x ～ 3.33.10（已实测；3.33.10 已验证）；控制台会读取本机实际版本，超出范围时标记「未验证」并建议先运行自检
 - **平台支持**：macOS（Apple Silicon 与 Intel x64，LaunchAgent 守护；Intel 引擎为 `bin/darwin-x64/cursor-magpie-bridge`）、Windows x64（登录自启动用启动文件夹 VBS，被安全软件拦截时自动回退到 `HKCU` Run 注册表项；控制台的「启动 / 重启」经按需计划任务拉起后台，Magpie 更换插件宿主不会影响桥接；0.2.51 起 Agents Window 通过接管开始菜单启动入口注入代理，控制台支持 Windows 运行态诊断；`bin/win32-x64/cursor-magpie-bridge.exe`，无需管理员权限即可常驻；首次信任证书需一次管理员确认）与 Linux x64/arm64（systemd 用户单元守护，`bin/linux-<arch>/cursor-magpie-bridge`；证书写入 Grok Build `argv.json` 与用户 NSS 库，无需 root；无 systemd 用户实例时回退为分离进程）
 - **与上游的关系**：基于 [nodlles/magpie-agent-cursor-bridge](https://github.com/nodlles/magpie-agent-cursor-bridge) `v0.2.2` 与本机 fork 增补，原生核心来自 [leookun/cursor-byok v1.0.1](https://github.com/leookun/cursor-byok/tree/v1.0.1)；Linux 适配参考 [Ice0828/magpie-agent-cursor-bridge-linux](https://github.com/Ice0828/magpie-agent-cursor-bridge-linux)
-- **本仓库定位**：公开增强版，GitHub topic 已标记 `magpie-plugin`；可从 Magpie 插件页安装 `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.2.56`，也支持本机源码安装
+- **本仓库定位**：公开增强版，GitHub topic 已标记 `magpie-plugin`；可从 Magpie 插件页安装 `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.2.57`，也支持本机源码安装
 - **变更记录**：[CHANGELOG.md](CHANGELOG.md)
 
 ---
@@ -699,6 +699,7 @@ node test/manual-lifecycle.mjs
 | 运行模式 | 仅文件库 | 默认 + 轻量（内存库） | 轻量模式不写 `bridge.db`，适合磁盘敏感或只做转发的场景 |
 | Multitask 后台子代理 | 完成后不接管，子代理停在 Stopped | 完成即唤醒父代理，状态回写 Success | 完成通知进入运行时，不再当作 unsupported action 丢弃 |
 | 子代理完成通知 header（3.33） | 双 header 强校验，completion 被 400 | 从请求体补全 tool call id，后续 append 复用已绑定 parent | 子代理不再显示 Stopped with error，客户端停止约 90 秒重试 |
+| 后台子代理完成后的回合结束（0.2.57） | 父 turn 延迟结束、续接窗口挂 15 分钟等推送唤醒 | 父 turn 正常结束，完成通知由客户端自行派发并在新 transport 上执行 | 两套唤醒机制互斥；改为客户端派发并做 5 分钟幂等去重 |
 | 分发方式 / 版本 | GitHub 插件页 / 0.2.2 | 本机 fork / 0.2.46 | 避免与上游 release 目录、摘要互相覆盖 |
 
 ### 5.2 0.2.7：Multitask 后台子代理完成后的接管
@@ -716,6 +717,8 @@ Grok Build 的 Multitask 把子代理放到后台：父对话先结束自己的 
 **同步阻塞不受影响**：模型显式 `run_in_background=false` 且客户端同步完成时，两条信号都为空 → `is_background=false` → 工具结果直接回到模型循环，不经过后台状态机。
 
 **3.33 的完成通知 header 兼容（0.2.45）**：Grok Build 3.33 的 `background_task_completion` 只带 `x-parent-request-id` / `x-root-parent-request-id`，父工具调用 id 放在请求体 `BackgroundTaskCompletion.tool_call_id`；同一 `request_id` 的后续 append（心跳、exec 结果）则完全不带 parent header。上游要求两个 header 同时存在，这两种请求都会被 400 拒绝，客户端因此把任务标为「Stopped with error」并每约 90 秒重试。0.2.45 从请求体补全 tool call id、已绑定 parent 的 transport 对后续 append 复用原 parent，并对无法确定父 transport 的完成通知返回 200 确认；三个平台引擎升至 `0.2.19`，Linux 引擎暂保持 `0.2.16` 并在 `integrity.json` 的 `platformEngineVersions` 中单独 pin。
+
+**0.2.57：完成通知改由客户端派发（issue #20）**：Grok Build 在后台任务结束后会自行发一条 `background_task_completion` Run，四个 `x-parent-*` 头全无、tool call id 只在请求体里；0.2.45 的宽容分支把它判为「无法绑定父 transport」并返回 200 空响应，客户端等不到 run 流，便按同一 tool call id 重复上报（实测 5 次 / 5 分钟）。同时 0.2.8 起的服务端主动唤醒要求父 transport 保持打开（延迟 `turn_ended`、续接窗口 15 分钟），而 Grok Build 不接受服务端推送的 run（推送后约 0.6 秒被 cancel），两套机制互斥，主会话因此停在运行态。0.2.57 恢复回合正常结束（父 transport 2 秒空闲释放），把无父头的 completion 当作客户端派发的普通 Run 在当前 transport 上执行，并按 `conversation_id` + `tool_call_id` 做 5 分钟幂等去重；服务端唤醒保留为父 transport 仍存活时的兜底。
 
 ### 5.3 0.2.3：为什么 3.29+ 是“卡住”而不是报错
 

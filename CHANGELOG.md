@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.57（修复后台子代理完成后主会话无法结束）
+
+- **现象**（issue #20，0.2.54，macOS）：后台子代理（Multitask / backgroundTerminal）结束后，主会话仍停在运行态（Stop 按钮不消失），回合无法正常结束；客户端对同一条完成通知反复上报。
+- **根因一（机制冲突，0.2.8 引入）**：桥接登记后台子代理后不再发送 `turn_ended`，并把父 transport 的续接窗口延长到 15 分钟，等待自己推送唤醒；Grok Build 的完成通知实际由客户端自行派发（一条不带 parent header 的全新 Run），且不接受服务端推送的 run（推送后约 0.6 秒被 cancel）。两套唤醒机制互斥，父回合永远等不到结束。
+- **根因二（路由缺陷，0.2.45 引入）**：客户端派发的完成通知四个 `x-parent-*` 头全无、tool call id 只在请求体里；`parent_headers()` 把「无 parent request id、有 tool call id」判为残缺，返回 200 空响应静默丢弃。客户端等不到 run 流，按同一 tool call id 重复上报（实测 5 次 / 5 分钟）。
+- **修复（回合结束正常化）**：有后台子代理时也发送 `turn_ended`，父 transport 恢复 2 秒空闲释放，不再挂 15 分钟；服务端主动唤醒保留为兜底，父 transport 已关闭时自然跳过。
+- **修复（完成通知路由）**：没有父 request header 的 completion 不再丢弃，作为客户端派发的普通 Run 在当前 transport 上执行（上游 `prepare` 原生支持该 action，按 `conversation_id` 续接原会话）。
+- **修复（幂等去重）**：同一 `conversation_id` + `tool_call_id` 的完成通知 5 分钟内只受理一次，重试不再触发第二次模型调用。
+- 原生引擎升至 `0.2.21`，五平台全部重建（darwin-arm64 / darwin-x64 / win32-x64 / linux-x64 / linux-arm64），`integrity.json` 的分平台版本 pin 已全部清除。
+- 全量 JS 测试 309 项，288 通过、21 项按平台跳过（与 0.2.56 基线一致；完成通知路由在引擎侧，需实机子代理场景验证）。
+- 版本号升至 0.2.57。
+
 ## 0.2.56（第三批：平台兼容、数据层性能与安全加固）
 
 - **修复（macOS）**：Agents Window 健康检查不再把 `pgrep -fl` 的 argv 当作环境变量，改以 lsof 连接证据判断；`lsof` 补上 `-a`，避免把全系统 ESTABLISHED 连接当成 daemon 的桥接证据。macOS 上不再误报「代理未注入」，无证据时显示「连接未验证」；Linux 仍以 /proc 环境为准，可读且无代理时保留「daemon 未走代理」提示。
