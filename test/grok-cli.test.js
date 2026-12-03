@@ -37,7 +37,9 @@ const connection = {
 
 test('grokHomeFor honours GROK_HOME and defaults to ~/.grok', () => {
   assert.equal(grokHomeFor({home: '/home/u', environment: {}}), path.join('/home/u', '.grok'));
-  assert.equal(grokHomeFor({home: '/home/u', environment: {GROK_HOME: '/custom/grok'}}), path.join('/custom/grok'));
+  // GROK_HOME is returned verbatim; path.join would rewrite it to backslashes
+  // on Windows and break this cross-platform assertion.
+  assert.equal(grokHomeFor({home: '/home/u', environment: {GROK_HOME: '/custom/grok'}}), '/custom/grok');
   assert.equal(grokConfigFor({home: '/home/u', plat: 'darwin', environment: {}}), path.join('/home/u', '.grok', 'config.toml'));
 });
 
