@@ -511,6 +511,13 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
+// A hand-edited rc file can leave the marker block orphaned or duplicated.
+// install/remove refuse to touch it (see hookStructure), and this message is
+// what turns that refusal into an actionable error instead of "ok: true".
+function corruptHookError(path) {
+  return `${path || 'rc 文件'} 中的桥接标记块已损坏（BEGIN/END 缺失、重复或顺序颠倒）；请手工删除孤立的标记后重试`;
+}
+
 function corsHeaders(req) {
   const origin = req.headers.origin;
   return {
@@ -1378,7 +1385,8 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
             // install has it too.
             try { installEnvHook({root: p.root, home: p.home}); } catch { /* best effort */ }
             log(`cursor-agent shell hook installed: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            const error = result.reason === 'corrupt' ? corruptHookError(result.path) : undefined;
+            return sendJson(res, error ? 400 : 200, {ok: !error, ...result, error});
           }
           if (body.action === 'env-hook-install') {
             // Setup is not re-run by `magpie plugin update`; this action lets
@@ -1396,7 +1404,8 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
             }
             const result = installEnvHook({root: p.root, home: p.home});
             log(`agents-window environment hook installed: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            const error = result.reason === 'corrupt' ? corruptHookError(result.path) : undefined;
+            return sendJson(res, error ? 400 : 200, {ok: !error, ...result, error});
           }
           if (body.action === 'windows-entry-remove') {
             const result = removeWindowsLaunchEntry({root: p.root, home: p.home});
@@ -1418,7 +1427,8 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           if (body.action === 'hook-remove') {
             const result = removeShellHook({home: p.home});
             log(`cursor-agent shell hook removed: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            const error = result.reason === 'corrupt' ? corruptHookError(result.path) : undefined;
+            return sendJson(res, error ? 400 : 200, {ok: !error, ...result, error});
           }
           if (body.action === 'entry-install') {
             const result = installEntry({root: p.root, home: p.home});

@@ -126,14 +126,14 @@ try {
         // console): a marked function block makes plain `cursor-agent` read the
         // bridge environment without touching the official binary.
         let cliHook=null;
-        try { cliHook=installShellHook({root:p.root}); } catch(error) { console.log(`Cursor CLI 直接接管未启用：${error.message}`); }
+        try { cliHook=installShellHook({root:p.root}); if(cliHook.reason==='corrupt') console.log(`Cursor CLI 直接接管未启用：${cliHook.path} 中的桥接标记块已损坏，请手工修复`); } catch(error) { console.log(`Cursor CLI 直接接管未启用：${error.message}`); }
         // The Agents Window daemon ignores settings.json and the bridge's
         // http.proxy. On POSIX, Cursor's resolved login-shell environment is
         // the injection point; Windows skips that resolution entirely, so a
         // process-level Start Menu launcher is installed instead. Both are
         // independent of the CLI takeover switch above.
         let envHook=null;
-        try { envHook=installEnvHook({root:p.root}); } catch(error) { console.log(`Agents Window 代理环境注入未启用：${error.message}`); }
+        try { envHook=installEnvHook({root:p.root}); if(envHook.reason==='corrupt') console.log(`Agents Window 代理环境注入未启用：${envHook.path} 中的桥接标记块已损坏，请手工修复`); } catch(error) { console.log(`Agents Window 代理环境注入未启用：${error.message}`); }
         let windowsLaunch=null;
         if(platform.IS_WIN) {
           try { windowsLaunch=installWindowsLaunchEntry({root:p.root,home:p.home}); }

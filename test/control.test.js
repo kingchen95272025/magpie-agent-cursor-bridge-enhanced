@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createControlServer, paths, readConnection} from '../control/server.js';
+import {HOOK_BEGIN} from '../lib/cursor-agent.js';
 import platformModule from '../lib/platform.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -408,4 +409,40 @@ test('update check reports every result in a modal, not the notice bar', () => {
   assert.doesNotMatch(ui, /copyUpdateCommand/);
   assert.doesNotMatch(ui, /updateChecked/);
   assert.doesNotMatch(ui, /market/);
+});
+
+test('hook install reports corrupt rc markers instead of claiming success', async (t) => {
+  const home = fakeHome(t);
+  const previousShell = process.env.SHELL;
+  const previousZdotdir = process.env.ZDOTDIR;
+  process.env.SHELL = '/bin/zsh';
+  process.env.ZDOTDIR = home;
+  t.after(() => {
+    if (previousShell === undefined) delete process.env.SHELL;
+    else process.env.SHELL = previousShell;
+    if (previousZdotdir === undefined) delete process.env.ZDOTDIR;
+    else process.env.ZDOTDIR = previousZdotdir;
+  });
+  const rc = path.join(home, '.zshrc');
+  fs.writeFileSync(rc, `# user content\n${HOOK_BEGIN}\nuser notes without an end marker\n`);
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const response = await request(port, {
+    method: 'POST',
+    path: '/api/cursor-agent',
+    headers,
+    body: JSON.stringify({action: 'hook-install'})
+  });
+  assert.equal(response.status, 400);
+  const body = JSON.parse(response.body);
+  assert.equal(body.ok, false);
+  assert.equal(body.reason, 'corrupt');
+  assert.match(body.error, /损坏/);
+  // The refusal must not append a second block or drop the user's line.
+  const text = fs.readFileSync(rc, 'utf8');
+  assert.match(text, /user notes without an end marker/);
+  assert.equal(text.split(HOOK_BEGIN).length - 1, 1);
 });

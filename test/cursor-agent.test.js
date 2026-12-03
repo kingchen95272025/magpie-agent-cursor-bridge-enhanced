@@ -7,6 +7,8 @@ import {spawnSync} from 'node:child_process';
 import {
   MARKER,
   WRAPPER_NAME,
+  HOOK_BEGIN,
+  HOOK_END,
   ENV_HOOK_BEGIN,
   ENV_HOOK_END,
   envText,
@@ -265,6 +267,128 @@ test('removeShellHook deletes only the managed block', (t) => {
   assert.equal(removeShellHook({file}).removed, false);
 });
 
+test('shell hook refuses an rc file with an orphaned BEGIN marker', (t) => {
+  // The supervisor rewrites the hook on every start; appending a second block
+  // next to an orphan makes a later remove span across the user's content.
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  const original = `# user config\n${HOOK_BEGIN}\nexport PATH="$PATH:/x"\n`;
+  fs.writeFileSync(file, original);
+  assert.deepEqual(installShellHook({root: '/tmp/root', file}), {
+    supported: true,
+    path: file,
+    installed: false,
+    changed: false,
+    reason: 'corrupt'
+  });
+  assert.deepEqual(removeShellHook({file}), {
+    supported: true,
+    path: file,
+    removed: false,
+    reason: 'corrupt'
+  });
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
+test('shell hook refuses duplicated, unmatched or reversed markers', (t) => {
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  const block = `${HOOK_BEGIN}\nbody\n${HOOK_END}\n`;
+  const cases = [
+    `${HOOK_BEGIN}\nbody\n${HOOK_BEGIN}\nbody\n${HOOK_END}\n`,
+    `${HOOK_BEGIN}\nbody\n${HOOK_END}\n${HOOK_END}\n`,
+    `${HOOK_END}\nbody\n`,
+    `${HOOK_END}\nbody\n${HOOK_BEGIN}\n`,
+    `${block}${block}`,
+    `${block}# user config\n${block}`
+  ];
+  for (const original of cases) {
+    fs.writeFileSync(file, original);
+    assert.equal(installShellHook({root: '/tmp/root', file}).reason, 'corrupt', original);
+    assert.equal(removeShellHook({file}).reason, 'corrupt', original);
+    assert.equal(fs.readFileSync(file, 'utf8'), original, original);
+  }
+});
+
+test('hook status reports corrupt markers instead of claiming installed', (t) => {
+  const {base} = workspace(t);
+  const shell = path.join(base, 'shellrc');
+  fs.writeFileSync(shell, `# user config\n${HOOK_BEGIN}\nexport PATH="$PATH:/x"\n`);
+  assert.deepEqual(shellHookStatus({file: shell}), {supported: true, path: shell, installed: false, reason: 'corrupt'});
+  const env = path.join(base, 'envrc');
+  fs.writeFileSync(env, `# user config\n${ENV_HOOK_BEGIN}\nbody\n`);
+  assert.deepEqual(envHookStatus({file: env, plat: 'darwin'}), {supported: true, path: env, installed: false, reason: 'corrupt'});
+});
+
+test('install then remove keeps blank lines outside the managed block', (t) => {
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  const original = '# top\n\n\n\nmiddle\n\n\n\n# bottom\nexport PATH="$PATH:/x"\n';
+  fs.writeFileSync(file, original);
+  assert.equal(installShellHook({root: '/tmp/root', file}).changed, true);
+  // A second install replaces the block instead of appending another one.
+  assert.equal(installShellHook({root: '/tmp/root', file}).changed, false);
+  assert.equal(removeShellHook({file}).removed, true);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /cursor-bridge/);
+  // Only the separator newlines around the block may change; removing the
+  // block must not collapse runs of blank lines elsewhere in the file.
+  assert.equal(text, `${original.replace(/\n+$/, '')}\n\n`);
+});
+
+test('a comment quoting a marker is not treated as a managed block', (t) => {
+  // Markers are whole comment lines; a mention inside a sentence must neither
+  // block installation nor widen the rewrite across the user's content.
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  const original = `# The hook starts with "# >>> cursor-bridge >>>" below.\nexport PATH="$PATH:/x"\n`;
+  fs.writeFileSync(file, original);
+  assert.equal(installShellHook({root: '/tmp/root', file}).installed, true);
+  assert.equal(removeShellHook({file}).removed, true);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /starts with "# >>> cursor-bridge >>>"/);
+  assert.equal(text, `${original.replace(/\n+$/, '')}\n\n`);
+});
+
+test('a commented-out old block is preserved instead of being rewritten', (t) => {
+  // Disabling the hook by commenting every line is a user edit, not a block
+  // to replace: its notes must survive both install and remove.
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  const commented = `${HOOK_BEGIN}\n# my old notes\n${HOOK_END}\n`
+    .split('\n')
+    .map((line) => (line ? `#${line}` : line))
+    .join('\n');
+  fs.writeFileSync(file, `# user config\n${commented}`);
+  assert.equal(installShellHook({root: '/tmp/root', file}).installed, true);
+  assert.match(fs.readFileSync(file, 'utf8'), /## my old notes/);
+  assert.equal(removeShellHook({file}).removed, true);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /# user config/);
+  assert.match(text, /## my old notes/);
+  assert.doesNotMatch(text, /^# >>> cursor-bridge >>>$/m);
+});
+
+test('CRLF and BOM prefixed rc files are rewritten without deleting user content', (t) => {
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  const crlf = `# user config\r\n${HOOK_BEGIN}\r\nbody\r\n${HOOK_END}\r\nexport PATH="$PATH:/x"\r\n`;
+  fs.writeFileSync(file, crlf);
+  assert.equal(installShellHook({root: '/tmp/root', file}).installed, true);
+  assert.equal(removeShellHook({file}).removed, true);
+  let text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /# user config/);
+  assert.match(text, /export PATH="\$PATH:\/x"/);
+  assert.doesNotMatch(text, /cursor-bridge/);
+  // A UTF-8 BOM ahead of the block must not hide it from the rewrite either.
+  fs.writeFileSync(file, `\uFEFF${HOOK_BEGIN}\nbody\n${HOOK_END}\nuser line\n`);
+  assert.equal(installShellHook({root: '/tmp/root', file}).installed, true);
+  assert.equal(removeShellHook({file}).removed, true);
+  text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /user line/);
+  assert.doesNotMatch(text, /cursor-bridge/);
+});
+
 test('env hook only injects while Cursor resolves its shell environment', () => {
   const text = envHookText({root: '/tmp/root', plat: 'darwin'});
   assert.match(text, /# >>> cursor-bridge agents-window >>>/);
@@ -320,6 +444,43 @@ test('env hook install leaves an identical rc file untouched', (t) => {
   fs.utimesSync(file, frozen, frozen);
   assert.equal(installEnvHook({root: '/tmp/root', file, plat: 'darwin'}).changed, false);
   assert.equal(Math.floor(fs.statSync(file).mtimeMs), frozen.getTime());
+});
+
+test('env hook refuses an rc file with corrupt markers', (t) => {
+  // installEnvHook runs on every supervisor start, so an orphaned block must
+  // be refused instead of duplicated. plat is explicit: Windows skips the
+  // rc hook entirely, but the POSIX logic is still worth testing there.
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  const block = `${ENV_HOOK_BEGIN}\nbody\n${ENV_HOOK_END}\n`;
+  const cases = [
+    `# user config\n${ENV_HOOK_BEGIN}\nbody\n`,
+    `${ENV_HOOK_BEGIN}\nbody\n${ENV_HOOK_BEGIN}\nbody\n${ENV_HOOK_END}\n`,
+    `${ENV_HOOK_BEGIN}\nbody\n${ENV_HOOK_END}\n${ENV_HOOK_END}\n`,
+    `${ENV_HOOK_END}\nbody\n`,
+    `${ENV_HOOK_END}\nbody\n${ENV_HOOK_BEGIN}\n`,
+    `${block}${block}`,
+    `${block}# user config\n${block}`
+  ];
+  for (const original of cases) {
+    fs.writeFileSync(file, original);
+    assert.equal(installEnvHook({root: '/tmp/root', file, plat: 'darwin'}).reason, 'corrupt', original);
+    assert.equal(removeEnvHook({file, plat: 'darwin'}).reason, 'corrupt', original);
+    assert.equal(fs.readFileSync(file, 'utf8'), original, original);
+  }
+});
+
+test('env hook install then remove keeps blank lines outside the block', (t) => {
+  const {base} = workspace(t);
+  const file = path.join(base, 'shellrc');
+  const original = '# top\n\n\n\nmiddle\n\n\n\n# bottom\nexport PATH="$PATH:/x"\n';
+  fs.writeFileSync(file, original);
+  assert.equal(installEnvHook({root: '/tmp/root', file, plat: 'darwin'}).changed, true);
+  assert.equal(installEnvHook({root: '/tmp/root', file, plat: 'darwin'}).changed, false);
+  assert.equal(removeEnvHook({file, plat: 'darwin'}).removed, true);
+  const text = fs.readFileSync(file, 'utf8');
+  assert.doesNotMatch(text, /agents-window/);
+  assert.equal(text, `${original.replace(/\n+$/, '')}\n\n`);
 });
 
 test('Statsig cache candidates cover both Grok Build layouts and the override dir', () => {

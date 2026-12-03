@@ -50,6 +50,7 @@ function ensureAgentsWindowHook() {
     }
     const result=installEnvHook({root});
     if(result.changed) console.log(`agents-window environment hook installed: ${result.path}`);
+    else if(result.reason==='corrupt') console.error(`agents-window environment hook skipped: ${result.path} has a corrupt bridge marker block`);
   } catch(error) {
     // A missing rc file or an unsupported shell must never stop the bridge.
     console.error(`agents-window environment hook skipped: ${error.message}`);
