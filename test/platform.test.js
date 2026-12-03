@@ -7,6 +7,7 @@ import {
   pathsFor,
   systemdUnitFor,
   enginePathFor,
+  integrityKeyFor,
   magpieConfigDirFor,
   connectionFilesFor,
   cursorSettingsFor,
@@ -88,8 +89,20 @@ test('engine payload follows each platform architecture', () => {
   assert.equal(enginePathFor('/pkg', 'darwin', 'arm64'), '/pkg/bin/cursor-magpie-bridge');
   assert.equal(enginePathFor('/pkg', 'darwin', 'x64'), '/pkg/bin/darwin-x64/cursor-magpie-bridge');
   assert.equal(enginePathFor('/pkg', 'win32'), win.join('/pkg', 'bin', 'win32-x64', 'cursor-magpie-bridge.exe'));
+  assert.equal(enginePathFor('/pkg', 'win32', 'arm64'), win.join('/pkg', 'bin', 'win32-x64', 'cursor-magpie-bridge.exe'));
   assert.equal(systemdUnitFor('/home/u', 'linux', {XDG_CONFIG_HOME: '/xdg/c'}), '/xdg/c/systemd/user/local.magpie.cursor-bridge.service');
   assert.equal(systemdUnitFor('/Users/u', 'darwin', {}), null);
+});
+
+test('integrity keys name the engine enginePathFor actually selects', () => {
+  // Windows ships one x64 engine (also emulated on ARM64), so an ARM64 host
+  // must verify win32-x64 instead of a missing win32-arm64 digest (P1-13).
+  assert.equal(integrityKeyFor('win32', 'arm64'), 'win32-x64');
+  assert.equal(integrityKeyFor('win32', 'x64'), 'win32-x64');
+  assert.equal(integrityKeyFor('darwin', 'arm64'), 'darwin-arm64');
+  assert.equal(integrityKeyFor('darwin', 'x64'), 'darwin-x64');
+  assert.equal(integrityKeyFor('linux', 'arm64'), 'linux-arm64');
+  assert.equal(integrityKeyFor('linux', 'x64'), 'linux-x64');
 });
 
 test('linux certificate trust lives entirely in the user profile', () => {

@@ -7,7 +7,7 @@ import path from 'node:path';
 import platform from '../lib/platform.js';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {readDatabase, readRecentCalls, cleanDatabase, pruneDatabase, sqlite} from '../control/database.js';
+import {readDatabase, readRecentCalls, cleanDatabase, pruneDatabase, sqlite, buildCleanupScript} from '../control/database.js';
 import {createControlServer} from '../control/server.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -101,6 +101,30 @@ INSERT INTO model_configs VALUES ('model', 'secret-api-key');
 INSERT INTO service_settings VALUES ('setting', '{"value":1}');
 `);
   return {home, dbPath};
+}
+
+function seedBulk(dbPath, {calls = 12, traces = 8, conversations = 9, blobs = 9} = {}) {
+  const now = Date.now();
+  const old = now - 20 * 86400000;
+  const statements = [];
+  for (let index = 0; index < calls; index += 1) {
+    const id = `bulk-call-${index}`;
+    statements.push(`INSERT INTO llm_calls(call_id, run_id, conversation_id, status, created_at_ms) VALUES ('${id}', 'run-new', 'conv-new', 'completed', ${now});`);
+    statements.push(`INSERT INTO llm_call_requests VALUES ('${id}', '{}', '{}', ${100 + index});`);
+  }
+  for (let index = 0; index < traces; index += 1) {
+    statements.push(`INSERT INTO cursor_run_traces VALUES ('bulk-trace-${index}', 'completed', ${now});`);
+  }
+  for (let index = 0; index < blobs; index += 1) {
+    const hex = '00'.repeat(31) + (0x10 + index).toString(16).padStart(2, '0');
+    statements.push(`INSERT INTO blobs VALUES (X'${hex}', 'bulk ${index}', ${now});`);
+  }
+  for (let index = 0; index < conversations; index += 1) {
+    const id = `bulk-conv-${index}`;
+    statements.push(`INSERT INTO conversations VALUES ('${id}', NULL, NULL, ${old});`);
+    statements.push(`INSERT INTO messages VALUES ('${id}', 'msg-${index}', 'user', 'prompt', '{"text":"bulk"}', NULL, ${old});`);
+  }
+  if (statements.length) sql(dbPath, statements.join('\n'));
 }
 
 test('database overview groups tables and reports content sizes', {skip: SKIP}, async (t) => {
@@ -321,6 +345,168 @@ test('cleanup validates its scope and retention window', {skip: SKIP}, async (t)
   await assert.rejects(cleanDatabase(dbPath, {scope: 'everything'}), /未知的清理范围/);
   await assert.rejects(cleanDatabase(dbPath, {scope: 'sessions', olderThanDays: 0}), /1–3650/);
   await assert.rejects(cleanDatabase(path.join(path.dirname(dbPath), 'missing.db'), {scope: 'traces'}), /尚未创建/);
+});
+
+test('cleanup scripts bound every batch with LIMIT and one transaction', () => {
+  const tables = new Set([
+    'conversations', 'messages', 'conversation_checkpoints', 'checkpoint_messages', 'input_anchors',
+    'runs', 'tool_rounds', 'tool_round_calls', 'blobs', 'blob_edges',
+    'llm_calls', 'llm_call_requests', 'llm_call_response_chunks',
+    'cursor_run_traces', 'cursor_run_trace_artifacts'
+  ]);
+  const sessions = buildCleanupScript('sessions', 5, tables, 25);
+  assert.match(sessions, /CREATE TEMP TABLE _doomed AS SELECT conversation_id FROM conversations WHERE updated_at_ms < \d+ LIMIT 25;/);
+
+  const traces = buildCleanupScript('traces', 3, tables, 25);
+  assert.equal((traces.match(/LIMIT 25/g) || []).length, 2, 'one batch each for calls and traces');
+  assert.match(traces, /CREATE TEMP TABLE _calls AS SELECT call_id FROM llm_calls LIMIT 25;/);
+  assert.match(traces, /CREATE TEMP TABLE _traces AS SELECT request_id FROM cursor_run_traces LIMIT 25;/);
+
+  const all = buildCleanupScript('all', 3, tables, 25, 'messages');
+  assert.match(all, /CREATE TEMP TABLE _batch AS SELECT rowid AS rid FROM "messages" LIMIT 25;/);
+  assert.match(all, /DELETE FROM "messages" WHERE rowid IN \(SELECT rid FROM _batch\);/);
+  assert.match(all, /BEGIN IMMEDIATE;/);
+  assert.match(all, /COMMIT;/);
+  // Checkpoints are drained newest-first: the engine inserts a parent before
+  // its children, so a descending batch never leaves a live child behind and
+  // no per-row correlated scan is needed.
+  const checkpoints = buildCleanupScript('all', 3, tables, 25, 'conversation_checkpoints');
+  assert.match(checkpoints, /CREATE TEMP TABLE _batch AS SELECT rowid AS rid FROM "conversation_checkpoints" ORDER BY "checkpoint_id" DESC LIMIT 25;/);
+  assert.doesNotMatch(checkpoints, /NOT EXISTS/);
+  assert.throws(() => buildCleanupScript('all', 3, tables, 25), /指定表名/);
+});
+
+test('batched full cleanup matches a single batch and leaves no residue', {skip: SKIP}, async (t) => {
+  const batchedDb = fakeDatabase(t);
+  const singleDb = fakeDatabase(t);
+  seedBulk(batchedDb.dbPath);
+  seedBulk(singleDb.dbPath);
+  const batched = await cleanDatabase(batchedDb.dbPath, {scope: 'all', vacuum: false, batchSize: 3});
+  const single = await cleanDatabase(singleDb.dbPath, {scope: 'all', vacuum: false, batchSize: 1000});
+  assert.ok(batched.batches > single.batches, `expected multiple batches, got ${batched.batches} and ${single.batches}`);
+  assert.deepEqual(batched.counts, single.counts);
+  // The counts are exact totals, so a lost or duplicated batch cannot hide.
+  assert.equal(batched.counts.conversations, 11);
+  assert.equal(batched.counts.messages, 12);
+  assert.equal(batched.counts.llm_calls, 14);
+  assert.equal(batched.counts.llm_call_requests, 13);
+  assert.equal(batched.counts.cursor_run_traces, 9);
+  assert.equal(batched.counts.blobs, 11);
+  assert.equal(batched.counts.blob_edges, 1);
+  for (const table of [
+    'conversations', 'messages', 'conversation_checkpoints', 'checkpoint_messages',
+    'runs', 'tool_rounds', 'tool_round_calls', 'blobs', 'blob_edges',
+    'llm_calls', 'llm_call_requests', 'cursor_run_traces', 'cursor_run_trace_artifacts'
+  ]) {
+    const row = JSON.parse(query(batchedDb.dbPath, `SELECT COUNT(*) AS n FROM ${table};`))[0];
+    assert.equal(Number(row.n), 0, `${table} should be empty`);
+  }
+  assert.equal(Number(JSON.parse(query(batchedDb.dbPath, 'SELECT COUNT(*) AS n FROM model_configs;'))[0].n), 1);
+  assert.equal(Number(JSON.parse(query(batchedDb.dbPath, 'SELECT COUNT(*) AS n FROM service_settings;'))[0].n), 1);
+  assert.equal(query(batchedDb.dbPath, 'PRAGMA foreign_key_check;').trim(), '');
+});
+
+test('full cleanup drains self-referencing checkpoints newest-first', {skip: SKIP}, async (t) => {
+  const {dbPath} = fakeDatabase(t);
+  const now = Date.now();
+  const statements = [];
+  // Checkpoint ids ascend with the chain because the engine inserts a parent
+  // before its children; descending batches therefore always remove the child
+  // before the parent that references it.
+  for (let index = 0; index < 7; index += 1) {
+    const parent = index === 0 ? 2 : 2 + index;
+    statements.push(`INSERT INTO conversation_checkpoints(conversation_id, parent_checkpoint_id, state_digest, created_at_ms) VALUES ('conv-new', ${parent}, randomblob(32), ${now});`);
+  }
+  sql(dbPath, statements.join('\n'));
+  const result = await cleanDatabase(dbPath, {scope: 'all', vacuum: false, batchSize: 1});
+  assert.equal(result.counts.conversation_checkpoints, 9);
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM conversation_checkpoints;'))[0].n), 0);
+  assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
+});
+
+test('full cleanup removes self-referencing checkpoint cycles inside a batch', {skip: SKIP}, async (t) => {
+  const {dbPath} = fakeDatabase(t);
+  // Corrupted or hand-edited data can contain mutual parent links. They fit in
+  // one batch here; deferred foreign keys let SQLite see the completed set.
+  sql(dbPath, `
+PRAGMA foreign_keys=OFF;
+INSERT INTO conversation_checkpoints(checkpoint_id, conversation_id, parent_checkpoint_id, state_digest, created_at_ms) VALUES
+  (101, 'conv-new', 102, randomblob(32), 1),
+  (102, 'conv-new', 101, randomblob(32), 1),
+  (201, 'conv-new', 203, randomblob(32), 1),
+  (202, 'conv-new', 201, randomblob(32), 1),
+  (203, 'conv-new', 202, randomblob(32), 1);
+`);
+  const result = await cleanDatabase(dbPath, {scope: 'all', vacuum: false, batchSize: 500});
+  assert.equal(result.counts.conversation_checkpoints, 7);
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM conversation_checkpoints;'))[0].n), 0);
+  assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
+});
+
+test('full cleanup drains more than ten thousand chained checkpoints', {skip: SKIP, timeout: 180000}, async (t) => {
+  const {dbPath} = fakeDatabase(t);
+  const now = Date.now();
+  const statements = [];
+  for (let index = 0; index < 12000; index += 1) {
+    const parent = index === 0 ? 2 : 2 + index;
+    statements.push(`INSERT INTO conversation_checkpoints(conversation_id, parent_checkpoint_id, state_digest, created_at_ms) VALUES ('conv-new', ${parent}, randomblob(32), ${now});`);
+  }
+  sql(dbPath, statements.join('\n'));
+  const started = Date.now();
+  const result = await cleanDatabase(dbPath, {scope: 'all', vacuum: false, batchSize: 500});
+  const elapsed = Date.now() - started;
+  assert.equal(result.counts.conversation_checkpoints, 12002);
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM conversation_checkpoints;'))[0].n), 0);
+  assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
+  // The old leaf-first guard scanned the whole checkpoint table for every
+  // selected row (~47s for 10k rows). The ceiling is loose enough for slow CI
+  // while still failing if the quadratic shape comes back.
+  assert.ok(elapsed < 60000, `cleanup of 12k checkpoints took ${elapsed}ms`);
+});
+
+test('trace cleanup also clears rows orphaned before the cleanup', {skip: SKIP}, async (t) => {
+  const {dbPath} = fakeDatabase(t);
+  // Older engine builds and unenforced foreign keys can leave children whose
+  // parent is already gone. The batched delete only knows selected calls, so
+  // the final sweep must still remove them and report the counts.
+  sql(dbPath, `
+CREATE TABLE llm_call_response_chunks(call_id TEXT NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(call_id, seq), FOREIGN KEY(call_id) REFERENCES llm_calls(call_id) ON DELETE CASCADE);
+INSERT INTO llm_call_requests VALUES ('call-missing', '{}', '{}', 7);
+INSERT INTO llm_call_response_chunks VALUES ('call-missing', 0, X'00');
+INSERT INTO cursor_run_trace_artifacts VALUES ('trace-missing', 0, 'request', 'cursor_client', X'${BLOB_B}', '{}', 1);
+`);
+  const result = await cleanDatabase(dbPath, {scope: 'traces', vacuum: false});
+  assert.equal(result.counts.llm_call_requests, 2, 'one selected row plus one orphan');
+  assert.equal(result.counts.llm_call_response_chunks, 1);
+  assert.equal(result.counts.cursor_run_trace_artifacts, 2, 'one selected row plus one orphan');
+  for (const table of ['llm_calls', 'llm_call_requests', 'llm_call_response_chunks', 'cursor_run_traces', 'cursor_run_trace_artifacts']) {
+    assert.equal(Number(JSON.parse(query(dbPath, `SELECT COUNT(*) AS n FROM ${table};`))[0].n), 0, `${table} should be empty`);
+  }
+  assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
+});
+
+test('session cleanup drains old conversations in bounded batches', {skip: SKIP}, async (t) => {
+  const {dbPath} = fakeDatabase(t);
+  seedBulk(dbPath, {calls: 0, traces: 0, blobs: 0, conversations: 11});
+  const result = await cleanDatabase(dbPath, {scope: 'sessions', olderThanDays: 5, vacuum: false, batchSize: 2});
+  assert.ok(result.batches > 1);
+  assert.equal(result.counts.conversations, 12);
+  assert.equal(result.counts.messages, 13);
+  assert.deepEqual(JSON.parse(query(dbPath, 'SELECT conversation_id FROM conversations;')), [{conversation_id: 'conv-new'}]);
+  assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
+});
+
+test('trace cleanup drains calls and traces in bounded batches', {skip: SKIP}, async (t) => {
+  const {dbPath} = fakeDatabase(t);
+  seedBulk(dbPath, {conversations: 0, blobs: 0});
+  const result = await cleanDatabase(dbPath, {scope: 'traces', vacuum: false, batchSize: 2});
+  assert.ok(result.batches > 1);
+  assert.equal(result.counts.llm_calls, 14);
+  assert.equal(result.counts.llm_call_requests, 13);
+  assert.equal(result.counts.cursor_run_traces, 9);
+  assert.equal(result.counts.cursor_run_trace_artifacts, 1);
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM conversations;'))[0].n), 2);
+  assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
 });
 
 test('control console exposes database stats and cleanup routes', {skip: SKIP}, async (t) => {

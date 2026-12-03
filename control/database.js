@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {execFile} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import platform from '../lib/platform.js';
 import {redact} from './diagnostics.js';
 
@@ -29,6 +30,11 @@ const QUERY_TIMEOUT = 60000;
 const CLEANUP_TIMEOUT = 300000;
 const VACUUM_TIMEOUT = 900000;
 const BACKUP_KEEP = 3;
+// Manual cleanup drains tables in bounded transactions. A full reset used to
+// delete every row in one transaction, which grows the WAL and holds the write
+// lock for as long as the largest table takes to scan.
+const CLEANUP_BATCH = 500;
+const CLEANUP_MAX_BATCHES = 10000;
 
 // The schema is owned by the engine and may grow between releases. Known
 // tables are grouped for humans; anything new lands in "其他表" so it still
@@ -168,29 +174,32 @@ export function quoteText(value) {
 
 // Windows usually has no sqlite3 on PATH. Magpie runs this module inside its
 // own Bun, which carries SQLite in-process, so the panel keeps working without
-// asking the user to install anything. macOS keeps the CLI path byte-for-byte.
-async function bunSqlite(dbPath, sql, {readonly = false, json = false, busyTimeout = 0, queryOnly = false} = {}) {
-  const {Database} = await import('bun:sqlite');
-  const database = new Database(dbPath, {readonly, create: !readonly});
-  try {
-    if (busyTimeout) database.exec(`PRAGMA busy_timeout = ${Math.max(0, Number(busyTimeout) || 0)}`);
-    if (queryOnly) database.exec('PRAGMA query_only = ON');
-    // Generated scripts never embed ';' in a literal: split them and collect
-    // the rows of the report SELECT that closes a cleanup script.
-    const statements = String(sql).split(';').map((part) => part.trim()).filter(Boolean);
-    let rows = [];
-    for (const statement of statements) {
-      if (/^(SELECT|WITH|PRAGMA)\b/i.test(statement)) {
-        const result = database.query(statement).all();
-        if (/^(SELECT|WITH)\b/i.test(statement)) rows = result;
-      } else {
-        database.exec(statement);
+// asking the user to install anything. bun:sqlite is synchronous, though: a
+// large statistics query blocks the event loop that also serves the panel and
+// drains the engine's log pipe. Spawn a single-use copy of the same runtime
+// instead (control/sqlite-worker.js) and leave the host responsive.
+const SQLITE_WORKER = fileURLToPath(new URL('./sqlite-worker.js', import.meta.url));
+
+function runBunWorker(dbPath, sql, {readonly = false, json = false, timeout = QUERY_TIMEOUT, busyTimeout = 0, maxBuffer = 16 * 1024 * 1024, queryOnly = false} = {}) {
+  const request = JSON.stringify({dbPath, sql, readonly, json, busyTimeout, queryOnly});
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [SQLITE_WORKER], {encoding: 'utf8', timeout, maxBuffer, windowsHide: true}, (error, stdout, stderr) => {
+      if (error) {
+        // Match the sqlite3 branch: stderr carries the real refusal, while
+        // `killed` and `code` still tell a timeout apart from a SQL error.
+        const detail = String(stderr || '').trim();
+        if (detail) error.message = detail;
+        reject(error);
+        return;
       }
-    }
-    return json ? JSON.stringify(rows) : '';
-  } finally {
-    try { database.close(); } catch { /* already closed */ }
-  }
+      resolve(String(stdout || ''));
+    });
+    // The child can exit before reading stdin (missing runtime, invalid file);
+    // an unhandled EPIPE here would take the panel down instead of surfacing
+    // the worker's stderr through execFile's callback.
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(request);
+  });
 }
 
 // `maxBuffer` is exposed for callers that legitimately read large rows (the
@@ -199,7 +208,7 @@ async function bunSqlite(dbPath, sql, {readonly = false, json = false, busyTimeo
 function runSqlite(dbPath, sql, {readonly = false, json = false, timeout = QUERY_TIMEOUT, busyTimeout = 0, maxBuffer = 16 * 1024 * 1024, queryOnly = false} = {}) {
   const binary = platform.current.sqlite3();
   if (!binary) {
-    if (process.versions.bun) return bunSqlite(dbPath, sql, {readonly, json, busyTimeout, queryOnly});
+    if (process.versions.bun) return runBunWorker(dbPath, sql, {readonly, json, timeout, busyTimeout, maxBuffer, queryOnly});
     return Promise.reject(new Error('未找到 sqlite3 可执行文件；请安装 sqlite3 后重试（Magpie 内置运行时下会自动使用内置 SQLite）'));
   }
   const args = [];
@@ -300,6 +309,16 @@ function parseJson(text) {
   } catch {
     return [];
   }
+}
+
+// Cleanup scripts end in a `SELECT ... ORDER BY t` report, so `json: true`
+// output must be a JSON array. Treating an empty or malformed answer as "zero
+// rows deleted" would turn a broken worker/protocol into a successful no-op
+// cleanup, so the destructive path refuses to guess.
+function parseJsonRows(text) {
+  const value = JSON.parse(String(text || '').trim() || '[]');
+  if (!Array.isArray(value)) throw new Error('清理程序返回了非数组 JSON，已中止');
+  return value;
 }
 
 function fileInfo(file) {
@@ -685,37 +704,20 @@ function buildSessionsScript(days, tables, limit = 0) {
   return statements.join('\n');
 }
 
-function buildTracesScript(tables) {
-  const statements = [
-    'PRAGMA foreign_keys=ON;',
-    'BEGIN IMMEDIATE;',
-    'CREATE TEMP TABLE _counts(t TEXT PRIMARY KEY, n INTEGER NOT NULL);'
-  ];
-  countRows(statements, 'llm_calls', '', tables);
-  countRows(statements, 'llm_call_requests', '', tables);
-  countRows(statements, 'llm_call_response_chunks', '', tables);
-  countRows(statements, 'cursor_run_traces', '', tables);
-  countRows(statements, 'cursor_run_trace_artifacts', '', tables);
-  deleteRows(statements, 'llm_call_requests', '', tables);
-  deleteRows(statements, 'llm_call_response_chunks', '', tables);
-  deleteRows(statements, 'llm_calls', '', tables);
-  deleteRows(statements, 'cursor_run_trace_artifacts', '', tables);
-  deleteRows(statements, 'cursor_run_traces', '', tables);
-  statements.push('COMMIT;', 'SELECT t, n FROM _counts ORDER BY t;', 'DROP TABLE _counts;');
-  return statements.join('\n');
-}
-
-// Online retention: old call logs and traces are diagnostics, so they can be
-// deleted in bounded transactions while the engine keeps running. The temp
-// tables select one batch first; children are removed before their parents so
-// foreign keys stay valid without relying on ON DELETE CASCADE.
-function buildRetentionTracesScript(tables, cutoff, limit) {
+// Trace cleanup and online retention share one bounded batch: select at most
+// `limit` calls and traces, then remove their children before the parents.
+// Every call runs in its own transaction, so an interrupted cleanup leaves the
+// earlier batches committed instead of one unbounded write holding the lock.
+// `cutoff === null` means "all rows", not "rows older than the epoch".
+function buildTracesBatchScript(tables, cutoff, limit) {
   const cap = Number.isInteger(limit) && limit > 0 ? ` LIMIT ${limit}` : '';
+  const callsWhere = cutoff === null ? '' : ` WHERE created_at_ms < ${cutoff}`;
+  const tracesWhere = cutoff === null ? '' : ` WHERE received_at_ms < ${cutoff}`;
   const calls = tables.has('llm_calls')
-    ? `CREATE TEMP TABLE _calls AS SELECT call_id FROM llm_calls WHERE created_at_ms < ${cutoff}${cap};`
+    ? `CREATE TEMP TABLE _calls AS SELECT call_id FROM llm_calls${callsWhere}${cap};`
     : 'CREATE TEMP TABLE _calls(call_id TEXT);';
   const traces = tables.has('cursor_run_traces')
-    ? `CREATE TEMP TABLE _traces AS SELECT request_id FROM cursor_run_traces WHERE received_at_ms < ${cutoff}${cap};`
+    ? `CREATE TEMP TABLE _traces AS SELECT request_id FROM cursor_run_traces${tracesWhere}${cap};`
     : 'CREATE TEMP TABLE _traces(request_id TEXT);';
   const statements = [
     'PRAGMA foreign_keys=ON;',
@@ -727,6 +729,13 @@ function buildRetentionTracesScript(tables, cutoff, limit) {
     "INSERT OR REPLACE INTO _counts SELECT 'llm_calls', COUNT(*) FROM _calls;",
     "INSERT OR REPLACE INTO _counts SELECT 'cursor_run_traces', COUNT(*) FROM _traces;"
   ];
+  // Manual cleanup reports every table it touched; retention only needs the
+  // two roots, so it skips the child counts (an indexed count per batch).
+  if (cutoff === null) {
+    countRows(statements, 'llm_call_requests', 'call_id IN (SELECT call_id FROM _calls)', tables);
+    countRows(statements, 'llm_call_response_chunks', 'call_id IN (SELECT call_id FROM _calls)', tables);
+    countRows(statements, 'cursor_run_trace_artifacts', 'request_id IN (SELECT request_id FROM _traces)', tables);
+  }
   deleteRows(statements, 'llm_call_requests', 'call_id IN (SELECT call_id FROM _calls)', tables);
   deleteRows(statements, 'llm_call_response_chunks', 'call_id IN (SELECT call_id FROM _calls)', tables);
   deleteRows(statements, 'llm_calls', 'call_id IN (SELECT call_id FROM _calls)', tables);
@@ -736,45 +745,97 @@ function buildRetentionTracesScript(tables, cutoff, limit) {
   return statements.join('\n');
 }
 
-function buildAllScript(tables) {
-  // Dependency order for a full reset. Config tables (model_configs,
-  // service_settings, _sqlx_migrations) are deliberately absent.
-  const order = [
-    'tool_round_calls',
-    'tool_rounds',
-    'runs',
-    'checkpoint_messages',
-    'input_anchors',
-    'conversation_checkpoints',
-    'messages',
-    'conversations',
-    'llm_call_requests',
-    'llm_call_response_chunks',
-    'llm_calls',
-    'cursor_run_trace_artifacts',
-    'cursor_run_traces',
-    'blob_edges',
-    'blobs'
-  ];
+function buildTracesScript(tables, limit) {
+  return buildTracesBatchScript(tables, null, limit);
+}
+
+// Online retention: old call logs and traces are diagnostics, so they can be
+// deleted in bounded transactions while the engine keeps running. The temp
+// tables select one batch first; children are removed before their parents so
+// foreign keys stay valid without relying on ON DELETE CASCADE.
+function buildRetentionTracesScript(tables, cutoff, limit) {
+  return buildTracesBatchScript(tables, cutoff, limit);
+}
+
+// A batched delete only removes children of the calls/traces it selected. Rows
+// whose parent was already gone before the cleanup (foreign keys are not always
+// enforced by the engine or by older data) would survive forever, and the old
+// whole-table DELETE removed them. Once the parent tables have drained, the
+// child tables are drained the same bounded way, which reports those rows too.
+const TRACE_CHILD_TABLES = ['llm_call_requests', 'llm_call_response_chunks', 'cursor_run_trace_artifacts'];
+
+// Dependency order for a full reset. Config tables (model_configs,
+// service_settings, _sqlx_migrations) are deliberately absent. cleanDatabase
+// drains one table at a time so a later table can never reference rows that an
+// earlier batch left behind.
+const CLEANUP_ALL_ORDER = [
+  'tool_round_calls',
+  'tool_rounds',
+  'runs',
+  'checkpoint_messages',
+  'input_anchors',
+  'conversation_checkpoints',
+  'messages',
+  'conversations',
+  'llm_call_requests',
+  'llm_call_response_chunks',
+  'llm_calls',
+  'cursor_run_trace_artifacts',
+  'cursor_run_traces',
+  'blob_edges',
+  'blobs'
+];
+
+// Self-referencing tables must lose children before parents or an immediate
+// foreign-key check would refuse a mid-table batch. The engine inserts the
+// parent (and AUTOINCREMENT assigns it a lower checkpoint_id) before any child,
+// so draining by descending id is O(n) instead of a correlated NOT EXISTS scan
+// per batch. `runs.parent_run_id` is a soft reference with no foreign key in
+// the engine schema, so runs needs no ordering at all.
+const CLEANUP_SELF_REFERENCES = new Map([
+  ['conversation_checkpoints', {key: 'checkpoint_id'}]
+]);
+
+// One bounded batch for a single table. The temp-table selection is what makes
+// DELETE ... LIMIT unnecessary: stock SQLite lacks SQLITE_ENABLE_UPDATE_DELETE_LIMIT.
+function buildTableBatchScript(table, limit) {
+  const cap = Number.isInteger(limit) && limit > 0 ? ` LIMIT ${limit}` : '';
+  const self = CLEANUP_SELF_REFERENCES.get(table);
+  const source = self
+    ? `SELECT rowid AS rid FROM ${quoteIdent(table)} ORDER BY ${quoteIdent(self.key)} DESC`
+    : `SELECT rowid AS rid FROM ${quoteIdent(table)}`;
   const statements = [
     'PRAGMA foreign_keys=ON;',
+    // A self-referencing cycle cannot be deleted row-by-row, but deleting all
+    // of its rows inside one batch is valid; deferring the check to COMMIT lets
+    // SQLite see the completed statement set (the old single-transaction reset
+    // used the same pragma).
     'PRAGMA defer_foreign_keys=ON;',
     'BEGIN IMMEDIATE;',
-    'CREATE TEMP TABLE _counts(t TEXT PRIMARY KEY, n INTEGER NOT NULL);'
+    'CREATE TEMP TABLE _counts(t TEXT PRIMARY KEY, n INTEGER NOT NULL);',
+    `CREATE TEMP TABLE _batch AS ${source}${cap};`,
+    `INSERT OR REPLACE INTO _counts SELECT ${quoteText(table)}, COUNT(*) FROM _batch;`,
+    `DELETE FROM ${quoteIdent(table)} WHERE rowid IN (SELECT rid FROM _batch);`,
+    'COMMIT;',
+    'SELECT t, n FROM _counts ORDER BY t;',
+    'DROP TABLE _counts;',
+    'DROP TABLE _batch;'
   ];
-  for (const table of order) countRows(statements, table, '', tables);
-  for (const table of order) deleteRows(statements, table, '', tables);
-  statements.push('COMMIT;', 'SELECT t, n FROM _counts ORDER BY t;', 'DROP TABLE _counts;');
   return statements.join('\n');
 }
 
-function buildCleanupScript(scope, days, tables) {
-  if (scope === 'sessions') return buildSessionsScript(days, tables);
-  if (scope === 'traces') return buildTracesScript(tables);
-  return buildAllScript(tables);
+function buildAllScript(table, limit) {
+  return buildTableBatchScript(table, limit);
 }
 
-export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3, vacuum = true, backup = false, backupDir = path.join(path.dirname(dbPath), 'backups'), keepBackups = BACKUP_KEEP} = {}) {
+export function buildCleanupScript(scope, days, tables, limit = CLEANUP_BATCH, table = null) {
+  if (scope === 'sessions') return buildSessionsScript(days, tables, limit);
+  if (scope === 'traces') return buildTracesScript(tables, limit);
+  if (!table) throw new Error('全量清理需要指定表名');
+  return buildAllScript(table, limit);
+}
+
+export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3, vacuum = true, backup = false, backupDir = path.join(path.dirname(dbPath), 'backups'), keepBackups = BACKUP_KEEP, batchSize = CLEANUP_BATCH} = {}) {
   if (!['traces', 'sessions', 'all', 'vacuum'].includes(scope)) {
     throw new Error(`未知的清理范围：${scope || '空'}`);
   }
@@ -790,25 +851,62 @@ export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3
     ? await backupDatabase(dbPath, backupDir, scope, keepBackups)
     : null;
   const counts = {};
+  let batches = 0;
   if (scope !== 'vacuum') {
     const tables = new Set(await listTables(dbPath));
     if (!tables.has('conversations') && scope === 'sessions') {
       throw new Error('数据库缺少会话表，无法按天清理');
     }
-    const output = await sqlite(dbPath, buildCleanupScript(scope, olderThanDays, tables), {
-      json: true,
-      timeout: CLEANUP_TIMEOUT,
-      busyTimeout: 15000
-    });
-    for (const row of parseJson(output)) {
-      const name = String(row.t || '');
-      if (name) counts[name] = Number(row.n) || 0;
+    const limit = Math.max(1, Math.min(100000, Number(batchSize) || CLEANUP_BATCH));
+    const runBatch = async (script) => {
+      const output = await sqlite(dbPath, script, {
+        json: true,
+        timeout: CLEANUP_TIMEOUT,
+        busyTimeout: 15000
+      });
+      let deleted = 0;
+      for (const row of parseJsonRows(output)) {
+        const name = String(row.t || '');
+        if (!name) continue;
+        const count = Number(row.n) || 0;
+        counts[name] = (counts[name] || 0) + count;
+        deleted += count;
+      }
+      if (deleted > 0) batches += 1;
+      return deleted;
+    };
+    // Drain a scope (or one table of a full reset) batch by batch. A batch
+    // that deletes nothing means its selection is empty; every earlier batch
+    // has already been committed, so only the final VACUUM needs to wait.
+    const drain = async (scriptFor) => {
+      for (let pass = 0; pass < CLEANUP_MAX_BATCHES; pass += 1) {
+        if (!(await runBatch(scriptFor()))) return;
+      }
+      throw new Error(`清理批次超过 ${CLEANUP_MAX_BATCHES}，已中止`);
+    };
+    if (scope === 'all') {
+      for (const table of CLEANUP_ALL_ORDER) {
+        if (!tables.has(table)) continue;
+        await drain(() => buildCleanupScript(scope, olderThanDays, tables, limit, table));
+      }
+    } else {
+      await drain(() => buildCleanupScript(scope, olderThanDays, tables, limit));
+      // The full reset drains every child table unconditionally, but trace
+      // cleanup only touched children of the calls it selected. With the
+      // parents empty, drain the child tables the same bounded way so
+      // pre-existing orphans are removed and counted too.
+      if (scope === 'traces') {
+        for (const table of TRACE_CHILD_TABLES) {
+          if (tables.has(table)) await drain(() => buildTableBatchScript(table, limit));
+        }
+      }
     }
   }
   let vacuumed = false;
   if (vacuum || scope === 'vacuum') {
     // VACUUM rewrites the whole file and needs an exclusive lock. The caller
     // stops the bridge first, so the only connection is this CLI process.
+    // It runs once, after the batches above have fully drained their tables.
     await sqlite(dbPath,
       'PRAGMA wal_checkpoint(TRUNCATE);\nVACUUM;\nPRAGMA wal_checkpoint(TRUNCATE);',
       {timeout: VACUUM_TIMEOUT, busyTimeout: 15000});
@@ -819,6 +917,7 @@ export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3
   return {
     scope,
     vacuumed,
+    batches,
     backup: backupResult,
     check,
     counts,
@@ -855,7 +954,7 @@ export async function pruneDatabase(dbPath, {tracesDays = 0, sessionsDays = 0, b
     if (!script) return {};
     const output = await sqlite(dbPath, script, {json: true, timeout: CLEANUP_TIMEOUT, busyTimeout});
     const counts = {};
-    for (const row of parseJson(output)) {
+    for (const row of parseJsonRows(output)) {
       const name = String(row.t || '');
       if (name) counts[name] = Number(row.n) || 0;
     }

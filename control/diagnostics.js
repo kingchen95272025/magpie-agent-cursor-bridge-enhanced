@@ -48,13 +48,49 @@ export function tailFile(file, {lines = 200, maxBytes = DEFAULT_BYTES} = {}) {
   };
 }
 
-export function redact(text) {
+const SECRET_SEGMENTS = new Set(['key', 'apikey', 'token', 'accesstoken', 'secret', 'password']);
+
+// A name is secret when its *last* separator/camelCase segment is a secret
+// word: `apiKey`, `x-api-key` and `gateway_key` match, while `monkey`,
+// `hockey`, `apiBaseUrl` and `token_count` stay intact. The old whole-word
+// alternation only matched these at the end of a name too, so prefixed keys
+// gain coverage without redacting ordinary identifiers.
+function secretName(name) {
+  const parts = String(name)
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean);
+  return parts.length > 0 && SECRET_SEGMENTS.has(parts[parts.length - 1].toLowerCase());
+}
+
+function redactOnce(text, depth) {
   return String(text ?? '')
     .replace(/(authorization\s*:\s*bearer\s+)[^\s"',}]+/gi, '$1[redacted]')
+    // Tolerate the quoted spellings a JSON request dump produces:
+    // `"Authorization": "Basic ..."`.
+    .replace(/(authorization["']?\s*:\s*["']?\s*basic\s+)[^\s"',}]+/gi, '$1[redacted]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+\/=-]{8,}/gi, '$1[redacted]')
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-[redacted]')
-    .replace(/"(api[_-]?key|access[_-]?token|token|secret|password|key)"\s*:\s*"[^"]*"/gi, '"$1":"[redacted]"')
-    .replace(/\b(api[_-]?key|access[_-]?token|token|secret|password|key)\b\s*[:=]\s*([^\s"',}]+)/gi, '$1=[redacted]');
+    // JSON keys can carry prefixes (`x-api-key`, `gateway_key`, `access_token`);
+    // match any quoted key and let the segment check decide. The separator is
+    // preserved so a pretty-printed log keeps its spacing.
+    .replace(/"([A-Za-z0-9_.-]+)"(\s*:\s*)"[^"]*"/g, (match, key, separator) => (
+      secretName(key) ? `"${key}"${separator}"[redacted]"` : match
+    ))
+    // Unquoted assignments (`gateway_key=...`, `x-auth-token: ...`) get the
+    // same segment check instead of the old whole-word alternation. A quoted
+    // value (`x-api-key: "..."`) is accepted as well. A non-secret key can
+    // still wrap a secret in its value (`https://h/v1?token=...`), so the
+    // remainder is scanned again instead of being skipped with the match.
+    .replace(/\b([A-Za-z][A-Za-z0-9_.-]*)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s"',}]+)/g, (match, key) => {
+      if (secretName(key)) return `${key}=[redacted]`;
+      if (depth >= 4 || match.length <= key.length) return match;
+      return key + redactOnce(match.slice(key.length), depth + 1);
+    });
+}
+
+export function redact(text) {
+  return redactOnce(text, 0);
 }
 
 const HINTS = [

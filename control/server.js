@@ -599,7 +599,54 @@ function readBody(req, {limit = MAX_BODY} = {}) {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-export function createControlServer({repoRoot, port, log = console.log, connectAgent = runMagpieConnect}) {
+// The two CLI status panels run blocking probes (`--version` spawns, `ps`
+// lookups and config reads). The console opens both on load and refreshes
+// them after an action, so concurrent panels would repeat the same work. A
+// short TTL collapses those bursts while still surfacing external changes.
+const STATUS_CACHE_TTL = 8000;
+
+export function createTtlCache({ttl = STATUS_CACHE_TTL, now = Date.now} = {}) {
+  const entries = new Map();
+  return {
+    get(key, probe) {
+      const hit = entries.get(key);
+      if (hit && now() - hit.at < ttl) return hit.value;
+      const value = probe();
+      entries.set(key, {at: now(), value});
+      return value;
+    },
+    clear() {
+      entries.clear();
+    }
+  };
+}
+
+export function createControlServer({
+  repoRoot,
+  port,
+  log = console.log,
+  connectAgent = runMagpieConnect,
+  now = Date.now,
+  // Tests replace the blocking readers to observe cache behaviour; production
+  // always uses the real status functions.
+  statusProbes = {}
+}) {
+  const readGrokStatus = statusProbes.grok || grokCliStatus;
+  const readAgentStatus = statusProbes.agent || agentStatus;
+  const readAgentsWindowStatus = statusProbes.agentsWindow || agentsWindowStatus;
+  const readOrcaStatus = statusProbes.orca || orcaStatus;
+  const grokStatusCache = createTtlCache({ttl: STATUS_CACHE_TTL, now});
+  const cursorAgentStatusCache = createTtlCache({ttl: STATUS_CACHE_TTL, now});
+  // A successful action rewrites files the probes read; drop the memoised
+  // snapshot so the next panel refresh reflects the action immediately.
+  const sendGrokChange = (res, status, payload) => {
+    if (status < 400) grokStatusCache.clear();
+    return sendJson(res, status, payload);
+  };
+  const sendCursorAgentChange = (res, status, payload) => {
+    if (status < 400) cursorAgentStatusCache.clear();
+    return sendJson(res, status, payload);
+  };
   const token = randomBytes(32).toString('hex');
   const repoUrl = repositoryUrl(repoRoot);
   const htmlFile = path.join(here, 'ui.html');
@@ -1381,10 +1428,12 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
         // after a manual removal the block is gone, but the intent is what
         // decides whether the supervisor writes it back.
         const saved = readBridgeSettings(p.root);
-        return sendJson(res, 200, {
+        const key = JSON.stringify([p.root, p.home, connection, saved]);
+        const data = grokStatusCache.get(key, () => ({
           ok: true,
-          grok: {...grokCliStatus({home: p.home, connection, preferences: saved}), takeover: saved.grokTakeover}
-        });
+          grok: {...readGrokStatus({home: p.home, connection, preferences: saved}), takeover: saved.grokTakeover}
+        }));
+        return sendJson(res, 200, data);
       }
 
       if (req.method === 'POST' && url.pathname === '/api/grok-cli') {
@@ -1407,13 +1456,13 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
               return sendJson(res, 400, {ok: false, ...result, error});
             }
             log(`grok models injected: ${result.path} (${result.models} models)`);
-            return sendJson(res, 200, {ok: true, ...result});
+            return sendGrokChange(res, 200, {ok: true, ...result});
           }
           if (body.action === 'remove') {
             writeBridgeSettings(p.root, {...readBridgeSettings(p.root), grokTakeover: 'off'});
             const result = removeGrokConfig({home: p.home});
             log(`grok models restored: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            return sendGrokChange(res, 200, {ok: true, ...result});
           }
           return sendJson(res, 400, {ok: false, error: '未知操作'});
         } catch (error) {
@@ -1423,13 +1472,18 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
 
       if (req.method === 'GET' && url.pathname === '/api/cursor-agent') {
         const p = paths(repoRoot);
-        const snapshot = await cachedOverview();
         const caPath = path.join(p.data, 'ca/ca.crt');
-        const proxy = snapshot.runtime?.proxy || null;
+        // status.json already carries the proxy; reading it directly keeps a
+        // cache hit from paying for overview's process and launchctl probes.
+        const proxy = readJson(p.status)?.proxy || null;
         const takeover = readBridgeSettings(p.root).orcaTakeover;
-        return sendJson(res, 200, {
+        // The key carries every input that changes the answer. Filesystem
+        // details (CA present, wrapper on disk) stay out so a cache hit is a
+        // hit; the TTL bounds how long such a change can lag behind.
+        const key = JSON.stringify([p.root, p.home, proxy, takeover]);
+        const data = cursorAgentStatusCache.get(key, () => ({
           ok: true,
-          agent: agentStatus({
+          agent: readAgentStatus({
             root: p.root,
             home: p.home,
             proxy,
@@ -1438,9 +1492,10 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           // Live state of the Agents Window daemon (command line, proxy
           // variables, Statsig cache). Read-only; the actions below only run
           // when the user presses a button.
-          agentsWindow: agentsWindowStatus({root: p.root, home: p.home, proxy}),
-          orca: orcaStatus({root: p.root, home: p.home, takeover})
-        });
+          agentsWindow: readAgentsWindowStatus({root: p.root, home: p.home, proxy}),
+          orca: readOrcaStatus({root: p.root, home: p.home, takeover})
+        }));
+        return sendJson(res, 200, data);
       }
 
       if (req.method === 'POST' && url.pathname === '/api/cursor-agent') {
@@ -1450,12 +1505,12 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           if (body.action === 'install') {
             const result = installWrapper({root: p.root, home: p.home});
             log(`cursor-agent wrapper installed: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            return sendCursorAgentChange(res, 200, {ok: true, ...result});
           }
           if (body.action === 'remove') {
             const result = removeWrapper({root: p.root, home: p.home});
             log(`cursor-agent wrapper removed: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            return sendCursorAgentChange(res, 200, {ok: true, ...result});
           }
           if (body.action === 'hook-install') {
             const result = installShellHook({root: p.root, home: p.home});
@@ -1465,7 +1520,7 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
             try { installEnvHook({root: p.root, home: p.home}); } catch { /* best effort */ }
             log(`cursor-agent shell hook installed: ${result.path}`);
             const error = result.reason === 'corrupt' ? corruptHookError(result.path) : undefined;
-            return sendJson(res, error ? 400 : 200, {ok: !error, ...result, error});
+            return sendCursorAgentChange(res, error ? 400 : 200, {ok: !error, ...result, error});
           }
           if (body.action === 'env-hook-install') {
             // Setup is not re-run by `magpie plugin update`; this action lets
@@ -1479,17 +1534,17 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
                 : (result.reason === 'exe-missing'
                   ? '未找到 Grok Build 安装位置；请先安装并启动一次 Grok Build，再重试'
                   : (result.error || 'Windows 启动入口创建失败；请检查安全软件是否拦截 PowerShell/VBS'));
-              return sendJson(res, result.installed ? 200 : 400, {ok: result.installed, ...result, error});
+              return sendCursorAgentChange(res, result.installed ? 200 : 400, {ok: result.installed, ...result, error});
             }
             const result = installEnvHook({root: p.root, home: p.home});
             log(`agents-window environment hook installed: ${result.path}`);
             const error = result.reason === 'corrupt' ? corruptHookError(result.path) : undefined;
-            return sendJson(res, error ? 400 : 200, {ok: !error, ...result, error});
+            return sendCursorAgentChange(res, error ? 400 : 200, {ok: !error, ...result, error});
           }
           if (body.action === 'windows-entry-remove') {
             const result = removeWindowsLaunchEntry({root: p.root, home: p.home});
             log(`agents-window windows launch entry removed: ${result.launcher || result.reason}`);
-            return sendJson(res, result.removed ? 200 : 400, {
+            return sendCursorAgentChange(res, result.removed ? 200 : 400, {
               ok: result.removed,
               ...result,
               error: result.removed ? undefined : (result.error || result.reason || 'Windows 启动入口恢复失败')
@@ -1501,29 +1556,29 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
             // next start; the backup makes the change reversible.
             const result = fixAgentsWindowLocalLoop({home: p.home});
             log(`agents-window local-loop override: ${result.path || result.reason}`);
-            return sendJson(res, result.ok ? 200 : 400, {ok: result.ok, ...result});
+            return sendCursorAgentChange(res, result.ok ? 200 : 400, {ok: result.ok, ...result});
           }
           if (body.action === 'hook-remove') {
             const result = removeShellHook({home: p.home});
             log(`cursor-agent shell hook removed: ${result.path}`);
             const error = result.reason === 'corrupt' ? corruptHookError(result.path) : undefined;
-            return sendJson(res, error ? 400 : 200, {ok: !error, ...result, error});
+            return sendCursorAgentChange(res, error ? 400 : 200, {ok: !error, ...result, error});
           }
           if (body.action === 'entry-install') {
             const result = installEntry({root: p.root, home: p.home});
             log(`cursor-agent entry installed: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            return sendCursorAgentChange(res, 200, {ok: true, ...result});
           }
           if (body.action === 'entry-remove') {
             const result = removeEntry({home: p.home});
             log(result.reason === 'missing-backup'
               ? `cursor-agent wrapper removed (official backup missing): ${result.path}`
               : `cursor-agent entry restored: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            return sendCursorAgentChange(res, 200, {ok: true, ...result});
           }
           if (body.action === 'orca-install' || body.action === 'orca-remove') {
             const want = body.action === 'orca-install' ? 'on' : 'off';
-            const status = orcaStatus({home: p.home, root: p.root, takeover: want});
+            const status = readOrcaStatus({home: p.home, root: p.root, takeover: want});
             // A command the user configured themselves is never replaced, and
             // their intent is not overwritten either.
             if (status.foreignOverride) {
@@ -1534,7 +1589,7 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
             const saved = writeBridgeSettings(p.root, {...readBridgeSettings(p.root), orcaTakeover: want});
             const result = reconcileOrca({home: p.home, root: p.root, running: status.running, takeover: saved.orcaTakeover});
             log(`orca cursor override ${want === 'on' ? 'requested' : 'removal requested'}: ${result.path}`);
-            return sendJson(res, 200, {ok: true, ...result});
+            return sendCursorAgentChange(res, 200, {ok: true, ...result});
           }
           return sendJson(res, 400, {ok: false, error: '未知操作'});
         } catch (error) {

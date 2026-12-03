@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {orcaDataPathFor, orcaStatus, injectOrca, removeOrca, reconcileOrca, readOrcaData} from '../lib/orca.js';
+import {orcaDataPathFor, orcaRunning, orcaStatus, injectOrca, removeOrca, reconcileOrca, readOrcaData} from '../lib/orca.js';
 import {wrapperPathFor, installWrapper} from '../lib/cursor-agent.js';
 
 function workspace(t) {
@@ -20,6 +20,37 @@ function writeOrca(t, home, data, plat = process.platform, environment = {}) {
 }
 
 const ENV = {PATH: ''};
+
+test('orcaRunning probes each platform with its own pgrep argument and a timeout', () => {
+  const calls = [];
+  const exec = (command, args, options) => {
+    calls.push({command, args, options});
+    return {status: 0, stdout: '1234\n'};
+  };
+  assert.equal(orcaRunning({plat: 'darwin', exec}), true);
+  assert.equal(calls[0].command, 'pgrep');
+  // macOS matches the app-bundle binary; Linux matches the process name
+  // exactly, so an argument that merely mentions Orca is not mistaken for it.
+  assert.deepEqual(calls[0].args, ['-f', 'Orca.app/Contents/MacOS/Orca']);
+  assert.equal(calls[0].options.timeout, 2000);
+
+  assert.equal(orcaRunning({plat: 'linux', exec}), true);
+  // Linux matches the Electron executable name exactly; `orca` is GNOME's
+  // screen reader, not the Orca IDE.
+  assert.deepEqual(calls[1].args, ['-x', 'orca-ide']);
+  assert.equal(calls[1].options.timeout, 2000);
+
+  assert.equal(orcaRunning({plat: 'linux', exec: () => ({status: 1, stdout: ''})}), false);
+
+  assert.equal(orcaRunning({plat: 'win32', exec: (command, args, options) => {
+    calls.push({command, args, options});
+    return {status: 0, stdout: 'Orca.exe  1234 Console  1  45,678 K'};
+  }}), true);
+  assert.equal(calls[2].command, 'tasklist');
+  assert.deepEqual(calls[2].args, ['/FI', 'IMAGENAME eq Orca.exe', '/NH']);
+  assert.equal(calls[2].options.timeout, 2000);
+  assert.equal(orcaRunning({plat: 'win32', exec: () => ({status: 0, stdout: 'INFO: No tasks are running'})}), false);
+});
 
 test('orca config path follows each platform layout', () => {
   assert.equal(

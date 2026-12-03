@@ -87,6 +87,108 @@ test('stripBlock removes the block and keeps the user content intact', () => {
   assert.equal(stripBlock(original).removed, false);
 });
 
+test('stripBlock only touches the block and its boundary newlines', () => {
+  // Trailing spaces and runs of blank lines inside a multi-line string are
+  // user content, not something the block removal may normalise away.
+  const user = '[cli]\r\nchannel = "unified"\r\n\r\n[model.user]\r\nprompt = """\r\nkeep   \r\n\r\n\r\nend"""\r\n';
+  const withBlock = `${user}\n${BLOCK_BEGIN}\n[model."magpie-x"]\nmodel = "x"\n${BLOCK_END}\n`;
+  const stripped = stripBlock(withBlock);
+  assert.equal(stripped.removed, true);
+  assert.equal(stripped.text, user);
+
+  // A BEGIN without an END is not a removable block.
+  const broken = `[cli]\nchannel = "unified"\n${BLOCK_BEGIN}\nfoo = 1\n`;
+  const untouched = stripBlock(broken);
+  assert.equal(untouched.removed, false);
+  assert.equal(untouched.text, broken);
+});
+
+test('install and remove keep user content outside the block byte-for-byte', (t) => {
+  const {home} = workspace(t);
+  const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});
+  const original = [
+    '[cli]',
+    'channel = "unified"',
+    '',
+    '[model.user]',
+    'prompt = """',
+    'trailing spaces stay   ',
+    '',
+    '',
+    '',
+    'end"""',
+    ''
+  ].join('\n');
+  fs.mkdirSync(path.dirname(configPath), {recursive: true});
+  fs.writeFileSync(configPath, original);
+
+  assert.equal(installGrokConfig({home, plat: 'darwin', environment: {}, connection}).ok, true);
+  const injected = fs.readFileSync(configPath, 'utf8');
+  assert.ok(injected.startsWith(original));
+  assert.match(injected, /# >>> magpie-bridge >>>/);
+
+  const removed = removeGrokConfig({home, plat: 'darwin', environment: {}});
+  assert.equal(removed.removed, true);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), original);
+});
+
+test('a CRLF config is restored byte-for-byte after removal', (t) => {
+  const {home} = workspace(t);
+  const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});
+  const original = '[cli]\r\nchannel = "unified"\r\n\r\n[model.user]\r\nprompt = """\r\nkeep   \r\n\r\n\r\nend"""\r\n';
+  fs.mkdirSync(path.dirname(configPath), {recursive: true});
+  fs.writeFileSync(configPath, original);
+
+  assert.equal(installGrokConfig({home, plat: 'darwin', environment: {}, connection}).ok, true);
+  assert.equal(removeGrokConfig({home, plat: 'darwin', environment: {}}).removed, true);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), original);
+});
+
+test('a whole-file CRLF conversion around the block is still removable', (t) => {
+  const {home} = workspace(t);
+  const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});
+  const original = '[cli]\r\nchannel = "unified"\r\n';
+  fs.mkdirSync(path.dirname(configPath), {recursive: true});
+  fs.writeFileSync(configPath, original);
+  assert.equal(installGrokConfig({home, plat: 'darwin', environment: {}, connection}).ok, true);
+  // An editor saved the whole file, block included, with Windows line endings.
+  fs.writeFileSync(configPath, fs.readFileSync(configPath, 'utf8').replace(/\r?\n/g, '\r\n'));
+
+  assert.equal(removeGrokConfig({home, plat: 'darwin', environment: {}}).removed, true);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), original);
+  assert.doesNotMatch(fs.readFileSync(configPath, 'utf8'), /\r\r|\n\r/);
+});
+
+test('content appended after the block is not glued to the preceding line', (t) => {
+  const {home} = workspace(t);
+  const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});
+  const original = '[cli]\nx = 1';
+  fs.mkdirSync(path.dirname(configPath), {recursive: true});
+  fs.writeFileSync(configPath, original);
+  assert.equal(installGrokConfig({home, plat: 'darwin', environment: {}, connection}).ok, true);
+  // No trailing newline in the original config, and the user added their own
+  // table after the managed block.
+  fs.appendFileSync(configPath, '[user.after]\nx = 1\n');
+
+  assert.equal(removeGrokConfig({home, plat: 'darwin', environment: {}}).removed, true);
+  const restored = fs.readFileSync(configPath, 'utf8');
+  assert.equal(restored, '[cli]\nx = 1\n[user.after]\nx = 1\n');
+  assert.doesNotMatch(restored, /x = 1\[user/);
+});
+
+test('removeGrokConfig never claims success for an unterminated block', (t) => {
+  const {home} = workspace(t);
+  const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});
+  const broken = `[cli]\nchannel = "unified"\n${BLOCK_BEGIN}\n[model."magpie-x"]\nmodel = "x"\n`;
+  fs.mkdirSync(path.dirname(configPath), {recursive: true});
+  fs.writeFileSync(configPath, broken);
+
+  const result = removeGrokConfig({home, plat: 'darwin', environment: {}});
+  assert.equal(result.ok, true);
+  assert.equal(result.removed, false);
+  assert.equal(fs.readFileSync(configPath, 'utf8'), broken);
+});
+
 test('installGrokConfig is idempotent and removable', (t) => {
   const {home} = workspace(t);
   const configPath = grokConfigFor({home, plat: 'darwin', environment: {}});

@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask} from '../lib/install.js';
+import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot} from '../lib/install.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
 const source=fileURLToPath(new URL('..',import.meta.url));
@@ -198,7 +198,9 @@ test('windows activation writes a Startup launcher and falls back when the sched
  assert.equal(launched,1);
  assert.equal(activation.launch,'process');
  assert.equal(activation.autostart.kind,'startup');
- const text=fs.readFileSync(p.autostart,'utf8');
+ const bytes=fs.readFileSync(p.autostart);
+ assert.deepEqual([...bytes.subarray(0,2)],[0xFF,0xFE],'WScript reads UTF-16LE only with a BOM');
+ const text=bytes.subarray(2).toString('utf16le');
  assert.match(text,/bridge\.js/);
  assert.match(text,/, 0, False/);
  assert.equal(fs.readFileSync(path.join(p.root,'supervisor.lock/pid'),'utf8'),String(process.pid));
@@ -256,7 +258,9 @@ test('windows task registration writes a UTF-16 XML file and keeps a hidden laun
  assert.match(seen.bytes.toString('utf16le'),/supervise-task\.vbs/);
  assert.equal(fs.existsSync(path.join(p.root,'supervise-task.xml')),false);
  const launcher=windowsTaskLauncherFile(p);
- assert.match(fs.readFileSync(launcher,'utf8'),/, 0, True/);
+ const launcherBytes=fs.readFileSync(launcher);
+ assert.deepEqual([...launcherBytes.subarray(0,2)],[0xFF,0xFE]);
+ assert.match(launcherBytes.subarray(2).toString('utf16le'),/, 0, True/);
  deleteWindowsTask(p,()=>({status:0}));
  assert.equal(fs.existsSync(launcher),false,'uninstall removes the task launcher');
 });
@@ -273,7 +277,7 @@ test('windows autostart falls back to the Run key when the Startup folder is blo
  assert.equal(result.kind,'run');
  const launcher=path.join(p.root,'supervisor-launch.vbs');
  assert.ok(fs.existsSync(launcher));
- assert.match(fs.readFileSync(launcher,'utf8'),/supervise", 0, False/);
+ assert.match(fs.readFileSync(launcher).subarray(2).toString('utf16le'),/supervise", 0, False/);
  const add=calls.find((args)=>args[0]==='add');
  assert.ok(add,'the Run value is written');
  assert.equal(add[1],platformModule.windowsRunKey);
@@ -310,6 +314,153 @@ test('windows launcher hides the console window and doubles embedded quotes',()=
  assert.match(script,/CreateObject\("WScript\.Shell"\)\.Run/);
  assert.match(script,/""C:\\Program Files\\magpie\\runtime\.exe""/);
  assert.match(script,/supervise", 0, False/);
+});
+test('windows launchers are UTF-16LE with a BOM so non-ASCII user paths survive WScript',()=>{
+ const logon=windowsScriptBuffer(windowsLauncherScript('C:\\Users\\张三\\releases\\v1','C:\\Program Files\\magpie\\runtime.exe'));
+ assert.deepEqual([...logon.subarray(0,2)],[0xFF,0xFE]);
+ const text=logon.subarray(2).toString('utf16le');
+ assert.match(text,/张三/);
+ // Quote doubling and the no-wait flag stay part of the encoded script.
+ assert.match(text,/""C:\\Program Files\\magpie\\runtime\.exe""/);
+ assert.match(text,/supervise", 0, False/);
+ const task=windowsScriptBuffer(windowsTaskLauncherScript('C:\\Users\\张三\\releases\\v1','C:\\Program Files\\bridge\\runtime.exe'));
+ assert.deepEqual([...task.subarray(0,2)],[0xFF,0xFE]);
+ const taskText=task.subarray(2).toString('utf16le');
+ assert.match(taskText,/张三/);
+ assert.match(taskText,/supervise", 0, True/);
+});
+test('activation rollback plan restores the previous Windows release and its autostart',()=>{
+ assert.deepEqual(activationRollbackFor('win32',{release:'C:\\releases\\old',autostart:true}),{release:'C:\\releases\\old',restart:true,autostart:true});
+ assert.deepEqual(activationRollbackFor('win32',{release:'C:\\releases\\old',autostart:false}),{release:'C:\\releases\\old',restart:true,autostart:false});
+ assert.deepEqual(activationRollbackFor('win32',{}),{release:null,restart:false,autostart:false});
+});
+test('activation rollback plan re-enables a Linux unit only when it was enabled',()=>{
+ assert.deepEqual(activationRollbackFor('linux',{unit:'[Unit]',enabled:true}),{unit:'[Unit]',restoreUnit:true,enable:true});
+ assert.deepEqual(activationRollbackFor('linux',{unit:'[Unit]',enabled:false}),{unit:'[Unit]',restoreUnit:true,enable:false});
+ assert.deepEqual(activationRollbackFor('linux',{unit:null,enabled:true}),{unit:null,restoreUnit:false,enable:false});
+});
+test('systemd enable state is captured before an upgrade touches the unit',()=>{
+ assert.equal(systemdUnitEnabled('/usr/bin/systemctl',()=>({status:0,stdout:'enabled\n'})),true);
+ assert.equal(systemdUnitEnabled('/usr/bin/systemctl',()=>({status:0,stdout:'disabled\n'})),false);
+ assert.equal(systemdUnitEnabled('/usr/bin/systemctl',()=>({status:0,stdout:'static\n'})),false);
+ assert.equal(systemdUnitEnabled('/usr/bin/systemctl',()=>({status:1,stdout:'enabled\n'})),false);
+ assert.equal(systemdUnitEnabled(null),false);
+});
+test('windows activation snapshot records the previous release and login entry',t=>{
+ const p=fakePaths(t);
+ const release=path.join(p.target,'releases','old');
+ fs.mkdirSync(path.join(release,'bin'),{recursive:true});
+ fs.mkdirSync(p.root,{recursive:true});
+ fs.writeFileSync(path.join(release,'bridge.js'),'// bridge');
+ fs.writeFileSync(path.join(release,'bin',runtimeName),'fake');
+ fs.writeFileSync(path.join(p.root,'installation.json'),JSON.stringify({release})+'\n');
+ const startup=path.join(p.home,'Startup','local.magpie.cursor-bridge.vbs');
+ fs.mkdirSync(path.dirname(startup),{recursive:true});
+ fs.writeFileSync(startup,'entry');
+ const snapshot=windowsActivationSnapshot({...p,autostart:startup},()=>({status:1,stdout:''}));
+ assert.deepEqual(snapshot,{release,autostart:true});
+ // A remembered release that no longer exists is not a rollback target.
+ fs.rmSync(path.join(release,'bin',runtimeName));
+ assert.deepEqual(windowsActivationSnapshot({...p,autostart:startup},()=>({status:1,stdout:''})),{release:null,autostart:true});
+});
+test('windows rollback starts the previous release and leaves its login entry behind',async t=>{
+ const p=fakePaths(t);
+ const startup=path.join(p.home,'AppData','Roaming','Microsoft','Windows','Start Menu','Programs','Startup','local.magpie.cursor-bridge.vbs');
+ const release=path.join(p.target,'releases','old');
+ fs.mkdirSync(path.join(release,'bin'),{recursive:true});
+ fs.writeFileSync(path.join(release,'bridge.js'),'// bridge');
+ fs.writeFileSync(path.join(release,'bin',runtimeName),'fake');
+ const launches=[];
+ const exec=()=>({status:1,stdout:''});
+ const launch=(directory)=>{
+  launches.push(directory);
+  fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});
+  fs.writeFileSync(path.join(p.root,'supervisor.lock/pid'),String(process.pid));
+ };
+ const layout={...p,autostart:startup};
+ const plan=activationRollbackFor('win32',{release,autostart:true});
+ await restoreWindowsActivation(layout,plan,exec,launch);
+ assert.deepEqual(launches,[release]);
+ const bytes=fs.readFileSync(startup);
+ assert.deepEqual([...bytes.subarray(0,2)],[0xFF,0xFE]);
+ assert.match(bytes.subarray(2).toString('utf16le'),/releases[\\/]old/);
+});
+test('windows rollback keeps the previous login entry when the old supervisor also fails',async t=>{
+ const p=fakePaths(t);
+ const startup=path.join(p.home,'Startup','local.magpie.cursor-bridge.vbs');
+ const release=path.join(p.target,'releases','old');
+ fs.mkdirSync(path.join(release,'bin'),{recursive:true});
+ fs.writeFileSync(path.join(release,'bridge.js'),'// bridge');
+ fs.writeFileSync(path.join(release,'bin',runtimeName),'fake');
+ const layout={...p,autostart:startup};
+ const plan=activationRollbackFor('win32',{release,autostart:true});
+ // startWindowsSupervisor's timeout path removes the autostart entry and then
+ // throws. Mirror that end state inside launch so the explicit fallback in
+ // restoreWindowsActivation is what keeps the login entry alive.
+ const launch=()=>{fs.rmSync(startup,{force:true});throw new Error('old release cannot start');};
+ await assert.doesNotReject(restoreWindowsActivation(layout,plan,()=>({status:1,stdout:''}),launch));
+ assert.ok(fs.existsSync(startup),'the failed start removed the entry; the rollback must write it back');
+ const bytes=fs.readFileSync(startup);
+ assert.deepEqual([...bytes.subarray(0,2)],[0xFF,0xFE]);
+ assert.match(bytes.subarray(2).toString('utf16le'),/releases[\\/]old/);
+});
+test('linux rollback restores the unit and re-enables it only when it was enabled',t=>{
+ const p=fakePaths(t);
+ const unit=path.join(p.home,'.config','systemd','user','local.magpie.cursor-bridge.service');
+ fs.mkdirSync(path.dirname(unit),{recursive:true});
+ fs.writeFileSync(unit,'new unit');
+ const calls=[];
+ const exec=(command,args)=>{calls.push(args);return {status:0,stdout:''};};
+ const enabledPlan=activationRollbackFor('linux',{unit:'old unit',enabled:true});
+ restoreLinuxUnit(unit,enabledPlan,{exec,systemctl:'/usr/bin/systemctl'});
+ assert.equal(fs.readFileSync(unit,'utf8'),'old unit');
+ assert.ok(calls.some(args=>args.includes('daemon-reload')));
+ assert.ok(calls.some(args=>args.includes('enable')&&args.includes('--now')),'a previously enabled unit is enabled again');
+ calls.length=0;
+ restoreLinuxUnit(unit,activationRollbackFor('linux',{unit:'old unit',enabled:false}),{exec,systemctl:'/usr/bin/systemctl'});
+ assert.ok(calls.some(args=>args.includes('daemon-reload')));
+ assert.equal(calls.some(args=>args.includes('enable')),false,'a disabled unit stays disabled');
+ calls.length=0;
+ restoreLinuxUnit(unit,activationRollbackFor('linux',{unit:null,enabled:true}),{exec,systemctl:'/usr/bin/systemctl'});
+ assert.equal(fs.existsSync(unit),false,'a unit created by this upgrade is removed');
+ assert.equal(calls.some(args=>args.includes('enable')),false);
+});
+test('linux upgrade that falls back to a detached process keeps a previously enabled unit enabled',async t=>{
+ const p=fakePaths(t);
+ const unit=path.join(p.home,'.config','systemd','user','local.magpie.cursor-bridge.service');
+ fs.mkdirSync(path.dirname(unit),{recursive:true});
+ fs.writeFileSync(unit,'old unit');
+ const release=path.join(p.target,'releases','new');
+ fs.mkdirSync(path.join(release,'bin'),{recursive:true});
+ fs.writeFileSync(path.join(release,'bridge.js'),'// bridge');
+ fs.writeFileSync(path.join(release,'bin',runtimeName),'fake');
+ const original={IS_WIN:platformModule.IS_WIN,IS_LINUX:platformModule.IS_LINUX,systemctlFor:platformModule.systemctlFor};
+ platformModule.IS_WIN=false;
+ platformModule.IS_LINUX=true;
+ platformModule.systemctlFor=()=>'/bin/systemctl';
+ t.after(()=>{
+  platformModule.IS_WIN=original.IS_WIN;
+  platformModule.IS_LINUX=original.IS_LINUX;
+  platformModule.systemctlFor=original.systemctlFor;
+ });
+ const calls=[];
+ const exec=(command,args)=>{
+  calls.push(args);
+  if(args.includes('is-enabled')) return {status:0,stdout:'enabled\n'};
+  if(args.includes('show-environment')) return {status:0,stdout:''};
+  // The user manager answers but refuses to start the unit.
+  if(args.includes('enable')&&args.includes('--now')) return {status:1,stdout:'',stderr:'unit failed'};
+  return {status:0,stdout:''};
+ };
+ const launch=()=>{
+  fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});
+  fs.writeFileSync(path.join(p.root,'supervisor.lock/pid'),String(process.pid));
+ };
+ // The successful activation returns through the detached fallback; it must
+ // restore the login autostart instead of leaving the unit disabled.
+ await activate({...p,systemdUnit:unit},release,'gui/501',exec,launch);
+ assert.ok(calls.some(args=>args.includes('enable')&&!args.includes('--now')),'the previously enabled unit is enabled again for the next login');
+ assert.ok(calls.some(args=>args.includes('stop')),'the failed unit is stopped before the detached fallback');
 });
 test('failed activation restores previous launch configuration and restarts previous release',{skip:!IS_DARWIN,timeout:15000},async t=>{
  const p=fakePaths(t);fs.mkdirSync(path.dirname(p.plist),{recursive:true});fs.writeFileSync(p.plist,'previous');

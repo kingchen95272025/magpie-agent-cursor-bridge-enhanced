@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.56（第三批：平台兼容、数据层性能与安全加固）
+
+- **修复（macOS）**：Agents Window 健康检查不再把 `pgrep -fl` 的 argv 当作环境变量，改以 lsof 连接证据判断；`lsof` 补上 `-a`，避免把全系统 ESTABLISHED 连接当成 daemon 的桥接证据。macOS 上不再误报「代理未注入」，无证据时显示「连接未验证」；Linux 仍以 /proc 环境为准，可读且无代理时保留「daemon 未走代理」提示。
+- **修复（Orca/Linux）**：Orca 进程探测按平台区分，Linux 匹配上游真实的 `orca-ide` 可执行名（避开 GNOME 屏幕阅读器 orca），并给所有进程探测加 2 秒超时。
+- **修复（grok）**：剥离托管块时只处理块区间与边界换行，块外内容逐字节保留（含多行字符串内的行尾空格与连续空行）；CRLF 文件不再残留裸 `\r`；BEGIN 无 END 时不再谎报「已还原」。
+- **修复（数据层）**：无 sqlite3 的 Bun 环境把 SQL 移到一次性子进程执行，统计/清理不再阻塞 Magpie 事件循环；手动清理改为 LIMIT 分批 + 独立事务，自引用表按 id 倒序删除（12k 检查点从约 47s 降至约 5s）；清理结束后补清历史孤儿子行；worker/CLI 返回非法 JSON 时明确失败，不再当作「0 行删除」成功。
+- **修复（安装）**：Windows ARM64 按实际运行的 win32-x64 引擎校验摘要；VBS 启动器改为 UTF-16LE + BOM，中文用户名路径不再乱码；Windows 升级失败恢复旧 release 自启并尝试拉起旧 supervisor；Linux 升级在分离进程成功后按升级前 is-enabled 状态恢复自启，失败才禁用单元。
+- **修复（控制面板）**：Grok CLI / Cursor CLI 状态探测结果加短 TTL 缓存，面板轮询不再每次同步执行 pgrep/ps/lsof；日志脱敏覆盖 `x-api-key`、`gateway_key`、`x-auth-token`、`accesstoken`、`Authorization: Basic`，并修复新规则吞掉 URL 查询串后续敏感参数的问题；`api: v2`、`apiBaseUrl`、`token_count` 等普通标识不再误伤。
+- **行为变更（数据库清理）**：手动清理从单事务改为分批事务。大库清理耗时更长但可中断、不再整单回滚；删除计数按批汇总；历史遗留的孤儿子行会在收尾时清理。API 响应结构不变。
+- **测试**：新增 42 项（平台探测、TOML 往返、分批清理与 12k 检查点、Bun worker、VBS 编码、升级回滚、脱敏），全量 309 项，288 通过、21 项按平台跳过。
+- 原生引擎不变（`engineVersion` 0.2.20）。
+- 版本号升至 0.2.56。
+
 ## 0.2.55（第二批：稳定性与原子写入）
 
 - **修复**：settings.json 或 journal 持久损坏时，`applyProxy` 与 `stop()` 双双抛错不再让 supervisor 每 2 秒启动/终止引擎：先进入 paused 再尝试恢复；引擎启动阶段的同类失败一并覆盖。

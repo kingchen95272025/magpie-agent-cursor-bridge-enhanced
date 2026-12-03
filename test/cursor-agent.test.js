@@ -32,7 +32,9 @@ import {
   activeStatsigBootstrap,
   parseDaemonCommand,
   parseDaemonEnv,
+  daemonConnections,
   agentsWindowHealth,
+  agentsWindowStatus,
   fixAgentsWindowLocalLoop,
   removeAgentsWindowLocalLoopFix,
   LOCAL_LOOP_GATE,
@@ -766,10 +768,64 @@ test('Agents Window health names the layer that is actually wrong', () => {
   assert.equal(agentsWindowHealth({hookInstalled: false}), 'hook-missing');
   assert.equal(agentsWindowHealth({hookInstalled: true}), 'daemon-stopped');
   assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, command: 'grok-agents --local-loop', env: {HTTPS_PROXY: 'http://127.0.0.1:58160'}}), 'local-loop-on');
-  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, env: {}}), 'proxy-missing');
+  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, env: {}, envRead: true}), 'proxy-missing');
   // Direct 443 sockets belong to non-MITM domains and must not turn a healthy
   // daemon into a failure state.
   assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, env: {HTTPS_PROXY: 'http://127.0.0.1:58160'}}), 'ok');
+});
+
+test('Agents Window health treats an unreadable environment as unverified', () => {
+  // A bridge socket is proof even when the process environment is opaque.
+  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, env: {}, connections: {viaProxy: 1, direct: 0}}), 'ok');
+  // macOS cannot read another process' environment; an empty env is not proof
+  // that the proxy variable is missing.
+  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, env: {}, connections: null}), 'connection-unverified');
+  // A readable /proc environment that lacks the proxy is a real failure even
+  // when the daemon also holds direct 443 sockets (those are normal).
+  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, plat: 'linux', env: {}, envRead: true, connections: {viaProxy: 0, direct: 1}}), 'proxy-missing');
+  // Only a successful Linux /proc read makes an empty env a real failure.
+  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, plat: 'linux', env: {}, envRead: true, connections: null}), 'proxy-missing');
+  // local-loop still wins over every other signal.
+  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, command: 'grok-agents --local-loop', env: {}, connections: {viaProxy: 1, direct: 0}}), 'local-loop-on');
+});
+
+test('daemon connection counting is scoped to the daemon pid', () => {
+  const calls = [];
+  const exec = (command, args, options) => {
+    calls.push({command, args, options});
+    return {status: 0, stdout: [
+      'grok-agents 4242 user 24u IPv4 0x1 0t0 TCP 127.0.0.1:52222->127.0.0.1:58160 (ESTABLISHED)',
+      'grok-agents 4242 user 25u IPv4 0x1 0t0 TCP 127.0.0.1:52223->93.184.216.34:443 (ESTABLISHED)'
+    ].join('\n')};
+  };
+  assert.deepEqual(daemonConnections(4242, 'http://127.0.0.1:58160', exec), {viaProxy: 1, direct: 1});
+  assert.equal(calls[0].command, 'lsof');
+  // Without -a lsof ORs -p with -iTCP and prints every process' sockets, which
+  // turned unrelated bridge connections into a false "daemon is routed".
+  assert.ok(calls[0].args.includes('-a'), 'lsof must AND its pid and socket filters');
+  assert.deepEqual(calls[0].args, ['-nP', '-a', '-p', '4242', '-iTCP', '-sTCP:ESTABLISHED']);
+  // A failed probe stays unknown instead of reporting zero sockets.
+  assert.equal(daemonConnections(4242, 'http://127.0.0.1:58160', () => ({status: 1, stdout: ''})), null);
+});
+
+test('Agents Window status forwards the environment read flag and connection evidence', (t) => {
+  const {home} = workspace(t);
+  const probes = (read, connections) => ({
+    pids: () => [4242],
+    command: () => '',
+    environment: () => ({text: '', read}),
+    connections: () => connections
+  });
+  const base = {home, plat: 'linux', environment: {PATH: ''}, proxy: 'http://127.0.0.1:58160'};
+  // Linux /proc was readable and has no proxy: a definitive failure.
+  assert.equal(agentsWindowStatus({...base, probes: probes(true, {viaProxy: 0, direct: 0})}).health, 'proxy-missing');
+  // The same empty environment on an opaque platform is only unverified.
+  assert.equal(agentsWindowStatus({...base, probes: probes(false, {viaProxy: 0, direct: 0})}).health, 'connection-unverified');
+  // A bridge socket proves the routing even without the variable.
+  assert.equal(agentsWindowStatus({...base, probes: probes(false, {viaProxy: 2, direct: 1})}).health, 'ok');
+  const status = agentsWindowStatus({...base, probes: probes(true, {viaProxy: 0, direct: 1})});
+  assert.equal(status.health, 'proxy-missing');
+  assert.deepEqual(status.connections, {viaProxy: 0, direct: 1});
 });
 
 test('Agents Window health knows when the Windows launch entry is the missing layer', () => {

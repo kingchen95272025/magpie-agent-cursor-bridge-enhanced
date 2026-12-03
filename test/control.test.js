@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, paths, readConnection} from '../control/server.js';
+import {createControlServer, createTtlCache, paths, readConnection} from '../control/server.js';
 import {HOOK_BEGIN} from '../lib/cursor-agent.js';
 import platformModule from '../lib/platform.js';
 
@@ -394,6 +394,112 @@ test('update check falls back to the release redirect when the API is rate-limit
   assert.equal(data.latest, '0.2.48');
   assert.equal(data.latestTag, 'v0.2.48');
   assert.equal(data.url, tagUrl);
+});
+
+test('ttl cache serves hits until the clock passes the ttl', () => {
+  let clock = 1000;
+  let calls = 0;
+  const cache = createTtlCache({ttl: 8000, now: () => clock});
+  const probe = () => { calls += 1; return calls; };
+  assert.equal(cache.get('a', probe), 1);
+  assert.equal(cache.get('a', probe), 1);
+  assert.equal(calls, 1);
+  assert.equal(cache.get('b', probe), 2, 'a different key probes independently');
+  clock += 7999;
+  assert.equal(cache.get('a', probe), 1);
+  assert.equal(calls, 2);
+  clock += 1;
+  assert.equal(cache.get('a', probe), 3, 'the entry expires exactly at the ttl');
+  assert.equal(calls, 3);
+  cache.clear();
+  assert.equal(cache.get('a', probe), 4);
+  assert.equal(calls, 4);
+});
+
+test('status panels reuse probes within the ttl and invalidate after an action', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+
+  let clock = 1000;
+  const calls = {grok: 0, agent: 0, agentsWindow: 0, orca: 0};
+  const statusProbes = {
+    grok: () => { calls.grok += 1; return {installed: false, version: null}; },
+    agent: () => { calls.agent += 1; return {installed: false, version: null}; },
+    agentsWindow: () => { calls.agentsWindow += 1; return {supported: true, health: 'daemon-stopped'}; },
+    orca: () => { calls.orca += 1; return {supported: true, installed: false}; }
+  };
+  const {server, port} = await createControlServer({
+    repoRoot, port: 0, log: () => {}, now: () => clock, statusProbes
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+  const jsonHeaders = {...headers, 'content-type': 'application/json'};
+
+  const grokFirst = JSON.parse((await request(port, {path: '/api/grok-cli', headers})).body);
+  const grokSecond = JSON.parse((await request(port, {path: '/api/grok-cli', headers})).body);
+  assert.equal(grokFirst.ok, true);
+  assert.equal(grokFirst.grok.takeover, 'on');
+  assert.deepEqual(grokSecond, grokFirst);
+  assert.equal(calls.grok, 1, 'the second GET must not run the grok probe');
+
+  const agentFirst = JSON.parse((await request(port, {path: '/api/cursor-agent', headers})).body);
+  const agentSecond = JSON.parse((await request(port, {path: '/api/cursor-agent', headers})).body);
+  assert.equal(agentFirst.ok, true);
+  assert.equal(agentFirst.agent.installed, false);
+  assert.equal(agentFirst.agentsWindow.health, 'daemon-stopped');
+  assert.equal(agentFirst.orca.installed, false);
+  assert.deepEqual(agentSecond, agentFirst);
+  assert.deepEqual(calls, {grok: 1, agent: 1, agentsWindow: 1, orca: 1},
+    'the second panel load must not run any cursor-agent probe');
+
+  // A refused action must not throw away the cached answer.
+  const rejectedGrok = await request(port, {
+    method: 'POST', path: '/api/grok-cli', headers: jsonHeaders,
+    body: JSON.stringify({action: 'unknown'})
+  });
+  const rejectedAgent = await request(port, {
+    method: 'POST', path: '/api/cursor-agent', headers: jsonHeaders,
+    body: JSON.stringify({action: 'unknown'})
+  });
+  assert.equal(rejectedGrok.status, 400);
+  assert.equal(rejectedAgent.status, 400);
+  await request(port, {path: '/api/grok-cli', headers});
+  await request(port, {path: '/api/cursor-agent', headers});
+  assert.deepEqual(calls, {grok: 1, agent: 1, agentsWindow: 1, orca: 1},
+    'a refused action keeps the cache');
+
+  clock += 60_000;
+  await request(port, {path: '/api/grok-cli', headers});
+  await request(port, {path: '/api/cursor-agent', headers});
+  assert.deepEqual(calls, {grok: 2, agent: 2, agentsWindow: 2, orca: 2}, 'expired entries probe again');
+
+  // A successful action drops only its own group; the other panel keeps its hit.
+  const installed = await request(port, {
+    method: 'POST', path: '/api/grok-cli', headers: jsonHeaders,
+    body: JSON.stringify({action: 'install'})
+  });
+  assert.equal(installed.status, 200, installed.body);
+  await request(port, {path: '/api/grok-cli', headers});
+  await request(port, {path: '/api/cursor-agent', headers});
+  assert.deepEqual(calls, {grok: 3, agent: 2, agentsWindow: 2, orca: 2},
+    'POST /api/grok-cli clears only the grok cache');
+
+  const entry = await request(port, {
+    method: 'POST', path: '/api/cursor-agent', headers: jsonHeaders,
+    body: JSON.stringify({action: 'entry-install'})
+  });
+  assert.equal(entry.status, 200, entry.body);
+  await request(port, {path: '/api/grok-cli', headers});
+  await request(port, {path: '/api/cursor-agent', headers});
+  assert.deepEqual(calls, {grok: 3, agent: 3, agentsWindow: 3, orca: 3},
+    'POST /api/cursor-agent clears only the cursor-agent cache');
 });
 
 test('update check reports every result in a modal, not the notice bar', () => {
