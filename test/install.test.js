@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot} from '../lib/install.js';
+import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot} from '../lib/install.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
 const source=fileURLToPath(new URL('..',import.meta.url));
@@ -521,6 +521,33 @@ test('a stale installer lock is reclaimed while a live owner still blocks',t=>{
  fs.mkdirSync(lock);
  fs.writeFileSync(path.join(lock,'pid'),String(process.pid));
  assert.throws(()=>acquireInstallerLock(lock),/另一个安装程序/);
+});
+test('installer lock is one owned file and is never released by another owner',t=>{
+ const dir=temp(t);
+ const lock=path.join(dir,'installer.lock');
+ // A stale single-file lock (the new layout) is reclaimed too.
+ fs.writeFileSync(lock,'99999999');
+ acquireInstallerLock(lock);
+ assert.equal(fs.statSync(lock).isFile(),true,'the claim is a single O_EXCL file');
+ assert.equal(installerLockOwner(lock),process.pid);
+ assert.throws(()=>acquireInstallerLock(lock),/另一个安装程序/);
+ // A lock now owned by someone else must survive this process' release.
+ fs.writeFileSync(lock,'99999999');
+ assert.equal(releaseInstallerLock(lock),false);
+ assert.equal(fs.existsSync(lock),true);
+ fs.writeFileSync(lock,String(process.pid));
+ assert.equal(releaseInstallerLock(lock),true);
+ assert.equal(fs.existsSync(lock),false);
+});
+test('windows uninstall reports autostart files that survived removal',{skip:!IS_WIN},t=>{
+ const p=fakePaths(t);
+ fs.mkdirSync(path.dirname(p.autostart),{recursive:true});
+ fs.mkdirSync(p.root,{recursive:true});
+ fs.writeFileSync(p.autostart,'launcher');
+ fs.writeFileSync(path.join(p.root,'supervisor-launch.vbs'),'launcher');
+ assert.deepEqual(windowsAutostartLeft(p).sort(),[p.autostart,path.join(p.root,'supervisor-launch.vbs')].sort());
+ removeWindowsAutostart(p,{exec:()=>({status:0})});
+ assert.deepEqual(windowsAutostartLeft(p),[]);
 });
 
 test('GitHub installation stages the vendored JSONC parser without npm install',t=>{

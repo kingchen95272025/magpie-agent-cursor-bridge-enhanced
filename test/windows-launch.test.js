@@ -317,6 +317,35 @@ test('a second install keeps an empty original argument list from the first pass
   assert.equal(manifest.shortcuts[0].originalArgs, '');
 });
 
+test('an app update to the official shortcut refreshes the backup and original args', {skip: !IS_WIN, timeout: 120000}, (t) => {
+  const {home, environment, root} = workspace(t);
+  const paths = windowsLaunchPaths({root, home, environment, plat: 'win32'});
+  const target = path.join(home, 'Programs', 'cursor', 'Cursor.exe');
+  fs.mkdirSync(path.dirname(target), {recursive: true});
+  fs.writeFileSync(target, 'fake');
+  const official = path.join(paths.userPrograms, 'Grok Build.lnk');
+  createShortcutFile(official, {target, args: '--old-flag', cwd: path.dirname(target), icon: ',0'});
+  const first = installWindowsLaunchEntry({root, home, environment, plat: 'win32', target, shortcuts: [{path: official, ...readShortcutFile(official)}]});
+  assert.equal(first.changed, true);
+  assert.equal(JSON.parse(fs.readFileSync(paths.manifest, 'utf8')).shortcuts[0].originalArgs, '--old-flag');
+
+  // The app updater rewrites its official shortcut with new flags. A later
+  // takeover must back up and record the updated command line, not the one
+  // from before the update (P2-22).
+  createShortcutFile(official, {target, args: '--new-flag', cwd: path.dirname(target), icon: ',0'});
+  const second = installWindowsLaunchEntry({root, home, environment, plat: 'win32', target, shortcuts: [{path: official, ...readShortcutFile(official)}]});
+  assert.equal(second.changed, true);
+  assert.equal(JSON.parse(fs.readFileSync(paths.manifest, 'utf8')).shortcuts[0].originalArgs, '--new-flag');
+  const backup = `${official}${WINDOWS_SHORTCUT_BACKUP}`;
+  const backupCopy = path.join(path.dirname(official), 'backup-read.lnk');
+  fs.copyFileSync(backup, backupCopy);
+  try { assert.equal(readShortcutFile(backupCopy).arguments, '--new-flag'); } finally { fs.rmSync(backupCopy, {force: true}); }
+
+  const removed = removeWindowsLaunchEntry({root, home, environment, plat: 'win32'});
+  assert.equal(removed.removed, true);
+  assert.equal(readShortcutFile(official).arguments, '--new-flag', 'uninstall restores the updated official command line');
+});
+
 test('remove recognises an equivalent path alias of the recorded shortcut', {skip: !IS_WIN, timeout: 60000}, (t) => {
   const {base, home, environment, root} = workspace(t);
   const paths = windowsLaunchPaths({root, home, environment, plat: 'win32'});

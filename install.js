@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {atomic,restoreProxy} from './lib/settings.js';
-import {paths,run,verifyPackage,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock} from './lib/install.js';
+import {paths,run,verifyPackage,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock} from './lib/install.js';
 import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix} from './lib/cursor-agent.js';
 import {installWindowsLaunchEntry,removeWindowsLaunchEntry} from './lib/windows-launch.js';
 import {syncGrokConfig,removeGrokConfig} from './lib/grok-cli.js';
@@ -39,7 +39,14 @@ try {
       if(command==='uninstall') {
         if(magpieReady) run(magpie,['cursor-bridge','default'],{optional:true});
         await stopJob(p,domain);restoreProxy(path.join(p.root,'settings-journal.json'));
-        if(platform.IS_WIN) {removeWindowsAutostart(p);deleteWindowsTask(p);}
+        if(platform.IS_WIN) {
+          removeWindowsAutostart(p);deleteWindowsTask(p);
+          // Security software can keep the launcher open; deleting it is
+          // best-effort, so never report a clean uninstall while a login entry
+          // would start the bridge again (P2-45).
+          const autostartLeft=windowsAutostartLeft(p);
+          if(autostartLeft.length) console.warn(`警告：登录自启文件未能删除（${autostartLeft.join('、')}），可能被安全软件占用；下次登录可能再次启动桥接，请在释放占用后手动删除。`);
+        }
         if(platform.IS_LINUX) {
           const unit=p.systemdUnit||platform.current.systemdUnit(p.home);
           if(unit&&fs.existsSync(unit)) {
