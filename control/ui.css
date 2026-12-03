@@ -101,14 +101,14 @@ a.link-button:hover { border-color: var(--magpie-muted, var(--muted)); backgroun
 /* The field is a label for click-to-focus, but it must stay a horizontal row. */
 .settings .setting > label.field { flex-direction: row; gap: 7px; font-size: 11.5px; color: var(--magpie-muted, var(--muted)); white-space: nowrap; }
 .settings .setting .label { display: inline-flex; align-items: center; gap: 2px; letter-spacing: .01em; }
-.settings .tip { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; margin-left: 3px; border: 1px solid color-mix(in srgb, var(--magpie-muted, var(--muted)) 50%, transparent); border-radius: 50%; font-size: 9px; line-height: 1; color: var(--magpie-muted, var(--muted)); cursor: help; user-select: none; }
-.settings .tip:hover, .settings .tip:focus-visible, .settings .tip.open { color: var(--magpie-accent, var(--accent)); border-color: var(--magpie-accent, var(--accent)); }
+.tip { position: relative; vertical-align: 1px; display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; margin-left: 3px; border: 1px solid color-mix(in srgb, var(--magpie-muted, var(--muted)) 50%, transparent); border-radius: 50%; font-size: 9px; line-height: 1; color: var(--magpie-muted, var(--muted)); cursor: help; user-select: none; }
+.tip:hover, .tip:focus-visible, .tip.open { color: var(--magpie-accent, var(--accent)); border-color: var(--magpie-accent, var(--accent)); }
 /* Hover/focus previews the text; a click pins it so touch devices can read it. */
 /* Hidden tooltips must not keep a layout box: a max-content bubble counts
    towards horizontal overflow even while invisible and forces a scrollbar on
    narrow panels. Toggle the box instead of only hiding paint. */
-.settings .tip::after { content: attr(data-tip); position: absolute; left: -6px; bottom: calc(100% + 9px); width: max-content; max-width: min(340px, 70vw); padding: 8px 10px; border: 1px solid var(--magpie-line, var(--line)); border-radius: 8px; background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); font-size: 11.5px; font-weight: 400; line-height: 1.55; letter-spacing: 0; white-space: normal; text-align: left; box-shadow: 0 8px 22px color-mix(in srgb, #000 16%, transparent); display: none; pointer-events: none; z-index: 40; }
-.settings .tip:hover::after, .settings .tip:focus-visible::after, .settings .tip.open::after { display: block; }
+.tip::after { content: attr(data-tip); position: absolute; left: -6px; bottom: calc(100% + 9px); width: max-content; max-width: min(340px, 70vw); padding: 8px 10px; border: 1px solid var(--magpie-line, var(--line)); border-radius: 8px; background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); font-size: 11.5px; font-weight: 400; line-height: 1.55; letter-spacing: 0; white-space: normal; text-align: left; box-shadow: 0 8px 22px color-mix(in srgb, #000 16%, transparent); display: none; pointer-events: none; z-index: 40; }
+.tip:hover::after, .tip:focus-visible::after, .tip.open::after { display: block; }
 
 input[type="number"], input[type="text"], select { height: 30px; font: 12.5px var(--magpie-code, var(--code)); color: var(--magpie-fg, var(--fg)); background: var(--magpie-card, var(--card)); border: 1px solid var(--magpie-line, var(--line)); border-radius: 7px; padding: 0 9px; transition: border-color .12s, box-shadow .12s; }
 input[type="number"] { width: 74px; -moz-appearance: textfield; appearance: textfield; }
@@ -165,7 +165,27 @@ input[type="number"]:focus, input[type="text"]:focus, select:focus { outline: no
 .links button { font-size: 12px; }
 
 .db-body { display: flex; flex-direction: column; gap: 10px; padding: 0 14px 14px; }
-.db-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.db-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.db-toolbar button { white-space: nowrap; }
+/* CLI 接管卡片与「可编辑参数」同构：状态只读、说明进 tip、操作按组排列。
+   状态值只占一行文本，避免整块说明文字淹没按钮。 */
+.cli-settings { gap: 10px; }
+.field-value { display: inline-flex; align-items: center; min-height: 24px; font-size: 12.5px; color: var(--magpie-fg, var(--fg)); white-space: nowrap; }
+.field-value.mono { font: 11.5px var(--magpie-code, var(--code)); }
+.field-value.ok { color: var(--green); }
+.field-value.warn { color: var(--amber); }
+.cli-action-rows { display: flex; flex-direction: column; gap: 10px; }
+.cli-actions { align-items: center; gap: 10px; }
+.cli-actions .action-label { flex-shrink: 0; min-width: 92px; font-size: 11px; color: var(--magpie-muted, var(--muted)); }
+.cli-actions button { height: 28px; padding: 0 12px; font-size: 12px; white-space: nowrap; flex-shrink: 0; }
+/* Secondary actions keep a visible outline: a disabled control must still read
+   as a button, never as grey text. Only the fill and weight differ. */
+.cli-actions button.link { border-color: color-mix(in srgb, var(--magpie-line, var(--line)) 80%, transparent); background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); }
+.cli-actions button.link:hover:not(:disabled) { border-color: var(--magpie-muted, var(--muted)); }
+.cli-actions button.link:disabled { opacity: .5; }
+.head-tip { margin-left: 7px; }
+/* The title sits at the top of the panel; its bubble must open downwards. */
+.head-tip::after { top: calc(100% + 9px); bottom: auto; }
 .diag-toolbar { flex-wrap: wrap; }
 .diag-hints { display: flex; flex-direction: column; gap: 6px; }
 .selftest-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }

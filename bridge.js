@@ -12,6 +12,7 @@ import {createSupervisor} from './lib/supervisor.js';
 import {pruneDatabase} from './control/database.js';
 import {runRetentionWorker} from './lib/retention.js';
 import {writeAgentEnv,removeAgentEnv,installEnvHook} from './lib/cursor-agent.js';
+import {syncGrokConfig} from './lib/grok-cli.js';
 import {installWindowsLaunchEntry} from './lib/windows-launch.js';
 import {reconcileOrca} from './lib/orca.js';
 import {version} from './version.js';
@@ -54,7 +55,29 @@ function ensureAgentsWindowHook() {
     console.error(`agents-window environment hook skipped: ${error.message}`);
   }
 }
-const status=(state,extra={})=>{const signature=JSON.stringify({version,state,...extra});if(signature!==lastStatus){atomic(file('status.json'),JSON.stringify({version,state,...extra,updated:new Date().toISOString()},null,2));lastStatus=signature;syncAgentEnv(extra);}};
+// Grok's TUI ignores the bridge proxy for model discovery: once config.toml
+// defines [model.*] tables it stops fetching the remote catalogue. The Magpie
+// models therefore enter through a marked block in ~/.grok/config.toml, kept
+// in step with connection.json here. A missing Magpie connection removes the
+// block so grok falls back to its official menu.
+function syncGrokCli(state) {
+  // Only a live connection may inject models; paused/error/stopped must put
+  // the official grok menu back so a dead gateway cannot trap the CLI. The
+  // saved intent wins over both: a user who switched the takeover off must
+  // stay off after a reconnect or a supervisor restart.
+  let connection=null;
+  if(state==='connected') {
+    try {connection=JSON.parse(connectionText());} catch { /* no live connection */ }
+  }
+  const home=process.env.CURSOR_BRIDGE_HOME||os.homedir();
+  const saved=readBridgeSettings(root);
+  let result;
+  try {result=syncGrokConfig({home,connection,takeover:saved.grokTakeover,preferences:saved});} catch(error) {result={ok:false,reason:'error',error:String(error?.message||error)};}
+  if(result.changed) console.log(`grok models injected: ${result.path} (${result.models} models)`);
+  else if(result.removed) console.log(`grok models restored: ${result.path}`);
+  else if(!result.ok&&result.reason!=='not-installed') console.error(`grok models sync skipped: ${result.error||result.reason}`);
+}
+const status=(state,extra={})=>{const signature=JSON.stringify({version,state,...extra});if(signature!==lastStatus){atomic(file('status.json'),JSON.stringify({version,state,...extra,updated:new Date().toISOString()},null,2));lastStatus=signature;syncAgentEnv(extra);syncGrokCli(state);}};
 // On Windows Magpie's agent sandbox writes connection.json to its own
 // fallback path (see connectionFilesFor); accept the first file that exists.
 // A rooted install (tests, portable copies) must not fall back to the real

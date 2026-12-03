@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.52（新增 Grok CLI 接管、Cursor CLI 改名与操作区整理）
+
+- **新增「Grok CLI 接管」卡片**：接管 `grok` 命令，让 Grok Build TUI 的模型菜单直接使用 Magpie 模型。实现方式与 Cursor CLI 不同：实测 Grok 2.0.9 会过滤桥接注入的 BYOK 模型（直连与经代理的 `grok models` 输出完全一致，只有 `grok-4.7`），因此改为在 `~/.grok/config.toml` 写入带标记的 `[model."magpie-*"]` 自定义模型块，`base_url` 指向 Magpie 网关、`api_backend = "chat_completions"`。7 个 Magpie 模型全部出现在菜单，`grok -p -m magpie-group-opus` 对话、工具调用与 stream-json 均已实测通过。
+- **可逆与自愈**：标记块之外的用户配置（`[cli]`、自定义模型等）不被改动；块内使用稳定 slug（`group/opus` → `magpie-group-opus`）并检测同名表冲突，拒绝写入而不是制造重复表。桥接连上时由 supervisor 自动写入并随模型目录更新，断开时自动移除、恢复官方菜单；setup 首次安装即注入，卸载会移除该块。
+- **意图持久化**：`bridge-settings.json` 新增 `grokTakeover`（默认 `on`）。在控制台关闭接管后，即使后台重启、Magpie 重连或状态抖动，supervisor 也不会把模型块重新写回；重新开启后自动恢复。控制台开关与卡片状态均以保存的意图为准，与 Orca 接管的处理方式一致。
+- **菜单与 IDE 一致**：「模型显示名」保存的显示名、排序与隐藏列表会同步写入 grok 的模型块（隐藏模型从块内移除，当前选中模型始终保留），与 Cursor 侧共用同一份偏好。
+- **官方模型共存边界**：Grok 2.0.9 在存在自定义模型时不再请求官方模型目录，菜单无法同时显示 `grok-4.7` 与 Magpie 模型（实测：带 `[models] default = "grok-4.7"` 时只显示官方模型，指向 Magpie 模型时只显示自定义模型）。接管期间 `grok-4.7` 仍可用 `grok -m grok-4.7` 或 `/model grok-4.7` 选择，面板与卡片均明确标注。Cursor CLI 侧不受影响：设置区「显示 Grok Build 官方模型」开启后，`cursor-agent` 与 IDE 共用同一份「官方 + Magpie」合并目录。
+- **改名与布局**：原「Grok Build CLI 接管」卡片更名为「Cursor CLI 接管」（`cursor-agent` 命令），副标题改为「环境变量代理接管」；设置区「接管与集成」保持单行四项，顺序为「显示 Grok Build 官方模型 → 接管 Cursor CLI → 接管 Grok CLI → 接管 Orca 聊天」。「接管 Cursor CLI」升级为三态：关闭 / 仅 Magpie 模型 / 官方 + Magpie 共存，选第三项时自动同时开启官方模型目录合并（引擎重启一次），一处选择覆盖 Cursor CLI 的共存配置；Grok 下拉保持两态，并在提示与卡片中标注 2.0.9 不支持菜单共存。Orca 的 Grok 聊天读取同一份 `config.toml`，随配置自动生效，无需额外接管。
+- **按钮样式修复**：两侧卡片操作按「CLI / Agents Window / Orca」分组，组内按钮 `white-space: nowrap`、整组允许换行，长中文按钮不再折成两行；工具栏按钮同样禁止折行。
+- **卡片风格统一**：两张接管卡片改为与「可编辑参数」一致的分组布局——「运行状态」只读值 +「操作」按钮分组，全部说明文字移入 `?` 悬浮/点击提示，删除卡片内长段落、命令预览与重复提示。Grok 卡片保留 4 项关键状态（版本、接管状态、默认模型、配置文件），Cursor 卡片保留 8 项（版本、代理端口、包装器、直接接管、官方模型、官方入口、Agents Window、Orca）。状态值按正常/警告着色，重点回到操作按钮。
+- **修复状态误报**：Grok 接管状态此前按连接目录总数判断是否过期，用户在「模型显示名」中隐藏模型后会一直显示「模型目录待同步」。现在按显示偏好过滤后的目录计算期望数量，块内容与期望一致时即视为已同步；setup 首次注入与后台同步使用同一份偏好。
+- **界面细节**：控制台展示的所有绝对路径统一折叠为 `~`（配置、包装器、rc 文件、数据库、日志与诊断包），不再暴露账户目录；Cursor 操作区的主操作保留实心按钮，次要操作使用白底淡边框按钮并加大行距，置灰时仍保留按钮轮廓（不再像灰色文字）；底部平台说明移入标题旁的 `?` 提示，页面不再以长段落收尾。
+- **版本门禁**：Grok Build（Cursor）3.33.10 已实测，控制台不再标记「未验证」。
+- **测试**：新增 11 项 `lib/grok-cli.js` 测试（GROK_HOME 路径、slug 去重、TOML 转义、块解析/剥离、幂等安装、用户内容保留、冲突拒绝、状态与过期检测、断开还原、未安装跳过）；全量 219 项，200 通过、19 项按平台跳过。原生引擎不变（`engineVersion` 0.2.20）。
+- 版本号升至 0.2.52。
+
 ## 0.2.51（Windows 支持 Agents Window 代理注入与诊断）
 
 - **现象**（issue #19，Windows）：Grok Build 的 Agents Window 选择 Magpie 模型后报 `Model Not Available / Unknown model ID: <hash>`，同一安装的 IDE 窗口正常；控制台「Agents Window」在 Windows 上一直显示「当前平台不支持」。

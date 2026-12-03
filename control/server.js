@@ -10,6 +10,7 @@ import {atomic, restoreProxy} from '../lib/settings.js';
 import {cursorCompatibility, compareVersions} from '../lib/compatibility.js';
 import {cursorNetworkFor} from '../lib/cursor-network.js';
 import {agentStatus, installWrapper, removeWrapper, installShellHook, removeShellHook, installEnvHook, installEntry, removeEntry, agentsWindowStatus, fixAgentsWindowLocalLoop} from '../lib/cursor-agent.js';
+import {grokCliStatus, installGrokConfig, removeGrokConfig} from '../lib/grok-cli.js';
 import {installWindowsLaunchEntry, removeWindowsLaunchEntry} from '../lib/windows-launch.js';
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
@@ -801,6 +802,14 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
             } catch (error) {
               orca = {ok: false, reason: 'error', error: String(error.message || error)};
             }
+            // Display names, order and hidden models also shape the Grok menu;
+            // refresh its marked block here so a save reaches both CLIs.
+            try {
+              const connection = readConnection(p.connections);
+              if (saved.grokTakeover === 'on' && connection) {
+                installGrokConfig({home: p.home, connection, preferences: saved});
+              }
+            } catch { /* a grok write must never fail the settings save */ }
             log(`bridge settings saved: ${JSON.stringify(saved)}`);
             return {status: 200, body: {ok: true, settings: saved, orca}};
           } catch (error) {
@@ -1276,6 +1285,53 @@ export function createControlServer({repoRoot, port, log = console.log, connectA
           return sendJson(res, 500, {ok: false, error: String(error.message || error)});
         } finally {
           busy = null;
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/grok-cli') {
+        const p = paths(repoRoot);
+        const connection = readConnection(p.connections);
+        // The switch follows the saved intent, not the momentary file state:
+        // after a manual removal the block is gone, but the intent is what
+        // decides whether the supervisor writes it back.
+        const saved = readBridgeSettings(p.root);
+        return sendJson(res, 200, {
+          ok: true,
+          grok: {...grokCliStatus({home: p.home, connection, preferences: saved}), takeover: saved.grokTakeover}
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/grok-cli') {
+        const body = await readBody(req);
+        const p = paths(repoRoot);
+        try {
+          if (body.action === 'install') {
+            const connection = readConnection(p.connections);
+            if (!connection) {
+              return sendJson(res, 400, {ok: false, reason: 'no-connection', error: '尚未连接 Magpie 模型；请先在 Magpie 中完成连接'});
+            }
+            // Persist the intent before touching config.toml: the supervisor
+            // re-applies it on every reconnect, so the switch must survive.
+            const saved = writeBridgeSettings(p.root, {...readBridgeSettings(p.root), grokTakeover: 'on'});
+            const result = installGrokConfig({home: p.home, connection, preferences: saved});
+            if (!result.ok) {
+              const error = result.reason === 'conflict'
+                ? `${result.path} 中已有手动定义的 magpie-* 模型，为避免重复表未写入；请先删除这些条目`
+                : '尚未连接 Magpie 模型；请先在 Magpie 中完成连接';
+              return sendJson(res, 400, {ok: false, ...result, error});
+            }
+            log(`grok models injected: ${result.path} (${result.models} models)`);
+            return sendJson(res, 200, {ok: true, ...result});
+          }
+          if (body.action === 'remove') {
+            writeBridgeSettings(p.root, {...readBridgeSettings(p.root), grokTakeover: 'off'});
+            const result = removeGrokConfig({home: p.home});
+            log(`grok models restored: ${result.path}`);
+            return sendJson(res, 200, {ok: true, ...result});
+          }
+          return sendJson(res, 400, {ok: false, error: '未知操作'});
+        } catch (error) {
+          return sendJson(res, 400, {ok: false, error: String(error.message || error)});
         }
       }
 

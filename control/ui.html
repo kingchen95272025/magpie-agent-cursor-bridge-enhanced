@@ -12,7 +12,7 @@
     <div class="identity">
       <span class="dot" id="dot" data-state="unknown"></span>
       <div>
-        <h1>Grok Build（Cursor）· Magpie Bridge</h1>
+        <h1>Grok Build（Cursor）· Magpie Bridge<span class="tip head-tip" role="button" tabindex="0" aria-label="控制台说明" data-tip="控制台只监听 127.0.0.1；macOS 与 Linux 的「启动」「重启」「状态」调用 bash setup.command，Windows 通过宿主运行时调用 install.js（登录自启写入启动文件夹，无需管理员权限；首次安装证书会弹出一次管理员确认）。Linux 使用 systemd 用户单元，无 systemd 用户实例时回退为分离进程；证书写入 Grok Build（Cursor）的 argv.json 与用户 NSS 库，无需管理员权限。">?</span></h1>
         <p class="sub" id="stateText">读取状态…</p>
       </div>
     </div>
@@ -85,10 +85,25 @@
         <div class="settings-group-head"><span>接管与集成</span></div>
         <div class="settings-row">
           <div class="setting">
-            <span class="label">接管 Grok Build CLI<span class="tip" role="button" tabindex="0" aria-label="接管 Grok Build CLI 说明" data-tip="即时生效：开启后向 ~/.zshrc 或 ~/.bashrc 写入带标记的函数块，重新打开终端后直接输入 cursor-agent 即走桥接；关闭只移除该标记块，不影响官方 CLI。Windows 请使用下方卡片中的 cursor-agent-bridge。">?</span></span>
-            <label class="field select" for="agentTakeover"><select id="agentTakeover" aria-label="接管 Grok Build CLI" disabled>
+            <span class="label">显示 Grok Build 官方模型<span class="tip" role="button" tabindex="0" aria-label="显示 Grok Build 官方模型说明" data-tip="关闭时只发布 Magpie 目录，Grok Build（Cursor）订阅的 Claude 等官方模型不会出现在菜单中。开启后模型选择器同时显示 Grok Build 官方模型与带 MAGPIE 角标的 Magpie 模型：官方模型按 Grok Build 订阅计费，Magpie 模型按 Magpie 计费；Grok Build 自带的 Auto 会随官方目录恢复。切换会重启引擎，当前对话可能中断一次；若菜单未变化，请完全退出并重启 Grok Build（仅重载窗口不够）。">?</span></span>
+            <label class="field select" for="showOfficialModels"><select id="showOfficialModels" aria-label="显示 Grok Build 官方模型">
+              <option value="off">关闭（仅 Magpie 模型）</option>
+              <option value="on">开启（官方 + Magpie 共存）</option>
+            </select></label>
+          </div>
+          <div class="setting">
+            <span class="label">接管 Cursor CLI<span class="tip" role="button" tabindex="0" aria-label="接管 Cursor CLI 说明" data-tip="即时生效：开启后向 ~/.zshrc 或 ~/.bashrc 写入带标记的函数块，重新打开终端后直接输入 cursor-agent 即走桥接；关闭只移除该标记块，不影响官方 CLI。「官方 + Magpie」会同时开启官方模型目录合并，引擎将在数秒内重启一次。Windows 请使用下方卡片中的 cursor-agent-bridge。">?</span></span>
+            <label class="field select" for="agentTakeover"><select id="agentTakeover" aria-label="接管 Cursor CLI" disabled>
               <option value="off">关闭</option>
-              <option value="on">开启（直接接管）</option>
+              <option value="magpie">开启（仅 Magpie）</option>
+              <option value="both">开启（官方 + Magpie）</option>
+            </select></label>
+          </div>
+          <div class="setting">
+            <span class="label">接管 Grok CLI<span class="tip" role="button" tabindex="0" aria-label="接管 Grok CLI 说明" data-tip="即时生效：向 ~/.grok/config.toml 写入带标记的 [model.magpie-*] 自定义模型块，grok 命令直接使用 Magpie 模型；关闭只移除该标记块，官方 grok-4.7 菜单随之恢复。桥接断开时会自动还原。Grok 2.0.9 在接管时不再请求官方目录，官方 grok-4.7 仍可用 -m grok-4.7 选择，但不会出现在菜单中。">?</span></span>
+            <label class="field select" for="grokTakeover"><select id="grokTakeover" aria-label="接管 Grok CLI" disabled>
+              <option value="off">关闭（官方模型）</option>
+              <option value="on">开启（Magpie 模型）</option>
             </select></label>
           </div>
           <div class="setting">
@@ -98,14 +113,8 @@
               <option value="off">关闭</option>
             </select></label>
           </div>
-          <div class="setting">
-            <span class="label">显示 Grok Build 官方模型<span class="tip" role="button" tabindex="0" aria-label="显示 Grok Build 官方模型说明" data-tip="关闭时只发布 Magpie 目录，Grok Build（Cursor）订阅的 Claude 等官方模型不会出现在菜单中。开启后模型选择器同时显示 Grok Build 官方模型与带 MAGPIE 角标的 Magpie 模型：官方模型按 Grok Build 订阅计费，Magpie 模型按 Magpie 计费；Grok Build 自带的 Auto 会随官方目录恢复。切换会重启引擎，当前对话可能中断一次；若菜单未变化，请完全退出并重启 Grok Build（仅重载窗口不够）。">?</span></span>
-            <label class="field select" for="showOfficialModels"><select id="showOfficialModels" aria-label="显示 Grok Build 官方模型">
-              <option value="off">关闭（仅 Magpie 模型）</option>
-              <option value="on">开启（官方 + Magpie 共存）</option>
-            </select></label>
-          </div>
         </div>
+
       </div>
 
       <div class="settings-group">
@@ -148,29 +157,65 @@
     </form>
   </details>
 
+  <details id="grokCliCard" class="card db-card">
+    <summary>
+      <span class="db-title"><h2>Grok CLI 接管</h2><span class="hint">grok 命令 · Magpie 模型端点</span></span>
+      <span class="hint db-state" id="grokCliState">展开时检测</span>
+    </summary>
+    <div class="db-body">
+      <div class="settings settings-grouped cli-settings">
+        <div class="settings-group">
+          <div class="settings-group-head"><span>运行状态</span></div>
+          <div class="settings-row" id="grokCliSummary"></div>
+        </div>
+        <div class="settings-group">
+          <div class="settings-group-head"><span>操作</span></div>
+          <div class="settings-row cli-actions">
+            <button id="grokCliInstall" class="primary" type="button">接管 Grok CLI</button>
+            <button id="grokCliRemove" class="ghost link" type="button">恢复官方配置</button>
+            <button id="grokCliCopy" class="ghost link" type="button">复制启动命令</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </details>
+
   <details id="agentCliCard" class="card db-card">
     <summary>
-      <span class="db-title"><h2>Grok Build CLI 接管</h2><span class="hint">命令行版共用同一套桥接与模型</span></span>
+      <span class="db-title"><h2>Cursor CLI 接管</h2><span class="hint">cursor-agent 命令 · 环境变量代理</span></span>
       <span class="hint db-state" id="agentCliState">展开时检测</span>
     </summary>
     <div class="db-body">
-      <div id="agentCliSummary" class="grid db-grid" aria-live="polite" hidden></div>
-      <div class="db-toolbar">
-        <span class="hint" id="agentCliHint">接管不会修改官方 Grok Build CLI：包装器只注入 HTTPS_PROXY 与证书路径。Windows 还会安装一个开始菜单启动入口（动态读取桥接端口与已有 CA，不改系统代理或全局环境）；完全退出 Grok Build 后从该入口启动。</span>
-        <button id="agentCliEntryInstall" class="primary" type="button">接管官方入口</button>
-        <button id="agentCliEntryRemove" class="ghost" type="button">恢复官方入口</button>
-        <button id="agentCliInstall" class="ghost" type="button">安装包装器</button>
-        <button id="agentCliRemove" class="ghost" type="button">移除包装器</button>
-        <button id="agentCliEnvInstall" class="ghost" type="button">重新注入 Agents Window 环境</button>
-        <button id="agentCliWindowsEntryRemove" class="ghost" type="button" hidden>恢复 Windows 官方入口</button>
-        <button id="agentCliLocalLoopFix" class="ghost" type="button">修复 local-loop</button>
-        <button id="agentCliOrcaInstall" class="ghost" type="button">接管 Orca 聊天</button>
-        <button id="agentCliOrcaRemove" class="ghost" type="button">取消 Orca 接管</button>
-        <button id="agentCliCopy" class="ghost" type="button">复制启动命令</button>
+      <div class="settings settings-grouped cli-settings">
+        <div class="settings-group">
+          <div class="settings-group-head"><span>运行状态</span></div>
+          <div class="settings-row" id="agentCliSummary"></div>
+        </div>
+        <div class="settings-group">
+          <div class="settings-group-head"><span>操作</span></div>
+          <div class="cli-action-rows">
+            <div class="settings-row cli-actions">
+              <span class="action-label">CLI</span>
+              <button id="agentCliEntryInstall" class="primary" type="button">接管官方入口</button>
+              <button id="agentCliEntryRemove" class="ghost link" type="button">恢复官方入口</button>
+              <button id="agentCliInstall" class="ghost link" type="button">安装包装器</button>
+              <button id="agentCliRemove" class="ghost link" type="button">移除包装器</button>
+              <button id="agentCliCopy" class="ghost link" type="button">复制启动命令</button>
+            </div>
+            <div class="settings-row cli-actions">
+              <span class="action-label">Agents Window</span>
+              <button id="agentCliEnvInstall" class="ghost" type="button">重新注入环境</button>
+              <button id="agentCliWindowsEntryRemove" class="ghost" type="button" hidden>恢复 Windows 官方入口</button>
+              <button id="agentCliLocalLoopFix" class="ghost link" type="button">修复 local-loop</button>
+            </div>
+            <div class="settings-row cli-actions">
+              <span class="action-label">Orca</span>
+              <button id="agentCliOrcaInstall" class="ghost link" type="button">接管 Orca 聊天</button>
+              <button id="agentCliOrcaRemove" class="ghost link" type="button">取消 Orca 接管</button>
+            </div>
+          </div>
+        </div>
       </div>
-      <pre id="agentCliCommand" class="output" hidden></pre>
-      <p class="hint mode-hint">Grok Build CLI 不读取 Grok Build 的 settings.json，只能通过环境变量进入代理。安装包装器后会生成 <code>cursor-agent-bridge</code>：它先载入桥接写出的环境文件，再启动官方 cursor-agent。桥接断开时环境文件会被删除，包装器自动退回直连。首次使用建议先执行一次简短对话验证。CLI 首次运行会改写 <code>~/.cursor/cli-config.json</code> 的默认模型，属正常行为，可用 <code>/model</code> 切回。Windows 的 Agents Window 依赖开始菜单启动入口注入环境；若从旧快捷方式或旧 daemon 启动，仍可能直连上游。</p>
-      <p class="hint mode-hint">若后台被强制终止（SIGKILL、系统休眠被杀）而来不及删除环境文件，CLI 可能提示代理不可达：重新启动后台或删除 <code>agent-env</code> 即可恢复。</p>
     </div>
   </details>
 
@@ -469,7 +514,6 @@
     </div>
   </section>
 
-  <p class="foot">控制台只监听 127.0.0.1；macOS 与 Linux 的「启动」「重启」「状态」调用 <code>bash setup.command</code>，Windows 通过宿主运行时调用 <code>install.js</code>（登录自启写入启动文件夹，无需管理员权限；首次安装证书会弹出一次管理员确认）。Linux 使用 systemd 用户单元，无 systemd 用户实例时回退为分离进程；证书写入 Grok Build（Cursor）的 <code>argv.json</code> 与用户 NSS 库，无需管理员权限。</p>
 
 <dialog id="storeDetailDialog" class="store-dialog store-detail-dialog">
   <div class="store-dialog-head">

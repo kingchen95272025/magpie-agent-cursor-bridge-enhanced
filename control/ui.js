@@ -30,6 +30,7 @@
   let pendingClean = null;
   let cleaning = false;
   let agentCli = {at: 0, data: null, loading: false};
+  let grokCli = {at: 0, data: null, loading: false};
 
   function applyTheme() {
     const params = new URLSearchParams(location.search);
@@ -104,6 +105,20 @@
   function shorten(value, most = 44) {
     const text = String(value || '');
     return text.length > most ? `…${text.slice(-(most - 1))}` : text;
+  }
+
+  // Never surface the account name in the console: every absolute path from
+  // the server is shown with its home directory collapsed to "~".
+  function prettyPath(value) {
+    return String(value || '')
+      .replace(/^\/(?:Users|home)\/[^/\s]+\//, '~/')
+      .replace(/^[A-Za-z]:\\Users\\[^\\\s]+\\/i, '~\\');
+  }
+
+  function prettyText(value) {
+    return String(value || '')
+      .replace(/\/(?:Users|home)\/[^/\s]+\//g, '~/')
+      .replace(/[A-Za-z]:\\Users\\[^\\\s]+\\/gi, '~\\');
   }
 
   function bytes(value) {
@@ -247,6 +262,32 @@
     return wrap;
   }
 
+  // The CLI cards follow the settings-card layout: a short label with a "?"
+  // tip, and a read-only value. Long explanations live in the tip so the two
+  // cards stay scannable and the buttons keep the visual weight.
+  function statusItem(label, value, {mono = false, tone = '', tip = ''} = {}) {
+    const wrap = document.createElement('div');
+    wrap.className = 'setting';
+    const key = document.createElement('span');
+    key.className = 'label';
+    key.append(document.createTextNode(label));
+    if (tip) {
+      const mark = document.createElement('span');
+      mark.className = 'tip';
+      mark.setAttribute('role', 'button');
+      mark.tabIndex = 0;
+      mark.setAttribute('aria-label', `${label}说明`);
+      mark.dataset.tip = tip;
+      mark.textContent = '?';
+      key.append(mark);
+    }
+    const val = document.createElement('span');
+    val.className = `field-value${mono ? ' mono' : ''}${tone ? ` ${tone}` : ''}`;
+    val.textContent = value;
+    wrap.append(key, val);
+    return wrap;
+  }
+
   function render(overview, {quiet = false} = {}) {
     lastOverview = overview;
     const runtime = overview.runtime;
@@ -361,7 +402,7 @@
       item('模型数', models ? String(models) : '—'),
       item('状态更新', timeText(runtime?.updated)),
       item('安装时间', timeText(overview.installation?.installed)),
-      item('release', overview.installation?.release ? shorten(overview.installation.release) : '—', {mono: true, title: overview.installation?.release || ''}),
+      item('release', overview.installation?.release ? shorten(prettyPath(overview.installation.release)) : '—', {mono: true, title: prettyPath(overview.installation?.release || '')}),
       item('控制服务', `PID ${overview.control.pid} · ${overview.control.uptime}s`, {mono: true})
     );
 
@@ -537,9 +578,10 @@
     try {
       const data = await api('/api/status');
       render(data.overview, {quiet});
-      // Non-blocking: the switch in the settings card needs the hook state,
-      // but a slow `cursor-agent --version` must not delay the status render.
+      // Non-blocking: the switches in the settings card need both CLI states,
+      // but a slow `--version` probe must not delay the status render.
       loadAgentCli();
+      loadGrokCli();
     } catch (error) {
       if (!quiet) notice(`读取状态失败：${error.message}`, 'error');
       $('dot').dataset.state = 'error';
@@ -681,6 +723,7 @@
       $('settingsHint').textContent = `已保存：${staleRuntime}${modeHint}${subagentHint}${officialModelsHint}${retentionHint}${orcaHint}同步间隔与容错下一轮生效，日志上限下次后台启动生效`;
       loadStatus({quiet: true});
       loadAgentCli({force: true});
+      loadGrokCli({force: true});
     } catch (error) {
       $('settingsHint').textContent = `保存失败：${error.message}`;
     }
@@ -690,11 +733,12 @@
   // a click pins it for touch screens. Only one tip stays open at a time so
   // the grouped card never turns into a pile of overlapping bubbles.
   function initSettingTips() {
-    const form = $('settingsForm');
+    // One delegated handler covers every tip: the settings form, both CLI
+    // cards (rebuilt at runtime) and the title note. Click or Enter pins it.
     const close = () => {
-      for (const tip of form.querySelectorAll('.tip.open')) tip.classList.remove('open');
+      for (const tip of document.querySelectorAll('.tip.open')) tip.classList.remove('open');
     };
-    form.addEventListener('click', (event) => {
+    document.addEventListener('click', (event) => {
       const tip = event.target.closest?.('.tip');
       if (!tip) { close(); return; }
       event.preventDefault();
@@ -702,7 +746,7 @@
       close();
       if (open) tip.classList.add('open');
     });
-    form.addEventListener('keydown', (event) => {
+    document.addEventListener('keydown', (event) => {
       const tip = event.target.closest?.('.tip');
       if (!tip) return;
       if (event.key === 'Enter' || event.key === ' ') {
@@ -712,9 +756,6 @@
         tip.classList.remove('open');
         tip.blur();
       }
-    });
-    document.addEventListener('click', (event) => {
-      if (!event.target.closest?.('.settings .tip')) close();
     });
   }
 
@@ -927,7 +968,7 @@
     $('storeState').textContent = `${bytes(store.file.size)} · ${numberText(composers.total || 0)} 会话`;
     $('storeHint').textContent = '浏览与统计只读，不会在打开面板时扫盘；删除与压缩是显式写操作，执行前必须完全退出 Grok Build。';
     $('storeSummary').replaceChildren(
-      item('数据库文件', bytes(store.file.size), {mono: true, title: store.path}),
+      item('数据库文件', bytes(store.file.size), {mono: true, title: prettyPath(store.path)}),
       item('WAL / SHM', `${bytes(store.file.wal)} / ${bytes(store.file.shm)}`, {mono: true}),
       item('页数 × 页大小', `${numberText(store.page.pageCount)} × ${numberText(store.page.pageSize)} B`, {mono: true}),
       item('空闲页', numberText(store.page.freelistCount), {mono: true}),
@@ -1633,7 +1674,7 @@
       ? '精确统计完成 · 表内数据按内容字节计算，索引与空闲页计入「索引与空闲」'
       : '快速统计完成 · 内容块体积未计入（点「精确统计」补齐），索引与空闲页计入「索引与空闲」';
     $('dbSummary').replaceChildren(
-      item('数据库文件', bytes(data.file.db), {mono: true, title: data.path}),
+      item('数据库文件', bytes(data.file.db), {mono: true, title: prettyPath(data.path)}),
       item('WAL / SHM', `${bytes(data.file.wal)} / ${bytes(data.file.shm)}`, {mono: true}),
       item('表内数据', bytes(data.totals.bytes), {mono: true}),
       // Without the blob body sizes the remainder is not index/free space:
@@ -1806,7 +1847,7 @@
       const cleanup = result.cleanup;
       const released = cleanup.reclaimed > 0 ? `，释放 ${bytes(cleanup.reclaimed)}` : '';
       const backedUp = cleanup.backup
-        ? `，已备份 ${bytes(cleanup.backup.size)} 到 ${shorten(cleanup.backup.file)}`
+        ? `，已备份 ${bytes(cleanup.backup.size)} 到 ${shorten(prettyPath(cleanup.backup.file))}`
         : '';
       const check = cleanup.check && cleanup.check !== 'ok' ? `；数据库检查：${cleanup.check}` : '';
       if (result.restart && !result.restart.ok) {
@@ -1829,6 +1870,101 @@
     }
   }
 
+  // Grok reads Magpie through a custom model endpoint in ~/.grok/config.toml,
+  // not through the bridge proxy: once a [model.*] table exists grok stops
+  // fetching its official catalogue. The panel only manages that marked block.
+  async function loadGrokCli({force = false} = {}) {
+    if (grokCli.loading) return;
+    if (!force && grokCli.data && Date.now() - grokCli.at < 15000) return renderGrokCli(grokCli.data);
+    grokCli.loading = true;
+    try {
+      const data = await api('/api/grok-cli');
+      grokCli = {at: Date.now(), data: data.grok, loading: false};
+      renderGrokCli(data.grok);
+    } catch (error) {
+      grokCli.loading = false;
+      $('grokCliState').textContent = '读取失败';
+      notice(`读取 Grok CLI 状态失败：${error.message}`, 'error');
+    }
+  }
+
+  function grokView(grok) {
+    if (!grok?.installed) return {text: '未检测到 grok 命令', tone: 'warn'};
+    if (grok.injected && grok.stale) return {text: '已接管 · 模型目录待同步', tone: 'warn'};
+    if (grok.injected) return {text: `已接管 · ${grok.modelCount} 个模型`, tone: 'ok'};
+    return {text: '未接管 · 官方模型', tone: ''};
+  }
+
+  let grokCommandText = '';
+  function renderGrokCli(grok) {
+    const view = grokView(grok);
+    const first = grok.models?.[0] || '';
+    $('grokCliSummary').replaceChildren(
+      statusItem('Grok CLI', grok.version || (grok.installed ? '已安装' : '未检测到'), {
+        tone: grok.installed ? 'ok' : 'warn',
+        tip: grok.executable ? `可执行文件：${prettyPath(grok.executable)}` : '未在 PATH 或 ~/.grok/bin 中找到 grok 命令；安装 Grok Build 后展开本卡片重试。'
+      }),
+      statusItem('接管状态', view.text, {
+        tone: view.tone,
+        tip: '接管后 grok 菜单显示 Magpie 模型（~/.grok/config.toml 的托管块）。Grok 2.0.9 在存在自定义模型时不再请求官方目录，官方 grok-4.7 不进菜单，但可用 grok -m grok-4.7 或 /model grok-4.7 选择。桥接断开或点「恢复官方配置」时整块移除，块外配置不受影响。'
+      }),
+      statusItem('默认模型', first || '—', {
+        mono: true,
+        tip: first ? `新会话默认模型；等价命令：grok -m ${first}` : '尚未写入 Magpie 模型端点。'
+      }),
+      statusItem('配置文件', grok.configPath ? shorten(prettyPath(grok.configPath), 44) : '—', {
+        mono: true,
+        tip: [prettyPath(grok.configPath), '只修改 # >>> magpie-bridge >>> 标记块；桥接断开或恢复官方配置时整块移除。',
+          grok.stale ? '模型目录与 Magpie 当前目录不一致，后台连接恢复后会自动更新。' : ''].filter(Boolean).join('\n')
+      })
+    );
+    $('grokCliState').textContent = !grok.installed ? '未检测到' : (grok.injected ? '已接管' : '可接管');
+    $('grokCliInstall').disabled = !grok.installed || grok.injected;
+    $('grokCliRemove').disabled = !grok.injected;
+    $('grokCliCopy').disabled = !grok.installed;
+    grokCommandText = grok.installed ? (grok.injected && first ? `grok -m ${first}` : 'grok') : '';
+    const takeover = $('grokTakeover');
+    takeover.value = grok.takeover === 'off' ? 'off' : (grok.takeover === 'on' ? 'on' : (grok.injected ? 'on' : 'off'));
+    takeover.disabled = !grok.installed;
+    takeover.title = prettyPath(grok.configPath || '');
+  }
+
+  async function changeGrokCli(action) {
+    const labels = {install: '已接管 Grok CLI', remove: '已恢复 grok 官方配置'};
+    try {
+      const data = await api('/api/grok-cli', {method: 'POST', body: {action}});
+      notice(`${labels[action] || '操作完成'}${data.path ? `：${prettyPath(data.path)}` : ''}`, 'ok');
+      await loadGrokCli({force: true});
+    } catch (error) {
+      notice(`操作失败：${error.message}`, 'error');
+    }
+  }
+
+  async function toggleGrokTakeover() {
+    const select = $('grokTakeover');
+    const enable = select.value === 'on';
+    select.disabled = true;
+    try {
+      await api('/api/grok-cli', {method: 'POST', body: {action: enable ? 'install' : 'remove'}});
+      notice(enable ? '已接管 Grok CLI：重新打开 grok 即可看到 Magpie 模型' : '已恢复 grok 官方配置', 'ok');
+      await loadGrokCli({force: true});
+    } catch (error) {
+      notice(`切换 Grok CLI 接管失败：${error.message}`, 'error');
+      await loadGrokCli({force: true});
+    }
+  }
+
+  async function copyGrokCli() {
+    const text = grokCommandText;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      notice('启动命令已复制', 'ok');
+    } catch {
+      notice('复制失败，请手动选择命令行文本', 'error');
+    }
+  }
+
   // cursor-agent speaks the same protocol as the IDE but ignores settings.json;
   // the console only manages the small wrapper that injects HTTPS_PROXY.
   async function loadAgentCli({force = false} = {}) {
@@ -1842,7 +1978,7 @@
     } catch (error) {
       agentCli.loading = false;
       $('agentCliState').textContent = '读取失败';
-      notice(`读取 Grok Build CLI 状态失败：${error.message}`, 'error');
+      notice(`读取 Cursor CLI 状态失败：${error.message}`, 'error');
     }
   }
 
@@ -1884,12 +2020,12 @@
       };
     }
     if (!state || !state.supported) {
-      return {text: windows ? '已安装 · 无法检测 daemon' : '已注入 · 无法检测 daemon', tone: '', title: entry.launcher || entry.path || ''};
+      return {text: windows ? '已安装 · 无法检测 daemon' : '已注入 · 无法检测 daemon', tone: '', title: prettyPath(entry.launcher || entry.path || '')};
     }
-    const cache = state.statsig ? `Statsig：${state.statsig.file} → local_loop=${state.statsig.localLoop}` : '未找到 Statsig 缓存';
+    const cache = state.statsig ? `Statsig：${prettyPath(state.statsig.file)} → local_loop=${state.statsig.localLoop}` : '未找到 Statsig 缓存';
     const pid = state.pid ? `grok-agents PID ${state.pid}` : '';
     const allUsers = windows && state.entry?.allUsers?.length
-      ? `；检测到全用户开始菜单入口（${state.entry.allUsers.map((item) => item.path).join('、')}），无管理员权限无法接管`
+      ? `；检测到全用户开始菜单入口（${state.entry.allUsers.map((item) => prettyPath(item.path)).join('、')}），无管理员权限无法接管`
       : '';
     switch (state.health) {
       case 'daemon-stopped':
@@ -1924,6 +2060,7 @@
     }
   }
 
+  let agentCommandText = '';
   function renderAgentCli(agent, orca = {}, agentsWindow = null) {
     const compat = agent.compatibility || {};
     const hook = agent.shellHook || {};
@@ -1938,23 +2075,41 @@
       ? `${agent.version}${compat.tested ? ' · 已实测' : ' · 未验证'}`
       : '未检测到';
     $('agentCliSummary').replaceChildren(
-      item('Grok Build CLI', versionText, {tone: compat.tested ? 'ok' : 'warn', title: compat.hint || agent.executable || ''}),
-      item('代理端口', agent.proxy || '未连接', {mono: true, tone: agent.proxy ? 'ok' : 'warn'}),
-      item('环境文件', agent.envReady ? '已写入' : '未写入', {tone: agent.envReady ? 'ok' : 'warn', title: agent.envFile}),
-      item('包装器', agent.wrapperInstalled ? `已安装${agent.wrapperOnPath ? '' : ' · 不在 PATH'}` : '未安装',
-        {tone: agent.wrapperInstalled && agent.wrapperOnPath ? 'ok' : 'warn', title: agent.wrapperFile}),
-      item('直接接管', hook.supported ? (hook.installed ? '已启用' : '未启用') : '当前平台不支持',
-        {tone: hook.installed ? 'ok' : (hook.supported ? '' : 'warn'), title: hook.path || 'Windows 请使用 cursor-agent-bridge'}),
-      item('Agents Window', windowView.text, {tone: windowView.tone, title: windowView.title}),
-      item('官方入口', !agent.entry?.entryPresent
+      statusItem('Cursor CLI', versionText, {
+        tone: compat.tested ? 'ok' : 'warn',
+        tip: compat.hint || (agent.executable ? `可执行文件：${prettyPath(agent.executable)}` : '未检测到 cursor-agent；请先安装或确保它在 PATH 中。')
+      }),
+      statusItem('代理端口', agent.proxy || '未连接', {
+        mono: true,
+        tone: agent.proxy ? 'ok' : 'warn',
+        tip: `环境文件：${prettyPath(agent.envFile)}\n${agent.envReady ? '已写入代理与证书路径' : '未写入（桥接未运行）'}；包装器在文件缺失时自动退回直连。`
+      }),
+      statusItem('包装器', agent.wrapperInstalled ? `已安装${agent.wrapperOnPath ? '' : ' · 不在 PATH'}` : '未安装', {
+        tone: agent.wrapperInstalled && agent.wrapperOnPath ? 'ok' : 'warn',
+        tip: `${prettyPath(agent.wrapperFile || '')}\n安装后可用 cursor-agent-bridge 启动；官方二进制不被修改。`
+      }),
+      statusItem('直接接管', hook.supported ? (hook.installed ? '已启用' : '未启用') : '当前平台不支持', {
+        tone: hook.installed ? 'ok' : (hook.supported ? '' : 'warn'),
+        tip: hook.supported
+          ? `${prettyPath(hook.path || '')}\n在 rc 文件写入带标记的 shell 函数，直接输入 cursor-agent 即走桥接；关闭只移除该标记块。Windows 请使用 cursor-agent-bridge。`
+          : '当前平台不支持函数式接管；Windows 请使用 cursor-agent-bridge。'
+      }),
+      // The engine that serves cursor-agent merges the official catalogue when
+      // this switch is on, so the CLI sees both official and Magpie models.
+      statusItem('官方模型', lastOverview?.settings?.values?.showOfficialModels ? '官方 + Magpie' : '仅 Magpie', {
+        tone: lastOverview?.settings?.values?.showOfficialModels ? 'ok' : '',
+        tip: '由设置区「显示 Grok Build 官方模型」控制：开启后 cursor-agent 与 IDE 共用官方 + Magpie 合并目录；三态接管里的「官方 + Magpie」会一并打开。'
+      }),
+      statusItem('官方入口', !agent.entry?.entryPresent
         ? '未检测到'
         : (agent.entry.installed ? '已接管' : '未接管'), {
         tone: agent.entry?.installed ? 'ok' : 'warn',
-        title: agent.entry?.entry || ''
+        tip: `${prettyPath(agent.entry?.entry || '')}\n把 ~/.local/bin/cursor-agent 换成包装器（官方备份为 cursor-agent-official），覆盖 Orca 聊天等直接调用；CLI 自更新重建入口后点「接管官方入口」修复。`
       }),
-      item('Orca 聊天', orcaState.text, {
+      statusItem('Agents Window', windowView.text, {tone: windowView.tone, tip: windowView.title}),
+      statusItem('Orca 聊天', orcaState.text, {
         tone: orcaState.tone,
-        title: orca.path || ''
+        tip: `${prettyPath(orca.path || '')}\nOrca 会缓存旧模型目录，接管后若仍显示官方模型，重启一次 Orca 即可。`
       })
     );
     $('agentCliSummary').hidden = false;
@@ -1991,21 +2146,17 @@
     $('agentCliOrcaRemove').disabled = !orca.installed || orca.foreignOverride || !orcaWanted;
     $('agentCliCopy').disabled = !agent.command;
     // The primary switch lives in the editable settings card; this keeps its
-    // value in sync with the rc file the server actually sees.
+    // value in sync with the rc file the server actually sees. The third state
+    // pairs the takeover with the official-model merge, so one choice covers
+    // both settings the Cursor CLI needs for "official + Magpie".
     const takeover = $('agentTakeover');
-    takeover.value = hook.installed ? 'on' : 'off';
+    const officialModels = lastOverview?.settings?.values?.showOfficialModels === true;
+    takeover.value = !hook.installed ? 'off' : (officialModels ? 'both' : 'magpie');
     takeover.disabled = !hook.supported;
-    takeover.title = hook.supported ? (hook.path || '') : '当前平台不支持，请使用 cursor-agent-bridge';
-    $('agentCliHint').textContent = !agent.installed
-      ? (compat.hint || '未检测到 Grok Build CLI。')
-      : (agent.wrapperInstalled
-        ? '用 cursor-agent-bridge 启动即可接管；官方 Grok Build CLI 保持原样。'
-        : '安装后可用 cursor-agent-bridge 启动；也可以直接使用下方一次性命令。');
-    const command = $('agentCliCommand');
-    command.textContent = agent.wrapperInstalled
+    takeover.title = hook.supported ? prettyPath(hook.path || '') : '当前平台不支持，请使用 cursor-agent-bridge';
+    agentCommandText = agent.wrapperInstalled
       ? `${agent.command} --list-models`
       : (agent.oneShot ? `${agent.oneShot} --list-models` : '');
-    command.hidden = !command.textContent;
   }
 
   async function changeAgentCli(action) {
@@ -2030,7 +2181,7 @@
       const pending = data.pending === 'running' ? '；Orca 退出后自动生效' : '';
       const missing = data.reason === 'missing' ? '（未检测到 Orca，安装后自动生效）' : '';
       const noWrapper = data.reason === 'wrapper-missing' ? '（未安装 cursor-agent 包装器，已跳过）' : '';
-      const detail = data.path || data.launcher;
+      const detail = prettyPath(data.path || data.launcher || '');
       notice(`${label}${pending}${missing}${noWrapper}${detail ? `：${detail}` : ''}`, 'ok');
       // The two Orca controls share one stored intent. Keep the editable
       // parameter in step with the button, otherwise a later "save" in the
@@ -2042,23 +2193,42 @@
       }
       await loadAgentCli({force: true});
     } catch (error) {
-      $('agentCliHint').textContent = String(error.message);
       notice(`操作失败：${error.message}`, 'error');
     }
   }
 
   async function toggleAgentTakeover() {
     const select = $('agentTakeover');
-    const enable = select.value === 'on';
+    const value = select.value;
+    const enable = value !== 'off';
+    const official = value === 'both';
     select.disabled = true;
     try {
       const data = await api('/api/cursor-agent', {method: 'POST', body: {action: enable ? 'hook-install' : 'hook-remove'}});
-      notice(enable
-        ? `已开启直接接管，重新打开终端后生效${data.path ? `：${data.path}` : ''}`
-        : '已关闭直接接管', 'ok');
+      // "Official + Magpie" pairs the takeover with the catalogue merge in the
+      // same click; the merge restarts the engine, so the notice says so.
+      let restart = '';
+      if (enable) {
+        const current = lastOverview?.settings?.values?.showOfficialModels === true;
+        if (current !== official) {
+          const saved = await api('/api/settings', {method: 'POST', body: {showOfficialModels: official}});
+          if (lastOverview?.settings) lastOverview.settings.values = saved.settings;
+          $('showOfficialModels').value = official ? 'on' : 'off';
+          if (official) restart = '；引擎将在数秒内重启，当前对话可能中断一次';
+        }
+      }
+      notice(!enable
+        ? '已关闭直接接管（官方模型设置保持不变）'
+        : (official
+          ? `已开启直接接管并合并官方模型，重新打开终端后生效${restart}`
+          : `已开启直接接管（仅 Magpie 模型），重新打开终端后生效${data.path ? `：${prettyPath(data.path)}` : ''}`), 'ok');
       await loadAgentCli({force: true});
+      loadStatus({quiet: true});
     } catch (error) {
-      select.value = enable ? 'off' : 'on';
+      // Restore from the server's view rather than guessing the previous value.
+      const installed = agentCli.data?.shellHook?.installed === true;
+      const merged = lastOverview?.settings?.values?.showOfficialModels === true;
+      select.value = !installed ? 'off' : (merged ? 'both' : 'magpie');
       notice(`切换接管失败：${error.message}`, 'error');
     } finally {
       select.disabled = !(agentCli.data?.shellHook?.supported ?? false);
@@ -2066,7 +2236,7 @@
   }
 
   async function copyAgentCli() {
-    const text = $('agentCliCommand').textContent || '';
+    const text = agentCommandText;
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
@@ -2130,7 +2300,7 @@
       $('diagOutput').hidden = false;
       $('diagOutput').textContent = data.exists
         ? `${data.text || '（日志为空）'}\n\n— ${data.name} · ${numberText(data.size)} B${data.truncated ? ' · 仅显示尾部' : ''} —`
-        : `日志文件不存在：${data.path}`;
+        : `日志文件不存在：${prettyPath(data.path)}`;
       $('diagState').textContent = data.exists
         ? `${numberText(data.lines)} 行${data.truncated ? ' · 已截断' : ''}`
         : '未创建';
@@ -2261,7 +2431,7 @@
       const data = await api('/api/diagnostics', {method: 'POST'});
       renderDiagHints(data.hints);
       $('diagState').textContent = '诊断包已保存';
-      notice(`诊断包已保存：${data.file}（日志已脱敏）。`, 'ok');
+      notice(`诊断包已保存：${prettyPath(data.file)}（日志已脱敏）。`, 'ok');
     } catch (error) {
       $('diagState').textContent = '生成失败';
       notice(`诊断包生成失败：${error.message}`, 'error');
@@ -2387,6 +2557,13 @@
     $('agentCliCard').addEventListener('toggle', () => {
       if ($('agentCliCard').open) loadAgentCli();
     });
+    $('grokCliCard').addEventListener('toggle', () => {
+      if ($('grokCliCard').open) loadGrokCli();
+    });
+    $('grokCliInstall').addEventListener('click', () => changeGrokCli('install'));
+    $('grokCliRemove').addEventListener('click', () => changeGrokCli('remove'));
+    $('grokCliCopy').addEventListener('click', copyGrokCli);
+    $('grokTakeover').addEventListener('change', toggleGrokTakeover);
     $('agentCliInstall').addEventListener('click', () => changeAgentCli('install'));
     $('agentCliRemove').addEventListener('click', () => changeAgentCli('remove'));
     $('agentCliEnvInstall').addEventListener('click', () => changeAgentCli('env-hook-install'));

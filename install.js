@@ -7,6 +7,7 @@ import {atomic,restoreProxy} from './lib/settings.js';
 import {paths,run,verifyPackage,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock} from './lib/install.js';
 import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix} from './lib/cursor-agent.js';
 import {installWindowsLaunchEntry,removeWindowsLaunchEntry} from './lib/windows-launch.js';
+import {syncGrokConfig,removeGrokConfig} from './lib/grok-cli.js';
 import {removeOrca,reconcileOrca} from './lib/orca.js';
 import {read as readBridgeSettings} from './lib/bridge-settings.js';
 import platform from './lib/platform.js';
@@ -64,7 +65,8 @@ try {
         const gateFix=removeAgentsWindowLocalLoopFix();
         const orca=removeOrca({root:p.root});
         const entry=removeEntry();
-        console.log(`后台已卸载，Grok Build 代理已还原${wrapper.removed?'，Grok Build CLI 包装器已移除':''}${hook.removed?'，直接接管已关闭':''}${envHook.removed?'，Agents Window 代理环境注入已移除':''}${launchEntry?.restored?.length?'，Windows 开始菜单入口已恢复':''}${gateFix.removed?'，local-loop 覆盖已恢复':''}${orca.ok&&orca.removed?'，Orca 配置已清理':''}${entry.removed?'，官方 cursor-agent 入口已恢复':''}。若从 Magpie 插件页安装，请同时移除该插件。证书、数据及恢复记录保留。`);
+        const grok=removeGrokConfig({home:p.home});
+        console.log(`后台已卸载，Grok Build 代理已还原${wrapper.removed?'，Cursor CLI 包装器已移除':''}${hook.removed?'，Cursor 直接接管已关闭':''}${envHook.removed?'，Agents Window 代理环境注入已移除':''}${launchEntry?.restored?.length?'，Windows 开始菜单入口已恢复':''}${gateFix.removed?'，local-loop 覆盖已恢复':''}${orca.ok&&orca.removed?'，Orca 配置已清理':''}${entry.removed?'，官方 cursor-agent 入口已恢复':''}${grok.removed?'，grok 自定义模型配置已移除':''}。若从 Magpie 插件页安装，请同时移除该插件。证书、数据及恢复记录保留。`);
       } else {
         verifyPackage(source);
         initializeCertificate(platform.enginePathFor(source),p);
@@ -119,12 +121,12 @@ try {
         // the same models. A missing cursor-agent is not an install failure: the
         // wrapper simply forwards to it once the user installs the CLI.
         let cliWrapper=null;
-        try { cliWrapper=installWrapper({root:p.root}); } catch(error) { console.log(`Grok Build CLI 包装器未安装：${error.message}`); }
+        try { cliWrapper=installWrapper({root:p.root}); } catch(error) { console.log(`Cursor CLI 包装器未安装：${error.message}`); }
         // Direct takeover is on by default (the user can switch it off in the
         // console): a marked function block makes plain `cursor-agent` read the
         // bridge environment without touching the official binary.
         let cliHook=null;
-        try { cliHook=installShellHook({root:p.root}); } catch(error) { console.log(`Grok Build CLI 直接接管未启用：${error.message}`); }
+        try { cliHook=installShellHook({root:p.root}); } catch(error) { console.log(`Cursor CLI 直接接管未启用：${error.message}`); }
         // The Agents Window daemon ignores settings.json and the bridge's
         // http.proxy. On POSIX, Cursor's resolved login-shell environment is
         // the injection point; Windows skips that resolution entirely, so a
@@ -140,13 +142,13 @@ try {
         console.log(`已安装 v${manifest.version}。在 Magpie → Agents 选择 Grok Build（Cursor）· Magpie Bridge 和模型；首次连接后重启 Grok Build。`);
         if(cliWrapper) console.log(cliWrapper.onPath
           ? '已安装 cursor-agent 包装器：用 cursor-agent-bridge 启动命令行版即可使用同一套模型。'
-          : `已安装 cursor-agent 包装器（${cliWrapper.path}），该目录不在 PATH；可在控制台「Grok Build CLI 接管」中复制完整启动命令。`);
-        if(cliHook?.installed) console.log(`已在 ${cliHook.path} 启用「接管 Grok Build CLI」；重新打开终端后直接输入 cursor-agent 即可，无需额外命令。`);
+          : `已安装 cursor-agent 包装器（${cliWrapper.path}），该目录不在 PATH；可在控制台「Cursor CLI 接管」中复制完整启动命令。`);
+        if(cliHook?.installed) console.log(`已在 ${cliHook.path} 启用「接管 Cursor CLI」；重新打开终端后直接输入 cursor-agent 即可，无需额外命令。`);
         if(envHook?.installed) console.log(`已启用 Agents Window 代理环境注入（${envHook.path}）；完全退出并重开 Grok Build 后生效。`);
         if(platform.IS_WIN) {
           if(windowsLaunch?.installed) console.log(`已安装 Windows 启动入口（${windowsLaunch.launcher}）；完全退出 Grok Build 后从开始菜单「Grok Build」或「Grok Build (Magpie Bridge)」启动，Agents Window 才会继承桥接代理。`);
           else if(windowsLaunch?.reason==='exe-missing') console.log('未找到 Grok Build 安装位置，跳过 Windows 启动入口；启动一次 Grok Build 后可在控制台点「安装/修复 Windows 启动入口」。');
-          else if(windowsLaunch) console.log(`Windows 启动入口未安装（${windowsLaunch.reason||'未知原因'}）；可在控制台「Grok Build CLI 接管」中重试。`);
+          else if(windowsLaunch) console.log(`Windows 启动入口未安装（${windowsLaunch.reason||'未知原因'}）；可在控制台「Cursor CLI 接管」中重试。`);
         }
         // Orca's chat spawns `cursor-agent acp` directly, so it needs the
         // wrapper as its command override. Orca rewrites its data file on
@@ -156,7 +158,19 @@ try {
         // the bare command name now gets the wrapper and its environment.
         const entry=installEntry({root:p.root});
         if(entry.installed) console.log(`已把 ${entry.path} 指向桥接包装器（官方入口保留为 ${entry.backup}）：Orca 聊天等直接调用 cursor-agent 的程序也会接管。`);
-        else if(entry.reason==='missing') console.log('未找到 ~/.local/bin/cursor-agent（可能尚未安装 Grok Build CLI），跳过入口接管。');
+        else if(entry.reason==='missing') console.log('未找到 ~/.local/bin/cursor-agent（可能尚未安装 Cursor CLI），跳过入口接管。');
+        // Grok's TUI filters the bridge's BYOK models, so it gets its own
+        // injection: a marked [model.*] block pointing at the Magpie gateway.
+        // A missing connection or an absent grok install is skipped, not an error.
+        let grokConnection=null;
+        for(const candidate of platform.current.connectionFiles(p.home)) {
+          try {grokConnection=JSON.parse(fs.readFileSync(candidate,'utf8'));break;} catch { /* next candidate */ }
+        }
+        const grokSettings=readBridgeSettings(p.root);
+        const grok=syncGrokConfig({home:p.home,connection:grokConnection,takeover:grokSettings.grokTakeover,preferences:grokSettings});
+        if(grok.changed) console.log(`已为 grok 写入 ${grok.models} 个 Magpie 模型端点（${grok.path}）；重新打开 grok 即可在菜单选择。`);
+        else if(grok.reason==='conflict') console.log(`未接管 grok：${grok.path} 中已有手动定义的 magpie-* 模型，请在控制台「Grok CLI 接管」中处理。`);
+        else if(grok.reason==='no-connection') console.log('尚未连接 Magpie 模型，grok 模型端点将在连接后由后台自动写入。');
         // Keep Orca's native settings as a best-effort fallback for versions
         // that do honour them; the entry above covers the ones that do not.
         // The console stores the user's choice in bridge-settings.json, so a
