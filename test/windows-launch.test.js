@@ -315,6 +315,51 @@ test('a second install keeps an empty original argument list from the first pass
   assert.equal(manifest.shortcuts[0].originalArgs, '');
 });
 
+test('remove recognises an equivalent path alias of the recorded shortcut', {skip: !IS_WIN, timeout: 60000}, (t) => {
+  const {base, home, environment, root} = workspace(t);
+  const paths = windowsLaunchPaths({root, home, environment, plat: 'win32'});
+  const target = path.join(home, 'Programs', 'cursor', 'Cursor.exe');
+  fs.mkdirSync(path.dirname(target), {recursive: true});
+  fs.writeFileSync(target, 'fake');
+  const official = path.join(paths.userPrograms, 'Grok Build.lnk');
+  createShortcutFile(official, {
+    target: 'C:\\Windows\\System32\\wscript.exe',
+    args: shortcutArguments(paths.launcher),
+    icon: `${target},0`
+  });
+  const backup = `${official}${WINDOWS_SHORTCUT_BACKUP}`;
+  fs.writeFileSync(backup, 'original shortcut bytes');
+
+  // Windows can return the same file as an 8.3 short name or through a
+  // junction while the manifest recorded the other form. Enumeration must not
+  // silently skip its own shortcut, or uninstall leaves a wscript entry.
+  const alias = path.join(base, 'alias programs');
+  powershell(`New-Item -ItemType Junction -Path ${psQuote(alias)} -Target ${psQuote(paths.userPrograms)} | Out-Null`);
+  t.after(() => { try { fs.rmdirSync(alias); } catch { /* already gone */ } });
+  fs.mkdirSync(path.dirname(paths.manifest), {recursive: true});
+  fs.writeFileSync(paths.manifest, JSON.stringify({
+    version: '0.2.51',
+    launcher: paths.launcher,
+    target,
+    shortcuts: [{
+      path: path.join(alias, 'Grok Build.lnk'),
+      backup: path.join(alias, 'Grok Build.lnk.cursor-bridge.bak'),
+      created: false,
+      originalArgs: '',
+      original: {target, arguments: '', workingDirectory: path.dirname(target), iconLocation: ',0'}
+    }],
+    dedicated: null,
+    allUsers: []
+  }));
+
+  const removed = removeWindowsLaunchEntry({root, home, environment, plat: 'win32'});
+  assert.equal(removed.removed, true);
+  assert.equal(removed.restored.length, 1);
+  assert.equal(removed.stranded.length, 0);
+  assert.equal(fs.readFileSync(official, 'utf8'), 'original shortcut bytes');
+  assert.equal(fs.existsSync(backup), false);
+});
+
 test('Windows installs a dedicated Start Menu entry when no per-user shortcut exists', {skip: !IS_WIN, timeout: 120000}, (t) => {
   const {home, environment, root} = workspace(t);
   const paths = windowsLaunchPaths({root, home, environment, plat: 'win32'});
