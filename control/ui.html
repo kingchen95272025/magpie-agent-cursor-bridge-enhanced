@@ -448,26 +448,6 @@
     </div>
   </details>
 
-  <details id="callsCard" class="card db-card">
-    <summary>
-      <span class="db-title"><h2>最近调用</h2><span class="hint">llm_calls · 只读</span></span>
-      <span class="hint db-state" id="callsState">展开时读取</span>
-    </summary>
-    <div class="db-body">
-      <div class="db-toolbar">
-        <label class="hint"><input id="callsErrors" type="checkbox"> 只看错误</label>
-        <label class="hint">条数 <select id="callsLimit">
-          <option value="25" selected>25</option>
-          <option value="50">50</option>
-          <option value="100">100</option>
-        </select></label>
-        <button id="callsRefresh" class="ghost" type="button">刷新</button>
-      </div>
-      <div id="callsHint" class="hint"></div>
-      <div id="callsBody"></div>
-    </div>
-  </details>
-
   <details id="diagCard" class="card db-card">
     <summary>
       <span class="db-title"><h2>日志与诊断</h2><span class="hint">engine / supervisor 日志尾部与诊断包</span></span>

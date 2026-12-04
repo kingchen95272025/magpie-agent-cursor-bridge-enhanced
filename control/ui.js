@@ -200,6 +200,8 @@
     box.hidden = false;
     box.dataset.kind = kind;
     box.textContent = message;
+    // 成功提示是几秒后自动消失的胶囊：连续两条提示时把动画拨回起点，让后一条也完整显示
+    for (const animation of box.getAnimations?.() || []) { animation.currentTime = 0; animation.play(); }
   }
 
   async function loadAgentModels({force = false} = {}) {
@@ -2248,38 +2250,6 @@
     }
   }
 
-  async function loadCalls() {
-    const limit = $('callsLimit').value;
-    const errors = $('callsErrors').checked ? '1' : '0';
-    $('callsState').textContent = '读取中…';
-    try {
-      const data = await api(`/api/calls?limit=${encodeURIComponent(limit)}&errors=${errors}`);
-      if (!data.exists) {
-        $('callsState').textContent = '未创建';
-        $('callsHint').textContent = '数据库尚未创建；轻量模式下没有可读取的调用记录。';
-        $('callsBody').replaceChildren();
-        return;
-      }
-      $('callsState').textContent = `${numberText(data.calls.length)} 条${data.truncated ? ' · 已有更多' : ''}`;
-      $('callsHint').textContent = '时间、模型、状态、耗时、token 与错误摘要；错误内容已脱敏。';
-      const rows = data.calls.map((call) => [
-        {text: timeText(call.created), mono: true},
-        {text: call.model, title: call.id},
-        {text: call.finish ? `${call.status} / ${call.finish}` : call.status},
-        call.durationMs ? `${numberText(call.durationMs)} ms` : '—',
-        `${numberText(call.inputTokens)} / ${numberText(call.outputTokens)} / ${numberText(call.totalTokens)}`,
-        {text: call.error ? shorten(call.error, 90) : '—', title: call.error || ''}
-      ]);
-      $('callsBody').replaceChildren(rows.length
-        ? dbTable(['时间', '模型', '状态', '耗时', 'token（入/出/总）', '错误'], rows)
-        : document.createTextNode('暂无调用记录'));
-    } catch (error) {
-      $('callsState').textContent = '读取失败';
-      $('callsHint').textContent = `读取失败：${error.message}`;
-      $('callsBody').replaceChildren();
-    }
-  }
-
   function renderDiagHints(hints) {
     $('diagHints').replaceChildren(...(hints || []).map((hint) => {
       const node = document.createElement('div');
@@ -2553,9 +2523,6 @@
     $('storeKey').addEventListener('keydown', (event) => {
       if (event.key === 'Enter') loadStoreKeyValue();
     });
-    $('callsCard').addEventListener('toggle', () => {
-      if ($('callsCard').open) loadCalls();
-    });
     $('agentCliCard').addEventListener('toggle', () => {
       if ($('agentCliCard').open) loadAgentCli();
     });
@@ -2578,9 +2545,6 @@
     $('agentCliOrcaRemove').addEventListener('click', () => changeAgentCli('orca-remove'));
     $('agentCliCopy').addEventListener('click', copyAgentCli);
     $('agentTakeover').addEventListener('change', toggleAgentTakeover);
-    $('callsRefresh').addEventListener('click', loadCalls);
-    $('callsErrors').addEventListener('change', loadCalls);
-    $('callsLimit').addEventListener('change', loadCalls);
     $('diagCard').addEventListener('toggle', () => {
       if ($('diagCard').open && !$('diagOutput').dataset.loaded) {
         $('diagOutput').dataset.loaded = '1';
