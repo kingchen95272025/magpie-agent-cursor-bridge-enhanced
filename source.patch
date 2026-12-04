@@ -68,10 +68,44 @@ index 0000000..9590ae9
 + Err("stream closed before successful end".into())
 +}
 diff --git a/server/src/api/cursor/bidi.rs b/server/src/api/cursor/bidi.rs
-index f069981..7c3e6bc 100644
+index f069981..64b83e0 100644
 --- a/server/src/api/cursor/bidi.rs
 +++ b/server/src/api/cursor/bidi.rs
-@@ -160,22 +160,35 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
+@@ -50,18 +50,23 @@ impl DecodedAppend {
+     }
+ 
+     pub fn is_background_task_completion(&self) -> bool {
+-        let Some(agent::agent_client_message::Message::RunRequest(request)) =
+-            self.message.message.as_ref()
++        self.background_completion_action().is_some()
++    }
++
++    pub fn background_completion_action(&self) -> Option<&agent::BackgroundTaskCompletionAction> {
++        let agent::agent_client_message::Message::RunRequest(request) =
++            self.message.message.as_ref()?
++        else {
++            return None;
++        };
++        let agent::conversation_action::Action::BackgroundTaskCompletionAction(action) = request
++            .action
++            .as_ref()
++            .and_then(|action| action.action.as_ref())?
+         else {
+-            return false;
++            return None;
+         };
+-        matches!(
+-            request
+-                .action
+-                .as_ref()
+-                .and_then(|action| action.action.as_ref()),
+-            Some(agent::conversation_action::Action::BackgroundTaskCompletionAction(_))
+-        )
++        Some(action)
+     }
+ 
+     pub fn trace_metadata(&self) -> serde_json::Value {
+@@ -160,22 +165,35 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
          .map(|id| id.request_id.as_str())
          .filter(|id| !id.is_empty())
          .ok_or_else(|| Error::Protocol("BidiAppend request_id is required".into()))?;
@@ -118,10 +152,18 @@ index f069981..7c3e6bc 100644
  }
  
 diff --git a/server/src/api/cursor/handlers.rs b/server/src/api/cursor/handlers.rs
-index 623566a..1d667ac 100644
+index 623566a..6c8ed2d 100644
 --- a/server/src/api/cursor/handlers.rs
 +++ b/server/src/api/cursor/handlers.rs
-@@ -236,6 +236,15 @@ async fn bidi_handler(
+@@ -15,6 +15,7 @@ use crate::{
+         run_sse,
+     },
+     cursor::{
++        conversation::TransportCommand,
+         protocol::{
+             connect,
+             proto::{agent::v1 as agent, aiserver::v1 as ai},
+@@ -236,6 +237,15 @@ async fn bidi_handler(
      let first_model = decoded.model_id().map(str::to_owned);
      let conversation_id = decoded.conversation_id().map(str::to_owned);
      let trace_metadata = decoded.trace_metadata();
@@ -137,7 +179,7 @@ index 623566a..1d667ac 100644
      let trace = registry.trace(&decoded.request_id);
      let local = if let Some(model_id) = decoded.model_id() {
          // 插件模型 ID 只在本地有意义,永远不转发到 Cursor 官方上游。
-@@ -261,15 +270,16 @@ async fn bidi_handler(
+@@ -261,15 +271,16 @@ async fn bidi_handler(
      } else if registry.upstream(&decoded.request_id).await {
          false
      } else {
@@ -162,7 +204,7 @@ index 623566a..1d667ac 100644
      };
      if first_model.is_some() {
          trace.begin(
-@@ -299,22 +309,115 @@ async fn bidi_handler(
+@@ -299,22 +310,158 @@ async fn bidi_handler(
          )
          .await;
      }
@@ -253,43 +295,80 @@ index 623566a..1d667ac 100644
 +            }
 +        }
 +    };
-+    // Grok Build resends the same completion while it has not received the run
-+    // stream yet. Accept only the first delivery inside the retry window so a
-+    // retry never starts another model turn.
-+    if let (Some(conversation_id), Some(tool_call_id)) = (
-+        conversation_id.as_deref().filter(|id| !id.is_empty()),
-+        completion_tool_call_id.filter(|id| !id.is_empty()),
-+    ) {
-+        if !registry
-+            .claim_background_completion(conversation_id, tool_call_id)
-+            .await
++    // Validate the whole batch before touching any deduplication state: a
++    // batch rejected here must not consume the slot its corrected retry needs.
++    if let Some(action) = decoded.background_completion_action() {
++        if let Err(error) =
++            crate::cursor::compile::validate_background_completion_structure(action)
 +        {
-+            tracing::info!(
-+                request_id = %decoded.request_id,
-+                conversation_id,
-+                completion_tool_call_id = tool_call_id,
-+                "duplicate background completion ignored"
-+            );
              trace.request(
                  "bidi_request",
                  body,
--                trace_outcome(
--                    trace_metadata,
--                    false,
+                 trace_outcome(
+                     trace_metadata,
+                     false,
 -                    "invalid_parent",
--                    Some(error.to_string()),
--                ),
-+                trace_outcome(trace_metadata, true, "duplicate_completion", None),
++                    "invalid_completion",
+                     Some(error.to_string()),
+                 ),
              );
--            return Err(error);
-+            return Ok(accepted_response());
+             return Err(error);
          }
 -    };
++    }
++    // Grok Build resends the same completion while it has not received the run
++    // stream yet. A batch that was already accepted is a duplicate: finish the
++    // resend's own stream normally instead of swallowing it without a reply,
++    // which left its RunSSE waiting forever.
++    if let (Some(action), Some(conversation_id)) = (
++        decoded.background_completion_action(),
++        conversation_id.as_deref().filter(|id| !id.is_empty()),
++    ) {
++        let tool_call_ids = crate::cursor::compile::finished_tool_call_ids(action);
++        let mut all_accepted = true;
++        let mut any = false;
++        for tool_call_id in tool_call_ids {
++            any = true;
++            if !registry
++                .background_completion_accepted(conversation_id, tool_call_id)
++                .await
++            {
++                all_accepted = false;
++                break;
++            }
++        }
++        if any && all_accepted {
++            if registry.local(&decoded.request_id).await.is_some() {
++                // The resend shares the original transport; closing it here
++                // would truncate the request that is still running.
++                trace.request(
++                    "bidi_request",
++                    body,
++                    trace_outcome(trace_metadata, true, "duplicate_completion", None),
++                );
++                return Ok(accepted_response());
++            }
++            let handle = registry
++                .get_or_create_for_append(&decoded.request_id, decoded.model_id().is_some())
++                .await?;
++            handle.command(TransportCommand::FinishDuplicate).await?;
++            tracing::info!(
++                request_id = %decoded.request_id,
++                conversation_id,
++                "duplicate background completion finished on its own stream"
++            );
++            trace.request(
++                "bidi_request",
++                body,
++                trace_outcome(trace_metadata, true, "duplicate_completion", None),
++            );
++            return Ok(accepted_response());
++        }
 +    }
      match bidi::append(&registry, decoded, parent).await {
          Ok(_) => trace.request(
              "bidi_request",
-@@ -344,6 +447,17 @@ async fn bidi_handler(
+@@ -344,6 +491,17 @@ async fn bidi_handler(
      Ok(response)
  }
  
@@ -307,7 +386,7 @@ index 623566a..1d667ac 100644
  fn trace_outcome(
      mut metadata: serde_json::Value,
      accepted: bool,
-@@ -368,9 +482,16 @@ async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts,
+@@ -368,9 +526,16 @@ async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts,
      Ok((parts, body))
  }
  
@@ -327,7 +406,7 @@ index 623566a..1d667ac 100644
      match (request_id, tool_call_id) {
          (None, None) => Ok(None),
          (Some(request_id), Some(tool_call_id)) => Ok(Some(TransportParent {
-@@ -383,6 +504,28 @@ fn parent_headers(headers: &HeaderMap) -> Result<Option<TransportParent>> {
+@@ -383,6 +548,28 @@ fn parent_headers(headers: &HeaderMap) -> Result<Option<TransportParent>> {
      }
  }
  
@@ -358,7 +437,7 @@ index 623566a..1d667ac 100644
          .get(name)
 diff --git a/server/src/bin/cursor-magpie-bridge.rs b/server/src/bin/cursor-magpie-bridge.rs
 new file mode 100644
-index 0000000..ffb44a3
+index 0000000..109511c
 --- /dev/null
 +++ b/server/src/bin/cursor-magpie-bridge.rs
 @@ -0,0 +1,231 @@
@@ -432,11 +511,11 @@ index 0000000..ffb44a3
 +    );
 +    let argument = std::env::args().nth(1);
 +    if argument.as_deref() == Some("--version") {
-+        println!("0.2.21");
++        println!("0.2.22");
 +        return Ok(());
 +    }
 +    if argument.as_deref() == Some("--help") || argument.is_none() {
-+        println!("cursor-magpie-bridge 0.2.21\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
++        println!("cursor-magpie-bridge 0.2.22\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
 +        return Ok(());
 +    }
 +    // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -648,7 +727,7 @@ index d2a9810..abdecdc 100644
      #[cfg(unix)]
      fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;
 diff --git a/server/src/cursor/checkpoint/builder.rs b/server/src/cursor/checkpoint/builder.rs
-index 704833a..13ccc1d 100644
+index 704833a..a7ff738 100644
 --- a/server/src/cursor/checkpoint/builder.rs
 +++ b/server/src/cursor/checkpoint/builder.rs
 @@ -160,9 +160,8 @@ impl CheckpointBuilder {
@@ -662,10 +741,22 @@ index 704833a..13ccc1d 100644
          let communicate_update_states_by_parent_tool_call_id = self
              .parent_tool_call_id
              .as_ref()
-@@ -260,6 +259,50 @@ impl CheckpointBuilder {
+@@ -260,6 +259,62 @@ impl CheckpointBuilder {
          }
      }
  
++    /// Resolves the subagent a Task tool call was bound to when it was
++    /// dispatched. A completion notification that arrives without a child id
++    /// can still be attributed through this binding instead of being rejected.
++    pub fn subagent_id_for_tool_call(&self, tool_call_id: &str) -> Option<String> {
++        self.base
++            .subagent_runs_by_parent_tool_call_id
++            .get(tool_call_id)
++            .and_then(|state| state.subagent_id.as_deref())
++            .filter(|id| !id.is_empty())
++            .map(str::to_string)
++    }
++
 +    /// Applies finished background-task notifications to the persisted
 +    /// subagent run states. Without this the checkpoint keeps reporting
 +    /// `Backgrounded` forever, which Cursor renders as "Stopped" even after a
@@ -732,7 +823,7 @@ index dfd0151..09f46b3 100644
              None
          };
 diff --git a/server/src/cursor/compile/break_messages.rs b/server/src/cursor/compile/break_messages.rs
-index 82b89c8..b048d8f 100644
+index 82b89c8..1c2ba40 100644
 --- a/server/src/cursor/compile/break_messages.rs
 +++ b/server/src/cursor/compile/break_messages.rs
 @@ -20,6 +20,7 @@ use super::{context, images};
@@ -773,8 +864,276 @@ index 82b89c8..b048d8f 100644
          action.request_context.as_ref().unwrap_or(&empty_context),
          &action_context.join("\\n\\n"),
          compiler,
+@@ -225,18 +227,26 @@ async fn compile_with_timestamp(
+     .await
+ }
+ 
+-pub(super) fn compile_request_context(
+-    event_id: &str,
++pub(super) fn compile_request_context_text(
+     request_context: &pb::RequestContext,
+-    history: &[CanonicalMessage],
+-) -> Result<Option<CanonicalMessage>> {
++    mcp_mode: context::McpCatalogMode,
++) -> Result<String> {
+     let time = Time::now(
+         request_context
+             .env
+             .as_ref()
+             .map(|env| env.time_zone.as_str()),
+     )?;
+-    let text = context::compile_context(request_context, &time.today);
++    Ok(context::compile_context(request_context, &time.today, mcp_mode))
++}
++
++pub(super) fn compile_request_context(
++    event_id: &str,
++    request_context: &pb::RequestContext,
++    history: &[CanonicalMessage],
++    mcp_mode: context::McpCatalogMode,
++) -> Result<Option<CanonicalMessage>> {
++    let text = compile_request_context_text(request_context, mcp_mode)?;
+     if text.is_empty() {
+         return Ok(None);
+     }
+diff --git a/server/src/cursor/compile/context.rs b/server/src/cursor/compile/context.rs
+index 859ecc5..2a721dd 100644
+--- a/server/src/cursor/compile/context.rs
++++ b/server/src/cursor/compile/context.rs
+@@ -194,7 +194,48 @@ pub fn request_context(request: &pb::AgentRunRequest) -> Option<&pb::RequestCont
+         })
+ }
+ 
+-pub fn compile_context(context: &pb::RequestContext, today: &str) -> String {
++/// How the MCP meta-tool catalogue is rendered into request context.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum McpCatalogMode {
++    /// Full tool descriptions and input schemas. The default for root runs.
++    Full,
++    /// Server identifier, tool name, and a one-line purpose only. A subagent
++    /// with a large catalogue fetches parameters on demand through
++    /// `GetMcpTools`, which keeps the fixed request-context message small.
++    Compact,
++}
++
++/// Full-catalogue size above which a subagent switches to compact rendering.
++pub const MCP_CATALOG_COMPACT_TOKENS: u64 = 8_000;
++
++/// Maximum length of a tool's purpose line in compact mode.
++const MCP_COMPACT_DESCRIPTION_CHARS: usize = 120;
++
++/// Chooses the catalogue rendering for one request. Root runs and small
++/// catalogues keep the full render. The `enabled` flag is not required:
++/// clients that send the meta-tool catalogue do not all set it, and a
++/// subagent whose catalogue alone overflows the budget cannot recover any
++/// other way.
++pub fn mcp_catalog_mode(is_subagent: bool, context: &pb::RequestContext) -> McpCatalogMode {
++    if !is_subagent {
++        return McpCatalogMode::Full;
++    }
++    if mcp_catalog_tokens(context) <= MCP_CATALOG_COMPACT_TOKENS {
++        return McpCatalogMode::Full;
++    }
++    McpCatalogMode::Compact
++}
++
++/// Estimated tokens of the fully rendered MCP catalogue.
++pub fn mcp_catalog_tokens(context: &pb::RequestContext) -> u64 {
++    crate::model::estimate_text_tokens(&compile_mcp_section(context, McpCatalogMode::Full))
++}
++
++pub fn compile_context(
++    context: &pb::RequestContext,
++    today: &str,
++    mcp_mode: McpCatalogMode,
++) -> String {
+     let mut sections = Vec::new();
+     let mut transcripts = None;
+     if let Some(env) = &context.env {
+@@ -289,24 +330,48 @@ pub fn compile_context(context: &pb::RequestContext, today: &str) -> String {
+         ));
+     }
+     {
+-        let servers = context
+-            .mcp_meta_tool_options
+-            .as_ref()
+-            .into_iter()
+-            .flat_map(|options| &options.mcp_descriptors)
+-            .filter_map(compile_mcp_descriptor)
+-            .collect::<Vec<_>>();
+-        if !servers.is_empty() {
+-            sections.push(format!(
+-                "<mcp_meta_tools>\nThe following MCP tools are available. Call a listed tool directly with CallMcpTool without calling GetMcpTools first. If a call returns an error, use it to correct the arguments or authentication and retry when appropriate.\n<mcp_meta_tool_servers>\n{}\n</mcp_meta_tool_servers>\n</mcp_meta_tools>",
+-                servers.join("\n")
+-            ));
++        let section = compile_mcp_section(context, mcp_mode);
++        if !section.is_empty() {
++            sections.push(section);
+         }
+     }
+     sections.join("\n\n")
+ }
+ 
+-fn compile_mcp_descriptor(server: &pb::McpDescriptor) -> Option<String> {
++fn compile_mcp_section(context: &pb::RequestContext, mode: McpCatalogMode) -> String {
++    let servers = context
++        .mcp_meta_tool_options
++        .as_ref()
++        .into_iter()
++        .flat_map(|options| &options.mcp_descriptors)
++        .filter_map(|server| compile_mcp_descriptor(server, mode))
++        .collect::<Vec<_>>();
++    if servers.is_empty() {
++        return String::new();
++    }
++    let guidance = match mode {
++        McpCatalogMode::Full => "The following MCP tools are available. Call a listed tool directly with CallMcpTool without calling GetMcpTools first. If a call returns an error, use it to correct the arguments or authentication and retry when appropriate.",
++        McpCatalogMode::Compact => "The following MCP tools are available. Parameter schemas are omitted to keep the context small. Before calling a tool, call GetMcpTools with {\"server\": \"<server identifier>\", \"toolName\": \"<tool name>\"} to fetch its input schema, then call CallMcpTool with the arguments.",
++    };
++    format!(
++        "<mcp_meta_tools>\n{guidance}\n<mcp_meta_tool_servers>\n{}\n</mcp_meta_tool_servers>\n</mcp_meta_tools>",
++        servers.join("\n")
++    )
++}
++
++fn compact_description(description: &str) -> String {
++    let first_line = description.lines().next().unwrap_or_default().trim();
++    let mut compact = first_line
++        .chars()
++        .take(MCP_COMPACT_DESCRIPTION_CHARS)
++        .collect::<String>();
++    if first_line.chars().count() > MCP_COMPACT_DESCRIPTION_CHARS {
++        compact.push('…');
++    }
++    compact
++}
++
++fn compile_mcp_descriptor(server: &pb::McpDescriptor, mode: McpCatalogMode) -> Option<String> {
+     if server.server_identifier.trim().is_empty() {
+         return None;
+     }
+@@ -316,22 +381,31 @@ fn compile_mcp_descriptor(server: &pb::McpDescriptor) -> Option<String> {
+         .filter(|tool| !tool.tool_name.trim().is_empty())
+         .map(|tool| {
+             let mut lines = vec![format!("<mcp_tool name=\"{}\">", xml(&tool.tool_name))];
+-            if let Some(path) = tool
+-                .definition_path
+-                .as_deref()
+-                .filter(|value| !value.trim().is_empty())
+-            {
+-                lines.push(format!("<definition_path>{}</definition_path>", xml(path)));
++            if mode == McpCatalogMode::Full {
++                if let Some(path) = tool
++                    .definition_path
++                    .as_deref()
++                    .filter(|value| !value.trim().is_empty())
++                {
++                    lines.push(format!("<definition_path>{}</definition_path>", xml(path)));
++                }
+             }
+             if let Some(description) = tool
+                 .description
+                 .as_deref()
+                 .filter(|value| !value.trim().is_empty())
++                .map(|value| match mode {
++                    McpCatalogMode::Full => value.to_string(),
++                    McpCatalogMode::Compact => compact_description(value),
++                })
++                .filter(|value| !value.is_empty())
+             {
+-                lines.push(format!("<description>{}</description>", xml(description)));
++                lines.push(format!("<description>{}</description>", xml(&description)));
+             }
+-            if let Some(schema) = mcp_input_schema(tool) {
+-                lines.push(format!("<input_schema>{}</input_schema>", xml(&schema)));
++            if mode == McpCatalogMode::Full {
++                if let Some(schema) = mcp_input_schema(tool) {
++                    lines.push(format!("<input_schema>{}</input_schema>", xml(&schema)));
++                }
+             }
+             lines.push("</mcp_tool>".into());
+             lines.join("\n")
+@@ -626,4 +700,78 @@ mod tests {
+         merge_local_rules(&mut context, &directory.path().join("nested/rules"));
+         assert!(context.non_file_rules.is_empty());
+     }
++
++    fn mcp_tool(name: &str) -> pb::McpToolDescriptor {
++        pb::McpToolDescriptor {
++            tool_name: name.into(),
++            description: Some("Useful tool description for the test".into()),
++            input_schema_json: Some(format!(
++                "{{\"type\":\"object\",\"properties\":{{\"value\":{{\"type\":\"string\",\"description\":\"{}\"}}}}}}",
++                "x".repeat(400)
++            )),
++            ..Default::default()
++        }
++    }
++
++    fn catalog(tool_count: usize) -> pb::RequestContext {
++        pb::RequestContext {
++            mcp_meta_tool_options: Some(pb::McpMetaToolOptions {
++                enabled: true,
++                mcp_descriptors: vec![pb::McpDescriptor {
++                    server_name: "test-server".into(),
++                    server_identifier: "test-server".into(),
++                    tools: (0..tool_count)
++                        .map(|index| mcp_tool(&format!("tool_{index}")))
++                        .collect(),
++                    ..Default::default()
++                }],
++            }),
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn compact_mode_omits_schemas_and_points_to_get_mcp_tools() {
++        let context = catalog(100);
++        assert_eq!(mcp_catalog_mode(true, &context), McpCatalogMode::Compact);
++
++        let compact = compile_context(&context, "2026-12-04", McpCatalogMode::Compact);
++        assert!(!compact.contains("<input_schema>"));
++        assert!(!compact.contains("<definition_path>"));
++        assert!(compact.contains("GetMcpTools"));
++        assert!(compact.contains("tool_0"));
++
++        let full = compile_context(&context, "2026-12-04", McpCatalogMode::Full);
++        assert!(full.contains("<input_schema>"));
++        assert!(full.contains("without calling GetMcpTools first"));
++    }
++
++    #[test]
++    fn catalog_mode_keeps_full_render_for_root_or_small_catalogs() {
++        let large = catalog(100);
++        assert_eq!(mcp_catalog_mode(false, &large), McpCatalogMode::Full);
++        assert_eq!(mcp_catalog_mode(true, &catalog(1)), McpCatalogMode::Full);
++
++        // The client's `enabled` flag is not the switch: a subagent whose
++        // catalogue exceeds the threshold must compact regardless.
++        let mut unset_flag = large;
++        unset_flag.mcp_meta_tool_options.as_mut().unwrap().enabled = false;
++        assert_eq!(mcp_catalog_mode(true, &unset_flag), McpCatalogMode::Compact);
++    }
++
++    #[test]
++    fn compact_catalog_stays_small_for_the_issue_scenario() {
++        let context = catalog(367);
++        let full = compile_context(&context, "2026-12-04", McpCatalogMode::Full);
++        let compact = compile_context(&context, "2026-12-04", McpCatalogMode::Compact);
++        assert!(
++            crate::model::estimate_text_tokens(&full) > MCP_CATALOG_COMPACT_TOKENS,
++            "367 tools must cross the compact threshold"
++        );
++        assert!(
++            crate::model::estimate_text_tokens(&compact) < 20_000,
++            "the compact catalogue must leave room in a 244.8K budget"
++        );
++        assert_eq!(mcp_catalog_mode(true, &context), McpCatalogMode::Compact);
++    }
+ }
 diff --git a/server/src/cursor/compile/insert_messages.rs b/server/src/cursor/compile/insert_messages.rs
-index 8058221..9b65cb6 100644
+index 8058221..341e47b 100644
 --- a/server/src/cursor/compile/insert_messages.rs
 +++ b/server/src/cursor/compile/insert_messages.rs
 @@ -1,7 +1,10 @@
@@ -789,7 +1148,158 @@ index 8058221..9b65cb6 100644
  
  pub(super) const FOLLOW_UP: &str = concat!(
      "Perform any necessary follow-up actions in response to the subagent completion above. ",
-@@ -141,6 +144,28 @@ pub(super) fn project(
+@@ -26,19 +29,39 @@ pub(super) struct Projection {
+     pub turn_user: pb::UserMessage,
+ }
+ 
+-pub(super) fn project(
++/// Tool call ids of the entries that actually finish a task. Progress and
++/// reparenting notices share the tool call id with the real finish, so they
++/// must never consume its deduplication slot.
++pub(crate) fn finished_tool_call_ids(
+     action: &pb::BackgroundTaskCompletionAction,
+-    mode: i32,
+-) -> Result<Projection> {
++) -> Vec<&str> {
++    action
++        .completions
++        .iter()
++        .filter(|completion| {
++            completion.reason == pb::BackgroundTaskCompletionReason::TaskFinished as i32
++        })
++        .filter_map(|completion| {
++            completion
++                .tool_call_id
++                .as_deref()
++                .filter(|id| !id.is_empty())
++        })
++        .collect()
++}
++
++/// Validates the shape of a completion batch without touching conversation
++/// state. Runs before any deduplication slot is taken, so a rejected batch
++/// never blocks the client's corrected retry.
++pub(crate) fn validate_background_completion_structure(
++    action: &pb::BackgroundTaskCompletionAction,
++) -> Result<()> {
+     if action.completions.is_empty() {
+         return Err(Error::Protocol(
+             "background task completion action contains no completion".into(),
+         ));
+     }
+-
+-    let mut completions = BTreeMap::new();
+-    let mut has_shell = false;
+-    let mut has_subagent = false;
++    let mut seen = std::collections::HashSet::new();
+     for completion in &action.completions {
+         let kind = pb::BackgroundTaskKind::try_from(completion.kind).map_err(|_| {
+             Error::Protocol(format!("unknown background task kind: {}", completion.kind))
+@@ -66,6 +89,54 @@ pub(super) fn project(
+                 "background task completion requires task_id and title".into(),
+             ));
+         }
++        let tool_call_id = completion
++            .tool_call_id
++            .as_deref()
++            .filter(|id| !id.is_empty())
++            .ok_or_else(|| {
++                Error::Protocol("background task completion has no tool_call_id".into())
++            })?;
++        if !seen.insert((kind.as_str_name(), tool_call_id)) {
++            return Err(Error::Protocol(format!(
++                "duplicate background task completion: {}:{tool_call_id}",
++                kind.as_str_name()
++            )));
++        }
++    }
++    Ok(())
++}
++
++pub(super) fn project(
++    action: &pb::BackgroundTaskCompletionAction,
++    mode: i32,
++    resolve_subagent_id: impl Fn(&str) -> Option<String>,
++) -> Result<Projection> {
++    validate_background_completion_structure(action)?;
++
++    let mut completions = BTreeMap::new();
++    let mut has_shell = false;
++    let mut has_subagent = false;
++    for completion in &action.completions {
++        let kind = pb::BackgroundTaskKind::try_from(completion.kind).map_err(|_| {
++            Error::Protocol(format!("unknown background task kind: {}", completion.kind))
++        })?;
++        let reason =
++            pb::BackgroundTaskCompletionReason::try_from(completion.reason).map_err(|_| {
++                Error::Protocol(format!(
++                    "unknown background task completion reason: {}",
++                    completion.reason
++                ))
++            })?;
++        if reason != pb::BackgroundTaskCompletionReason::TaskFinished {
++            continue;
++        }
++        let tool_call_id = completion
++            .tool_call_id
++            .as_deref()
++            .filter(|id| !id.is_empty())
++            .ok_or_else(|| {
++                Error::Protocol("background task completion has no tool_call_id".into())
++            })?;
+         let agent_id = match kind {
+             pb::BackgroundTaskKind::Shell => {
+                 has_shell = true;
+@@ -73,30 +144,28 @@ pub(super) fn project(
+             }
+             pb::BackgroundTaskKind::Subagent => {
+                 has_subagent = true;
+-                Some(
+-                    completion
+-                        .subagent_id
+-                        .as_deref()
+-                        .filter(|id| !id.is_empty())
+-                        .ok_or_else(|| {
+-                            Error::Protocol(
+-                                "background subagent completion has no subagent_id".into(),
+-                            )
+-                        })?,
+-                )
++                // The client may omit the child id on a retry. The parent
++                // checkpoint already bound this tool call to a subagent when
++                // the Task call was dispatched, so recover it before rejecting
++                // the notification.
++                let provided = completion
++                    .subagent_id
++                    .as_deref()
++                    .filter(|id| !id.is_empty())
++                    .map(str::to_string);
++                Some(provided.or_else(|| resolve_subagent_id(tool_call_id)).ok_or_else(
++                    || {
++                        Error::Protocol(
++                            "background subagent completion has no subagent_id".into(),
++                        )
++                    },
++                )?)
+             }
+             pb::BackgroundTaskKind::Unspecified => unreachable!(),
+         };
+-        let tool_call_id = completion
+-            .tool_call_id
+-            .as_deref()
+-            .filter(|id| !id.is_empty())
+-            .ok_or_else(|| {
+-                Error::Protocol("background task completion has no tool_call_id".into())
+-            })?;
+-        let task_identity = agent_id.unwrap_or(&completion.task_id);
++        let task_identity = agent_id.as_deref().unwrap_or(&completion.task_id);
+         let identity = format!("{}:{task_identity}:{tool_call_id}", kind.as_str_name());
+-        let context = completion_context(completion, kind, agent_id)?;
++        let context = completion_context(completion, kind, agent_id.as_deref())?;
+         if completions
+             .insert(identity.clone(), (completion, context))
+             .is_some()
+@@ -141,6 +210,29 @@ pub(super) fn project(
      })
  }
  
@@ -801,8 +1311,9 @@ index 8058221..9b65cb6 100644
 +    mode: i32,
 +    request_context: &pb::RequestContext,
 +    blobs: &BlobSynchronizer,
++    resolve_subagent_id: impl Fn(&str) -> Option<String>,
 +) -> Result<(String, pb::UserMessage, crate::model::CanonicalMessage)> {
-+    let projection = project(action, mode)?;
++    let projection = project(action, mode, resolve_subagent_id)?;
 +    let event_id = projection.turn_user.message_id.clone();
 +    let (message, _) = super::break_messages::compile_background(
 +        event_id.clone(),
@@ -818,18 +1329,106 @@ index 8058221..9b65cb6 100644
  fn status(completion: &pb::BackgroundTaskCompletion) -> Result<pb::BackgroundTaskStatus> {
      let status = pb::BackgroundTaskStatus::try_from(completion.status).map_err(|_| {
          Error::Protocol(format!(
+@@ -208,3 +300,85 @@ fn status_name(status: pb::BackgroundTaskStatus) -> &'static str {
+         pb::BackgroundTaskStatus::Unspecified => unreachable!(),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn completion(
++        subagent_id: Option<&str>,
++        tool_call_id: &str,
++    ) -> pb::BackgroundTaskCompletion {
++        pb::BackgroundTaskCompletion {
++            task_id: "task-1".into(),
++            kind: pb::BackgroundTaskKind::Subagent as i32,
++            status: pb::BackgroundTaskStatus::Success as i32,
++            title: "Subagent task".into(),
++            reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
++            subagent_id: subagent_id.map(str::to_string),
++            tool_call_id: Some(tool_call_id.into()),
++            ..Default::default()
++        }
++    }
++
++    fn action(
++        completions: Vec<pb::BackgroundTaskCompletion>,
++    ) -> pb::BackgroundTaskCompletionAction {
++        pb::BackgroundTaskCompletionAction {
++            completions,
++            ..Default::default()
++        }
++    }
++
++    #[test]
++    fn recovers_missing_subagent_id_from_parent_binding() {
++        let projection = project(
++            &action(vec![completion(None, "call-1")]),
++            pb::AgentMode::Agent as i32,
++            |tool_call_id| (tool_call_id == "call-1").then(|| "agent-1".into()),
++        )
++        .expect("the checkpoint binding should recover the child id");
++        assert!(projection.context.contains("agent_id: agent-1"));
++    }
++
++    #[test]
++    fn rejects_missing_subagent_id_without_parent_binding() {
++        let error = project(
++            &action(vec![completion(None, "call-1")]),
++            pb::AgentMode::Agent as i32,
++            |_| None,
++        )
++        .expect_err("an unbound completion must be rejected");
++        assert!(error.to_string().contains("no subagent_id"));
++    }
++
++    #[test]
++    fn only_finished_notifications_consume_the_dedup_slot() {
++        let mut progress = completion(Some("agent-1"), "call-1");
++        progress.reason = pb::BackgroundTaskCompletionReason::TaskProgress as i32;
++        let batch = action(vec![
++            progress,
++            completion(Some("agent-1"), "call-1"),
++        ]);
++        let ids = finished_tool_call_ids(&batch);
++        assert_eq!(
++            ids,
++            vec!["call-1"],
++            "a progress notice must not reserve the slot of the real finish"
++        );
++    }
++
++    #[test]
++    fn structure_rejects_duplicate_tool_calls_before_any_dedup_state() {
++        let error = validate_background_completion_structure(&action(vec![
++            completion(Some("agent-1"), "call-1"),
++            completion(Some("agent-1"), "call-1"),
++        ]))
++        .expect_err("a batch repeating a tool call must be rejected");
++        assert!(
++            error
++                .to_string()
++                .contains("duplicate background task completion")
++        );
++    }
++}
 diff --git a/server/src/cursor/compile/mod.rs b/server/src/cursor/compile/mod.rs
-index 15817cf..b7b21e2 100644
+index 15817cf..9eecbf7 100644
 --- a/server/src/cursor/compile/mod.rs
 +++ b/server/src/cursor/compile/mod.rs
-@@ -10,4 +10,5 @@ mod run;
+@@ -10,4 +10,7 @@ mod run;
  
  pub use action::*;
  pub(crate) use break_messages::{compile_injection, compile_user_message_action, RuntimeAction};
-+pub(crate) use insert_messages::compile_background_completion;
++pub(crate) use insert_messages::{
++    compile_background_completion, finished_tool_call_ids, validate_background_completion_structure,
++};
  pub use run::*;
 diff --git a/server/src/cursor/compile/run.rs b/server/src/cursor/compile/run.rs
-index b3712ce..efc753c 100644
+index b3712ce..75f3758 100644
 --- a/server/src/cursor/compile/run.rs
 +++ b/server/src/cursor/compile/run.rs
 @@ -43,6 +43,9 @@ pub struct CursorRunContext {
@@ -842,7 +1441,56 @@ index b3712ce..efc753c 100644
  }
  
  pub(crate) struct PrepareDependencies<'a> {
-@@ -352,6 +355,7 @@ pub(crate) async fn prepare(
+@@ -124,6 +127,13 @@ pub(crate) async fn prepare(
+         context::merge_local_rules(&mut request_context, rules_dir);
+     }
+     let request_context = request_context;
++    let mcp_mode =
++        context::mcp_catalog_mode(request.subagent_type_name.is_some(), &request_context);
++    // Compact rendering is a projection detail: the persisted request-context
++    // message is never rewritten, only the model-facing copy is replaced.
++    let request_context_override = (mcp_mode == context::McpCatalogMode::Compact)
++        .then(|| break_messages::compile_request_context_text(&request_context, mcp_mode))
++        .transpose()?;
+     let ActionProjection {
+         mode: mode_number,
+         mut turn_user,
+@@ -133,7 +143,9 @@ pub(crate) async fn prepare(
+         starts_turn,
+         compacting,
+         background_completion,
+-    } = action(request)?;
++    } = action(request, |tool_call_id| {
++        checkpoint.subagent_id_for_tool_call(tool_call_id)
++    })?;
+     let checkpoint_mode = if request.subagent_type_name.is_some() {
+         Mode::Subagent
+     } else {
+@@ -191,6 +203,7 @@ pub(crate) async fn prepare(
+             "identity",
+             &request_context,
+             base_messages.as_deref().unwrap_or_default(),
++            mcp_mode,
+         )?
+     } else {
+         None
+@@ -235,6 +248,7 @@ pub(crate) async fn prepare(
+                     event_id,
+                     &request_context,
+                     base_messages.as_deref().unwrap_or_default(),
++                    mcp_mode,
+                 )?,
+             }
+         }
+@@ -339,6 +353,7 @@ pub(crate) async fn prepare(
+             initial_messages,
+             action,
+             base_checkpoint_id,
++            request_context_override,
+         },
+         CursorRunContext {
+             request_id: request_id.into(),
+@@ -352,6 +367,7 @@ pub(crate) async fn prepare(
              checkpoint_prompt,
              compacting,
              background_completion,
@@ -850,7 +1498,19 @@ index b3712ce..efc753c 100644
          },
      ))
  }
-@@ -423,18 +427,22 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
+@@ -399,7 +415,10 @@ fn execution_run_id(request_id: &str) -> RunId {
+     RunId::new(format!("{request_id}:{}", &execution_id[..8]))
+ }
+ 
+-fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
++fn action(
++    request: &pb::AgentRunRequest,
++    resolve_subagent_id: impl Fn(&str) -> Option<String>,
++) -> Result<ActionProjection> {
+     let conversation_mode = request
+         .conversation_state
+         .as_ref()
+@@ -423,18 +442,22 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
      };
      match action {
          pb::conversation_action::Action::UserMessageAction(action) => {
@@ -878,8 +1538,17 @@ index b3712ce..efc753c 100644
              }
              if user.text.trim() == "/summarize" {
                  return Ok(ActionProjection {
+@@ -474,7 +497,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
+             })
+         }
+         pb::conversation_action::Action::BackgroundTaskCompletionAction(action) => {
+-            let projection = insert_messages::project(action, mode)?;
++            let projection = insert_messages::project(action, mode, resolve_subagent_id)?;
+             let event_id = projection.turn_user.message_id.clone();
+             Ok(ActionProjection {
+                 mode,
 diff --git a/server/src/cursor/conversation/command.rs b/server/src/cursor/conversation/command.rs
-index 4ba5f2b..bfb8fbd 100644
+index 4ba5f2b..def68a6 100644
 --- a/server/src/cursor/conversation/command.rs
 +++ b/server/src/cursor/conversation/command.rs
 @@ -4,7 +4,10 @@ use crate::{cursor::protocol::proto::agent::v1 as pb, Error};
@@ -894,7 +1563,7 @@ index 4ba5f2b..bfb8fbd 100644
      Transport(TransportFinish),
  }
  
-@@ -25,5 +28,11 @@ pub enum TransportCommand {
+@@ -25,5 +28,14 @@ pub enum TransportCommand {
          generation: u64,
          finish: RunFinish,
      },
@@ -904,23 +1573,27 @@ index 4ba5f2b..bfb8fbd 100644
 +    WakeBackgroundCompletion {
 +        action: Box<pb::BackgroundTaskCompletionAction>,
 +    },
++    /// A resend of a completion that was already accepted. The transport that
++    /// carried the resend ends normally without touching the original run.
++    FinishDuplicate,
      Disconnect,
  }
 diff --git a/server/src/cursor/conversation/output.rs b/server/src/cursor/conversation/output.rs
-index 55dd9b6..e199f73 100644
+index 55dd9b6..5668968 100644
 --- a/server/src/cursor/conversation/output.rs
 +++ b/server/src/cursor/conversation/output.rs
-@@ -14,7 +14,8 @@ use crate::{
+@@ -14,7 +14,9 @@ use crate::{
              CheckpointBuilder,
          },
          compile::{
 -            compile_injection, compile_user_message_action, CursorRunContext, RuntimeAction,
 +            compile_background_completion, compile_injection, compile_user_message_action,
++            finished_tool_call_ids,
 +            CursorRunContext, RuntimeAction,
          },
          prompting::PromptCompiler,
          protocol::events,
-@@ -243,6 +244,17 @@ impl ConversationOutput {
+@@ -243,6 +245,17 @@ impl ConversationOutput {
                          )
                          .await?;
                      }
@@ -938,7 +1611,7 @@ index 55dd9b6..e199f73 100644
                  },
                  Input::RuntimeAction(None) => {
                      return Err(Error::Protocol("runtime action channel closed".into()));
-@@ -555,6 +567,30 @@ impl ConversationOutput {
+@@ -555,6 +568,30 @@ impl ConversationOutput {
                                  self.handle
                                      .emit(&codec::tool_completed(call, &completion))?;
                                  presentation.tool_completed(&completion);
@@ -969,7 +1642,7 @@ index 55dd9b6..e199f73 100644
                              }
                              completed.insert(call_id.clone());
                              tool_round_settled = snapshot.status == ToolRoundStatus::Settled;
-@@ -746,11 +782,19 @@ impl ConversationOutput {
+@@ -746,11 +783,19 @@ impl ConversationOutput {
                                      for _ in 0..3 {
                                          self.checkpoint.publish(&self.handle, &checkpoint).await?;
                                      }
@@ -990,7 +1663,7 @@ index 55dd9b6..e199f73 100644
                                  self.handle.emit(&events::turn_ended(turn_usage))?;
                                  self.checkpoint
                                      .publish(&self.handle, &checkpoints.staged)
-@@ -762,7 +806,9 @@ impl ConversationOutput {
+@@ -762,7 +807,9 @@ impl ConversationOutput {
                                      ttft_breakdown: None,
                                      message: Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(checkpoints.settled)),
                                  })?;
@@ -1001,7 +1674,7 @@ index 55dd9b6..e199f73 100644
                              }
                              RunOutcome::Cancelled => {
                                  worker.abort();
-@@ -865,6 +911,41 @@ impl ConversationOutput {
+@@ -865,6 +912,52 @@ impl ConversationOutput {
          .await
      }
  
@@ -1023,6 +1696,7 @@ index 55dd9b6..e199f73 100644
 +            self.context.mode,
 +            &self.context.request_context,
 +            &self.blob_sync,
++            |tool_call_id| self.checkpoint.subagent_id_for_tool_call(tool_call_id),
 +        )
 +        .await?;
 +        self.queue_injection(
@@ -1037,28 +1711,53 @@ index 55dd9b6..e199f73 100644
 +                interrupted_tool_calls,
 +            },
 +        )
-+        .await
++        .await?;
++        // The completion is now queued for the conversation. Only from this
++        // point on may a resend be treated as a duplicate: a rejected batch
++        // must never consume a deduplication slot.
++        let conversation_id = self.context.exec.conversation_id.clone();
++        for tool_call_id in finished_tool_call_ids(&action) {
++            self.registry
++                .mark_background_completion(&conversation_id, tool_call_id)
++                .await;
++        }
++        Ok(())
 +    }
 +
      async fn forward_injection(
          &mut self,
          action: pb::InjectContextAction,
 diff --git a/server/src/cursor/conversation/registry.rs b/server/src/cursor/conversation/registry.rs
-index 7a97a40..dcf3056 100644
+index 7a97a40..7aadb6b 100644
 --- a/server/src/cursor/conversation/registry.rs
 +++ b/server/src/cursor/conversation/registry.rs
-@@ -1,6 +1,9 @@
+@@ -1,6 +1,10 @@
  //! Maps conversation IDs to active conversation runtimes.
  
 -use std::{collections::HashMap, sync::Arc};
 +use std::{
 +    collections::{HashMap, HashSet},
 +    sync::Arc,
++    time::{Duration, Instant},
 +};
  
  use tokio::sync::{mpsc, Mutex, Notify};
  
-@@ -33,6 +36,13 @@ pub(crate) struct ConversationDependencies {
+@@ -15,6 +19,13 @@ use crate::{
+ 
+ use super::{CompiledMessages, MessageDelivery, PendingMessages, TransportCommand};
+ 
++/// How long an accepted completion keeps blocking identical resends.
++const BACKGROUND_COMPLETION_RETRY_WINDOW: Duration = Duration::from_secs(5 * 60);
++
++fn background_completion_key(conversation_id: &str, tool_call_id: &str) -> String {
++    format!("{conversation_id}\u{0}{tool_call_id}")
++}
++
+ #[derive(Clone)]
+ pub struct ConversationRegistry {
+     inner: Arc<RegistryInner>,
+@@ -33,6 +44,17 @@ pub(crate) struct ConversationDependencies {
  struct RegistryInner {
      current: Mutex<HashMap<ConversationId, ActiveRun>>,
      pending: Mutex<HashMap<ConversationId, PendingMessages>>,
@@ -1069,19 +1768,24 @@ index 7a97a40..dcf3056 100644
 +    /// Live conversations by Cursor request id. A finished subagent uses the
 +    /// parent request id from its headers to find the transport to wake.
 +    transports: Mutex<HashMap<String, TransportHandle>>,
++    /// Background completions already queued for a conversation, keyed by
++    /// conversation and tool call id. Recorded only after the notification was
++    /// accepted, so a rejected batch never blocks the corrected retry.
++    background_completions: Mutex<HashMap<String, Instant>>,
      changed: Notify,
      pub dependencies: ConversationDependencies,
  }
-@@ -55,6 +65,8 @@ impl ConversationRegistry {
+@@ -55,6 +77,9 @@ impl ConversationRegistry {
              inner: Arc::new(RegistryInner {
                  current: Mutex::new(HashMap::new()),
                  pending: Mutex::new(HashMap::new()),
 +                background_subagents: Mutex::new(HashMap::new()),
 +                transports: Mutex::new(HashMap::new()),
++                background_completions: Mutex::new(HashMap::new()),
                  changed: Notify::new(),
                  dependencies: ConversationDependencies {
                      store,
-@@ -71,6 +83,74 @@ impl ConversationRegistry {
+@@ -71,6 +96,74 @@ impl ConversationRegistry {
          &self.inner.dependencies
      }
  
@@ -1156,8 +1860,39 @@ index 7a97a40..dcf3056 100644
      pub(crate) fn bind_transport(
          &self,
          handle: TransportHandle,
+@@ -157,6 +250,30 @@ impl ConversationRegistry {
+         result
+     }
+ 
++    /// Whether the same completion was already queued for this conversation
++    /// within the retry window.
++    pub async fn background_completion_accepted(
++        &self,
++        conversation_id: &str,
++        tool_call_id: &str,
++    ) -> bool {
++        let now = Instant::now();
++        let mut completions = self.inner.background_completions.lock().await;
++        completions
++            .retain(|_, accepted| now.duration_since(*accepted) < BACKGROUND_COMPLETION_RETRY_WINDOW);
++        completions.contains_key(&background_completion_key(conversation_id, tool_call_id))
++    }
++
++    /// Records an accepted completion after it was queued into the
++    /// conversation. Only from this point on may a resend be deduplicated.
++    pub async fn mark_background_completion(&self, conversation_id: &str, tool_call_id: &str) {
++        let mut completions = self.inner.background_completions.lock().await;
++        completions.insert(
++            background_completion_key(conversation_id, tool_call_id),
++            Instant::now(),
++        );
++    }
++
+     pub(crate) async fn release(&self, conversation_id: &ConversationId, run_id: &RunId) {
+         let mut current = self.inner.current.lock().await;
+         if current
 diff --git a/server/src/cursor/conversation/runtime.rs b/server/src/cursor/conversation/runtime.rs
-index dae5cf5..eefc927 100644
+index dae5cf5..d97df9e 100644
 --- a/server/src/cursor/conversation/runtime.rs
 +++ b/server/src/cursor/conversation/runtime.rs
 @@ -67,6 +67,7 @@ impl ConversationRuntime {
@@ -1191,10 +1926,16 @@ index dae5cf5..eefc927 100644
                              let Some(generation) = current.as_ref() else {
                                  super::finish_success(&handle);
                                  break;
-@@ -145,6 +153,55 @@ impl ConversationRuntime {
+@@ -145,6 +153,61 @@ impl ConversationRuntime {
                      }
                  };
                  match command {
++                    TransportCommand::FinishDuplicate => {
++                        // This transport carried nothing but a duplicate
++                        // completion; finish its stream normally.
++                        super::finish_success(&handle);
++                        break;
++                    }
 +                    TransportCommand::WakeBackgroundCompletion { action } => {
 +                        wake_pending.extend(action.completions);
 +                        if wake_in_progress {
@@ -1247,7 +1988,7 @@ index dae5cf5..eefc927 100644
                      TransportCommand::Disconnect => {
                          handle.mark_disconnected();
                          if let Some(generation) = current.as_ref() {
-@@ -179,18 +236,64 @@ impl ConversationRuntime {
+@@ -179,18 +242,64 @@ impl ConversationRuntime {
                              continue;
                          }
                          match finish {
@@ -1313,7 +2054,7 @@ index dae5cf5..eefc927 100644
                      }
                      TransportCommand::Append { seqno, message } => {
                          for (_seqno, message) in inbox.push(seqno, *message) {
-@@ -435,6 +538,57 @@ impl ConversationRuntime {
+@@ -435,6 +544,57 @@ impl ConversationRuntime {
                                              )
                                              .await;
                                          }
@@ -1371,7 +2112,7 @@ index dae5cf5..eefc927 100644
                                          Some(pb::conversation_action::Action::CancelAction(_)) => {
                                              if let Some(generation) = current.as_ref() {
                                                  if let Some(run) = generation.run.lock().clone() {
-@@ -506,6 +660,7 @@ impl ConversationRuntime {
+@@ -506,6 +666,7 @@ impl ConversationRuntime {
                      }
                  }
              }
@@ -1379,24 +2120,87 @@ index dae5cf5..eefc927 100644
          });
      }
  }
-@@ -631,6 +786,16 @@ fn spawn_run_request(
+@@ -631,6 +792,46 @@ fn spawn_run_request(
              handle.parent().map(|parent| parent.tool_call_id.clone()),
              request.conversation_state.clone(),
          );
++        let mut completion_tool_call_ids = Vec::new();
 +        if let Some(pb::conversation_action::Action::BackgroundTaskCompletionAction(action)) =
 +            request.action.as_ref().and_then(|action| action.action.as_ref())
 +        {
++            let tool_call_ids = compile::finished_tool_call_ids(action);
++            // A completion that was already accepted must not prepare another
++            // generation. The handler checks this before dispatching, but the
++            // same guard here covers wake-ups and any other transport entry.
++            if let Some(conversation_id) = request
++                .conversation_id
++                .as_deref()
++                .filter(|id| !id.is_empty())
++            {
++                let mut all_accepted = !tool_call_ids.is_empty();
++                for tool_call_id in &tool_call_ids {
++                    if !registry
++                        .background_completion_accepted(conversation_id, tool_call_id)
++                        .await
++                    {
++                        all_accepted = false;
++                        break;
++                    }
++                }
++                if all_accepted {
++                    tracing::info!(
++                        request_id = handle.request_id(),
++                        "duplicate background completion run finished"
++                    );
++                    super::finish_success(&handle);
++                    return;
++                }
++            }
 +            tracing::info!(
 +                request_id = handle.request_id(),
 +                completions = action.completions.len(),
 +                "background completion run request"
 +            );
 +            checkpoint.record_subagent_completions(action);
++            completion_tool_call_ids.extend(tool_call_ids.into_iter().map(str::to_string));
 +        }
          let prepared = tokio::select! {
              biased;
              _ = generation.superseded.cancelled() => return,
-@@ -804,6 +969,80 @@ fn spawn_run_request(
+@@ -681,7 +882,7 @@ fn spawn_run_request(
+                 .first()
+                 .and_then(|message| message.runtime_event_id.clone())
+                 .unwrap_or_else(|| format!("background:{}", prepared.run_id));
+-            match registry
++            let delivery = registry
+                 .deliver(
+                     &prepared.conversation_id,
+                     CompiledMessages {
+@@ -691,8 +892,21 @@ fn spawn_run_request(
+                         delivery: MessageDelivery::InsertMessages,
+                     },
+                 )
+-                .await
+-            {
++                .await;
++            // The notification is queued now (or left in `pending` for the
++            // next generation). Only from this point on may a resend be
++            // deduplicated; StaleTarget is the one result that never queues.
++            if !matches!(delivery, CommandResult::StaleTarget) {
++                for tool_call_id in &completion_tool_call_ids {
++                    registry
++                        .mark_background_completion(
++                            prepared.conversation_id.as_str(),
++                            tool_call_id,
++                        )
++                        .await;
++                }
++            }
++            match delivery {
+                 CommandResult::Applied | CommandResult::Duplicate => {
+                     if !generation.superseded.is_cancelled() {
+                         let _ = handle
+@@ -804,6 +1018,80 @@ fn spawn_run_request(
              }
          };
          let _ = core_run.await;
@@ -2040,58 +2844,35 @@ index c882804..5851b8c 100644
 +    }
 +}
 diff --git a/server/src/cursor/transport/registry.rs b/server/src/cursor/transport/registry.rs
-index 687987c..8346537 100644
+index 687987c..c9ca17b 100644
 --- a/server/src/cursor/transport/registry.rs
 +++ b/server/src/cursor/transport/registry.rs
-@@ -6,6 +6,7 @@ use std::{
-         atomic::{AtomicU64, Ordering},
-         Arc,
-     },
-+    time::{Duration, Instant},
- };
- 
- use tokio::sync::{mpsc, Mutex, Notify};
-@@ -33,6 +34,10 @@ struct RegistryInner {
-     local: Mutex<HashMap<String, LocalTransport>>,
-     next_local_generation: AtomicU64,
-     upstream: Mutex<HashMap<String, u64>>,
-+    /// Background completions already accepted, keyed by conversation and tool
-+    /// call id. The client retries the same completion when it misses the run
-+    /// stream, and every retry must not start another model turn.
-+    background_completions: Mutex<HashMap<String, Instant>>,
-     route_changed: Notify,
-     store: Store,
-     traces: CursorTraceService,
-@@ -115,6 +120,7 @@ impl TransportRegistry {
-                 local: Mutex::new(HashMap::new()),
-                 next_local_generation: AtomicU64::new(1),
-                 upstream: Mutex::new(HashMap::new()),
-+                background_completions: Mutex::new(HashMap::new()),
-                 route_changed: Notify::new(),
-                 traces: CursorTraceService::new(store.clone()),
-                 conversations: ConversationRegistry::new(
-@@ -231,6 +237,26 @@ impl TransportRegistry {
+@@ -231,6 +231,30 @@ impl TransportRegistry {
          self.inner.upstream.lock().await.contains_key(request_id)
      }
  
-+    /// Claims a background task completion. Returns `false` when the same
-+    /// completion was already accepted within the retry window, so a client
-+    /// resending it does not start a second model turn.
-+    pub async fn claim_background_completion(
++    /// Whether the same completion was already accepted within the retry
++    /// window. This is a read-only probe: the slot is only recorded after the
++    /// completion has actually been queued into the conversation, so a batch
++    /// rejected by validation never blocks the client's corrected retry.
++    pub async fn background_completion_accepted(
 +        &self,
 +        conversation_id: &str,
 +        tool_call_id: &str,
 +    ) -> bool {
-+        const RETRY_WINDOW: Duration = Duration::from_secs(5 * 60);
-+        let now = Instant::now();
-+        let mut completions = self.inner.background_completions.lock().await;
-+        completions.retain(|_, accepted| now.duration_since(*accepted) < RETRY_WINDOW);
-+        let key = format!("{conversation_id}\u{0}{tool_call_id}");
-+        if completions.contains_key(&key) {
-+            return false;
-+        }
-+        completions.insert(key, now);
-+        true
++        self.inner
++            .conversations
++            .background_completion_accepted(conversation_id, tool_call_id)
++            .await
++    }
++
++    /// Records an accepted completion after it was queued. Later resends stop
++    /// starting another model turn until the retry window expires.
++    pub async fn mark_background_completion(&self, conversation_id: &str, tool_call_id: &str) {
++        self.inner
++            .conversations
++            .mark_background_completion(conversation_id, tool_call_id)
++            .await;
 +    }
 +
      pub async fn wait_route(&self, request_id: &str) -> TransportRoute {
@@ -2147,6 +2928,234 @@ index 7c50336..582da2b 100644
      pub async fn proxy_port(&self) -> Option<u16> {
          self.inner.proxy.lock().await.port()
      }
+diff --git a/server/src/model/projection.rs b/server/src/model/projection.rs
+index c6a7774..8bcdde2 100644
+--- a/server/src/model/projection.rs
++++ b/server/src/model/projection.rs
+@@ -29,6 +29,48 @@ pub struct ProjectedMessage {
+     pub content: ProjectedContent,
+ }
+ 
++/// Keeps only the newest request-context message and optionally swaps its
++/// text for the compact rendering used by this run. Stored messages stay
++/// untouched; this only shapes the model-facing projection and the compaction
++/// budget, so old catalogues never re-enter the model.
++pub fn project_request_context_once(
++    messages: &[CanonicalMessage],
++    override_text: Option<&str>,
++) -> Vec<CanonicalMessage> {
++    let Some(newest) = messages
++        .iter()
++        .rposition(|message| message.message_id.starts_with("request-context:"))
++    else {
++        return messages.to_vec();
++    };
++    messages
++        .iter()
++        .enumerate()
++        .filter(|(index, message)| {
++            !message.message_id.starts_with("request-context:") || *index == newest
++        })
++        .map(|(index, message)| {
++            if index == newest {
++                if let Some(text) = override_text.filter(|text| !text.is_empty()) {
++                    if let MessageContent::Parts { parts } = &message.content {
++                        if matches!(parts.as_slice(), [ContentPart::Text { .. }]) {
++                            return CanonicalMessage {
++                                content: MessageContent::Parts {
++                                    parts: vec![ContentPart::Text {
++                                        text: text.to_string(),
++                                    }],
++                                },
++                                ..message.clone()
++                            };
++                        }
++                    }
++                }
++            }
++            message.clone()
++        })
++        .collect()
++}
++
+ pub fn project_messages(messages: &[CanonicalMessage]) -> Result<Vec<ProjectedMessage>> {
+     let mut projected = Vec::new();
+     let mut index = 0;
+@@ -216,4 +258,51 @@ mod tests {
+         };
+         assert_eq!(calls[0].name, "multi_tool_use_parallel");
+     }
++
++    fn request_context(id: &str, text: &str) -> CanonicalMessage {
++        CanonicalMessage::text(id, Role::User, Origin::Prompt, text)
++    }
++
++    #[test]
++    fn request_context_projection_keeps_only_the_newest_copy() {
++        let messages = [
++            request_context("request-context:a", "old full catalogue"),
++            CanonicalMessage::text("user-1", Role::User, Origin::Prompt, "hello"),
++            request_context("request-context:b", "new full catalogue"),
++        ];
++
++        let projected = project_request_context_once(&messages, Some("compact catalogue"));
++        let contexts = projected
++            .iter()
++            .filter(|message| message.message_id.starts_with("request-context:"))
++            .collect::<Vec<_>>();
++        assert_eq!(contexts.len(), 1);
++        assert_eq!(contexts[0].message_id, "request-context:b");
++        let MessageContent::Parts { parts } = &contexts[0].content else {
++            panic!("expected textual request context");
++        };
++        assert_eq!(
++            parts,
++            &vec![ContentPart::Text {
++                text: "compact catalogue".into()
++            }]
++        );
++        // The stored messages were not modified.
++        assert!(matches!(
++            &messages[2].content,
++            MessageContent::Parts { parts } if parts == &vec![ContentPart::Text { text: "new full catalogue".into() }]
++        ));
++    }
++
++    #[test]
++    fn request_context_projection_without_context_is_a_copy() {
++        let messages = [CanonicalMessage::text(
++            "user-1",
++            Role::User,
++            Origin::Prompt,
++            "hello",
++        )];
++        let projected = project_request_context_once(&messages, Some("ignored"));
++        assert_eq!(projected, messages);
++    }
+ }
+diff --git a/server/src/model/run.rs b/server/src/model/run.rs
+index 6ccc010..b4f73a8 100644
+--- a/server/src/model/run.rs
++++ b/server/src/model/run.rs
+@@ -57,4 +57,9 @@ pub struct PreparedRun {
+     pub initial_messages: Vec<CanonicalMessage>,
+     pub action: RunAction,
+     pub base_checkpoint_id: CheckpointId,
++    /// Compact MCP catalogue text that replaces the newest request-context
++    /// message while projecting model input. Persisted messages are not
++    /// rewritten; this only keeps old catalogues out of the budget.
++    #[serde(default)]
++    pub request_context_override: Option<String>,
+ }
+diff --git a/server/src/model/token_count.rs b/server/src/model/token_count.rs
+index 20a7e59..a8b8104 100644
+--- a/server/src/model/token_count.rs
++++ b/server/src/model/token_count.rs
+@@ -82,7 +82,7 @@ fn estimate_json_tokens(value: &impl serde::Serialize) -> u64 {
+         .unwrap_or_default()
+ }
+ 
+-fn estimate_text_tokens(text: &str) -> u64 {
++pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+     let text = text.trim();
+     if text.is_empty() {
+         return 0;
+diff --git a/server/src/run/compaction.rs b/server/src/run/compaction.rs
+index a42238f..26891a8 100644
+--- a/server/src/run/compaction.rs
++++ b/server/src/run/compaction.rs
+@@ -211,8 +211,9 @@ pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
+ mod tests {
+     use super::*;
+     use crate::model::{
+-        project_messages, CheckpointId, ContentPart, ConversationId, ModelSpec, Origin, PromptSpec,
+-        Role, RunAction, RunId, RunKind,
++        project_messages, project_request_context_once, CanonicalMessage, CheckpointId,
++        ContentPart, ConversationId, ModelSpec, Origin, PromptSpec, Role, RunAction, RunId,
++        RunKind,
+     };
+ 
+     fn prepared(context_window_tokens: u64) -> PreparedRun {
+@@ -231,6 +232,7 @@ mod tests {
+             initial_messages: Vec::new(),
+             action: RunAction::Start,
+             base_checkpoint_id: CheckpointId(1),
++            request_context_override: None,
+         }
+     }
+ 
+@@ -505,4 +507,28 @@ mod tests {
+             .unwrap_err()
+             .contains("context overflow after compaction"));
+     }
++
++    #[test]
++    fn compact_request_context_projection_fits_the_budget() {
++        let prepared = prepared(40_000);
++        let full = CanonicalMessage::text(
++            "request-context:identity",
++            Role::User,
++            Origin::Prompt,
++            "x".repeat(200_000),
++        );
++
++        let raw = project_messages(&[full.clone()]).unwrap();
++        assert!(
++            validate_compacted(&prepared, &raw).is_err(),
++            "the persisted full catalogue alone must overflow the budget"
++        );
++
++        let compact = project_request_context_once(&[full], Some("compact catalogue"));
++        let projected = project_messages(&compact).unwrap();
++        assert!(
++            validate_compacted(&prepared, &projected).is_ok(),
++            "the compact projection must fit the same budget"
++        );
++    }
+ }
+diff --git a/server/src/run/engine.rs b/server/src/run/engine.rs
+index fdd0393..cc943b2 100644
+--- a/server/src/run/engine.rs
++++ b/server/src/run/engine.rs
+@@ -186,7 +186,10 @@ impl RunEngine {
+                 return (RunOutcome::Cancelled, usage);
+             }
+             let messages = match self.store.load_checkpoint_messages(checkpoint).await {
+-                Ok(messages) => messages,
++                Ok(messages) => crate::model::project_request_context_once(
++                    &messages,
++                    prepared.request_context_override.as_deref(),
++                ),
+                 Err(error) => return (RunOutcome::Failed(error.into()), usage),
+             };
+             let history = match crate::model::project_messages(&messages) {
+@@ -417,7 +420,10 @@ impl RunEngine {
+                             };
+                             let messages =
+                                 match self.store.load_checkpoint_messages(checkpoint).await {
+-                                    Ok(messages) => messages,
++                                    Ok(messages) => crate::model::project_request_context_once(
++                                        &messages,
++                                        prepared.request_context_override.as_deref(),
++                                    ),
+                                     Err(error) => return (RunOutcome::Failed(error.into()), usage),
+                                 };
+                             match self
+@@ -907,7 +913,13 @@ impl RunEngine {
+         let mut replacement = retained_request_context.into_iter().collect::<Vec<_>>();
+         replacement.push(summary_message);
+         replacement.extend(prepared.initial_messages.iter().cloned());
+-        let projected_replacement = crate::model::project_messages(&replacement)
++        // Persisted replacement keeps the original request-context; only the
++        // projection used for the budget check gets the compact catalogue.
++        let projected_replacement = crate::model::project_request_context_once(
++            &replacement,
++            prepared.request_context_override.as_deref(),
++        );
++        let projected_replacement = crate::model::project_messages(&projected_replacement)
+             .map_err(|error| RunOutcome::Failed(error.into()))?;
+         super::compaction::validate_compacted(prepared, &projected_replacement)
+             .map_err(|message| RunOutcome::Failed(RunFailure::Protocol(message)))?;
 diff --git a/server/src/store/models.rs b/server/src/store/models.rs
 index 6d29d3c..f47ac3e 100644
 --- a/server/src/store/models.rs
@@ -2238,3 +3247,133 @@ index 1403cf8..39bd019 100644
          migrations::run(&pool, &database_path).await?;
          Ok(Self {
              pool,
+diff --git a/server/tests/conversation_delivery.rs b/server/tests/conversation_delivery.rs
+index 74ab3ec..803572b 100644
+--- a/server/tests/conversation_delivery.rs
++++ b/server/tests/conversation_delivery.rs
+@@ -116,7 +116,12 @@ async fn background_subagent_completion_starts_a_simulated_parent_turn() {
+         .unwrap();
+     drive_completion(
+         &second,
+-        completion_run("child-id-2", "reusable-parent-run-2", checkpoint),
++        completion_run_with_tool_call(
++            "child-id-2",
++            "reusable-parent-run-2",
++            checkpoint,
++            "task-call-2",
++        ),
+     )
+     .await;
+ 
+@@ -132,7 +137,7 @@ async fn background_subagent_completion_starts_a_simulated_parent_turn() {
+         runtime_ids,
+         [
+             "runtime:background-completed:BACKGROUND_TASK_KIND_SUBAGENT:child-id:task-call",
+-            "runtime:background-completed:BACKGROUND_TASK_KIND_SUBAGENT:child-id-2:task-call"
++            "runtime:background-completed:BACKGROUND_TASK_KIND_SUBAGENT:child-id-2:task-call-2"
+         ]
+     );
+ }
+@@ -174,10 +179,11 @@ async fn background_completion_joins_the_active_run_instead_of_replacing_it() {
+     let second_run = tokio::spawn(async move {
+         drive_forwarded_completion(
+             &second,
+-            completion_run(
++            completion_run_with_tool_call(
+                 "child-2",
+                 "parent-run-2",
+                 pb::ConversationStateStructure::default(),
++                "task-call-2",
+             ),
+         )
+         .await
+@@ -234,7 +240,7 @@ async fn retrying_one_background_completion_reuses_its_runtime_message() {
+ 
+     provider.push(stop_response("model-call-2", "followed up again"));
+     let second = registry.get_or_create("completion-retry-2").await.unwrap();
+-    drive_completion(
++    drive_forwarded_completion(
+         &second,
+         completion_run("retry-child", "completion-retry-run-2", checkpoint),
+     )
+@@ -258,6 +264,11 @@ async fn retrying_one_background_completion_reuses_its_runtime_message() {
+             .count(),
+         1
+     );
++    assert_eq!(
++        provider.requests().len(),
++        1,
++        "a resent completion must not start another model turn"
++    );
+ }
+ 
+ #[tokio::test]
+@@ -561,6 +572,31 @@ fn completion_run_with_detail(
+     run_id: &str,
+     conversation_state: pb::ConversationStateStructure,
+     detail: &str,
++) -> pb::AgentClientMessage {
++    completion_run_full(child_id, run_id, conversation_state, detail, "task-call")
++}
++
++fn completion_run_with_tool_call(
++    child_id: &str,
++    run_id: &str,
++    conversation_state: pb::ConversationStateStructure,
++    tool_call_id: &str,
++) -> pb::AgentClientMessage {
++    completion_run_full(
++        child_id,
++        run_id,
++        conversation_state,
++        "child result",
++        tool_call_id,
++    )
++}
++
++fn completion_run_full(
++    child_id: &str,
++    run_id: &str,
++    conversation_state: pb::ConversationStateStructure,
++    detail: &str,
++    tool_call_id: &str,
+ ) -> pb::AgentClientMessage {
+     pb::AgentClientMessage {
+         message: Some(pb::agent_client_message::Message::RunRequest(
+@@ -578,7 +614,7 @@ fn completion_run_with_detail(
+                                     output_path: Some("/tmp/child.jsonl".into()),
+                                     reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
+                                     subagent_id: Some(child_id.into()),
+-                                    tool_call_id: Some("task-call".into()),
++                                    tool_call_id: Some(tool_call_id.into()),
+                                     ..Default::default()
+                                 }],
+                             },
+diff --git a/server/tests/interrupt.rs b/server/tests/interrupt.rs
+index 9c50c8f..28e9e80 100644
+--- a/server/tests/interrupt.rs
++++ b/server/tests/interrupt.rs
+@@ -51,6 +51,7 @@ async fn finalizing_rejects_late_messages_for_the_next_run() {
+             pending_tool_round: None,
+         },
+         base_checkpoint_id,
++        request_context_override: None,
+     };
+     let (port, mut session, handle) = run::channel(prepared.run_id.clone(), 32);
+     let cancellation = handle.cancellation();
+@@ -113,6 +114,7 @@ async fn break_messages_emits_one_cycle_boundary_before_the_runtime_commit() {
+             pending_tool_round: None,
+         },
+         base_checkpoint_id,
++        request_context_override: None,
+     };
+     let (port, mut session, handle) = run::channel(prepared.run_id.clone(), 32);
+     let cancellation = handle.cancellation();
+@@ -190,6 +192,7 @@ async fn a_replaced_run_cannot_overwrite_its_cancelled_status() {
+             pending_tool_round: None,
+         },
+         base_checkpoint_id,
++        request_context_override: None,
+     };
+     let first = prepared("first");
+     let second = prepared("second");
