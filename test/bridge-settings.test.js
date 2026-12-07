@@ -21,7 +21,7 @@ test('missing or malformed bridge settings fall back to defaults', (t) => {
 test('out-of-range values fall back per key when read', (t) => {
   const root = setup(t);
   fs.writeFileSync(settingsFile(root), JSON.stringify({refreshSeconds: 30, gatewayGraceSeconds: 9999, logLimitMB: 8}));
-  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: []});
+  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}});
 });
 
 test('official models are off by default and validated strictly', (t) => {
@@ -77,7 +77,7 @@ test('writes validate strictly, round-trip and keep the file private', (t) => {
   const root = setup(t);
   assert.throws(() => write(root, {refreshSeconds: 1}), /5–300/);
   const saved = write(root, {runMode: 'lite', subagentMode: 'sync', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8});
-  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: []});
+  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}});
   assert.deepEqual(read(root), saved);
   if (process.platform !== 'win32') assert.equal(fs.statSync(settingsFile(root)).mode & 0o777, 0o600);
   assert.deepEqual(normalize({}), defaults);
@@ -203,4 +203,28 @@ test('hidden models leave the menu except the currently selected one', () => {
   assert.deepEqual(applyModelPreferences(models, {modelHidden: ['b']}).map((model) => model.id), ['a', 'c']);
   assert.deepEqual(applyModelPreferences(models, {modelHidden: ['b'], keep: 'b'}).map((model) => model.id), ['a', 'b', 'c']);
   assert.deepEqual(applyModelPreferences(models, {modelHidden: ['b'], modelOrder: ['c', 'a'], modelNames: {a: 'Ay'}}).map((model) => [model.id, model.name]), [['c', 'C'], ['a', 'Ay']]);
+});
+
+test('model endpoints trim, validate strictly and never default an unset model', (t) => {
+  const root = setup(t);
+  // grpc is not a valid format, so strict write rejects the whole payload.
+  assert.throws(() => write(root, {modelEndpoints: {'group/bad': 'grpc'}}), /请求格式需为/);
+  // Valid values round-trip; empty drops the override (keeps bridge default).
+  assert.deepEqual(write(root, {modelEndpoints: {' deepseek-v4-pro ': ' chat ', 'group/gpt': ''}}).modelEndpoints, {'deepseek-v4-pro': 'chat'});
+  assert.deepEqual(read(root).modelEndpoints, {'deepseek-v4-pro': 'chat'});
+  assert.throws(() => write(root, {modelEndpoints: {'': 'chat'}}), /模型 ID 不能为空/);
+  assert.throws(() => write(root, {modelEndpoints: {'group/opus': 42}}), /需为文本/);
+  assert.throws(() => write(root, {modelEndpoints: []}), /模型 ID → 格式/);
+});
+
+test('model endpoints ride the catalogue only when explicitly set', () => {
+  const models = [
+    {id: 'a', name: 'A'},
+    {id: 'b', name: 'B'}
+  ];
+  // No endpoint configured: models stay untouched (no endpoint field).
+  assert.deepEqual(applyModelPreferences(models, {}), models);
+  // Explicit endpoint: the field rides along, other models unchanged.
+  const out = applyModelPreferences(models, {modelEndpoints: {a: 'chat'}});
+  assert.deepEqual(out, [{id: 'a', name: 'A', endpoint: 'chat'}, {id: 'b', name: 'B'}]);
 });

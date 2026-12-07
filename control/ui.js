@@ -480,6 +480,7 @@
   function renderModelNameRows(models, saved) {
     const body = $('modelNameRows');
     const savedNames = saved?.modelNames || {};
+    const savedEndpoints = saved?.modelEndpoints || {};
     const hidden = new Set(saved?.modelHidden || []);
     const seen = new Set();
     const rows = [];
@@ -540,6 +541,24 @@
       input.dataset.modelId = model.id;
       input.value = savedNames[model.id] || '';
       nameCell.append(input);
+      const endpointCell = document.createElement('td');
+      const endpoint = document.createElement('select');
+      endpoint.dataset.endpointModel = model.id;
+      endpoint.title = '指定该模型的请求格式；留空保持桥接默认';
+      const endpointModes = [
+        ['', '未设置（默认）'],
+        ['chat', 'OpenAI（chat-completions）'],
+        ['responses', 'Responses'],
+        ['anthropic', 'Anthropic']
+      ];
+      for (const [value, label] of endpointModes) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        if ((savedEndpoints[model.id] || '') === value) option.selected = true;
+        endpoint.append(option);
+      }
+      endpointCell.append(endpoint);
       const actionCell = document.createElement('td');
       actionCell.className = 'action-col';
       const rowTest = document.createElement('button');
@@ -553,7 +572,7 @@
       rowSave.dataset.saveModel = model.id;
       rowSave.textContent = '保存';
       actionCell.append(rowTest, rowSave);
-      tr.append(dragCell, modelCell, showCell, nameCell, actionCell);
+      tr.append(dragCell, modelCell, showCell, nameCell, endpointCell, actionCell);
       rows.push(tr);
     }
     body.replaceChildren(...rows);
@@ -787,6 +806,7 @@
         modelNames: values.modelNames,
         modelOrder: values.modelOrder,
         modelHidden: values.modelHidden,
+        modelEndpoints: values.modelEndpoints,
         ...overrides
       }});
       if (lastOverview?.settings) lastOverview.settings.values = result.settings;
@@ -824,11 +844,20 @@
     const modelHidden = [...document.querySelectorAll('#modelNameRows tr')]
       .filter((row) => row.dataset.modelId && row.querySelector('input[data-show-model]')?.checked === false)
       .map((row) => row.dataset.modelId);
+    // Per-model request format: empty value removes the override so the model
+    // falls back to the bridge default.
+    const modelEndpoints = {...(values.modelEndpoints || {})};
+    for (const select of document.querySelectorAll('#modelNameRows select[data-endpoint-model]')) {
+      const id = select.dataset.endpointModel;
+      const value = select.value;
+      if (value) modelEndpoints[id] = value;
+      else delete modelEndpoints[id];
+    }
     busy = '保存模型显示名';
     setBusy(true);
     $('modelNamesStatus').textContent = '正在保存…';
     const result = await saveModelSettings(
-      {modelNames: names, modelOrder: visibleModelOrder(values.modelOrder), modelHidden},
+      {modelNames: names, modelOrder: visibleModelOrder(values.modelOrder), modelHidden, modelEndpoints},
       '已保存全部显示名、顺序与菜单显示，Grok Build 菜单将在数秒内刷新'
     );
     busy = null;
