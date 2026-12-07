@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.61（适配 Grok Build 3.33.30）
+
+- **实测**：Grok Build（Cursor）3.33.30 实机验证通过。
+- **兼容性**：`lib/compatibility.js` 的已验证上限从 3.33.10 提升到 3.33.30（范围标签 `3.28.x–3.33.30`），3.33.11 起的补丁版本不再标记「未验证」；控制台版本比较随门禁自动更新。README、使用教程与推广文同步；顺带修正 README 与使用教程中仍停留在 3.33.4 的旧引用。
+- **测试**：兼容性测试的已实测用例加入 3.33.30，范围外用例改为 3.33.31，确保新的上限边界被断言锁定。
+- 原生引擎不变（`engineVersion` 0.2.22）。
+- 版本号升至 0.2.61。
+
 ## 0.2.60（子任务大 MCP 目录降级渲染与完成通知去重顺序修复）
 
 - **修复（issue #21-1 子任务上下文超限）**：子任务请求（`subagent_type_name` 存在）且完整 MCP 目录估算超过 8,000 tokens 时，request-context 改为精简渲染：只输出服务器标识、工具名与 120 字符内的短用途，不输出 `input_schema` / `definition_path`；引导语改为先用 `GetMcpTools(server, toolName)` 取参数再 `CallMcpTool`。根会话与小目录保持原行为；`mcp_meta_tool_options.enabled` 不作为开关，因为客户端并不总设置该字段。
