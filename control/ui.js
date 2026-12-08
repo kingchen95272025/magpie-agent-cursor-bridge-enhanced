@@ -14,7 +14,43 @@
   };
   const MODES = {default: '默认模式', lite: '轻量模式'};
 
+  // Two different locks: `busy` is this page's own request, `serverBusy` is
+  // the control server's exclusive job. The server lock is authoritative and
+  // survives reloads and other panels, so both disable the same controls.
+  // `cleanupJob` tracks a detached cleanup whose HTTP request already ended;
+  // it keeps this page locked while the worker reports progress.
   let busy = null;
+  let serverBusy = null;
+  let cleanupJob = null;
+  const CLEANUP_SEEN = 'cursor-bridge.cleanupSeen';
+
+  function isBusy() {
+    return !!(busy || serverBusy || cleanupJob);
+  }
+
+  const CLEANUP_PHASES = {
+    starting: '正在启动清理',
+    stopping: '正在暂停桥接',
+    cleaning: '正在清理数据',
+    backup: '正在备份数据库',
+    deleting: '正在删除数据',
+    vacuum: '正在压缩数据库',
+    check: '正在校验数据库',
+    restarting: '正在重启桥接',
+    done: '清理完成',
+    failed: '清理失败'
+  };
+
+  function cleanupPhaseText(phase) {
+    return CLEANUP_PHASES[phase] || (phase ? `正在执行 ${phase}` : '正在清理');
+  }
+
+  function cleanupElapsed(startedAt) {
+    const from = Number.isFinite(startedAt) ? startedAt : Date.now();
+    const total = Math.max(0, Math.round((Date.now() - from) / 1000));
+    const minutes = Math.floor(total / 60);
+    return minutes ? `${minutes} 分 ${total % 60} 秒` : `${total} 秒`;
+  }
   let serviceSupported = true;
   let settingsFilled = false;
   let modelNamesFilled = false;
@@ -89,6 +125,11 @@
         ? '控制口令已过期：请点击「刷新页面」重新加载控制台'
         : (data?.error || `HTTP ${response.status}`));
       error.stale = stale;
+      // A 409 busy response is not a failure to alarm about: callers use the
+      // structured lock info to explain what is running and when to retry.
+      error.status = response.status;
+      error.code = data?.code || null;
+      error.payload = data;
       throw error;
     }
     return data;
@@ -130,15 +171,21 @@
   }
 
   function setBusy(value) {
+    const locked = !!(value || isBusy());
     for (const id of ['start', 'stop', 'status', 'restart', 'agentConnect', 'saveModelNames', 'updateRun']) {
-      if ($(id)) $(id).disabled = value;
+      if ($(id)) $(id).disabled = locked;
     }
-    for (const button of document.querySelectorAll('.row-save')) button.disabled = value;
+    for (const button of document.querySelectorAll('.row-save')) button.disabled = locked;
     if (!serviceSupported) {
       $('start').disabled = true;
       $('restart').disabled = true;
     }
-    $('busy').hidden = !value;
+    $('busy').hidden = !locked;
+    $('busy').textContent = serverBusy && !busy
+      ? (serverBusy.label === '数据库清理'
+        ? `正在执行「数据库清理」${serverBusy.phase ? ` · ${cleanupPhaseText(serverBusy.phase)}` : ''} · 已耗时 ${cleanupElapsed(Date.now() - (serverBusy.elapsedMs || 0))}…`
+        : `正在执行「${serverBusy.label}」，请稍候…`)
+      : '执行中，请稍候…';
     updateDbControls();
   }
 
@@ -179,19 +226,20 @@
   }
 
   function updateDbControls() {
-    const unavailable = cleaning || dbLoading || !!busy || !dbData?.exists;
+    const unavailable = dbLoading || isBusy() || !dbData?.exists;
+    const locked = cleaning || !!cleanupJob;
     for (const button of document.querySelectorAll('[data-clean]')) button.disabled = unavailable;
-    if ($('dbRefresh')) $('dbRefresh').disabled = cleaning || dbLoading;
-    if ($('dbDeep')) $('dbDeep').disabled = cleaning || dbLoading;
-    if ($('cleanDays')) $('cleanDays').disabled = cleaning;
-    if ($('dbVacuum')) $('dbVacuum').disabled = cleaning;
-    if ($('dbBackup')) $('dbBackup').disabled = cleaning;
-    if ($('dbConfirmType')) $('dbConfirmType').disabled = cleaning;
+    if ($('dbRefresh')) $('dbRefresh').disabled = dbLoading || isBusy();
+    if ($('dbDeep')) $('dbDeep').disabled = dbLoading || isBusy();
+    if ($('cleanDays')) $('cleanDays').disabled = locked;
+    if ($('dbVacuum')) $('dbVacuum').disabled = locked;
+    if ($('dbBackup')) $('dbBackup').disabled = locked;
+    if ($('dbConfirmType')) $('dbConfirmType').disabled = locked;
     if ($('dbConfirmGo')) {
-      $('dbConfirmGo').disabled = cleaning || !pendingClean
+      $('dbConfirmGo').disabled = locked || !pendingClean
         || (pendingClean.scope === 'all' && $('dbConfirmType').value.trim() !== '清空全部');
     }
-    if ($('dbConfirmCancel')) $('dbConfirmCancel').disabled = cleaning;
+    if ($('dbConfirmCancel')) $('dbConfirmCancel').disabled = locked;
   }
 
   function notice(message, kind = 'ok') {
@@ -233,7 +281,7 @@
   }
 
   async function connectAgent() {
-    if (busy) return;
+    if (isBusy()) return;
     const model = $('agentModel').value;
     if (!model) {
       notice('请先选择一个模型', 'warning');
@@ -323,11 +371,11 @@
 
     serviceSupported = overview.serviceSupported !== false;
     for (const id of ['start', 'restart']) {
-      $(id).disabled = !!busy || !serviceSupported;
+      $(id).disabled = isBusy() || !serviceSupported;
       $(id).title = serviceSupported ? '' : '当前平台暂不支持自动安装后台服务';
     }
     const active = !!overview.supervisor?.alive || !!overview.engine?.alive;
-    $('stop').disabled = !!busy || !serviceSupported || !active;
+    $('stop').disabled = isBusy() || !serviceSupported || !active;
     $('stop').title = active ? '停止后台并还原 Grok Build 代理' : '后台未运行';
 
     const configuredMode = runtime?.mode || overview.settings?.values?.runMode || 'default';
@@ -499,7 +547,7 @@
       tr.draggable = true;
       tr.dataset.modelId = model.id;
       tr.addEventListener('dragstart', (event) => {
-        if (busy) {
+        if (isBusy()) {
           event.preventDefault();
           return;
         }
@@ -614,7 +662,13 @@
   async function loadStatus({quiet = false} = {}) {
     try {
       const data = await api('/api/status');
+      // The server's exclusive job is the authoritative lock: a reloaded page
+      // or a second panel must show the same "数据库清理" state instead of
+      // offering buttons the server would refuse with a 409.
+      serverBusy = data.busy || null;
       render(data.overview, {quiet});
+      maybeReportCleanup(data);
+      setBusy(!!busy);
       // Non-blocking: the switches in the settings card need both CLI states,
       // but a slow `--version` probe must not delay the status render.
       loadAgentCli();
@@ -636,7 +690,7 @@
   }
 
   async function runAction(action) {
-    if (busy) return;
+    if (isBusy()) return;
     if (action !== 'status' && !serviceSupported) {
       notice('当前平台暂不支持自动安装后台服务；可在源码目录直接使用控制台', 'warning');
       return;
@@ -666,8 +720,21 @@
       if (result.overview) render(result.overview);
       if (result.ok) notice(`${label}完成`, 'ok');
     } catch (error) {
-      output(`[失败] ${error.message}`, 'error');
-      notice(`${label}失败：${error.message}`, 'error');
+      const lock = error.code === 'busy' ? error.payload?.busy : null;
+      if (lock) {
+        // The action never ran: this is a server-side lock, not a failure.
+        // Cleanup restarts the bridge itself, so a manual restart is moot.
+        const hint = lock.label === '数据库清理'
+          ? '数据库清理仍在后台进行，完成后会自动重启桥接，无需手动重启。请稍候再试。'
+          : `正在执行「${lock.label}」，请稍候再试。`;
+        output(`[等待] ${label}未执行：${hint}`);
+        notice(hint, 'warning');
+        serverBusy = lock;
+        setBusy(!!busy);
+      } else {
+        output(`[失败] ${error.message}`, 'error');
+        notice(`${label}失败：${error.message}`, 'error');
+      }
     } finally {
       busy = null;
       setBusy(false);
@@ -837,7 +904,7 @@
 
   // Save every visible row plus the current drag order.
   async function saveModelNames() {
-    if (busy) return;
+    if (isBusy()) return;
     const inputs = [...document.querySelectorAll('#modelNameRows input[data-model-id]')];
     if (!inputs.length) {
       $('modelNamesStatus').textContent = '当前没有可编辑的模型目录';
@@ -894,7 +961,7 @@
 
   // Row-level save: only this model's display name changes.
   async function saveModelRow(id) {
-    if (busy) return;
+    if (isBusy()) return;
     const row = [...document.querySelectorAll('#modelNameRows tr')]
       .find((item) => item.dataset.modelId === id);
     const input = row?.querySelector('input[data-model-id]');
@@ -940,7 +1007,7 @@
   }
 
   async function testModelRow(id, button) {
-    if (busy) return;
+    if (isBusy()) return;
     button.disabled = true;
     button.textContent = '测试中…';
     try {
@@ -961,7 +1028,7 @@
   // Dragging saves the order immediately; names are left exactly as configured
   // so an unsaved edit in another row is never committed by a drag.
   async function saveModelOrder() {
-    if (busy) return;
+    if (isBusy()) return;
     const values = lastOverview?.settings?.values;
     if (!values) {
       $('modelNamesStatus').textContent = '尚未读取到当前设置，请稍后重试';
@@ -1886,7 +1953,7 @@
   }
 
   function refreshCleanupPlan() {
-    if (!pendingClean || cleaning) return;
+    if (!pendingClean || cleaning || cleanupJob) return;
     const scope = pendingClean.scope;
     const typed = $('dbConfirmType').value;
     pendingClean = cleanupPlan(scope);
@@ -1896,7 +1963,7 @@
   }
 
   function showCleanupConfirm(scope) {
-    if (!dbData?.exists || cleaning) return;
+    if (!dbData?.exists || cleaning || cleanupJob) return;
     // Destructive session resets are backed up by default; diagnostics cleanup
     // can be the largest (and least valuable) copy, so it stays opt-in.
     $('dbBackup').checked = scope === 'sessions' || scope === 'all';
@@ -1909,37 +1976,130 @@
     updateDbControls();
   }
 
+  // The worker's final state becomes one sentence; both the live dialog and a
+  // page reloaded after the job finished share this formatting.
+  function cleanupResultText(status) {
+    if (!status?.ok) return `清理失败：${status?.error || '未知错误'}`;
+    const cleanup = status.result?.cleanup;
+    if (!cleanup) return '清理完成。';
+    const released = cleanup.reclaimed > 0 ? `，释放 ${bytes(cleanup.reclaimed)}` : '';
+    const backedUp = cleanup.backup
+      ? `，已备份 ${bytes(cleanup.backup.size)} 到 ${shorten(prettyPath(cleanup.backup.file))}`
+      : '';
+    const check = cleanup.check && cleanup.check !== 'ok' ? `；数据库检查：${cleanup.check}` : '';
+    if (status.result?.restart && !status.result.restart.ok) {
+      return `数据库已清理（${bytes(cleanup.before.total)} → ${bytes(cleanup.after.total)}${released}${backedUp}），但桥接重启失败：${status.result.restart.error || '未知错误'}${check}`;
+    }
+    const restarted = status.result?.restart?.ok ? '，桥接已重启' : '';
+    return `清理完成：${bytes(cleanup.before.total)} → ${bytes(cleanup.after.total)}${released}${restarted}${backedUp}${check}。`;
+  }
+
+  // The Magpie page runs in a sandboxed frame where sessionStorage access can
+  // throw. An in-page key is therefore the primary dedupe: without it the
+  // five-second status poll would repeat the same result forever.
+  let cleanupReportedKey = '';
+
+  function cleanupResultKey(status) {
+    return `${status.startedAt}|${status.finishedAt}`;
+  }
+
+  function markCleanupSeen(status) {
+    cleanupReportedKey = cleanupResultKey(status);
+    // Storage is only a cross-reload bonus; it must never be the sole record.
+    try { sessionStorage.setItem(CLEANUP_SEEN, cleanupReportedKey); } catch { /* sandboxed frame */ }
+  }
+
+  function cleanupAlreadyReported(status) {
+    const key = cleanupResultKey(status);
+    if (cleanupReportedKey === key) return true;
+    try { return sessionStorage.getItem(CLEANUP_SEEN) === key; } catch { return false; }
+  }
+
+  function finishCleanupJob(status) {
+    cleanupJob = null;
+    markCleanupSeen(status);
+    const text = cleanupResultText(status);
+    notice(text, status.ok ? 'ok' : 'error');
+    $('dbConfirmHint').textContent = text;
+    if (status.ok) {
+      pendingClean = null;
+      $('dbConfirm').hidden = true;
+      loadDatabase({force: true, quiet: true});
+    }
+    cleaning = false;
+    setBusy(!!busy);
+  }
+
+  // Runs on every status poll. The worker survives a Magpie restart, so a
+  // reloaded page also picks the result up once and reports it. Only fresh
+  // results are announced: an old status file must not pop a toast on every
+  // console open.
+  function maybeReportCleanup(data) {
+    const status = data.cleanup;
+    if (!cleanupJob) {
+      if (!status?.finishedAt) return;
+      const finished = Date.parse(status.finishedAt) || 0;
+      if (!finished || Date.now() - finished > 10 * 60 * 1000) return;
+      if (cleanupAlreadyReported(status)) return;
+      markCleanupSeen(status);
+      notice(cleanupResultText(status), status.ok ? 'ok' : 'error');
+      return;
+    }
+    if (!status) {
+      // The worker never published its status (or the file was lost).
+      if (Date.now() - cleanupJob.startedAt > 15000) {
+        finishCleanupJob({
+          ok: false,
+          startedAt: new Date(cleanupJob.startedAt).toISOString(),
+          finishedAt: new Date().toISOString(),
+          error: '未收到清理进度，请刷新状态后查看数据库统计'
+        });
+      }
+      return;
+    }
+    const statusStarted = Date.parse(status.startedAt) || 0;
+    // A result from an earlier run must not be mistaken for this job.
+    if (statusStarted && statusStarted < cleanupJob.startedAt - 5000) return;
+    if (!status.finishedAt) {
+      $('dbConfirmHint').textContent = `${cleanupPhaseText(status.phase)}（已耗时 ${cleanupElapsed(statusStarted || cleanupJob.startedAt)}）…`;
+      return;
+    }
+    finishCleanupJob(status);
+  }
+
   async function executeCleanup() {
     const plan = pendingClean;
-    if (!plan || cleaning) return;
+    if (!plan || cleaning || cleanupJob) return;
     if (plan.scope === 'all' && $('dbConfirmType').value.trim() !== '清空全部') return;
     cleaning = true;
     busy = '数据库清理';
+    cleanupJob = {startedAt: Date.now(), scope: plan.scope};
     setBusy(true);
-    $('dbConfirmHint').textContent = plan.vacuum ? '正在清理并压缩，桥接会短暂重启…' : '正在清理…';
+    $('dbConfirmHint').textContent = `${cleanupPhaseText('starting')}（已耗时 0 秒）…`;
     notice('');
     try {
       const result = await api('/api/database/cleanup', {
         method: 'POST',
         body: {scope: plan.scope, olderThanDays: plan.days, vacuum: plan.vacuum, backup: plan.backup, confirm: true}
       });
-      const cleanup = result.cleanup;
-      const released = cleanup.reclaimed > 0 ? `，释放 ${bytes(cleanup.reclaimed)}` : '';
-      const backedUp = cleanup.backup
-        ? `，已备份 ${bytes(cleanup.backup.size)} 到 ${shorten(prettyPath(cleanup.backup.file))}`
-        : '';
-      const check = cleanup.check && cleanup.check !== 'ok' ? `；数据库检查：${cleanup.check}` : '';
-      if (result.restart && !result.restart.ok) {
-        notice(`数据库已清理（${bytes(cleanup.before.total)} → ${bytes(cleanup.after.total)}${released}${backedUp}），但桥接重启失败：${result.restart.error || '未知错误'}${check}`, 'error');
-      } else {
-        const restarted = result.restart?.ok ? '，桥接已重启' : '';
-        notice(`清理完成：${bytes(cleanup.before.total)} → ${bytes(cleanup.after.total)}${released}${restarted}${backedUp}${check}。`, check ? 'warning' : 'ok');
+      // The server answers 202 immediately: the job runs in a detached worker
+      // so a Magpie restart cannot kill it. Progress arrives via /api/status.
+      if (result?.accepted) {
+        $('dbConfirmHint').textContent = '清理已在后台开始，可以继续使用其他功能；完成后会自动恢复…';
+        loadStatus({quiet: true});
       }
-      pendingClean = null;
-      $('dbConfirm').hidden = true;
-      loadStatus({quiet: true});
-      loadDatabase({force: true, quiet: true});
     } catch (error) {
+      const lock = error.code === 'busy' ? error.payload?.busy : null;
+      if (lock?.label === '数据库清理') {
+        // Another panel already started it; adopt that job instead of failing.
+        cleanupJob = {startedAt: Date.parse(lock.startedAt) || Date.now(), scope: plan.scope, adopted: true};
+        serverBusy = lock;
+        $('dbConfirmHint').textContent = '清理已在后台进行，完成后会自动恢复…';
+        notice('清理已在后台进行，请稍候；完成后会自动重启桥接。', 'warning');
+        setBusy(!!busy);
+        return;
+      }
+      cleanupJob = null;
       $('dbConfirmHint').textContent = `清理失败：${error.message}`;
       notice(`清理失败：${error.message}`, 'error');
     } finally {

@@ -64,6 +64,18 @@ function request(port, {method = 'GET', path: pathname = '/', headers = {}, body
   });
 }
 
+// Cleanup is a detached worker: the POST only accepts the job, so tests (and
+// the console) follow /api/status until the worker publishes its final state.
+async function waitCleanup(port, headers, timeout = 20000) {
+  const until = Date.now() + timeout;
+  while (Date.now() < until) {
+    const data = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+    if (data.cleanup?.finishedAt) return data.cleanup;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+  return null;
+}
+
 test('connection lookup skips missing and malformed candidates', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-connection-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
@@ -674,15 +686,20 @@ test('cleanup with confirmation reaches a temporary database', {skip: SQLITE ? f
     method: 'POST', path: '/api/database/cleanup', headers,
     body: JSON.stringify({scope: 'vacuum', confirm: true})
   });
-  assert.equal(response.status, 200, response.body);
-  const body = JSON.parse(response.body);
-  assert.equal(body.ok, true, response.body);
-  assert.equal(body.cleanup.scope, 'vacuum');
-  assert.equal(body.cleanup.vacuumed, true);
+  assert.equal(response.status, 202, response.body);
+  const accepted = JSON.parse(response.body);
+  assert.equal(accepted.ok, true, response.body);
+  assert.equal(accepted.accepted, true);
+  const cleanup = await waitCleanup(port, headers);
+  assert.ok(cleanup, 'the worker reported a final state');
+  assert.equal(cleanup.ok, true, JSON.stringify(cleanup));
+  assert.equal(cleanup.phase, 'done');
+  assert.equal(cleanup.result.cleanup.scope, 'vacuum');
+  assert.equal(cleanup.result.cleanup.vacuumed, true);
   assert.ok(fs.existsSync(dbPath));
 });
 
-test('cleanup stops at 409 when a recorded bridge process cannot be terminated', {skip: SQLITE ? false : '需要 sqlite3 可执行文件'}, async (t) => {
+test('cleanup worker refuses to run when a recorded bridge process cannot be terminated', {skip: SQLITE ? false : '需要 sqlite3 可执行文件'}, async (t) => {
   const home = fakeHome(t);
   const previous = process.env.CURSOR_BRIDGE_HOME;
   process.env.CURSOR_BRIDGE_HOME = home;
@@ -705,8 +722,8 @@ test('cleanup stops at 409 when a recorded bridge process cannot be terminated',
   t.after(() => fs.rmSync(fakeRepo, {recursive: true, force: true}));
   fs.writeFileSync(path.join(fakeRepo, 'setup.command'), '#!/bin/sh\nexit 0\n', {mode: 0o755});
   fs.writeFileSync(path.join(fakeRepo, 'install.js'), 'process.exit(0);\n');
-  // A real SQLite file proves the 409 guard skipped cleanDatabase entirely: a
-  // plain missing file would also stay missing if the route never ran cleanup.
+  // A real SQLite file proves the worker's stop guard skipped cleanDatabase
+  // entirely: a plain missing file would also stay missing if it never ran.
   const dbPath = paths(fakeRepo).database;
   fs.mkdirSync(path.dirname(dbPath), {recursive: true});
   execFileSync(SQLITE, [dbPath], {input: 'CREATE TABLE seed(id INTEGER);\nINSERT INTO seed VALUES (1);\n'});
@@ -719,20 +736,21 @@ test('cleanup stops at 409 when a recorded bridge process cannot be terminated',
   const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
   const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
 
-  const blocked = await request(port, {
+  const accepted = await request(port, {
     method: 'POST', path: '/api/database/cleanup', headers,
     body: JSON.stringify({scope: 'vacuum', confirm: true})
   });
-  assert.equal(blocked.status, 409, blocked.body);
-  const body = JSON.parse(blocked.body);
-  assert.equal(body.ok, false);
-  assert.match(body.error, /后台未能完全停止/);
-  assert.ok(body.stop.failures.length > 0);
-  assert.match(body.stop.failures.join('；'), /引擎进程/);
+  assert.equal(accepted.status, 202, accepted.body);
+  const result = await waitCleanup(port, headers);
+  assert.ok(result, 'the worker reported a final state');
+  assert.equal(result.ok, false);
+  assert.match(result.error, /后台未能完全停止/);
+  assert.ok(result.result.stopFailures.length > 0);
+  assert.match(result.result.stopFailures.join('；'), /引擎进程/);
   assert.deepEqual(fs.readFileSync(dbPath), beforeBytes, 'no cleanup ran without a full stop');
   assert.equal(fs.statSync(dbPath).size, beforeInfo.size);
   assert.equal(fs.statSync(dbPath).mtimeMs, beforeInfo.mtimeMs, 'the database was not even opened for a rewrite');
-  assert.equal(body.restart.ok, true, 'the finally block still restarts the bridge');
+  assert.equal(result.result.restart.ok, true, 'the worker still restarts the bridge');
 
   // The manual stop route must report the same failure and keep the previous
   // status instead of writing a reassuring "stopped" state.
@@ -745,4 +763,101 @@ test('cleanup stops at 409 when a recorded bridge process cannot be terminated',
   assert.match(stoppedBody.error, /后台未能完全停止/);
   assert.ok(stoppedBody.stop.failures.length > 0);
   assert.equal(JSON.parse(fs.readFileSync(statusFile, 'utf8')).state, 'connected');
+});
+
+test('a cleanup worker that died without a result unlocks the console as stale', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const dataDir = paths(repoRoot).data;
+  fs.mkdirSync(dataDir, {recursive: true});
+  // A recorded phase without finishedAt and with a dead pid: the worker was
+  // killed (host quit, crash). It must not keep the console locked forever.
+  fs.writeFileSync(path.join(dataDir, 'cleanup-status.json'), JSON.stringify({
+    pid: 2147483647,
+    scope: 'all',
+    phase: 'vacuum',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:01:00.000Z',
+    finishedAt: null,
+    ok: null,
+    error: '',
+    result: null
+  }));
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const status = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.equal(status.busy, null, 'a dead worker holds no lock');
+  assert.equal(status.cleanup.stale, true);
+  assert.equal(status.cleanup.ok, false);
+  assert.match(status.cleanup.error, /清理进程已退出/);
+});
+
+test('busy state is visible on /api/status and later actions get a structured 409', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const root = platformModule.pathsFor(home).config;
+  // A dead pid makes the restart's stop step a clean no-op: this test is about
+  // the observable lock, not process management.
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({
+    version: '9.9.9', state: 'stopped', pid: 2147483647, updated: new Date().toISOString()
+  }));
+  const fakeRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-control-repo-'));
+  t.after(() => fs.rmSync(fakeRepo, {recursive: true, force: true}));
+  // Hold the action long enough for a second request to observe the lock.
+  fs.writeFileSync(path.join(fakeRepo, 'setup.command'), '#!/bin/sh\nsleep 0.8\nexit 0\n', {mode: 0o755});
+  fs.writeFileSync(path.join(fakeRepo, 'install.js'), 'setTimeout(() => process.exit(0), 800);\n');
+
+  const {server, port} = await createControlServer({repoRoot: fakeRepo, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const idle = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.equal(idle.busy, null);
+
+  const pending = request(port, {
+    method: 'POST', path: '/api/action', headers,
+    body: JSON.stringify({action: 'restart'})
+  });
+  let locked = null;
+  const until = Date.now() + 3000;
+  while (Date.now() < until) {
+    const info = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+    if (info.busy) { locked = info.busy; break; }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  assert.ok(locked, 'the lock became visible while the action was still running');
+  assert.equal(locked.label, '重启');
+  assert.equal(typeof locked.startedAt, 'string');
+  assert.ok(locked.elapsedMs >= 0);
+
+  const blocked = await request(port, {
+    method: 'POST', path: '/api/action', headers,
+    body: JSON.stringify({action: 'status'})
+  });
+  assert.equal(blocked.status, 409, blocked.body);
+  const blockedBody = JSON.parse(blocked.body);
+  assert.equal(blockedBody.code, 'busy');
+  assert.equal(blockedBody.busy.label, '重启');
+  assert.match(blockedBody.error, /正在执行「重启」，请稍候/);
+
+  const done = await pending;
+  assert.equal(done.status, 200, done.body);
+  const after = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.equal(after.busy, null, 'the lock is released when the action finishes');
 });

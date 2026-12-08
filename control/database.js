@@ -835,7 +835,7 @@ export function buildCleanupScript(scope, days, tables, limit = CLEANUP_BATCH, t
   return buildAllScript(table, limit);
 }
 
-export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3, vacuum = true, backup = false, backupDir = path.join(path.dirname(dbPath), 'backups'), keepBackups = BACKUP_KEEP, batchSize = CLEANUP_BATCH} = {}) {
+export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3, vacuum = true, backup = false, backupDir = path.join(path.dirname(dbPath), 'backups'), keepBackups = BACKUP_KEEP, batchSize = CLEANUP_BATCH, onPhase = null} = {}) {
   if (!['traces', 'sessions', 'all', 'vacuum'].includes(scope)) {
     throw new Error(`未知的清理范围：${scope || '空'}`);
   }
@@ -843,16 +843,23 @@ export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3
   if (scope === 'sessions' && (!Number.isInteger(olderThanDays) || olderThanDays < 1 || olderThanDays > 3650)) {
     throw new Error('保留天数需为 1–3650 的整数');
   }
+  // Progress reporting is advisory: a failing callback must never abort the
+  // cleanup that is already deleting data.
+  const notePhase = (value) => {
+    try { onPhase?.(value); } catch { /* ignore */ }
+  };
   const started = Date.now();
   const before = sizes(dbPath);
   // A destructive scope may be irreversible; the backup is written before any
   // DELETE runs so a failed cleanup still leaves the original data recoverable.
+  if (backup && scope !== 'vacuum') notePhase('backup');
   const backupResult = backup && scope !== 'vacuum'
     ? await backupDatabase(dbPath, backupDir, scope, keepBackups)
     : null;
   const counts = {};
   let batches = 0;
   if (scope !== 'vacuum') {
+    notePhase('deleting');
     const tables = new Set(await listTables(dbPath));
     if (!tables.has('conversations') && scope === 'sessions') {
       throw new Error('数据库缺少会话表，无法按天清理');
@@ -904,6 +911,7 @@ export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3
   }
   let vacuumed = false;
   if (vacuum || scope === 'vacuum') {
+    notePhase('vacuum');
     // VACUUM rewrites the whole file and needs an exclusive lock. The caller
     // stops the bridge first, so the only connection is this CLI process.
     // It runs once, after the batches above have fully drained their tables.
@@ -912,6 +920,7 @@ export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3
       {timeout: VACUUM_TIMEOUT, busyTimeout: 15000});
     vacuumed = true;
   }
+  notePhase('check');
   const check = await quickCheck(dbPath);
   const after = sizes(dbPath);
   return {

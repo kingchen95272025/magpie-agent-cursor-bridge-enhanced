@@ -560,24 +560,41 @@ test('control console exposes database stats and cleanup routes', {skip: SKIP}, 
   assert.equal(calls.calls[0].model, 'Sonnet');
   assert.doesNotMatch(calls.calls[0].error, /fake-secret/);
 
+  // Cleanup is a detached worker now: the POST accepts the job (202) and the
+  // final state arrives through /api/status.
+  async function waitCleanup(requestedAt, scope) {
+    const until = Date.now() + 20000;
+    while (Date.now() < until) {
+      const status = JSON.parse((await call('GET', '/api/status')).body);
+      const cleanup = status.cleanup;
+      if (cleanup?.finishedAt && cleanup.scope === scope
+        && (Date.parse(cleanup.startedAt) || 0) >= requestedAt - 2000) return cleanup;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error('cleanup worker did not finish');
+  }
+
   const bad = await call('POST', '/api/database/cleanup', JSON.stringify({scope: 'nope', confirm: true}));
   assert.equal(bad.status, 400);
 
+  const tracesStarted = Date.now();
   const cleaned = await call('POST', '/api/database/cleanup', JSON.stringify({scope: 'traces', vacuum: false, confirm: true}));
-  assert.equal(cleaned.status, 200);
-  const result = JSON.parse(cleaned.body);
-  assert.equal(result.ok, true);
-  assert.equal(result.cleanup.counts.llm_calls, 2);
-  assert.equal(result.cleanup.check, 'ok');
-  assert.equal(result.cleanup.backup, null, 'diagnostics cleanup is not backed up by default');
-  assert.equal(result.restart, null);
+  assert.equal(cleaned.status, 202, cleaned.body);
+  const result = await waitCleanup(tracesStarted, 'traces');
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.result.cleanup.counts.llm_calls, 2);
+  assert.equal(result.result.cleanup.check, 'ok');
+  assert.equal(result.result.cleanup.backup, null, 'diagnostics cleanup is not backed up by default');
+  assert.equal(result.result.restart, null);
 
+  const sessionsStarted = Date.now();
   const backed = await call('POST', '/api/database/cleanup', JSON.stringify({
     scope: 'sessions', olderThanDays: 5, vacuum: false, backup: true, confirm: true
   }));
-  assert.equal(backed.status, 200);
-  const backedResult = JSON.parse(backed.body);
-  assert.equal(backedResult.cleanup.check, 'ok');
-  assert.ok(backedResult.cleanup.backup?.file);
-  assert.ok(fs.existsSync(backedResult.cleanup.backup.file));
+  assert.equal(backed.status, 202, backed.body);
+  const backedResult = await waitCleanup(sessionsStarted, 'sessions');
+  assert.equal(backedResult.ok, true, JSON.stringify(backedResult));
+  assert.equal(backedResult.result.cleanup.check, 'ok');
+  assert.ok(backedResult.result.cleanup.backup?.file);
+  assert.ok(fs.existsSync(backedResult.result.cleanup.backup.file));
 });

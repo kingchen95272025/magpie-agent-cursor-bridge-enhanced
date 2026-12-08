@@ -14,7 +14,7 @@ import {grokCliStatus, installGrokConfig, removeGrokConfig} from '../lib/grok-cl
 import {installWindowsLaunchEntry, removeWindowsLaunchEntry} from '../lib/windows-launch.js';
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
-import {readDatabase, readRecentCalls, cleanDatabase} from './database.js';
+import {readDatabase, readRecentCalls} from './database.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify} from './diagnostics.js';
 import {runSelfTest} from './selftest.js';
@@ -425,7 +425,7 @@ function installerCommand(repoRoot, action) {
   return {command: process.execPath, args: [path.join(repoRoot, 'install.js'), action]};
 }
 
-function runSetup(repoRoot) {
+export function runSetup(repoRoot) {
   if (!platform.serviceSupported) {
     return Promise.resolve({ok: false, code: null, stdout: '', stderr: '', error: `当前平台（${platform.platform}）暂不支持自动安装后台服务`});
   }
@@ -484,7 +484,7 @@ function runStatus(repoRoot) {
   });
 }
 
-async function stopBridge(repoRoot) {
+export async function stopBridge(repoRoot) {
   const p = paths(repoRoot);
   const failures = [];
   const serviceErrors = [];
@@ -522,6 +522,17 @@ async function stopBridge(repoRoot) {
   // process behind; otherwise it is noise from a service that was never loaded.
   if (serviceErrors.length && targets.some((target) => alive(target.pid))) failures.push(...serviceErrors);
   return {stopped: failures.length === 0, failures};
+}
+
+// The engine or the supervisor counts as "bridge running". The cleanup worker
+// uses this to decide whether it must stop and later restart the bridge; the
+// console uses the same answer, so both never disagree about what was running.
+export function bridgeRunning(repoRoot) {
+  const p = paths(repoRoot);
+  const runtime = readJson(p.status);
+  const enginePid = Number(runtime?.pid) || null;
+  const supervisorPid = readPid(p.supervisorPid);
+  return (!!enginePid && alive(enginePid)) || (!!supervisorPid && alive(supervisorPid));
 }
 
 function sendJson(res, status, body) {
@@ -655,7 +666,127 @@ export function createControlServer({
     if (!fs.existsSync(file)) return null;
     return {body: fs.readFileSync(file), type};
   };
+  // One exclusive job at a time. The lock is a record instead of a bare label
+  // so /api/status can show a second console (or a reloaded page) what is
+  // running and since when; otherwise the buttons look idle while the server
+  // refuses every action.
   let busy = null;
+  const BUSY_ALERT_MS = 60 * 60 * 1000;
+  const cleanupStatusFile = path.join(paths(repoRoot).data, 'cleanup-status.json');
+
+  // Cleanup runs in a detached worker so it survives a Magpie restart. Its
+  // status file, not this process, is the source of truth for that one job.
+  function cleanupStatus() {
+    try { return JSON.parse(fs.readFileSync(cleanupStatusFile, 'utf8')); } catch { return null; }
+  }
+
+  function cleanupRunning() {
+    const status = cleanupStatus();
+    if (!status || status.finishedAt) return null;
+    return Number(status.pid) > 0 && alive(Number(status.pid)) ? status : null;
+  }
+
+  function cleanupSnapshot() {
+    const status = cleanupStatus();
+    if (!status) return null;
+    if (!status.finishedAt && !(Number(status.pid) > 0 && alive(Number(status.pid)))) {
+      // The worker was killed (host quit, crash) before writing a result. The
+      // console must not wait forever for a job that no longer exists.
+      return {
+        ...status,
+        stale: true,
+        finishedAt: status.updatedAt || status.startedAt || new Date(now()).toISOString(),
+        ok: false,
+        error: status.error || '清理进程已退出，未完成清理'
+      };
+    }
+    return status;
+  }
+
+  function busyActive() {
+    return !!busy || !!cleanupRunning();
+  }
+
+  // The detached worker finishes outside this process, so the overview and
+  // database caches must be dropped when its result first appears; otherwise
+  // the panel would keep showing the pre-cleanup statistics.
+  let cleanupSeenFinish = '';
+  function noteCleanupFinished() {
+    const status = cleanupStatus();
+    const finished = status?.finishedAt || '';
+    if (!finished || finished === cleanupSeenFinish) return;
+    cleanupSeenFinish = finished;
+    databaseEpoch += 1;
+    databaseCache = {at: 0, data: null, deep: false};
+    databasePending = null;
+    overviewCache = {at: 0, data: null, pending: null};
+  }
+
+  function beginBusy(label) {
+    const entry = {label, startedAt: now(), alert: null};
+    // A large VACUUM legitimately runs for minutes; an hour means the lock
+    // leaked. Log the culprit instead of failing later requests in silence.
+    entry.alert = setTimeout(() => {
+      if (busy === entry) log(`busy lock held for over an hour: ${label}`);
+    }, BUSY_ALERT_MS);
+    entry.alert.unref?.();
+    busy = entry;
+    return entry;
+  }
+
+  function endBusy(entry) {
+    if (entry?.alert) clearTimeout(entry.alert);
+    if (busy === entry) busy = null;
+  }
+
+  function busyInfo() {
+    if (busy) {
+      return {
+        label: busy.label,
+        startedAt: new Date(busy.startedAt).toISOString(),
+        elapsedMs: Math.max(0, now() - busy.startedAt)
+      };
+    }
+    const running = cleanupRunning();
+    if (!running) return null;
+    const started = Date.parse(running.startedAt);
+    return {
+      label: '数据库清理',
+      startedAt: running.startedAt,
+      elapsedMs: Math.max(0, now() - (Number.isFinite(started) ? started : now())),
+      phase: running.phase || ''
+    };
+  }
+
+  function busyReply(res) {
+    const info = busyInfo();
+    return sendJson(res, 409, {
+      ok: false,
+      code: 'busy',
+      busy: info,
+      error: `正在执行「${info?.label || '其他操作'}」，请稍候`
+    });
+  }
+
+  function spawnCleanupWorker({scope, olderThanDays, vacuum, backup}) {
+    const child = spawn(process.execPath, [
+      path.join(here, 'cleanup-worker.js'),
+      '--repo', repoRoot,
+      '--scope', scope,
+      '--days', String(olderThanDays),
+      '--vacuum', vacuum ? '1' : '0',
+      '--backup', backup ? '1' : '0'
+    ], {
+      cwd: repoRoot,
+      env: {...process.env},
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    });
+    child.unref();
+    return child;
+  }
+
   let ownPort = port;
   // Content-byte statistics scan the whole database (seconds on a multi-GB
   // file), so concurrent panels share one read and a short-lived cache.
@@ -871,7 +1002,13 @@ export function createControlServer({
       }
 
       if (req.method === 'GET' && url.pathname === '/api/status') {
-        return sendJson(res, 200, {ok: true, overview: await cachedOverview()});
+        noteCleanupFinished();
+        return sendJson(res, 200, {
+          ok: true,
+          overview: await cachedOverview(),
+          busy: busyInfo(),
+          cleanup: cleanupSnapshot()
+        });
       }
 
       if (req.method === 'GET' && url.pathname === '/api/settings') {
@@ -935,7 +1072,7 @@ export function createControlServer({
       }
 
       if (req.method === 'GET' && url.pathname === '/api/database') {
-        if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
+        if (busyActive()) return busyReply(res);
         const p = paths(repoRoot);
         const fresh = url.searchParams.get('refresh') === '1';
         const deep = url.searchParams.get('deep') === '1';
@@ -984,7 +1121,7 @@ export function createControlServer({
         if (scope === 'sessions' && (!Number.isInteger(olderThanDays) || olderThanDays < 1 || olderThanDays > 3650)) {
           return sendJson(res, 400, {ok: false, error: '保留天数需为 1–3650 的整数'});
         }
-        if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
+        if (busyActive()) return busyReply(res);
         const vacuum = scope === 'vacuum' || body.vacuum !== false;
         // Destructive scopes are backed up by default; diagnostics cleanup
         // (traces) is not, because it can be the largest and least valuable
@@ -992,72 +1129,32 @@ export function createControlServer({
         const backup = body.backup === undefined
           ? ['sessions', 'all'].includes(scope)
           : body.backup === true;
-        busy = '数据库清理';
-        log(`database cleanup: ${scope}${scope === 'sessions' ? ` (>${olderThanDays}d)` : ''} vacuum=${vacuum} backup=${backup}`);
+        // Claim the in-process lock before spawning. There is no await between
+        // the check and here, so a concurrent request cannot start two jobs.
+        const spawnLock = beginBusy('数据库清理');
+        let worker = null;
         try {
-          const p = paths(repoRoot);
-          const runtime = readJson(p.status);
-          const enginePid = Number(runtime?.pid) || null;
-          const supervisorPid = readPid(p.supervisorPid);
-          const wasRunning = (!!enginePid && alive(enginePid)) || (!!supervisorPid && alive(supervisorPid));
-          let cleanup = null;
-          let restart = null;
-          let stop = null;
-          let failure = '';
-          try {
-            // Let an in-flight statistics read close its read transaction
-            // before VACUUM asks for an exclusive lock. databasePending is the
-            // {deep, promise} wrapper; awaiting the wrapper itself would return
-            // immediately and leave the read running through VACUUM.
-            if (databasePending) {
-              try { await databasePending.promise; } catch { /* the cache is dropped below */ }
-            }
-            // The engine keeps the database open in WAL mode; stop it so
-            // deletes and VACUUM cannot race a live writer. A partial stop is
-            // not good enough: the writer may still be alive, so refuse instead
-            // of touching the database.
-            if (wasRunning) stop = await stopBridge(repoRoot);
-            if (!stop || stop.failures.length === 0) {
-              cleanup = await cleanDatabase(p.database, {
-                scope,
-                olderThanDays,
-                vacuum,
-                backup,
-                backupDir: path.join(p.data, 'backups')
-              });
-            }
-          } catch (error) {
-            failure = String(error?.message || error);
-          } finally {
-            if (wasRunning) {
-              try {
-                restart = await runSetup(repoRoot);
-              } catch (error) {
-                restart = {ok: false, code: null, stdout: '', stderr: '', error: String(error?.message || error)};
-              }
-            }
-            databaseEpoch += 1;
-            databaseCache = {at: 0, data: null, deep: false};
-            databasePending = null;
-            overviewCache = {at: 0, data: null, pending: null};
-          }
-          if (stop && stop.failures.length) {
-            // The restart above may have recovered some of the processes, but
-            // until we know the writer is gone the database stays untouched.
-            return sendJson(res, 409, {
-              ok: false,
-              error: `后台未能完全停止，未执行清理：${stop.failures.join('；')}`,
-              stop,
-              restart
-            });
-          }
-          if (failure) {
-            return sendJson(res, 500, {ok: false, error: `清理失败：${failure}`, restart});
-          }
-          return sendJson(res, 200, {ok: true, cleanup, restart});
-        } finally {
-          busy = null;
+          worker = spawnCleanupWorker({scope, olderThanDays, vacuum, backup});
+        } catch (error) {
+          endBusy(spawnLock);
+          return sendJson(res, 500, {ok: false, error: `无法启动清理进程：${error?.message || error}`});
         }
+        log(`database cleanup: ${scope}${scope === 'sessions' ? ` (>${olderThanDays}d)` : ''} vacuum=${vacuum} backup=${backup} worker=${worker.pid}`);
+        // Hold the in-process lock until the worker publishes its status file.
+        // From then on the file is the lock, which is what lets the job survive
+        // a Magpie restart: an HTTP request cannot.
+        const until = Date.now() + 5000;
+        while (Date.now() < until) {
+          await wait(50);
+          const status = cleanupStatus();
+          if (status && Number(status.pid) === worker.pid) break;
+          if (worker.exitCode !== null) break;
+        }
+        endBusy(spawnLock);
+        if (worker.exitCode !== null && !cleanupStatus()) {
+          return sendJson(res, 500, {ok: false, error: '清理进程启动后立即退出，请查看控制服务日志'});
+        }
+        return sendJson(res, 202, {ok: true, accepted: true, pid: worker.pid});
       }
 
       // Cursor's own state.vscdb is not the bridge's database: every route
@@ -1125,8 +1222,8 @@ export function createControlServer({
             if (await cursorRunning()) {
               return sendJson(res, 409, {ok: false, error: 'Grok Build 正在运行：请完全退出 Grok Build 后再删除，否则它会把内存中的会话写回数据库'});
             }
-            if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
-            busy = '删除 Grok Build 会话';
+            if (busyActive()) return busyReply(res);
+            const busyEntry = beginBusy('删除 Grok Build 会话');
             log(`cursor store delete: ${ids.length} session(s)`);
             try {
               const deleted = await deleteComposers(store.stateDb, ids);
@@ -1134,7 +1231,7 @@ export function createControlServer({
               log(`cursor store delete: ${deleted.totalRows} rows / ${deleted.totalBytes} bytes in ${deleted.elapsedMs} ms`);
               return sendJson(res, 200, {ok: true, deleted});
             } finally {
-              busy = null;
+              endBusy(busyEntry);
             }
           }
           if (req.method === 'POST' && url.pathname === '/api/cursor-store/vacuum') {
@@ -1149,8 +1246,8 @@ export function createControlServer({
             if (free !== null && free < size * 1.1) {
               return sendJson(res, 409, {ok: false, error: `可用空间不足：压缩需要约 ${Math.round(size / 1024 ** 3)} GB 临时空间`});
             }
-            if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
-            busy = '压缩 Grok Build 数据库';
+            if (busyActive()) return busyReply(res);
+            const busyEntry = beginBusy('压缩 Grok Build 数据库');
             log(`cursor store vacuum: ${Math.round(size / 1024 ** 3)} GB`);
             try {
               const result = await vacuumStore(store.stateDb);
@@ -1158,7 +1255,7 @@ export function createControlServer({
               log(`cursor store vacuum: ${result.before} -> ${result.after} bytes in ${result.elapsedMs} ms`);
               return sendJson(res, 200, {ok: true, vacuum: result});
             } finally {
-              busy = null;
+              endBusy(busyEntry);
             }
           }
           if (url.pathname === '/api/cursor-store/scan') {
@@ -1213,8 +1310,8 @@ export function createControlServer({
 
       if (req.method === 'POST' && url.pathname === '/api/selftest') {
         const body = await readBody(req);
-        if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
-        busy = '自检';
+        if (busyActive()) return busyReply(res);
+        const busyEntry = beginBusy('自检');
         try {
           const p = paths(repoRoot);
           const result = await runSelfTest({
@@ -1230,7 +1327,7 @@ export function createControlServer({
           log(`self-test: ${result.ok ? 'ok' : `failed (${failed.join(',') || 'unknown'})`}`);
           return sendJson(res, 200, {ok: true, result});
         } finally {
-          busy = null;
+          endBusy(busyEntry);
         }
       }
 
@@ -1261,8 +1358,8 @@ export function createControlServer({
       if (req.method === 'POST' && url.pathname === '/api/update') {
         const body = await readBody(req);
         if (body.confirm !== true) return sendJson(res, 400, {ok: false, error: '升级需要显式确认'});
-        if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
-        busy = '升级';
+        if (busyActive()) return busyReply(res);
+        const busyEntry = beginBusy('升级');
         try {
           const info = await updateStatus({force: true});
           if (!info.updateAvailable) {
@@ -1292,7 +1389,7 @@ export function createControlServer({
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: String(error.message || error)});
         } finally {
-          busy = null;
+          endBusy(busyEntry);
         }
       }
 
@@ -1302,8 +1399,10 @@ export function createControlServer({
         if (!['start', 'status', 'restart', 'stop'].includes(action)) {
           return sendJson(res, 400, {ok: false, error: `未知操作：${action || '空'}`});
         }
-        if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
-        busy = action;
+        if (busyActive()) return busyReply(res);
+        // The label is what a second console shows while the action runs; the
+        // action itself stays the machine-readable value on the request.
+        const busyEntry = beginBusy({start: '启动', stop: '停止', status: '状态', restart: '重启'}[action] || action);
         log(`control action: ${action}`);
         try {
           let result;
@@ -1339,7 +1438,7 @@ export function createControlServer({
           overviewCache = {at: Date.now(), data: result.overview, pending: null};
           return sendJson(res, 200, result);
         } finally {
-          busy = null;
+          endBusy(busyEntry);
         }
       }
 
@@ -1362,14 +1461,14 @@ export function createControlServer({
         const body = await readBody(req);
         const model = String(body.model || '').trim();
         if (!model) return sendJson(res, 400, {ok: false, error: '请选择一个模型'});
-        if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
-        busy = '模型测试';
+        if (busyActive()) return busyReply(res);
+        const busyEntry = beginBusy('模型测试');
         try {
           return sendJson(res, 200, {ok: true, ...(await runModelTest(repoRoot, model))});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: String(error.message || error)});
         } finally {
-          busy = null;
+          endBusy(busyEntry);
         }
       }
 
@@ -1377,8 +1476,8 @@ export function createControlServer({
         const body = await readBody(req);
         const model = String(body.model || '').trim();
         if (!model) return sendJson(res, 400, {ok: false, error: '请选择一个模型'});
-        if (busy) return sendJson(res, 409, {ok: false, error: `正在执行「${busy}」，请稍候`});
-        busy = 'connect';
+        if (busyActive()) return busyReply(res);
+        const busyEntry = beginBusy('连接模型');
         try {
           const p = paths(repoRoot);
           const models = await magpieCatalogue(p.home);
@@ -1417,7 +1516,7 @@ export function createControlServer({
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: String(error.message || error)});
         } finally {
-          busy = null;
+          endBusy(busyEntry);
         }
       }
 
