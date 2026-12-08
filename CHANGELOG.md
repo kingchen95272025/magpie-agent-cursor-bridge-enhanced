@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.62（按模型指定请求格式）
+
+- **新增（按模型请求格式）**：控制台「模型显示名」卡片每行新增「请求格式」下拉：未设置（保持桥接默认）、OpenAI（chat-completions）、Responses、Anthropic；配置写入 `bridge-settings.json` 的 `modelEndpoints`。只有显式选择才改变该模型的协议，未设置时仍走历史默认的 OpenAI Responses，既有安装行为完全不变。注意：引擎的模型 ID 由请求 URL 参与计算，切换请求格式会重新生成该模型的 ID，保存后需在 Grok Build 菜单重新选择该模型。
+- **修复（chat-only 供应商 400）**：当 Magpie 侧供应商只支持 chat-completions（如 newapi 的 deepseek / doubao / qwen 系）时，桥接此前把所有 `type: openai` 模型编译成 `/v1/responses`，请求因缺少 `messages` 被后端拒绝；现在为这些模型选择 chat-completions 后，引擎映射到 `/v1/chat/completions`，选择 Anthropic 则映射为 `anthropic` 类型与 `/v1/messages`。
+- **一致性**：请求格式与隐藏项纳入模型偏好签名，保存后立即重写 `effective.json`（约 2 秒，不再等目录同步周期）；控制台搜索只匹配模型 ID 与显示名，不再被下拉选项文本干扰；请求格式改动会提示「未保存」。
+- **引擎**：`User-Agent` 与 `--version` 统一为二进制实际版本，消除 0.2.21/0.2.22 的版本漂移。
+- **测试**：新增请求格式的严格校验、trim/空值删除、仅显式设置才注入 `endpoint` 的用例；全套 316 项通过（293 通过、23 项平台跳过、0 失败）。
+- 原生引擎升至 `0.2.23`，五平台重建。
+- 版本号升至 0.2.62。
+
 ## 0.2.61（适配 Grok Build 3.33.30）
 
 - **实测**：Grok Build（Cursor）3.33.30 实机验证通过。

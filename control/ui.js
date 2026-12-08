@@ -542,12 +542,14 @@
       input.value = savedNames[model.id] || '';
       nameCell.append(input);
       const endpointCell = document.createElement('td');
+      const endpointWrap = document.createElement('span');
+      endpointWrap.className = 'field select model-endpoint-select';
       const endpoint = document.createElement('select');
       endpoint.dataset.endpointModel = model.id;
       endpoint.title = '指定该模型的请求格式；留空保持桥接默认';
       const endpointModes = [
         ['', '未设置（默认）'],
-        ['chat', 'OpenAI（chat-completions）'],
+        ['chat', 'OpenAI Chat'],
         ['responses', 'Responses'],
         ['anthropic', 'Anthropic']
       ];
@@ -558,7 +560,8 @@
         if ((savedEndpoints[model.id] || '') === value) option.selected = true;
         endpoint.append(option);
       }
-      endpointCell.append(endpoint);
+      endpointWrap.append(endpoint);
+      endpointCell.append(endpointWrap);
       const actionCell = document.createElement('td');
       actionCell.className = 'action-col';
       const rowTest = document.createElement('button');
@@ -863,7 +866,7 @@
     $('modelNamesStatus').textContent = '正在保存…';
     const result = await saveModelSettings(
       {modelNames: names, modelOrder: visibleModelOrder(values.modelOrder), modelHidden, modelEndpoints},
-      '已保存全部显示名、顺序与菜单显示，Grok Build 菜单将在数秒内刷新'
+      '已保存全部显示名、顺序、菜单显示与请求格式；改动请求格式的模型请在 Grok Build 菜单重新选择'
     );
     busy = null;
     setBusy(false);
@@ -2623,7 +2626,10 @@
     const modelRows = $('modelNameRows');
     modelRows.addEventListener('change', (event) => {
       if (event.target.matches?.('input[data-show-model], select[data-endpoint-model]')) {
-        $('modelNamesStatus').textContent = '模型菜单有未保存改动，点击「保存全部」应用';
+        const endpoint = event.target.matches?.('select[data-endpoint-model]');
+        $('modelNamesStatus').textContent = endpoint
+          ? '请求格式会重新生成模型 ID，保存后请在 Grok Build 菜单重新选择该模型'
+          : '模型菜单有未保存改动，点击「保存全部」应用';
       }
     });
     modelRows.addEventListener('dragover', (event) => {

@@ -267,7 +267,9 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .model-names-table td:nth-child(5) { width: 158px; }
 .model-names-table th:nth-child(6),
 .model-names-table td:nth-child(6) { width: 138px; text-align: right; }
-.model-names-table select[data-endpoint-model] { width: 100%; max-width: 150px; height: 28px; font-size: 11.5px; }
+.model-names-table .model-endpoint-select { display: block; width: 100%; max-width: 150px; height: 28px; }
+.model-names-table .model-endpoint-select select { width: 100%; min-width: 0; height: 28px; padding: 0 26px 0 9px; font-size: 11.5px; }
+.model-names-table .model-endpoint-select::after { right: 10px; }
 .model-search input { width: 100%; height: var(--ctl-h); padding: 0 11px; border: 1px solid var(--magpie-line, var(--line)); border-radius: var(--r-sm); background: var(--magpie-card, var(--card)); color: inherit; font: inherit; transition: border-color .14s var(--ease), box-shadow .14s var(--ease); }
 .model-search input:focus { outline: none; border-color: var(--magpie-accent, var(--accent)); box-shadow: 0 0 0 3px var(--ring); }
 .drag-handle { display: inline-block; cursor: grab; color: color-mix(in srgb, var(--magpie-muted, var(--muted)) 70%, transparent); user-select: none; letter-spacing: -2px; }
