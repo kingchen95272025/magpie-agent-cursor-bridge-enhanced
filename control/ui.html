@@ -559,6 +559,28 @@
   <pre id="storeDialogBody" class="store-pre"></pre>
 </dialog>
 
+<dialog id="modelEndpointDialog" class="store-dialog store-confirm-dialog model-endpoint-dialog">
+  <div class="store-dialog-head">
+    <div class="store-dialog-title">
+      <strong>请求格式已保存</strong>
+      <span class="hint">模型 ID 已重新生成</span>
+    </div>
+    <button id="modelEndpointClose" class="ghost" type="button">关闭</button>
+  </div>
+  <div class="store-dialog-body">
+    <p>切换请求格式会改变该模型的 ID，当前选中的旧模型 ID 已失效。请按顺序操作：</p>
+    <ol class="model-endpoint-steps">
+      <li>打开 Grok Build（Cursor）的模型菜单，刷新模型列表；</li>
+      <li>在新的会话中重新选择该模型；</li>
+      <li>否则请求会以 Unknown model ID 失败。</li>
+    </ol>
+  </div>
+  <div class="store-dialog-foot">
+    <button id="modelEndpointOk" class="primary" type="button">知道了</button>
+    <span class="hint">无需重启 Grok Build</span>
+  </div>
+</dialog>
+
 <dialog id="updateDialog" class="update-dialog" tabindex="-1">
   <div class="update-head">
     <div class="update-heading">

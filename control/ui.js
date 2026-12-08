@@ -204,6 +204,14 @@
     for (const animation of box.getAnimations?.() || []) { animation.currentTime = 0; animation.play(); }
   }
 
+  // Request formats feed the engine's model hash, so a format change retires
+  // the old model id. A dialog is used instead of the toast because the next
+  // step (refresh Cursor's model list and pick again) is easy to miss.
+  function showEndpointSavedDialog() {
+    const dialog = $('modelEndpointDialog');
+    if (dialog && !dialog.open) dialog.showModal();
+  }
+
   async function loadAgentModels({force = false} = {}) {
     if (!force && agentModels.models && Date.now() - agentModels.at < 30000) return;
     $('agentHint').textContent = '正在读取 Magpie 模型目录…';
@@ -877,7 +885,7 @@
     setBusy(false);
     if (result) {
       if (endpointsChanged) {
-        notice('请求格式已改动：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID', 'warning');
+        showEndpointSavedDialog();
         $('modelNamesStatus').textContent = '请求格式已保存：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型';
       }
       for (const input of inputs) input.value = result.settings.modelNames?.[input.dataset.modelId] || '';
@@ -925,7 +933,7 @@
       input.value = result.settings.modelNames?.[id] || '';
       if (select) select.value = result.settings.modelEndpoints?.[id] || '';
       if (endpointChanged) {
-        notice('请求格式已改动：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID', 'warning');
+        showEndpointSavedDialog();
         $('modelNamesStatus').textContent = '请求格式已保存：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型';
       }
     }
@@ -2539,6 +2547,9 @@
       if (storeDetail.id) openStoreSession(storeDetail.id);
     });
     $('storeDialogClose').addEventListener('click', () => $('storeValueDialog').close());
+    for (const id of ['modelEndpointClose', 'modelEndpointOk']) {
+      $(id).addEventListener('click', () => $('modelEndpointDialog').close());
+    }
     $('storeValueDialog').addEventListener('click', (event) => {
       // A click on the backdrop targets the dialog element itself.
       if (event.target === $('storeValueDialog')) $('storeValueDialog').close();
