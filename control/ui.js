@@ -583,7 +583,7 @@
       ? `${rows.length} 个模型${custom ? ` · ${custom} 个自定义` : ''}${hiddenCount ? ` · ${hiddenCount} 个隐藏` : ''}`
       : '当前没有模型目录';
     $('modelNamesHint').textContent = rows.length
-      ? '名称与菜单勾选只影响 Grok Build 的模型菜单，不改变模型 ID、路由与计费；留空使用 Magpie 原名。勾选变化点「保存全部」应用，保存后约 2–4 秒写入引擎目录。'
+      ? '名称、菜单勾选与请求格式只影响 Grok Build 的模型菜单和发给 Magpie 的请求协议，不改变模型 ID、路由与计费；留空使用 Magpie 原名。改动后点「保存全部」应用，保存后约 2–4 秒写入引擎目录。'
       : '当前没有可用的模型目录；连接模型或刷新页面后即可在这里自定义显示名。';
     filterModelRows();
   }
@@ -591,7 +591,12 @@
   function filterModelRows() {
     const term = $('modelSearch').value.trim().toLowerCase();
     for (const row of document.querySelectorAll('#modelNameRows tr')) {
-      row.hidden = !!term && !row.textContent.toLowerCase().includes(term);
+      // Match the model id and its display name only: the row also carries the
+      // request-format select, whose option labels ("OpenAI", "Responses"…)
+      // would otherwise make every row match a protocol keyword.
+      const name = row.querySelector('input[data-model-id]')?.value || '';
+      const haystack = `${row.dataset.modelId || ''} ${name}`.toLowerCase();
+      row.hidden = !!term && !haystack.includes(term);
     }
   }
 
@@ -2617,8 +2622,8 @@
     $('modelSearch').addEventListener('input', filterModelRows);
     const modelRows = $('modelNameRows');
     modelRows.addEventListener('change', (event) => {
-      if (event.target.matches?.('input[data-show-model]')) {
-        $('modelNamesStatus').textContent = '菜单显示有未保存改动，点击「保存全部」应用';
+      if (event.target.matches?.('input[data-show-model], select[data-endpoint-model]')) {
+        $('modelNamesStatus').textContent = '模型菜单有未保存改动，点击「保存全部」应用';
       }
     });
     modelRows.addEventListener('dragover', (event) => {
