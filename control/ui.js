@@ -586,7 +586,7 @@
       ? `${rows.length} 个模型${custom ? ` · ${custom} 个自定义` : ''}${hiddenCount ? ` · ${hiddenCount} 个隐藏` : ''}`
       : '当前没有模型目录';
     $('modelNamesHint').textContent = rows.length
-      ? '名称、菜单勾选与请求格式只影响 Grok Build 的模型菜单和发给 Magpie 的请求协议，不改变模型 ID、路由与计费；留空使用 Magpie 原名。改动后点「保存全部」应用，保存后约 2–4 秒写入引擎目录。'
+      ? '名称、菜单勾选与请求格式只影响 Grok Build 的模型菜单和发给 Magpie 的请求协议，不改变模型 ID、路由与计费；留空使用 Magpie 原名。改动后点「保存全部」应用，保存后约 2–4 秒写入引擎目录。切换请求格式会重新生成模型 ID，保存后请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型。'
       : '当前没有可用的模型目录；连接模型或刷新页面后即可在这里自定义显示名。';
     filterModelRows();
   }
@@ -861,16 +861,25 @@
       if (value) modelEndpoints[id] = value;
       else delete modelEndpoints[id];
     }
+    // Request formats feed the engine's model hash, so changing one retires the
+    // old model id: the user must refresh Cursor's model list and pick again.
+    const previousEndpoints = values.modelEndpoints || {};
+    const endpointsChanged = [...new Set([...Object.keys(previousEndpoints), ...Object.keys(modelEndpoints)])]
+      .some((id) => (previousEndpoints[id] || '') !== (modelEndpoints[id] || ''));
     busy = '保存模型显示名';
     setBusy(true);
     $('modelNamesStatus').textContent = '正在保存…';
     const result = await saveModelSettings(
       {modelNames: names, modelOrder: visibleModelOrder(values.modelOrder), modelHidden, modelEndpoints},
-      '已保存全部显示名、顺序、菜单显示与请求格式；改动请求格式的模型请在 Grok Build 菜单重新选择'
+      '已保存全部显示名、顺序、菜单显示与请求格式'
     );
     busy = null;
     setBusy(false);
     if (result) {
+      if (endpointsChanged) {
+        notice('请求格式已改动：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID', 'warning');
+        $('modelNamesStatus').textContent = '请求格式已保存：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型';
+      }
       for (const input of inputs) input.value = result.settings.modelNames?.[input.dataset.modelId] || '';
     }
   }
@@ -2628,7 +2637,7 @@
       if (event.target.matches?.('input[data-show-model], select[data-endpoint-model]')) {
         const endpoint = event.target.matches?.('select[data-endpoint-model]');
         $('modelNamesStatus').textContent = endpoint
-          ? '请求格式会重新生成模型 ID，保存后请在 Grok Build 菜单重新选择该模型'
+          ? '请求格式已改动：保存后请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID'
           : '模型菜单有未保存改动，点击「保存全部」应用';
       }
     });
