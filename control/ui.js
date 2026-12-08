@@ -586,7 +586,7 @@
       ? `${rows.length} 个模型${custom ? ` · ${custom} 个自定义` : ''}${hiddenCount ? ` · ${hiddenCount} 个隐藏` : ''}`
       : '当前没有模型目录';
     $('modelNamesHint').textContent = rows.length
-      ? '名称、菜单勾选与请求格式只影响 Grok Build 的模型菜单和发给 Magpie 的请求协议，不改变模型 ID、路由与计费；留空使用 Magpie 原名。改动后点「保存全部」应用，保存后约 2–4 秒写入引擎目录。切换请求格式会重新生成模型 ID，保存后请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型。'
+      ? '名称、菜单勾选与请求格式只影响 Grok Build 的模型菜单和发给 Magpie 的请求协议，不改变模型 ID、路由与计费；留空使用 Magpie 原名。行内「保存」保存该行的显示名与请求格式，勾选「菜单」后点「保存全部」应用，保存后约 2–4 秒写入引擎目录。切换请求格式会重新生成模型 ID，保存后请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型。'
       : '当前没有可用的模型目录；连接模型或刷新页面后即可在这里自定义显示名。';
     filterModelRows();
   }
@@ -887,8 +887,9 @@
   // Row-level save: only this model's display name changes.
   async function saveModelRow(id) {
     if (busy) return;
-    const input = [...document.querySelectorAll('#modelNameRows input[data-model-id]')]
+    const row = [...document.querySelectorAll('#modelNameRows tr')]
       .find((item) => item.dataset.modelId === id);
+    const input = row?.querySelector('input[data-model-id]');
     if (!input) return;
     const values = lastOverview?.settings?.values;
     if (!values) {
@@ -899,13 +900,35 @@
     const value = input.value.trim();
     if (value) names[id] = value;
     else delete names[id];
-    busy = '保存模型显示名';
+    // The request format is edited in the same row, so a row save must submit
+    // it too; otherwise changing the select and clicking 保存 silently does
+    // nothing while 保存全部 is the only path that works.
+    const select = row.querySelector('select[data-endpoint-model]');
+    const endpoints = {...(values.modelEndpoints || {})};
+    const previousEndpoint = endpoints[id] || '';
+    const nextEndpoint = select?.value || '';
+    if (nextEndpoint) endpoints[id] = nextEndpoint;
+    else delete endpoints[id];
+    const endpointChanged = previousEndpoint !== nextEndpoint;
+    busy = '保存模型设置';
     setBusy(true);
     $('modelNamesStatus').textContent = '正在保存…';
-    const result = await saveModelSettings({modelNames: names}, `已保存 ${input.placeholder || id} 的显示名`);
+    const result = await saveModelSettings(
+      {modelNames: names, modelEndpoints: endpoints},
+      endpointChanged
+        ? `已保存 ${input.placeholder || id} 的显示名与请求格式`
+        : `已保存 ${input.placeholder || id} 的显示名`
+    );
     busy = null;
     setBusy(false);
-    if (result) input.value = result.settings.modelNames?.[id] || '';
+    if (result) {
+      input.value = result.settings.modelNames?.[id] || '';
+      if (select) select.value = result.settings.modelEndpoints?.[id] || '';
+      if (endpointChanged) {
+        notice('请求格式已改动：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID', 'warning');
+        $('modelNamesStatus').textContent = '请求格式已保存：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型';
+      }
+    }
   }
 
   async function testModelRow(id, button) {
