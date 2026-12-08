@@ -565,7 +565,7 @@
       <strong>请求格式已保存</strong>
       <span class="hint">模型 ID 已重新生成</span>
     </div>
-    <button id="modelEndpointClose" class="ghost" type="button">关闭</button>
+    <button id="modelEndpointClose" class="ghost model-endpoint-close" type="button" aria-label="关闭" title="关闭">×</button>
   </div>
   <div class="store-dialog-body">
     <p>切换请求格式会改变该模型的 ID，当前选中的旧模型 ID 已失效。请按顺序操作：</p>
@@ -574,10 +574,10 @@
       <li>在新的会话中重新选择该模型；</li>
       <li>否则请求会以 Unknown model ID 失败。</li>
     </ol>
+    <p class="hint">无需重启 Grok Build。</p>
   </div>
   <div class="store-dialog-foot">
     <button id="modelEndpointOk" class="primary" type="button">知道了</button>
-    <span class="hint">无需重启 Grok Build</span>
   </div>
 </dialog>
 
