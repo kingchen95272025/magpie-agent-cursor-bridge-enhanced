@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.67（修复 Anthropic 请求格式默认开启最高档思考）
+
+- **现象**：用户在控制台把某个模型的请求格式设为 Anthropic 后，Grok Build（Cursor）的 Agent 会读取大量文件、探索范围明显变大，与「AI Agent 会读好多没用的东西」的反馈一致。
+- **根因**：引擎 `catalogue()` 对 Anthropic 类型没有写思考配置，`normalize_model_input` 按桌面应用的历史默认补成 `xhigh`，随后 `configure()` 置 `reasoning.enabled = true`。于是仅切换请求格式，每个请求都会带上 `thinking: {type: "adaptive", display: "summarized"}` 与 `output_config.effort: "xhigh"`；高 effort 会增加探索性工具调用（更多 read / grep）。OpenAI Chat / Responses 没有该默认，因此只在 Anthropic 格式出现。
+- **修复（引擎 0.2.24）**：`catalogue()` 对 `endpoint: "anthropic"` 显式写入 `anthropic_thinking_effort: "none"`；`normalize_model_input` 识别 `none` 并归一为未设置；Cursor 请求显式携带的 effort / thinking 仍然优先透传。桌面应用的 `xhigh` 默认保持不变。
+- **升级提示**：升级后必须重启桥接（控制台「重启」）以加载新引擎；随后到 Grok Build（Cursor）模型菜单刷新列表，并在新会话中重新选择模型，否则可能出现 `Unknown model ID`。
+- **引擎**：五平台重建至 0.2.24（macOS arm64/x64、Windows x64、Linux x64/arm64），`integrity.json` 摘要更新。
+- **测试**：引擎新增四组回归用例；插件全量 `node --test` 通过。
+- 版本号升至 0.2.67。
+
 ## 0.2.66（修复系统代理劫走本机 Magpie 请求导致的 502）
 
 - **现象**：开启系统代理（Clash/mihomo 等）且 `NO_PROXY` 不含 loopback 时，选择任何 Magpie 模型提问必然失败：`llm_calls` 记录 49–63 ms 的 `error / 502`（空响应体），Magpie 的 `usage.jsonl` 没有任何对应记录；`RUST_LOG=debug` 可见 `proxy(...) intercepts 'http://127.0.0.1:3425/'`。
