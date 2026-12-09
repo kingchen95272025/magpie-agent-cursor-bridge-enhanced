@@ -28,19 +28,11 @@ else
   esac
   rust_target=""
 fi
-git clone --branch v1.0.1 --depth 1 https://github.com/leookun/cursor-byok.git "$bridge_build/source"
-[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = 2068ab20513288e6a0289d33febe872a30608610 ]
-git -C "$bridge_build/source" apply "$bridge_package/source.patch"
-# Linux only: the engine also accepts Cursor's argv.json and the installer's
-# NSS trust marker, and links a vendored OpenSSL for both architectures.
-git -C "$bridge_build/source" apply "$bridge_package/source-linux.patch"
+git clone --branch engine-0.2.23 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
+[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = a6f56a356d77730f92d541be69fc0109083c981b ]
 # Share one target directory between the test and release builds: otherwise
 # every dependency is compiled twice in a fresh container.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$bridge_build/target}"
-# The Linux patch adds a vendored OpenSSL dependency, so the lock file needs
-# one resolution pass. Native builds get it from `cargo test`; cross builds
-# skip tests, so resolve explicitly before the --locked release build.
-cargo metadata --format-version 1 --manifest-path "$bridge_build/source/Cargo.toml" >/dev/null
 # A cross-compiled test binary cannot run on this host, so only the native
 # build executes the upstream test suite.
 if [ -z "$rust_target" ]; then

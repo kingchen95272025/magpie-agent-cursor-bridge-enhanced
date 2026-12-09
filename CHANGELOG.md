@@ -1,10 +1,11 @@
 # Changelog
 
-## 未发布（引擎源码来源切换，2026-12-09）
+## 未发布（底层引擎切换为 cursor-byok-enhanced，2026-12-09）
 
-- 底层引擎的增强源码改由 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) 维护；`source.patch` / `source-linux.patch` 已从该仓库相对归档 HEAD 的差异重导。
-- 重导内容只包含 rustfmt、两处 clippy 清理（`needless_update`、`cloned_ref_to_slice_refs`）以及 Linux vendored OpenSSL 的 target 限定；行为不变，随包 0.2.23 二进制与 `integrity.json` 摘要均不变。
-- 下次重建五平台引擎时生效；重建后按发版流程更新 `integrity.json` 摘要。
+- 底层引擎改为直接使用 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)：四个构建脚本固定克隆 `engine-0.2.23`（commit `a6f56a3`）并构建 `cursor-magpie-bridge`，删除 `source.patch` / `source-linux.patch` 与补丁应用步骤。
+- 引擎仓库是独立可用的网关与桌面应用，本插件只是其下游消费者；引擎源码、构建、版本与发布均以该仓库为准。
+- 随包 0.2.23 二进制与 `integrity.json` 摘要不变；下次重建五平台引擎时从固定标签构建。
+- CI 的补丁校验改为“固定引擎标签/commit”校验；npm 包不再包含补丁文件。
 
 ## 0.2.64（清理改为独立后台进程，忙碌状态跨页面可见）
 

@@ -63,8 +63,6 @@
     "bin/linux-x64",
     "bin/linux-arm64",
     "integrity.json",
-    "source.patch",
-    "source-linux.patch",
     "README.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
