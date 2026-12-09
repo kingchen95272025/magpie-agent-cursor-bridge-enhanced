@@ -1,11 +1,12 @@
 # Changelog
 
-## 未发布（底层引擎切换为 cursor-byok-enhanced，2026-12-09）
+## 0.2.65（底层引擎改为直接构建 cursor-byok-enhanced）
 
-- 底层引擎改为直接使用 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)：四个构建脚本固定克隆 `engine-0.2.23`（commit `a6f56a3`）并构建 `cursor-magpie-bridge`，删除 `source.patch` / `source-linux.patch` 与补丁应用步骤。
-- 引擎仓库是独立可用的网关与桌面应用，本插件只是其下游消费者；引擎源码、构建、版本与发布均以该仓库为准。
-- 随包 0.2.23 二进制与 `integrity.json` 摘要不变；下次重建五平台引擎时从固定标签构建。
-- CI 的补丁校验改为“固定引擎标签/commit”校验；npm 包不再包含补丁文件。
+- **引擎来源**：底层引擎改为直接使用 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)：四个构建脚本固定克隆 `engine-0.2.23`（commit `a6f56a3`）并构建 `cursor-magpie-bridge`，删除 `source.patch` / `source-linux.patch` 与补丁应用步骤。
+- **仓库关系**：引擎仓库是独立可用的网关与桌面应用，本插件只是其下游消费者；引擎源码、构建、版本与发布均以该仓库为准。
+- **五平台重建**：macOS arm64/x64、Windows x64、Linux x64/arm64 均从 `engine-0.2.23` 标签重建；`integrity.json` 的 `engineVersion` 保持 `0.2.23`，各平台摘要按新二进制更新。
+- **CI**：补丁校验改为“固定引擎标签/commit”校验；npm 包不再包含补丁文件。
+- 版本号升至 0.2.65。
 
 ## 0.2.64（清理改为独立后台进程，忙碌状态跨页面可见）
 
