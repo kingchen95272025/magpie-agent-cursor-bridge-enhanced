@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.66（修复系统代理劫走本机 Magpie 请求导致的 502）
+
+- **现象**：开启系统代理（Clash/mihomo 等）且 `NO_PROXY` 不含 loopback 时，选择任何 Magpie 模型提问必然失败：`llm_calls` 记录 49–63 ms 的 `error / 502`（空响应体），Magpie 的 `usage.jsonl` 没有任何对应记录；`RUST_LOG=debug` 可见 `proxy(...) intercepts 'http://127.0.0.1:3425/'`。
+- **根因**：桥接引擎是 Rust 进程，`reqwest` 默认读取系统代理，且没有浏览器的隐式 loopback 例外。supervisor 把 `process.env` 透传给引擎时没有像 Cursor/Grok 启动器那样注入 `NO_PROXY`，发往本机 Magpie 网关（`http://127.0.0.1:3425`）的请求被交给代理，代理转给远端节点后因无法回连用户本机而返回空 body 502。引擎内的 `LOCAL_NO_PROXY` 此前只在自定义代理模式生效，system 模式遗漏。
+- **修复**：`spawnEngine` 为引擎子进程显式注入 `NO_PROXY`（`127.0.0.1,localhost,::1`），与 `cursor-agent` 环境钩子、Windows 启动入口的既有做法保持一致；合并而非覆盖用户已有的 `NO_PROXY`，公司内网直连例外不受影响；非 Windows 同时写入小写 `no_proxy`。
+- **修复（附带缺陷）**：`http.proxyKerberosServicePrincipal` 不再被写成代理 URL。该键语义是 Kerberos 服务主体名（形如 `HTTP/proxy.example.com`），且本地代理从不返回 `407 + Negotiate`；旧版本 journal 中记录的 URL 会在升级后的第一轮立即恢复为用户原值并从 journal 移除，用户手动改过的值保持不动。
+- **修复（附带缺陷）**：`http.noProxy` 不再无条件清空。连接期间保留用户已有例外，只剔除会破坏桥接接管的条目（`*` 与 `*.cursor.sh` / `api2.cursor.sh` / `api3.cursor.sh`）；断开连接后完整恢复。
+- **升级提示**：升级插件后必须重启桥接（控制台「重启」，或结束并重新启动后台服务），引擎子进程才会重新读取 `NO_PROXY`；仅重载控制台页面不够。
+- **验证**：用 reqwest 0.12（与引擎相同的 `system-proxy` 配置）对本地目标与假代理做对照：未设置 `NO_PROXY` 时请求命中假代理、目标零连接，返回 502；设置 `NO_PROXY=127.0.0.1,localhost,::1` 后直连目标并返回 200。与 Issue 中的 `intercepts` 日志及毫秒级 502 完全对应。
+- **测试**：新增 `NO_PROXY` 合并（保留用户条目、大小写去重、不修改输入、Windows 单键）、`http.noProxy` 合并过滤与旧 journal 迁移用例；全量 328 项，305 通过、23 项按平台跳过、0 失败。
+- 原生引擎不变（`engineVersion` 0.2.23）。
+- 版本号升至 0.2.66。
+
 ## 0.2.65（底层引擎改为直接构建 cursor-byok-enhanced）
 
 - **引擎来源**：底层引擎改为直接使用 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)：四个构建脚本固定克隆 `engine-0.2.23`（commit `a6f56a3`）并构建 `cursor-magpie-bridge`，删除 `source.patch` / `source-linux.patch` 与补丁应用步骤。

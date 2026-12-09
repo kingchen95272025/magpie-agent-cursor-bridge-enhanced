@@ -33,10 +33,64 @@ test('unrelated edits survive an engine restart on a new proxy port',t=>{
  applyProxy(s,j,'http://127.0.0.1:4567');applyProxy(s,j,'http://127.0.0.1:4567');
  assert.deepEqual(restoreProxy(j),[]);assert.deepEqual(document(s).data,{'editor.fontSize':20,'editor.wordWrap':'off'});assert.ok(!fs.existsSync(j));
 });
+test('connected mode keeps user direct routes but drops bridge-breaking bypasses',t=>{
+ const [s,j]=setup(t);fs.writeFileSync(s,'{"http.noProxy":["*.internal.example","*","*.cursor.sh","api2.cursor.sh","<local>"]}');
+ applyProxy(s,j,'http://127.0.0.1:1234');
+ assert.deepEqual(document(s).data['http.noProxy'],['*.internal.example','<local>']);
+ assert.deepEqual(restoreProxy(j),[]);
+ assert.deepEqual(document(s).data['http.noProxy'],['*.internal.example','*','*.cursor.sh','api2.cursor.sh','<local>']);
+});
+test('a journal from before the Kerberos fix restores the user value immediately',t=>{
+ const [s,j]=setup(t);
+ const original={'http.proxySupport':'override','http.noProxy':['localhost'],'editor.fontSize':16};
+ const applied={...original,'http.proxy':'http://127.0.0.1:1234','http.proxyKerberosServicePrincipal':'http://127.0.0.1:1234','http.proxySupport':'on','cursor.general.disableHttp2':true,'http.experimental.systemCertificatesV2':true,'http.noProxy':[]};
+ fs.writeFileSync(s,JSON.stringify(applied));
+ const journal={settings:s,entries:{
+  'http.proxy':{before:{exists:false},applied:{exists:true,value:'http://127.0.0.1:1234'}},
+  'http.proxyKerberosServicePrincipal':{before:{exists:false},applied:{exists:true,value:'http://127.0.0.1:1234'}},
+  'http.proxySupport':{before:{exists:true,value:'override'},applied:{exists:true,value:'on'}},
+  'cursor.general.disableHttp2':{before:{exists:false},applied:{exists:true,value:true}},
+  'http.experimental.systemCertificatesV2':{before:{exists:false},applied:{exists:true,value:true}},
+  'http.noProxy':{before:{exists:true,value:['localhost']},applied:{exists:true,value:[]}}
+ },originalText:JSON.stringify(original),appliedText:JSON.stringify(applied)};
+ fs.writeFileSync(j,JSON.stringify(journal));
+ applyProxy(s,j,'http://127.0.0.1:1234');
+ assert.ok(!('http.proxyKerberosServicePrincipal' in document(s).data));
+ assert.deepEqual(document(s).data['http.noProxy'],['localhost']);
+ assert.ok(!('http.proxyKerberosServicePrincipal' in JSON.parse(fs.readFileSync(j,'utf8')).entries));
+ assert.deepEqual(restoreProxy(j),[]);assert.deepEqual(document(s).data,original);assert.ok(!fs.existsSync(j));
+});
+test('an externally edited Kerberos value survives the upgrade',t=>{
+ const [s,j]=setup(t);fs.writeFileSync(s,'{"editor.fontSize":16}');applyProxy(s,j,'http://127.0.0.1:1234');
+ const data=document(s).data;data['http.proxyKerberosServicePrincipal']='HTTP/proxy.example.com';fs.writeFileSync(s,JSON.stringify(data));
+ applyProxy(s,j,'http://127.0.0.1:1234');
+ assert.equal(document(s).data['http.proxyKerberosServicePrincipal'],'HTTP/proxy.example.com');
+ assert.ok(!('http.proxyKerberosServicePrincipal' in JSON.parse(fs.readFileSync(j,'utf8')).entries));
+ assert.deepEqual(restoreProxy(j),[]);
+ assert.equal(document(s).data['http.proxyKerberosServicePrincipal'],'HTTP/proxy.example.com');
+});
+test('the Kerberos migration keeps unrelated edits made while connected',t=>{
+ const [s,j]=setup(t);
+ const original={'http.proxySupport':'override','editor.fontSize':16};
+ const applied={...original,'http.proxy':'http://127.0.0.1:1234','http.proxyKerberosServicePrincipal':'http://127.0.0.1:1234','http.proxySupport':'on','cursor.general.disableHttp2':true,'http.experimental.systemCertificatesV2':true,'http.noProxy':[]};
+ fs.writeFileSync(s,JSON.stringify(applied));
+ fs.writeFileSync(j,JSON.stringify({settings:s,entries:{
+  'http.proxy':{before:{exists:false},applied:{exists:true,value:'http://127.0.0.1:1234'}},
+  'http.proxyKerberosServicePrincipal':{before:{exists:false},applied:{exists:true,value:'http://127.0.0.1:1234'}},
+  'http.proxySupport':{before:{exists:true,value:'override'},applied:{exists:true,value:'on'}},
+  'cursor.general.disableHttp2':{before:{exists:false},applied:{exists:true,value:true}},
+  'http.experimental.systemCertificatesV2':{before:{exists:false},applied:{exists:true,value:true}},
+  'http.noProxy':{before:{exists:false},applied:{exists:true,value:[]}}
+ },originalText:JSON.stringify(original),appliedText:JSON.stringify(applied)}));
+ const edited={...document(s).data,'editor.fontSize':20};fs.writeFileSync(s,JSON.stringify(edited));
+ applyProxy(s,j,'http://127.0.0.1:1234');
+ assert.deepEqual(restoreProxy(j),[]);
+ assert.deepEqual(document(s).data,{'http.proxySupport':'override','editor.fontSize':20});
+});
 test('reformatted managed values do not mask unrelated edits',t=>{
  const [s,j]=setup(t);fs.writeFileSync(s,'{"editor.fontSize":16,"http.noProxy":["localhost"]}');applyProxy(s,j,'http://127.0.0.1:1234');
  const data={...document(s).data,'editor.fontSize':20};
- fs.writeFileSync(s,JSON.stringify(data).replace('"http.noProxy":[]','"http.noProxy":[ ]'));
+ fs.writeFileSync(s,JSON.stringify(data).replace('"http.noProxy":["localhost"]','"http.noProxy":[ "localhost" ]'));
  // jsonc modify reflows "[ ]" to "[]", so this round rewrites the file even
  // though the managed value is semantically unchanged.
  applyProxy(s,j,'http://127.0.0.1:1234');
