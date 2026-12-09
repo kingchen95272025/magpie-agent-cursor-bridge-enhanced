@@ -15,57 +15,198 @@ index ca35974..9aeedbf 100644
    optional bytes summary_archive = 11;
 diff --git a/server/examples/magpie_smoke.rs b/server/examples/magpie_smoke.rs
 new file mode 100644
-index 0000000..9590ae9
+index 0000000..98cf71b
 --- /dev/null
 +++ b/server/examples/magpie_smoke.rs
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,189 @@
 +//! Explicit live smoke test: args are proxy URL and catalogue model hash.
-+use cursor_server::cursor::protocol::{connect,proto::{agent::v1 as pb,aiserver::v1 as ai}};
-+use prost::Message;
++use cursor_server::cursor::protocol::{
++    connect,
++    proto::{agent::v1 as pb, aiserver::v1 as ai},
++};
 +use futures_util::StreamExt;
++use prost::Message;
 +use std::time::Duration;
-+async fn append(client:&reqwest::Client,id:&str,seq:i64,message:pb::AgentClientMessage) -> Result<(),Box<dyn std::error::Error>> {
-+ let body=ai::BidiAppendRequest{data:hex::encode(message.encode_to_vec()),request_id:Some(ai::BidiRequestId{request_id:id.into()}),append_seqno:seq,..Default::default()};
-+ let r=client.post("https://api2.cursor.sh/aiserver.v1.BidiService/BidiAppend").header("Content-Type","application/proto").body(body.encode_to_vec()).send().await?;
-+ if !r.status().is_success(){return Err(format!("append {}: {}",r.status(),r.text().await?).into());} Ok(())
++async fn append(
++    client: &reqwest::Client,
++    id: &str,
++    seq: i64,
++    message: pb::AgentClientMessage,
++) -> Result<(), Box<dyn std::error::Error>> {
++    let body = ai::BidiAppendRequest {
++        data: hex::encode(message.encode_to_vec()),
++        request_id: Some(ai::BidiRequestId {
++            request_id: id.into(),
++        }),
++        append_seqno: seq,
++        ..Default::default()
++    };
++    let r = client
++        .post("https://api2.cursor.sh/aiserver.v1.BidiService/BidiAppend")
++        .header("Content-Type", "application/proto")
++        .body(body.encode_to_vec())
++        .send()
++        .await?;
++    if !r.status().is_success() {
++        return Err(format!("append {}: {}", r.status(), r.text().await?).into());
++    }
++    Ok(())
 +}
 +#[tokio::main]
-+async fn main()->Result<(),Box<dyn std::error::Error>>{
-+ let args:Vec<_>=std::env::args().collect();
-+ let client=reqwest::Client::builder().proxy(reqwest::Proxy::all(&args[1])?).timeout(Duration::from_secs(120)).build()?;
-+ let id=format!("bridge-smoke-{}",uuid::Uuid::new_v4());
-+ let message=pb::AgentClientMessage{message:Some(pb::agent_client_message::Message::RunRequest(pb::AgentRunRequest{
-+ action:Some(pb::ConversationAction{action:Some(pb::conversation_action::Action::UserMessageAction(pb::UserMessageAction{user_message:Some(pb::UserMessage{text:"Reply with exactly MAGPIE_BRIDGE_OK. Do not call any tools.".into(),message_id:format!("{id}-user"),mode:pb::AgentMode::Agent as i32,..Default::default()}),..Default::default()})),..Default::default()}),
-+ conversation_id:Some(id.clone()),run_id:Some(id.clone()),requested_model:Some(pb::RequestedModel{model_id:args[2].clone(),..Default::default()}),..Default::default()}))};
-+ append(&client,&id,0,message).await?;
-+ let response=client.post("https://api2.cursor.sh/agent.v1.AgentService/RunSSE").header("Content-Type","application/proto").body(pb::BidiRequestId{request_id:id.clone()}.encode_to_vec()).send().await?.error_for_status()?;
-+ let mut stream=response.bytes_stream();let mut buffer=Vec::new();let mut seq=1;let mut text=String::new();
-+ while let Some(chunk)=stream.next().await {
-+  buffer.extend_from_slice(&chunk?);
-+  while buffer.len()>=5 {
-+   let len=u32::from_be_bytes(buffer[1..5].try_into()?) as usize;
-+   if buffer.len()<len+5 {break;}
-+   let frame:Vec<_>=buffer.drain(..len+5).collect();
-+   if frame[0]&connect::END_STREAM_FLAG!=0 {
-+    let end:serde_json::Value=serde_json::from_slice(&frame[5..])?;
-+    if end.get("error").is_some(){return Err(format!("stream error: {end}").into());}
-+    if !text.contains("MAGPIE_BRIDGE_OK"){return Err(format!("unexpected response: {text}").into());}
-+    println!("TLS proxy -> Cursor Bidi/RunSSE -> Magpie -> model -> Cursor stream: {text}");return Ok(());
-+   }
-+   let server=pb::AgentServerMessage::decode(&frame[5..])?;
-+   let reply=match server.message {
-+    Some(pb::agent_server_message::Message::InteractionUpdate(u))=>{if let Some(pb::interaction_update::Message::TextDelta(t))=u.message{text.push_str(&t.text);}None},
-+    Some(pb::agent_server_message::Message::KvServerMessage(kv))=>Some(pb::AgentClientMessage{message:Some(pb::agent_client_message::Message::KvClientMessage(pb::KvClientMessage{id:kv.id,message:Some(pb::kv_client_message::Message::SetBlobResult(pb::SetBlobResult{error:None}))}))}),
-+    Some(pb::agent_server_message::Message::ExecServerMessage(exec))=>{
-+      if !matches!(exec.message,Some(pb::exec_server_message::Message::RequestContextArgs(_))){return Err("model requested an unexpected tool".into());}
-+      append(&client,&id,seq,pb::AgentClientMessage{message:Some(pb::agent_client_message::Message::ExecClientControlMessage(pb::ExecClientControlMessage{message:Some(pb::exec_client_control_message::Message::StreamClose(pb::ExecClientStreamClose{id:exec.id}))}))}).await?;seq+=1;
-+      Some(pb::AgentClientMessage{message:Some(pb::agent_client_message::Message::ExecClientMessage(pb::ExecClientMessage{id:exec.id,message:Some(pb::exec_client_message::Message::RequestContextResult(pb::RequestContextResult{result:Some(pb::request_context_result::Result::Success(pb::RequestContextSuccess{request_context:Some(pb::RequestContext::default()),..Default::default()}))})),..Default::default()}))})
-+    },_=>None
-+   };
-+   if let Some(reply)=reply{append(&client,&id,seq,reply).await?;seq+=1;}
-+  }
-+ }
-+ Err("stream closed before successful end".into())
++async fn main() -> Result<(), Box<dyn std::error::Error>> {
++    let args: Vec<_> = std::env::args().collect();
++    let client = reqwest::Client::builder()
++        .proxy(reqwest::Proxy::all(&args[1])?)
++        .timeout(Duration::from_secs(120))
++        .build()?;
++    let id = format!("bridge-smoke-{}", uuid::Uuid::new_v4());
++    let message = pb::AgentClientMessage {
++        message: Some(pb::agent_client_message::Message::RunRequest(
++            pb::AgentRunRequest {
++                action: Some(pb::ConversationAction {
++                    action: Some(pb::conversation_action::Action::UserMessageAction(
++                        pb::UserMessageAction {
++                            user_message: Some(pb::UserMessage {
++                                text: "Reply with exactly MAGPIE_BRIDGE_OK. Do not call any tools."
++                                    .into(),
++                                message_id: format!("{id}-user"),
++                                mode: pb::AgentMode::Agent as i32,
++                                ..Default::default()
++                            }),
++                            ..Default::default()
++                        },
++                    )),
++                    ..Default::default()
++                }),
++                conversation_id: Some(id.clone()),
++                run_id: Some(id.clone()),
++                requested_model: Some(pb::RequestedModel {
++                    model_id: args[2].clone(),
++                    ..Default::default()
++                }),
++                ..Default::default()
++            },
++        )),
++    };
++    append(&client, &id, 0, message).await?;
++    let response = client
++        .post("https://api2.cursor.sh/agent.v1.AgentService/RunSSE")
++        .header("Content-Type", "application/proto")
++        .body(
++            pb::BidiRequestId {
++                request_id: id.clone(),
++            }
++            .encode_to_vec(),
++        )
++        .send()
++        .await?
++        .error_for_status()?;
++    let mut stream = response.bytes_stream();
++    let mut buffer = Vec::new();
++    let mut seq = 1;
++    let mut text = String::new();
++    while let Some(chunk) = stream.next().await {
++        buffer.extend_from_slice(&chunk?);
++        while buffer.len() >= 5 {
++            let len = u32::from_be_bytes(buffer[1..5].try_into()?) as usize;
++            if buffer.len() < len + 5 {
++                break;
++            }
++            let frame: Vec<_> = buffer.drain(..len + 5).collect();
++            if frame[0] & connect::END_STREAM_FLAG != 0 {
++                let end: serde_json::Value = serde_json::from_slice(&frame[5..])?;
++                if end.get("error").is_some() {
++                    return Err(format!("stream error: {end}").into());
++                }
++                if !text.contains("MAGPIE_BRIDGE_OK") {
++                    return Err(format!("unexpected response: {text}").into());
++                }
++                println!(
++                    "TLS proxy -> Cursor Bidi/RunSSE -> Magpie -> model -> Cursor stream: {text}"
++                );
++                return Ok(());
++            }
++            let server = pb::AgentServerMessage::decode(&frame[5..])?;
++            let reply = match server.message {
++                Some(pb::agent_server_message::Message::InteractionUpdate(u)) => {
++                    if let Some(pb::interaction_update::Message::TextDelta(t)) = u.message {
++                        text.push_str(&t.text);
++                    }
++                    None
++                }
++                Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
++                    Some(pb::AgentClientMessage {
++                        message: Some(pb::agent_client_message::Message::KvClientMessage(
++                            pb::KvClientMessage {
++                                id: kv.id,
++                                message: Some(pb::kv_client_message::Message::SetBlobResult(
++                                    pb::SetBlobResult { error: None },
++                                )),
++                            },
++                        )),
++                    })
++                }
++                Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => {
++                    if !matches!(
++                        exec.message,
++                        Some(pb::exec_server_message::Message::RequestContextArgs(_))
++                    ) {
++                        return Err("model requested an unexpected tool".into());
++                    }
++                    append(
++                        &client,
++                        &id,
++                        seq,
++                        pb::AgentClientMessage {
++                            message: Some(
++                                pb::agent_client_message::Message::ExecClientControlMessage(
++                                    pb::ExecClientControlMessage {
++                                        message: Some(
++                                            pb::exec_client_control_message::Message::StreamClose(
++                                                pb::ExecClientStreamClose { id: exec.id },
++                                            ),
++                                        ),
++                                    },
++                                ),
++                            ),
++                        },
++                    )
++                    .await?;
++                    seq += 1;
++                    Some(pb::AgentClientMessage {
++                        message: Some(pb::agent_client_message::Message::ExecClientMessage(
++                            pb::ExecClientMessage {
++                                id: exec.id,
++                                message: Some(
++                                    pb::exec_client_message::Message::RequestContextResult(
++                                        pb::RequestContextResult {
++                                            result: Some(
++                                                pb::request_context_result::Result::Success(
++                                                    pb::RequestContextSuccess {
++                                                        request_context: Some(
++                                                            pb::RequestContext::default(),
++                                                        ),
++                                                        ..Default::default()
++                                                    },
++                                                ),
++                                            ),
++                                        },
++                                    ),
++                                ),
++                                ..Default::default()
++                            },
++                        )),
++                    })
++                }
++                _ => None,
++            };
++            if let Some(reply) = reply {
++                append(&client, &id, seq, reply).await?;
++                seq += 1;
++            }
++        }
++    }
++    Err("stream closed before successful end".into())
 +}
 diff --git a/server/src/api/cursor/bidi.rs b/server/src/api/cursor/bidi.rs
 index f069981..64b83e0 100644
@@ -152,7 +293,7 @@ index f069981..64b83e0 100644
  }
  
 diff --git a/server/src/api/cursor/handlers.rs b/server/src/api/cursor/handlers.rs
-index 623566a..6c8ed2d 100644
+index 623566a..e60c828 100644
 --- a/server/src/api/cursor/handlers.rs
 +++ b/server/src/api/cursor/handlers.rs
 @@ -15,6 +15,7 @@ use crate::{
@@ -204,7 +345,7 @@ index 623566a..6c8ed2d 100644
      };
      if first_model.is_some() {
          trace.begin(
-@@ -299,22 +310,158 @@ async fn bidi_handler(
+@@ -299,22 +310,155 @@ async fn bidi_handler(
          )
          .await;
      }
@@ -231,9 +372,7 @@ index 623566a..6c8ed2d 100644
 +        match parent_headers(&parts.headers, completion_tool_call_id) {
 +            Ok(parent) => {
 +                if completion_tool_call_id.is_some()
-+                    && !parts
-+                        .headers
-+                        .contains_key("x-parent-agent-tool-call-id")
++                    && !parts.headers.contains_key("x-parent-agent-tool-call-id")
 +                {
 +                    tracing::info!(
 +                        request_id = %decoded.request_id,
@@ -298,8 +437,7 @@ index 623566a..6c8ed2d 100644
 +    // Validate the whole batch before touching any deduplication state: a
 +    // batch rejected here must not consume the slot its corrected retry needs.
 +    if let Some(action) = decoded.background_completion_action() {
-+        if let Err(error) =
-+            crate::cursor::compile::validate_background_completion_structure(action)
++        if let Err(error) = crate::cursor::compile::validate_background_completion_structure(action)
 +        {
              trace.request(
                  "bidi_request",
@@ -368,7 +506,7 @@ index 623566a..6c8ed2d 100644
      match bidi::append(&registry, decoded, parent).await {
          Ok(_) => trace.request(
              "bidi_request",
-@@ -344,6 +491,17 @@ async fn bidi_handler(
+@@ -344,6 +488,17 @@ async fn bidi_handler(
      Ok(response)
  }
  
@@ -386,7 +524,7 @@ index 623566a..6c8ed2d 100644
  fn trace_outcome(
      mut metadata: serde_json::Value,
      accepted: bool,
-@@ -368,9 +526,16 @@ async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts,
+@@ -368,9 +523,16 @@ async fn buffered(request: Request<Body>) -> Result<(axum::http::request::Parts,
      Ok((parts, body))
  }
  
@@ -406,7 +544,7 @@ index 623566a..6c8ed2d 100644
      match (request_id, tool_call_id) {
          (None, None) => Ok(None),
          (Some(request_id), Some(tool_call_id)) => Ok(Some(TransportParent {
-@@ -383,6 +548,28 @@ fn parent_headers(headers: &HeaderMap) -> Result<Option<TransportParent>> {
+@@ -383,6 +545,28 @@ fn parent_headers(headers: &HeaderMap) -> Result<Option<TransportParent>> {
      }
  }
  
@@ -437,29 +575,49 @@ index 623566a..6c8ed2d 100644
          .get(name)
 diff --git a/server/src/bin/cursor-magpie-bridge.rs b/server/src/bin/cursor-magpie-bridge.rs
 new file mode 100644
-index 0000000..08b1af8
+index 0000000..befbe0e
 --- /dev/null
 +++ b/server/src/bin/cursor-magpie-bridge.rs
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,323 @@
 +//! Headless Cursor protocol bridge. No desktop/account writes or management API.
-+use std::{path::PathBuf, sync::Arc, time::Duration};
-+use cursor_server::{api, config, cursor::{prompting::{PromptAssets, PromptCompiler}, transport::TransportRegistry}, local_app::CursorHarness, model::ModelConfigInput, network::NetworkClients, plugin::{PluginRegistry, PluginRuntime}, provider::ProviderRouter, search::WebCache, store::Store};
++use cursor_server::{
++    api, config,
++    cursor::{
++        prompting::{PromptAssets, PromptCompiler},
++        transport::TransportRegistry,
++    },
++    local_app::CursorHarness,
++    model::ModelConfigInput,
++    network::NetworkClients,
++    plugin::{PluginRegistry, PluginRuntime},
++    provider::ProviderRouter,
++    search::WebCache,
++    store::Store,
++};
 +use serde::Deserialize;
 +use serde_json::json;
++use std::{path::PathBuf, sync::Arc, time::Duration};
 +use tokio_util::sync::CancellationToken;
 +
 +#[derive(Deserialize)]
-+struct Connection { gateway: String, key: String, model: String, models: Vec<BridgeModel> }
++struct Connection {
++    gateway: String,
++    key: String,
++    model: String,
++    models: Vec<BridgeModel>,
++}
 +#[derive(Deserialize)]
 +struct BridgeModel {
 +    id: String,
-+    #[serde(default)] name: String,
++    #[serde(default)]
++    name: String,
 +    context: Option<u64>,
 +    // Per-model request format, injected by the supervisor from
 +    // bridge-settings.json `modelEndpoints`. Absent/empty means "keep the
 +    // bridge default", so a distributed plugin never changes behaviour until
 +    // the user explicitly picks a format.
-+    #[serde(default)] endpoint: String,
++    #[serde(default)]
++    endpoint: String,
 +}
 +
 +/// Cursor 的模型选择器只显示第一段名称（如 "Opus"），
@@ -475,10 +633,18 @@ index 0000000..08b1af8
 +fn catalogue(bytes: &[u8]) -> Result<Vec<ModelConfigInput>, Box<dyn std::error::Error>> {
 +    let c: Connection = serde_json::from_slice(bytes)?;
 +    let url = url::Url::parse(&c.gateway)?;
-+    if url.scheme() != "http" || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
++    if url.scheme() != "http"
++        || !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
++        || !url.username().is_empty()
++        || url.password().is_some()
++        || url.query().is_some()
++        || url.fragment().is_some()
++    {
 +        return Err("only a loopback Magpie gateway is supported".into());
 +    }
-+    if c.key.trim().is_empty() || !c.models.iter().any(|m| m.id == c.model) { return Err("missing gateway key or selected model".into()); }
++    if c.key.trim().is_empty() || !c.models.iter().any(|m| m.id == c.model) {
++        return Err("missing gateway key or selected model".into());
++    }
 +    let mut models = c.models;
 +    models.sort_by_key(|m| m.id != c.model);
 +    let mut seen = std::collections::HashSet::new();
@@ -542,10 +708,15 @@ index 0000000..08b1af8
 +        return Ok(());
 +    }
 +    // A dedicated directory is mandatory: never open the desktop BYOK database.
-+    if std::env::var_os("CURSOR_BYOK_DATA_DIR").is_none() { return Err("CURSOR_BYOK_DATA_DIR is required".into()); }
++    if std::env::var_os("CURSOR_BYOK_DATA_DIR").is_none() {
++        return Err("CURSOR_BYOK_DATA_DIR is required".into());
++    }
 +    if argument.as_deref() == Some("--init-ca") {
 +        let state = cursor_server::local_app::initialize_bridge_ca()?;
-+        println!("{}", json!({"ca":state, "certificate":config::managed_data_dir()?.join("ca/ca.crt")}));
++        println!(
++            "{}",
++            json!({"ca":state, "certificate":config::managed_data_dir()?.join("ca/ca.crt")})
++        );
 +        return Ok(());
 +    }
 +    let path = PathBuf::from(argument.unwrap());
@@ -558,7 +729,7 @@ index 0000000..08b1af8
 +    let store = if lite {
 +        Store::connect_lite().await?
 +    } else {
-+        Store::connect(&format!("sqlite://{}",root.join("bridge.db").display())).await?
++        Store::connect(&format!("sqlite://{}", root.join("bridge.db").display())).await?
 +    };
 +    store.replace_bridge_models(&inputs).await?;
 +    if lite {
@@ -566,17 +737,32 @@ index 0000000..08b1af8
 +        // Cursor keeps using the old http.proxy until it restarts. Reuse the
 +        // port the supervisor observed last time; a busy port still falls back
 +        // to a random one inside the proxy listener.
-+        if let Some(port) = std::env::var("CURSOR_BRIDGE_PROXY_PORT").ok()
++        if let Some(port) = std::env::var("CURSOR_BRIDGE_PROXY_PORT")
++            .ok()
 +            .and_then(|value| value.parse::<u16>().ok())
 +            .filter(|port| *port != 0)
 +        {
 +            store.set_proxy_port(port).await?;
 +        }
 +    }
-+    let plugins = PluginRegistry::managed(store.clone(), PluginRuntime::managed()?, "1.0.1".into())?;
++    let plugins =
++        PluginRegistry::managed(store.clone(), PluginRuntime::managed()?, "1.0.1".into())?;
 +    let clients = NetworkClients::new(store.clone());
-+    let provider = Arc::new(ProviderRouter::new(store.clone(),plugins.clone(),clients.clone(),Duration::from_secs(3600),Duration::from_secs(1800)));
-+    let registry = TransportRegistry::with_plugins(store.clone(),provider,PromptCompiler::new(PromptAssets::embedded()?),WebCache::managed()?,plugins,root.join("rules"));
++    let provider = Arc::new(ProviderRouter::new(
++        store.clone(),
++        plugins.clone(),
++        clients.clone(),
++        Duration::from_secs(3600),
++        Duration::from_secs(1800),
++    ));
++    let registry = TransportRegistry::with_plugins(
++        store.clone(),
++        provider,
++        PromptCompiler::new(PromptAssets::embedded()?),
++        WebCache::managed()?,
++        plugins,
++        root.join("rules"),
++    );
 +    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
 +    let address = listener.local_addr()?;
 +    registry.web_cache().set_service_addr(address);
@@ -587,7 +773,7 @@ index 0000000..08b1af8
 +    // 额外路由。
 +    let merge_official_models =
 +        std::env::var("CURSOR_BRIDGE_OFFICIAL_MODELS").as_deref() == Ok("1");
-+    let mut router = api::router(registry.clone(),clients)?;
++    let mut router = api::router(registry.clone(), clients)?;
 +    if !merge_official_models {
 +        router = router.layer(axum::Extension(
 +            cursor_server::cursor::services::model_catalog::LocalCatalogOnly,
@@ -599,8 +785,15 @@ index 0000000..08b1af8
 +    let proxy = harness.start_proxy_only().await?;
 +    let shutdown = CancellationToken::new();
 +    let cancel = shutdown.clone();
-+    let server = tokio::spawn(async move { axum::serve(listener,router).with_graceful_shutdown(async move {cancel.cancelled().await}).await });
-+    println!("{}",json!({"event":"ready","proxy":proxy,"backend":format!("http://{address}"),"models":inputs.len(),"mode":if lite{"lite"}else{"default"}}));
++    let server = tokio::spawn(async move {
++        axum::serve(listener, router)
++            .with_graceful_shutdown(async move { cancel.cancelled().await })
++            .await
++    });
++    println!(
++        "{}",
++        json!({"event":"ready","proxy":proxy,"backend":format!("http://{address}"),"models":inputs.len(),"mode":if lite{"lite"}else{"default"}})
++    );
 +    // The supervisor owns stdin. Its death must not leave an orphan TLS proxy.
 +    let parent_closed = CancellationToken::new();
 +    let parent_signal = parent_closed.clone();
@@ -613,7 +806,9 @@ index 0000000..08b1af8
 +    let mut interval = tokio::time::interval(Duration::from_secs(2));
 +    #[cfg(unix)]
 +    let terminate = async {
-+        if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
++        if let Ok(mut signal) =
++            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
++        {
 +            signal.recv().await;
 +        }
 +    };
@@ -645,74 +840,80 @@ index 0000000..08b1af8
 +    harness.stop_proxy_only().await;
 +    registry.shutdown().await;
 +    shutdown.cancel();
-+    let _ = tokio::time::timeout(Duration::from_secs(10),server).await;
++    let _ = tokio::time::timeout(Duration::from_secs(10), server).await;
 +    Ok(())
 +}
 +
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
-+    fn config() -> serde_json::Value { json!({"gateway":"http://127.0.0.1:3425/v1","key":"test-only","model":"p/b","models":[{"id":"p/a","name":"A","context":200000},{"id":"p/b","name":"B"}]}) }
++    fn config() -> serde_json::Value {
++        json!({"gateway":"http://127.0.0.1:3425/v1","key":"test-only","model":"p/b","models":[{"id":"p/a","name":"A","context":200000},{"id":"p/b","name":"B"}]})
++    }
 +    #[test]
 +    fn selected_model_first_and_route_preserved() {
-+        let models=catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
-+        assert_eq!(models[0].model_id,"p/b");
-+        assert_eq!(models[1].context_window_tokens,Some(200000));
-+        assert_eq!(models[0].base_url,"http://127.0.0.1:3425/v1");
-+        assert_eq!(models[0].api_key,"test-only");
++        let models = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
++        assert_eq!(models[0].model_id, "p/b");
++        assert_eq!(models[1].context_window_tokens, Some(200000));
++        assert_eq!(models[0].base_url, "http://127.0.0.1:3425/v1");
++        assert_eq!(models[0].api_key, "test-only");
 +    }
 +    #[test]
 +    fn rejects_remote_and_duplicate_models() {
-+        let mut c=config();c["gateway"]=json!("http://evil.example/v1");assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
-+        let mut c=config();c["models"]=json!([{"id":"p/b"},{"id":"p/b"}]);assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
++        let mut c = config();
++        c["gateway"] = json!("http://evil.example/v1");
++        assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
++        let mut c = config();
++        c["models"] = json!([{"id":"p/b"},{"id":"p/b"}]);
++        assert!(catalogue(&serde_json::to_vec(&c).unwrap()).is_err());
 +    }
 +    #[tokio::test]
 +    async fn catalogue_update_is_atomic_and_retains_last_valid_models() {
-+        let dir=tempfile::tempdir().unwrap();
-+        let store=Store::connect(&format!("sqlite://{}",dir.path().join("test.db").display())).await.unwrap();
-+        let inputs=catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        let store = Store::connect(&format!(
++            "sqlite://{}",
++            dir.path().join("test.db").display()
++        ))
++        .await
++        .unwrap();
++        let inputs = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
 +        store.replace_bridge_models(&inputs).await.unwrap();
-+        let duplicate=vec![inputs[0].clone(),inputs[0].clone()];
++        let duplicate = vec![inputs[0].clone(), inputs[0].clone()];
 +        assert!(store.replace_bridge_models(&duplicate).await.is_err());
-+        assert_eq!(store.models().await.unwrap().len(),2);
-+        let mut invalid=inputs.clone();invalid[1].api_key="".into();
++        assert_eq!(store.models().await.unwrap().len(), 2);
++        let mut invalid = inputs.clone();
++        invalid[1].api_key = "".into();
 +        assert!(store.replace_bridge_models(&invalid).await.is_err());
-+        assert_eq!(store.models().await.unwrap().len(),2);
++        assert_eq!(store.models().await.unwrap().len(), 2);
 +        store.replace_bridge_models(&inputs[..1]).await.unwrap();
-+        assert_eq!(store.models().await.unwrap().len(),1);
++        assert_eq!(store.models().await.unwrap().len(), 1);
 +    }
 +    #[tokio::test]
 +    async fn lite_store_keeps_its_schema_in_shared_memory() {
-+        let store=Store::connect_lite().await.unwrap();
-+        let inputs=catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
++        let store = Store::connect_lite().await.unwrap();
++        let inputs = catalogue(&serde_json::to_vec(&config()).unwrap()).unwrap();
 +        store.replace_bridge_models(&inputs).await.unwrap();
 +        // Two concurrent queries may use different pool connections; both must
 +        // see the same in-memory database and its migrated schema.
-+        let (a,b)=tokio::join!(store.models(),store.models());
-+        assert_eq!(a.unwrap().len(),2);
-+        assert_eq!(b.unwrap().len(),2);
++        let (a, b) = tokio::join!(store.models(), store.models());
++        assert_eq!(a.unwrap().len(), 2);
++        assert_eq!(b.unwrap().len(), 2);
 +        // The seeded service_settings row proves migrations ran in memory too.
 +        assert!(!store.detailed_logging().await.unwrap());
 +    }
 +}
 diff --git a/server/src/config.rs b/server/src/config.rs
-index d2a9810..abdecdc 100644
+index d2a9810..2b6747e 100644
 --- a/server/src/config.rs
 +++ b/server/src/config.rs
-@@ -1,5 +1,11 @@
+@@ -1,5 +1,5 @@
  //! Loads and validates process-level server configuration.
 -use std::{env, fs, net::SocketAddr, path::PathBuf, time::Duration};
-+use std::{
-+    env, fs,
-+    net::SocketAddr,
-+    path::PathBuf,
-+    sync::OnceLock,
-+    time::Duration,
-+};
++use std::{env, fs, net::SocketAddr, path::PathBuf, sync::OnceLock, time::Duration};
  
  #[cfg(unix)]
  use std::os::unix::fs::PermissionsExt;
-@@ -13,10 +19,33 @@ const V0049_CONFIG_FILE_NAME: &str = "config.yaml";
+@@ -13,10 +13,35 @@ const V0049_CONFIG_FILE_NAME: &str = "config.yaml";
  const DEFAULT_PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 60);
  const DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
  
@@ -738,7 +939,9 @@ index d2a9810..abdecdc 100644
 +        Some(path) => {
 +            let path = PathBuf::from(path);
 +            if !path.is_absolute() {
-+                return Err(Error::Config("CURSOR_BYOK_DATA_DIR must be absolute".into()));
++                return Err(Error::Config(
++                    "CURSOR_BYOK_DATA_DIR must be absolute".into(),
++                ));
 +            }
 +            path
 +        }
@@ -846,7 +1049,7 @@ index dfd0151..09f46b3 100644
              None
          };
 diff --git a/server/src/cursor/compile/break_messages.rs b/server/src/cursor/compile/break_messages.rs
-index 82b89c8..1c2ba40 100644
+index 82b89c8..ec08994 100644
 --- a/server/src/cursor/compile/break_messages.rs
 +++ b/server/src/cursor/compile/break_messages.rs
 @@ -20,6 +20,7 @@ use super::{context, images};
@@ -887,7 +1090,7 @@ index 82b89c8..1c2ba40 100644
          action.request_context.as_ref().unwrap_or(&empty_context),
          &action_context.join("\\n\\n"),
          compiler,
-@@ -225,18 +227,26 @@ async fn compile_with_timestamp(
+@@ -225,18 +227,30 @@ async fn compile_with_timestamp(
      .await
  }
  
@@ -906,7 +1109,11 @@ index 82b89c8..1c2ba40 100644
              .map(|env| env.time_zone.as_str()),
      )?;
 -    let text = context::compile_context(request_context, &time.today);
-+    Ok(context::compile_context(request_context, &time.today, mcp_mode))
++    Ok(context::compile_context(
++        request_context,
++        &time.today,
++        mcp_mode,
++    ))
 +}
 +
 +pub(super) fn compile_request_context(
@@ -1156,7 +1363,7 @@ index 859ecc5..2a721dd 100644
 +    }
  }
 diff --git a/server/src/cursor/compile/insert_messages.rs b/server/src/cursor/compile/insert_messages.rs
-index 8058221..341e47b 100644
+index 8058221..5c591a5 100644
 --- a/server/src/cursor/compile/insert_messages.rs
 +++ b/server/src/cursor/compile/insert_messages.rs
 @@ -1,7 +1,10 @@
@@ -1171,7 +1378,7 @@ index 8058221..341e47b 100644
  
  pub(super) const FOLLOW_UP: &str = concat!(
      "Perform any necessary follow-up actions in response to the subagent completion above. ",
-@@ -26,19 +29,39 @@ pub(super) struct Projection {
+@@ -26,19 +29,37 @@ pub(super) struct Projection {
      pub turn_user: pb::UserMessage,
  }
  
@@ -1179,11 +1386,7 @@ index 8058221..341e47b 100644
 +/// Tool call ids of the entries that actually finish a task. Progress and
 +/// reparenting notices share the tool call id with the real finish, so they
 +/// must never consume its deduplication slot.
-+pub(crate) fn finished_tool_call_ids(
-     action: &pb::BackgroundTaskCompletionAction,
--    mode: i32,
--) -> Result<Projection> {
-+) -> Vec<&str> {
++pub(crate) fn finished_tool_call_ids(action: &pb::BackgroundTaskCompletionAction) -> Vec<&str> {
 +    action
 +        .completions
 +        .iter()
@@ -1203,7 +1406,9 @@ index 8058221..341e47b 100644
 +/// state. Runs before any deduplication slot is taken, so a rejected batch
 +/// never blocks the client's corrected retry.
 +pub(crate) fn validate_background_completion_structure(
-+    action: &pb::BackgroundTaskCompletionAction,
+     action: &pb::BackgroundTaskCompletionAction,
+-    mode: i32,
+-) -> Result<Projection> {
 +) -> Result<()> {
      if action.completions.is_empty() {
          return Err(Error::Protocol(
@@ -1218,7 +1423,7 @@ index 8058221..341e47b 100644
      for completion in &action.completions {
          let kind = pb::BackgroundTaskKind::try_from(completion.kind).map_err(|_| {
              Error::Protocol(format!("unknown background task kind: {}", completion.kind))
-@@ -66,6 +89,54 @@ pub(super) fn project(
+@@ -66,6 +87,54 @@ pub(super) fn project(
                  "background task completion requires task_id and title".into(),
              ));
          }
@@ -1273,21 +1478,10 @@ index 8058221..341e47b 100644
          let agent_id = match kind {
              pb::BackgroundTaskKind::Shell => {
                  has_shell = true;
-@@ -73,30 +144,28 @@ pub(super) fn project(
+@@ -73,11 +142,18 @@ pub(super) fn project(
              }
              pb::BackgroundTaskKind::Subagent => {
                  has_subagent = true;
--                Some(
--                    completion
--                        .subagent_id
--                        .as_deref()
--                        .filter(|id| !id.is_empty())
--                        .ok_or_else(|| {
--                            Error::Protocol(
--                                "background subagent completion has no subagent_id".into(),
--                            )
--                        })?,
--                )
 +                // The client may omit the child id on a retry. The parent
 +                // checkpoint already bound this tool call to a subagent when
 +                // the Task call was dispatched, so recover it before rejecting
@@ -1297,13 +1491,17 @@ index 8058221..341e47b 100644
 +                    .as_deref()
 +                    .filter(|id| !id.is_empty())
 +                    .map(str::to_string);
-+                Some(provided.or_else(|| resolve_subagent_id(tool_call_id)).ok_or_else(
-+                    || {
-+                        Error::Protocol(
-+                            "background subagent completion has no subagent_id".into(),
-+                        )
-+                    },
-+                )?)
+                 Some(
+-                    completion
+-                        .subagent_id
+-                        .as_deref()
+-                        .filter(|id| !id.is_empty())
++                    provided
++                        .or_else(|| resolve_subagent_id(tool_call_id))
+                         .ok_or_else(|| {
+                             Error::Protocol(
+                                 "background subagent completion has no subagent_id".into(),
+@@ -87,16 +163,9 @@ pub(super) fn project(
              }
              pb::BackgroundTaskKind::Unspecified => unreachable!(),
          };
@@ -1352,7 +1550,7 @@ index 8058221..341e47b 100644
  fn status(completion: &pb::BackgroundTaskCompletion) -> Result<pb::BackgroundTaskStatus> {
      let status = pb::BackgroundTaskStatus::try_from(completion.status).map_err(|_| {
          Error::Protocol(format!(
-@@ -208,3 +300,85 @@ fn status_name(status: pb::BackgroundTaskStatus) -> &'static str {
+@@ -208,3 +300,74 @@ fn status_name(status: pb::BackgroundTaskStatus) -> &'static str {
          pb::BackgroundTaskStatus::Unspecified => unreachable!(),
      }
  }
@@ -1361,10 +1559,7 @@ index 8058221..341e47b 100644
 +mod tests {
 +    use super::*;
 +
-+    fn completion(
-+        subagent_id: Option<&str>,
-+        tool_call_id: &str,
-+    ) -> pb::BackgroundTaskCompletion {
++    fn completion(subagent_id: Option<&str>, tool_call_id: &str) -> pb::BackgroundTaskCompletion {
 +        pb::BackgroundTaskCompletion {
 +            task_id: "task-1".into(),
 +            kind: pb::BackgroundTaskKind::Subagent as i32,
@@ -1380,10 +1575,7 @@ index 8058221..341e47b 100644
 +    fn action(
 +        completions: Vec<pb::BackgroundTaskCompletion>,
 +    ) -> pb::BackgroundTaskCompletionAction {
-+        pb::BackgroundTaskCompletionAction {
-+            completions,
-+            ..Default::default()
-+        }
++        pb::BackgroundTaskCompletionAction { completions }
 +    }
 +
 +    #[test]
@@ -1412,10 +1604,7 @@ index 8058221..341e47b 100644
 +    fn only_finished_notifications_consume_the_dedup_slot() {
 +        let mut progress = completion(Some("agent-1"), "call-1");
 +        progress.reason = pb::BackgroundTaskCompletionReason::TaskProgress as i32;
-+        let batch = action(vec![
-+            progress,
-+            completion(Some("agent-1"), "call-1"),
-+        ]);
++        let batch = action(vec![progress, completion(Some("agent-1"), "call-1")]);
 +        let ids = finished_tool_call_ids(&batch);
 +        assert_eq!(
 +            ids,
@@ -1431,11 +1620,9 @@ index 8058221..341e47b 100644
 +            completion(Some("agent-1"), "call-1"),
 +        ]))
 +        .expect_err("a batch repeating a tool call must be rejected");
-+        assert!(
-+            error
-+                .to_string()
-+                .contains("duplicate background task completion")
-+        );
++        assert!(error
++            .to_string()
++            .contains("duplicate background task completion"));
 +    }
 +}
 diff --git a/server/src/cursor/compile/mod.rs b/server/src/cursor/compile/mod.rs
@@ -1451,7 +1638,7 @@ index 15817cf..9eecbf7 100644
 +};
  pub use run::*;
 diff --git a/server/src/cursor/compile/run.rs b/server/src/cursor/compile/run.rs
-index b3712ce..75f3758 100644
+index b3712ce..3ac2210 100644
 --- a/server/src/cursor/compile/run.rs
 +++ b/server/src/cursor/compile/run.rs
 @@ -43,6 +43,9 @@ pub struct CursorRunContext {
@@ -1533,15 +1720,20 @@ index b3712ce..75f3758 100644
      let conversation_mode = request
          .conversation_state
          .as_ref()
-@@ -423,18 +442,22 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
+@@ -423,18 +442,24 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
      };
      match action {
          pb::conversation_action::Action::UserMessageAction(action) => {
 -            let user = action.user_message.as_ref().ok_or_else(|| {
-+            let mut user = action.user_message.as_ref().ok_or_else(|| {
-                 Error::Protocol("Cursor user message action has no UserMessage".into())
+-                Error::Protocol("Cursor user message action has no UserMessage".into())
 -            })?;
-+            })?.clone();
++            let mut user = action
++                .user_message
++                .as_ref()
++                .ok_or_else(|| {
++                    Error::Protocol("Cursor user message action has no UserMessage".into())
++                })?
++                .clone();
              let mode = if user.mode == pb::AgentMode::Unspecified as i32 {
                  conversation_mode.unwrap_or(user.mode)
              } else {
@@ -1554,14 +1746,12 @@ index b3712ce..75f3758 100644
 +                // Agent-host runs do not assign message ids. Derive one from the
 +                // text so a retried append stays idempotent instead of creating
 +                // a duplicate turn.
-+                user.message_id = format!(
-+                    "local:{}",
-+                    BlobId::digest(user.text.as_bytes()).to_base64()
-+                );
++                user.message_id =
++                    format!("local:{}", BlobId::digest(user.text.as_bytes()).to_base64());
              }
              if user.text.trim() == "/summarize" {
                  return Ok(ActionProjection {
-@@ -474,7 +497,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
+@@ -474,7 +499,7 @@ fn action(request: &pb::AgentRunRequest) -> Result<ActionProjection> {
              })
          }
          pb::conversation_action::Action::BackgroundTaskCompletionAction(action) => {
@@ -1571,10 +1761,10 @@ index b3712ce..75f3758 100644
              Ok(ActionProjection {
                  mode,
 diff --git a/server/src/cursor/conversation/command.rs b/server/src/cursor/conversation/command.rs
-index 4ba5f2b..def68a6 100644
+index 4ba5f2b..708ead0 100644
 --- a/server/src/cursor/conversation/command.rs
 +++ b/server/src/cursor/conversation/command.rs
-@@ -4,7 +4,10 @@ use crate::{cursor::protocol::proto::agent::v1 as pb, Error};
+@@ -4,7 +4,12 @@ use crate::{cursor::protocol::proto::agent::v1 as pb, Error};
  
  #[derive(Debug)]
  pub enum RunFinish {
@@ -1582,11 +1772,13 @@ index 4ba5f2b..def68a6 100644
 +    /// The model turn ended and the transport waits for the next client
 +    /// action. `final_text` carries the assistant's last answer so a finished
 +    /// background subagent can hand its result to the parent conversation.
-+    TurnCompleted { final_text: String },
++    TurnCompleted {
++        final_text: String,
++    },
      Transport(TransportFinish),
  }
  
-@@ -25,5 +28,14 @@ pub enum TransportCommand {
+@@ -25,5 +30,14 @@ pub enum TransportCommand {
          generation: u64,
          finish: RunFinish,
      },
@@ -1602,21 +1794,20 @@ index 4ba5f2b..def68a6 100644
      Disconnect,
  }
 diff --git a/server/src/cursor/conversation/output.rs b/server/src/cursor/conversation/output.rs
-index 55dd9b6..5668968 100644
+index 55dd9b6..6933373 100644
 --- a/server/src/cursor/conversation/output.rs
 +++ b/server/src/cursor/conversation/output.rs
-@@ -14,7 +14,9 @@ use crate::{
+@@ -14,7 +14,8 @@ use crate::{
              CheckpointBuilder,
          },
          compile::{
 -            compile_injection, compile_user_message_action, CursorRunContext, RuntimeAction,
 +            compile_background_completion, compile_injection, compile_user_message_action,
-+            finished_tool_call_ids,
-+            CursorRunContext, RuntimeAction,
++            finished_tool_call_ids, CursorRunContext, RuntimeAction,
          },
          prompting::PromptCompiler,
          protocol::events,
-@@ -243,6 +245,17 @@ impl ConversationOutput {
+@@ -243,6 +244,17 @@ impl ConversationOutput {
                          )
                          .await?;
                      }
@@ -1634,17 +1825,17 @@ index 55dd9b6..5668968 100644
                  },
                  Input::RuntimeAction(None) => {
                      return Err(Error::Protocol("runtime action channel closed".into()));
-@@ -555,6 +568,30 @@ impl ConversationOutput {
+@@ -555,6 +567,30 @@ impl ConversationOutput {
                                  self.handle
                                      .emit(&codec::tool_completed(call, &completion))?;
                                  presentation.tool_completed(&completion);
 +                                if let Some(pb::tool_call::Tool::TaskToolCall(task)) =
 +                                    completion.tool_call().tool.as_ref()
 +                                {
-+                                    if let Some(pb::task_result::Result::Success(success)) =
-+                                        task.result
-+                                            .as_ref()
-+                                            .and_then(|result| result.result.as_ref())
++                                    if let Some(pb::task_result::Result::Success(success)) = task
++                                        .result
++                                        .as_ref()
++                                        .and_then(|result| result.result.as_ref())
 +                                    {
 +                                        if success.is_background {
 +                                            if let Some(agent_id) = success
@@ -1665,7 +1856,7 @@ index 55dd9b6..5668968 100644
                              }
                              completed.insert(call_id.clone());
                              tool_round_settled = snapshot.status == ToolRoundStatus::Settled;
-@@ -746,11 +783,19 @@ impl ConversationOutput {
+@@ -746,11 +782,19 @@ impl ConversationOutput {
                                      for _ in 0..3 {
                                          self.checkpoint.publish(&self.handle, &checkpoint).await?;
                                      }
@@ -1686,7 +1877,7 @@ index 55dd9b6..5668968 100644
                                  self.handle.emit(&events::turn_ended(turn_usage))?;
                                  self.checkpoint
                                      .publish(&self.handle, &checkpoints.staged)
-@@ -762,7 +807,9 @@ impl ConversationOutput {
+@@ -762,7 +806,9 @@ impl ConversationOutput {
                                      ttft_breakdown: None,
                                      message: Some(pb::agent_server_message::Message::ConversationCheckpointUpdate(checkpoints.settled)),
                                  })?;
@@ -1697,7 +1888,7 @@ index 55dd9b6..5668968 100644
                              }
                              RunOutcome::Cancelled => {
                                  worker.abort();
-@@ -865,6 +912,52 @@ impl ConversationOutput {
+@@ -865,6 +911,52 @@ impl ConversationOutput {
          .await
      }
  
@@ -1751,7 +1942,7 @@ index 55dd9b6..5668968 100644
          &mut self,
          action: pb::InjectContextAction,
 diff --git a/server/src/cursor/conversation/registry.rs b/server/src/cursor/conversation/registry.rs
-index 7a97a40..7aadb6b 100644
+index 7a97a40..ef8bdd9 100644
 --- a/server/src/cursor/conversation/registry.rs
 +++ b/server/src/cursor/conversation/registry.rs
 @@ -1,6 +1,10 @@
@@ -1883,7 +2074,7 @@ index 7a97a40..7aadb6b 100644
      pub(crate) fn bind_transport(
          &self,
          handle: TransportHandle,
-@@ -157,6 +250,30 @@ impl ConversationRegistry {
+@@ -157,6 +250,31 @@ impl ConversationRegistry {
          result
      }
  
@@ -1896,8 +2087,9 @@ index 7a97a40..7aadb6b 100644
 +    ) -> bool {
 +        let now = Instant::now();
 +        let mut completions = self.inner.background_completions.lock().await;
-+        completions
-+            .retain(|_, accepted| now.duration_since(*accepted) < BACKGROUND_COMPLETION_RETRY_WINDOW);
++        completions.retain(|_, accepted| {
++            now.duration_since(*accepted) < BACKGROUND_COMPLETION_RETRY_WINDOW
++        });
 +        completions.contains_key(&background_completion_key(conversation_id, tool_call_id))
 +    }
 +
@@ -1915,7 +2107,7 @@ index 7a97a40..7aadb6b 100644
          let mut current = self.inner.current.lock().await;
          if current
 diff --git a/server/src/cursor/conversation/runtime.rs b/server/src/cursor/conversation/runtime.rs
-index dae5cf5..d97df9e 100644
+index dae5cf5..502cb4e 100644
 --- a/server/src/cursor/conversation/runtime.rs
 +++ b/server/src/cursor/conversation/runtime.rs
 @@ -67,6 +67,7 @@ impl ConversationRuntime {
@@ -1949,7 +2141,7 @@ index dae5cf5..d97df9e 100644
                              let Some(generation) = current.as_ref() else {
                                  super::finish_success(&handle);
                                  break;
-@@ -145,6 +153,61 @@ impl ConversationRuntime {
+@@ -145,6 +153,60 @@ impl ConversationRuntime {
                      }
                  };
                  match command {
@@ -1976,7 +2168,6 @@ index dae5cf5..d97df9e 100644
 +                                pb::conversation_action::Action::BackgroundTaskCompletionAction(
 +                                    pb::BackgroundTaskCompletionAction {
 +                                        completions: std::mem::take(&mut wake_pending),
-+                                        ..Default::default()
 +                                    },
 +                                ),
 +                            ),
@@ -2011,7 +2202,7 @@ index dae5cf5..d97df9e 100644
                      TransportCommand::Disconnect => {
                          handle.mark_disconnected();
                          if let Some(generation) = current.as_ref() {
-@@ -179,18 +242,64 @@ impl ConversationRuntime {
+@@ -179,18 +241,63 @@ impl ConversationRuntime {
                              continue;
                          }
                          match finish {
@@ -2047,7 +2238,6 @@ index dae5cf5..d97df9e 100644
 +                                    pb::conversation_action::Action::BackgroundTaskCompletionAction(
 +                                        pb::BackgroundTaskCompletionAction {
 +                                            completions: std::mem::take(&mut wake_pending),
-+                                            ..Default::default()
 +                                        },
 +                                    ),
 +                                ),
@@ -2077,7 +2267,7 @@ index dae5cf5..d97df9e 100644
                      }
                      TransportCommand::Append { seqno, message } => {
                          for (_seqno, message) in inbox.push(seqno, *message) {
-@@ -435,6 +544,57 @@ impl ConversationRuntime {
+@@ -435,6 +542,57 @@ impl ConversationRuntime {
                                              )
                                              .await;
                                          }
@@ -2135,7 +2325,7 @@ index dae5cf5..d97df9e 100644
                                          Some(pb::conversation_action::Action::CancelAction(_)) => {
                                              if let Some(generation) = current.as_ref() {
                                                  if let Some(run) = generation.run.lock().clone() {
-@@ -506,6 +666,7 @@ impl ConversationRuntime {
+@@ -506,6 +664,7 @@ impl ConversationRuntime {
                      }
                  }
              }
@@ -2143,13 +2333,16 @@ index dae5cf5..d97df9e 100644
          });
      }
  }
-@@ -631,6 +792,46 @@ fn spawn_run_request(
+@@ -631,6 +790,49 @@ fn spawn_run_request(
              handle.parent().map(|parent| parent.tool_call_id.clone()),
              request.conversation_state.clone(),
          );
 +        let mut completion_tool_call_ids = Vec::new();
 +        if let Some(pb::conversation_action::Action::BackgroundTaskCompletionAction(action)) =
-+            request.action.as_ref().and_then(|action| action.action.as_ref())
++            request
++                .action
++                .as_ref()
++                .and_then(|action| action.action.as_ref())
 +        {
 +            let tool_call_ids = compile::finished_tool_call_ids(action);
 +            // A completion that was already accepted must not prepare another
@@ -2190,7 +2383,7 @@ index dae5cf5..d97df9e 100644
          let prepared = tokio::select! {
              biased;
              _ = generation.superseded.cancelled() => return,
-@@ -681,7 +882,7 @@ fn spawn_run_request(
+@@ -681,7 +883,7 @@ fn spawn_run_request(
                  .first()
                  .and_then(|message| message.runtime_event_id.clone())
                  .unwrap_or_else(|| format!("background:{}", prepared.run_id));
@@ -2199,7 +2392,7 @@ index dae5cf5..d97df9e 100644
                  .deliver(
                      &prepared.conversation_id,
                      CompiledMessages {
-@@ -691,8 +892,21 @@ fn spawn_run_request(
+@@ -691,8 +893,18 @@ fn spawn_run_request(
                          delivery: MessageDelivery::InsertMessages,
                      },
                  )
@@ -2212,10 +2405,7 @@ index dae5cf5..d97df9e 100644
 +            if !matches!(delivery, CommandResult::StaleTarget) {
 +                for tool_call_id in &completion_tool_call_ids {
 +                    registry
-+                        .mark_background_completion(
-+                            prepared.conversation_id.as_str(),
-+                            tool_call_id,
-+                        )
++                        .mark_background_completion(prepared.conversation_id.as_str(), tool_call_id)
 +                        .await;
 +                }
 +            }
@@ -2223,7 +2413,7 @@ index dae5cf5..d97df9e 100644
                  CommandResult::Applied | CommandResult::Duplicate => {
                      if !generation.superseded.is_cancelled() {
                          let _ = handle
-@@ -804,6 +1018,80 @@ fn spawn_run_request(
+@@ -804,6 +1016,79 @@ fn spawn_run_request(
              }
          };
          let _ = core_run.await;
@@ -2251,48 +2441,47 @@ index dae5cf5..d97df9e 100644
 +                .is_background_subagent(&parent_request_id, &agent_id)
 +                .await
 +            {
-+            let action = pb::BackgroundTaskCompletionAction {
-+                completions: vec![pb::BackgroundTaskCompletion {
-+                    task_id: parent_tool_call_id.clone(),
-+                    kind: pb::BackgroundTaskKind::Subagent as i32,
-+                    status: status as i32,
-+                    title: "Subagent task".into(),
-+                    detail: (!detail.is_empty()).then_some(detail),
-+                    reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
-+                    subagent_id: (!agent_id.is_empty()).then_some(agent_id.clone()),
-+                    tool_call_id: Some(parent_tool_call_id),
-+                    ..Default::default()
-+                }],
-+                ..Default::default()
-+            };
-+            registry
-+                .clear_background_subagent(&parent_request_id, &agent_id)
-+                .await;
-+            match registry.transport(&parent_request_id).await {
-+                Some(parent_handle) => {
-+                    match parent_handle
-+                        .command(TransportCommand::WakeBackgroundCompletion {
-+                            action: Box::new(action),
-+                        })
-+                        .await
-+                    {
-+                        Ok(()) => tracing::info!(
-+                            parent_request_id = %parent_request_id,
-+                            subagent_id = %agent_id,
-+                            "background completion delivered to parent"
-+                        ),
-+                        Err(error) => tracing::warn!(
-+                            parent_request_id = %parent_request_id,
-+                            %error,
-+                            "parent transport rejected background completion"
-+                        ),
++                let action = pb::BackgroundTaskCompletionAction {
++                    completions: vec![pb::BackgroundTaskCompletion {
++                        task_id: parent_tool_call_id.clone(),
++                        kind: pb::BackgroundTaskKind::Subagent as i32,
++                        status: status as i32,
++                        title: "Subagent task".into(),
++                        detail: (!detail.is_empty()).then_some(detail),
++                        reason: pb::BackgroundTaskCompletionReason::TaskFinished as i32,
++                        subagent_id: (!agent_id.is_empty()).then_some(agent_id.clone()),
++                        tool_call_id: Some(parent_tool_call_id),
++                        ..Default::default()
++                    }],
++                };
++                registry
++                    .clear_background_subagent(&parent_request_id, &agent_id)
++                    .await;
++                match registry.transport(&parent_request_id).await {
++                    Some(parent_handle) => {
++                        match parent_handle
++                            .command(TransportCommand::WakeBackgroundCompletion {
++                                action: Box::new(action),
++                            })
++                            .await
++                        {
++                            Ok(()) => tracing::info!(
++                                parent_request_id = %parent_request_id,
++                                subagent_id = %agent_id,
++                                "background completion delivered to parent"
++                            ),
++                            Err(error) => tracing::warn!(
++                                parent_request_id = %parent_request_id,
++                                %error,
++                                "parent transport rejected background completion"
++                            ),
++                        }
 +                    }
++                    None => tracing::info!(
++                        parent_request_id = %parent_request_id,
++                        "parent transport already closed; background completion skipped"
++                    ),
 +                }
-+                None => tracing::info!(
-+                    parent_request_id = %parent_request_id,
-+                    "parent transport already closed; background completion skipped"
-+                ),
-+            }
 +            } else {
 +                tracing::info!(
 +                    parent_request_id = %parent_request_id,
@@ -2498,7 +2687,7 @@ index 80103d1..c627028 100644
 +    }
 +}
 diff --git a/server/src/cursor/services/model_catalog.rs b/server/src/cursor/services/model_catalog.rs
-index b9dbd08..4131a00 100644
+index b9dbd08..5dd3657 100644
 --- a/server/src/cursor/services/model_catalog.rs
 +++ b/server/src/cursor/services/model_catalog.rs
 @@ -21,6 +21,49 @@ struct AvailableModelsAddition {
@@ -2638,7 +2827,7 @@ index b9dbd08..4131a00 100644
  fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<Response<Body>> {
      if !upstream.status.is_success() {
          tracing::warn!(status = %upstream.status, "Cursor model catalog upstream rejected request; using local catalog");
-@@ -802,6 +866,17 @@ mod tests {
+@@ -802,6 +866,23 @@ mod tests {
          }
      }
  
@@ -2647,16 +2836,22 @@ index b9dbd08..4131a00 100644
 +        let bridge = AvailableModelsAddition::default().with_local_picker(true);
 +        // AvailableModels field 15 -> routed field 1 / hide field 5;
 +        // named field 2 / NoButton field 3. Empty NoButton must stay present.
-+        assert_eq!(bridge.encode_to_vec(), [0x7a, 8, 0x0a, 2, 0x28, 1, 0x12, 2, 0x1a, 0]);
++        assert_eq!(
++            bridge.encode_to_vec(),
++            [0x7a, 8, 0x0a, 2, 0x28, 1, 0x12, 2, 0x1a, 0]
++        );
 +        let decoded = AvailableModelsAddition::decode(bridge.encode_to_vec().as_slice()).unwrap();
 +        assert!(decoded.display_configuration.is_some());
-+        assert!(AvailableModelsAddition::default().with_local_picker(false).encode_to_vec().is_empty());
++        assert!(AvailableModelsAddition::default()
++            .with_local_picker(false)
++            .encode_to_vec()
++            .is_empty());
 +    }
 +
      #[test]
      fn cli_model_details_use_local_routing_credentials() {
          let details = usable_model(&model());
-@@ -859,4 +934,75 @@ mod tests {
+@@ -859,4 +940,139 @@ mod tests {
              vec!["local-model-hash"]
          );
      }
@@ -2668,36 +2863,61 @@ index b9dbd08..4131a00 100644
 +            model_names: vec!["local-model-hash".into()],
 +            models: vec![available_model(&model())],
 +            ..Default::default()
-+        }.with_local_picker(true).encode_to_vec();
++        }
++        .with_local_picker(true)
++        .encode_to_vec();
 +        let upstream = async {
 +            polled.store(true, Ordering::SeqCst);
 +            Ok(proxy::BufferedResponse {
 +                status: StatusCode::OK,
 +                headers: Default::default(),
 +                body: AvailableModelsAddition {
-+                    model_names: vec!["cursor-grok-4.7-high-fast".into(), "cursor-grok-4.6-high-fast".into()],
++                    model_names: vec![
++                        "cursor-grok-4.7-high-fast".into(),
++                        "cursor-grok-4.6-high-fast".into(),
++                    ],
 +                    models: vec![],
 +                    ..Default::default()
-+                }.encode_to_vec().into(),
++                }
++                .encode_to_vec()
++                .into(),
 +            })
 +        };
-+        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), upstream).await.unwrap();
-+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
++        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), upstream)
++            .await
++            .unwrap();
++        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
++            .await
++            .unwrap();
 +        let (_, payload) = unary_payload(&body).unwrap();
 +        let decoded = AvailableModelsAddition::decode(payload).unwrap();
 +        assert_eq!(decoded.model_names, vec!["local-model-hash"]);
-+        assert!(!polled.load(Ordering::SeqCst), "bridge must not fetch a subscription catalogue");
++        assert!(
++            !polled.load(Ordering::SeqCst),
++            "bridge must not fetch a subscription catalogue"
++        );
 +    }
 +
 +    #[tokio::test]
 +    async fn bridge_usable_catalogue_is_local_even_with_an_authenticated_request() {
-+        let local = UsableModelsAddition { models: vec![usable_model(&model())] }.encode_to_vec();
++        let local = UsableModelsAddition {
++            models: vec![usable_model(&model())],
++        }
++        .encode_to_vec();
 +        let response = catalog_response(local, Some(Extension(LocalCatalogOnly)), async {
 +            panic!("upstream must not be polled, regardless of login or upstream response");
 +            #[allow(unreachable_code)]
-+            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(), body: Bytes::new() })
-+        }).await.unwrap();
-+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
++            Ok(proxy::BufferedResponse {
++                status: StatusCode::OK,
++                headers: Default::default(),
++                body: Bytes::new(),
++            })
++        })
++        .await
++        .unwrap();
++        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
++            .await
++            .unwrap();
 +        let (_, payload) = unary_payload(&body).unwrap();
 +        let decoded = UsableModelsAddition::decode(payload).unwrap();
 +        assert_eq!(decoded.models.len(), 1);
@@ -2706,37 +2926,76 @@ index b9dbd08..4131a00 100644
 +
 +    #[tokio::test]
 +    async fn ordinary_byok_keeps_the_upstream_catalogue() {
-+        let local = AvailableModelsAddition { model_names: vec!["local".into()], models: vec![], ..Default::default() }.encode_to_vec();
++        let local = AvailableModelsAddition {
++            model_names: vec!["local".into()],
++            models: vec![],
++            ..Default::default()
++        }
++        .encode_to_vec();
 +        let response = catalog_response(local, None, async {
-+            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(),
-+                body: AvailableModelsAddition { model_names: vec!["official".into()], models: vec![], ..Default::default() }.encode_to_vec().into() })
-+        }).await.unwrap();
-+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
++            Ok(proxy::BufferedResponse {
++                status: StatusCode::OK,
++                headers: Default::default(),
++                body: AvailableModelsAddition {
++                    model_names: vec!["official".into()],
++                    models: vec![],
++                    ..Default::default()
++                }
++                .encode_to_vec()
++                .into(),
++            })
++        })
++        .await
++        .unwrap();
++        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
++            .await
++            .unwrap();
 +        let (_, payload) = unary_payload(&body).unwrap();
-+        assert_eq!(AvailableModelsAddition::decode(payload).unwrap().model_names, vec!["official", "local"]);
++        assert_eq!(
++            AvailableModelsAddition::decode(payload)
++                .unwrap()
++                .model_names,
++            vec!["official", "local"]
++        );
 +    }
 +
 +    #[tokio::test]
 +    async fn merge_failure_falls_back_to_the_local_catalogue() {
 +        // flags != 0 marks a compressed/terminal frame that cannot be merged.
 +        // Degrading to the local catalogue keeps the picker usable.
-+        let local = AvailableModelsAddition { model_names: vec!["local".into()], models: vec![], ..Default::default() }.encode_to_vec();
++        let local = AvailableModelsAddition {
++            model_names: vec!["local".into()],
++            models: vec![],
++            ..Default::default()
++        }
++        .encode_to_vec();
 +        let response = catalog_response(local, None, async {
-+            Ok(proxy::BufferedResponse { status: StatusCode::OK, headers: Default::default(),
-+                body: Bytes::from_static(&[1, 0, 0, 0, 0]) })
-+        }).await.unwrap();
++            Ok(proxy::BufferedResponse {
++                status: StatusCode::OK,
++                headers: Default::default(),
++                body: Bytes::from_static(&[1, 0, 0, 0, 0]),
++            })
++        })
++        .await
++        .unwrap();
 +        assert_eq!(response.status(), StatusCode::OK);
-+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
++        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
++            .await
++            .unwrap();
 +        let (_, payload) = unary_payload(&body).unwrap();
-+        assert_eq!(AvailableModelsAddition::decode(payload).unwrap().model_names, vec!["local"]);
++        assert_eq!(
++            AvailableModelsAddition::decode(payload)
++                .unwrap()
++                .model_names,
++            vec!["local"]
++        );
 +    }
-+
  }
 diff --git a/server/src/cursor/tools/codec/request.rs b/server/src/cursor/tools/codec/request.rs
-index 26d0686..b708cd0 100644
+index 26d0686..9fb93b5 100644
 --- a/server/src/cursor/tools/codec/request.rs
 +++ b/server/src/cursor/tools/codec/request.rs
-@@ -136,10 +136,12 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
+@@ -136,10 +136,14 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
              prompt: string("prompt")?,
              readonly: false,
              resume_agent_id: optional_string("resume"),
@@ -2748,16 +3007,18 @@ index 26d0686..b708cd0 100644
 +                // Sync mode: the client must execute this subagent inline.
 +                Some(false)
 +            } else {
-+                call.arguments.get("run_in_background").and_then(Value::as_bool)
++                call.arguments
++                    .get("run_in_background")
++                    .and_then(Value::as_bool)
 +            },
              continuation_config: None,
              parent_conversation_id: Some(context.conversation_id.clone()),
              interrupt: call.arguments.get("interrupt").and_then(Value::as_bool),
 diff --git a/server/src/cursor/tools/tool_call_result/exec/render.rs b/server/src/cursor/tools/tool_call_result/exec/render.rs
-index c882804..5851b8c 100644
+index c882804..424d2ca 100644
 --- a/server/src/cursor/tools/tool_call_result/exec/render.rs
 +++ b/server/src/cursor/tools/tool_call_result/exec/render.rs
-@@ -190,13 +190,30 @@ pub(super) fn task(
+@@ -190,13 +190,29 @@ pub(super) fn task(
      use pb::{subagent_result::Result as Input, task_result::Result as Output};
      let result = match result.result.as_ref() {
          Some(Input::Success(value)) => {
@@ -2769,8 +3030,7 @@ index c882804..5851b8c 100644
 +            // `background_reason`. A subagent is synchronous only when it ran
 +            // inline and neither side asked for the background.
 +            let is_background = !crate::config::subagent_sync()
-+                && (value.background_reason
-+                    != pb::SubagentBackgroundReason::Unspecified as i32
++                && (value.background_reason != pb::SubagentBackgroundReason::Unspecified as i32
 +                    || call
 +                        .arguments
 +                        .get("run_in_background")
@@ -2792,7 +3052,7 @@ index c882804..5851b8c 100644
              Output::Success(pb::TaskSuccess {
                  agent_id: Some(value.agent_id.clone()),
                  is_background,
-@@ -253,3 +270,73 @@ pub(super) fn glob(result: &pb::GrepResult) -> Result<pb::GlobToolResult> {
+@@ -253,3 +269,73 @@ pub(super) fn glob(result: &pb::GrepResult) -> Result<pb::GlobToolResult> {
  fn missing(name: &str) -> Error {
      Error::Protocol(format!("{name} returned no result"))
  }
@@ -2902,7 +3162,7 @@ index 687987c..c9ca17b 100644
          loop {
              let changed = self.inner.route_changed.notified();
 diff --git a/server/src/local_app/mod.rs b/server/src/local_app/mod.rs
-index 7c50336..582da2b 100644
+index 7c50336..adabe10 100644
 --- a/server/src/local_app/mod.rs
 +++ b/server/src/local_app/mod.rs
 @@ -43,6 +43,13 @@ pub enum CaState {
@@ -2919,24 +3179,38 @@ index 7c50336..582da2b 100644
  #[derive(Clone, Debug, Serialize)]
  #[serde(rename_all = "snake_case")]
  pub enum IntegrationState {
-@@ -100,6 +107,31 @@ impl CursorHarness {
+@@ -100,6 +107,45 @@ impl CursorHarness {
          *self.inner.backend_addr.write() = Some(addr);
      }
  
 +    /// Run only the loopback proxy. The caller owns settings and process lifecycle.
 +    pub async fn start_proxy_only(&self) -> Result<String> {
 +        if !matches!(self.inner.ca.state()?, CaState::Ready) {
-+            return Err(Error::Config("bridge requires an already trusted CA".into()));
++            return Err(Error::Config(
++                "bridge requires an already trusted CA".into(),
++            ));
 +        }
-+        let backend = self.inner.backend_addr.read()
++        let backend = self
++            .inner
++            .backend_addr
++            .read()
 +            .ok_or_else(|| Error::Config("bridge backend is not ready".into()))?;
 +        let mut proxy = self.inner.proxy.lock().await;
-+        if let Some(url) = proxy.url() { return Ok(url); }
++        if let Some(url) = proxy.url() {
++            return Ok(url);
++        }
 +        *self.inner.tab_mode.write() = TabMode::Direct;
 +        // Reuse the port persisted by a previous run so Cursor's `http.proxy`
 +        // keeps pointing at a live listener across bridge restarts.
 +        let requested_port = self.inner.store.port_settings().await?.proxy_port;
-+        let (url, actual_port) = proxy.start(backend, self.inner.ca.load()?, requested_port, self.inner.tab_mode.clone()).await?;
++        let (url, actual_port) = proxy
++            .start(
++                backend,
++                self.inner.ca.load()?,
++                requested_port,
++                self.inner.tab_mode.clone(),
++            )
++            .await?;
 +        if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {
 +            proxy.stop().await;
 +            return Err(error);
@@ -3084,7 +3358,7 @@ index 20a7e59..a8b8104 100644
      if text.is_empty() {
          return 0;
 diff --git a/server/src/run/compaction.rs b/server/src/run/compaction.rs
-index a42238f..26891a8 100644
+index a42238f..303abe5 100644
 --- a/server/src/run/compaction.rs
 +++ b/server/src/run/compaction.rs
 @@ -211,8 +211,9 @@ pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
@@ -3122,7 +3396,7 @@ index a42238f..26891a8 100644
 +            "x".repeat(200_000),
 +        );
 +
-+        let raw = project_messages(&[full.clone()]).unwrap();
++        let raw = project_messages(std::slice::from_ref(&full)).unwrap();
 +        assert!(
 +            validate_compacted(&prepared, &raw).is_err(),
 +            "the persisted full catalogue alone must overflow the budget"
@@ -3180,31 +3454,41 @@ index fdd0393..cc943b2 100644
          super::compaction::validate_compacted(prepared, &projected_replacement)
              .map_err(|message| RunOutcome::Failed(RunFailure::Protocol(message)))?;
 diff --git a/server/src/store/models.rs b/server/src/store/models.rs
-index 6d29d3c..f47ac3e 100644
+index 6d29d3c..95a88fe 100644
 --- a/server/src/store/models.rs
 +++ b/server/src/store/models.rs
-@@ -20,6 +20,28 @@ const MODEL_COLUMNS: &str = r#"
+@@ -20,6 +20,38 @@ const MODEL_COLUMNS: &str = r#"
  "#;
  
  impl Store {
 +    /// Replace the catalogue in the dedicated bridge database atomically.
 +    pub async fn replace_bridge_models(&self, inputs: &[ModelConfigInput]) -> Result<()> {
-+        if inputs.is_empty() { return Err(Error::Config("empty bridge catalogue".into())); }
++        if inputs.is_empty() {
++            return Err(Error::Config("empty bridge catalogue".into()));
++        }
 +        let mut hashes = HashSet::new();
 +        let mut normalized = Vec::new();
 +        for input in inputs {
 +            let input = normalize_model_input(input)?;
 +            let hash = model_hash(&input)?;
-+            if !hashes.insert(hash.clone()) { return Err(Error::Config("duplicate bridge model".into())); }
++            if !hashes.insert(hash.clone()) {
++                return Err(Error::Config("duplicate bridge model".into()));
++            }
 +            normalized.push((hash, input));
 +        }
 +        let _write = self.writes.lock().await;
 +        let mut transaction = self.pool.begin().await?;
 +        // Calls keep their request/response bodies; removing a catalogue must not violate FK constraints.
-+        sqlx::query("UPDATE llm_calls SET model_hash = NULL").execute(&mut *transaction).await?;
-+        sqlx::query("DELETE FROM model_configs").execute(&mut *transaction).await?;
++        sqlx::query("UPDATE llm_calls SET model_hash = NULL")
++            .execute(&mut *transaction)
++            .await?;
++        sqlx::query("DELETE FROM model_configs")
++            .execute(&mut *transaction)
++            .await?;
 +        let now = now_ms();
-+        for (hash, input) in normalized { insert_model(&mut transaction, &hash, &input, now).await?; }
++        for (hash, input) in normalized {
++            insert_model(&mut transaction, &hash, &input, now).await?;
++        }
 +        transaction.commit().await?;
 +        Ok(())
 +    }

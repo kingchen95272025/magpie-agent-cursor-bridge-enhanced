@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布（引擎源码来源切换，2026-12-09）
+
+- 底层引擎的增强源码改由 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) 维护；`source.patch` / `source-linux.patch` 已从该仓库相对归档 HEAD 的差异重导。
+- 重导内容只包含 rustfmt、两处 clippy 清理（`needless_update`、`cloned_ref_to_slice_refs`）以及 Linux vendored OpenSSL 的 target 限定；行为不变，随包 0.2.23 二进制与 `integrity.json` 摘要均不变。
+- 下次重建五平台引擎时生效；重建后按发版流程更新 `integrity.json` 摘要。
+
 ## 0.2.64（清理改为独立后台进程，忙碌状态跨页面可见）
 
 - **现象一**：数据库清理进行中（大库备份 + 分批删除 + VACUUM 可持续数分钟），在另一个控制台标签页或刷新后的页面点击「重启」，会显示「重启失败：正在执行「数据库清理」，请稍候」，并被当作红色失败处理。互斥本身正确——清理正在停写、删除并压缩同一个数据库，此时放行重启会二次打断流程；问题在于界面无从得知服务端的锁。
