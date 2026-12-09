@@ -5,7 +5,7 @@
 - **当前版本**：`0.2.64`（本地增强版）
 - **适配范围**：Grok Build（Cursor）3.28.x ～ 3.33.30（已实测；3.33.30 已验证）；控制台会读取本机实际版本，超出范围时标记「未验证」并建议先运行自检
 - **平台支持**：macOS（Apple Silicon 与 Intel x64，LaunchAgent 守护；Intel 引擎为 `bin/darwin-x64/cursor-magpie-bridge`）、Windows x64（登录自启动用启动文件夹 VBS，被安全软件拦截时自动回退到 `HKCU` Run 注册表项；控制台的「启动 / 重启」经按需计划任务拉起后台，Magpie 更换插件宿主不会影响桥接；0.2.51 起 Agents Window 通过接管开始菜单启动入口注入代理，控制台支持 Windows 运行态诊断；`bin/win32-x64/cursor-magpie-bridge.exe`，无需管理员权限即可常驻；首次信任证书需一次管理员确认）与 Linux x64/arm64（systemd 用户单元守护，`bin/linux-<arch>/cursor-magpie-bridge`；证书写入 Grok Build `argv.json` 与用户 NSS 库，无需 root；无 systemd 用户实例时回退为分离进程）
-- **与上游的关系**：基于 [nodlles/magpie-agent-cursor-bridge](https://github.com/nodlles/magpie-agent-cursor-bridge) `v0.2.2` 与本机 fork 增补，原生核心来自 [leookun/cursor-byok v1.0.1](https://github.com/leookun/cursor-byok/tree/v1.0.1)；Linux 适配参考 [Ice0828/magpie-agent-cursor-bridge-linux](https://github.com/Ice0828/magpie-agent-cursor-bridge-linux)
+- **与上游的关系**：基于 [nodlles/magpie-agent-cursor-bridge](https://github.com/nodlles/magpie-agent-cursor-bridge) `v0.2.2` 与本机 fork 增补，原生核心来自 [leookun/cursor-byok v1.0.1](https://github.com/leookun/cursor-byok/tree/v1.0.1)；引擎侧的全部增强由 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) 维护并导出为下文 `source.patch` / `source-linux.patch`；Linux 适配参考 [Ice0828/magpie-agent-cursor-bridge-linux](https://github.com/Ice0828/magpie-agent-cursor-bridge-linux)
 - **本仓库定位**：公开增强版，GitHub topic 已标记 `magpie-plugin`；可从 Magpie 插件页安装 `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.2.64`，也支持本机源码安装
 - **变更记录**：[CHANGELOG.md](CHANGELOG.md)
 
@@ -544,8 +544,8 @@ Windows 的 Grok Build 不会解析登录 shell 环境（日志中的 `resolveSh
 ├── bin/darwin-x64/          # macOS Intel 引擎
 ├── bin/win32-x64/           # Windows x64 引擎
 ├── bin/linux-x64|arm64/     # Linux 引擎（按架构分目录）
-├── source.patch             # 相对上游 v1.0.1 的全部源码改动
-├── source-linux.patch       # Linux 专属补丁：argv.json / NSS 用户级信任判定
+├── source.patch             # 相对上游 v1.0.1 的源码改动，从 cursor-byok-enhanced 导出
+├── source-linux.patch       # Linux 专属补丁：argv.json / NSS 用户级信任判定，同样从 cursor-byok-enhanced 导出
 ├── scripts/build-native.sh  # macOS arm64：克隆上游 → 应用补丁 → cargo build → 写摘要
 ├── scripts/build-native-macos-x64.sh # Apple Silicon 上交叉编译 Intel x64
 ├── scripts/build-native-windows.sh        # macOS 上交叉编译 Windows x64
@@ -788,6 +788,7 @@ let payload = if !request.data_binary.is_empty() {
 ### 致谢
 
 - 原生核心：[leookun/cursor-byok](https://github.com/leookun/cursor-byok) v1.0.1（MIT）
+- 引擎增强源码：[kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（`source.patch` 的上游）
 - 插件框架：[nodlles/magpie-agent-cursor-bridge](https://github.com/nodlles/magpie-agent-cursor-bridge) v0.2.2
 - 第三方说明见 `THIRD_PARTY_NOTICES.md`
 
