@@ -481,6 +481,35 @@ test('failed activation restores previous launch configuration and restarts prev
  await assert.rejects(activate(p,'/new/release','gui/999',exec),/未能启动/);
  assert.equal(fs.readFileSync(p.plist,'utf8'),'previous');assert.equal(bootstraps,6);
 });
+test('activation continues when the proxy journal cannot be restored',{skip:!IS_DARWIN,timeout:15000},async t=>{
+ const p=fakePaths(t);
+ // A malformed settings.json makes restoreProxy() throw after the old service
+ // is already stopped; activate() must still write the new plist and start it,
+ // otherwise an upgrade leaves "后台服务未加载" with no runnable bridge.
+ fs.mkdirSync(p.root,{recursive:true});
+ const settings=path.join(p.root,'cursor-settings.json');
+ fs.writeFileSync(settings,'{\n  "http.proxy": "http://127.0.0.1:58160",\n');
+ fs.writeFileSync(path.join(p.root,'settings-journal.json'),JSON.stringify({
+  settings,
+  entries:{'http.proxy':{before:{exists:false},applied:{exists:true,value:'http://127.0.0.1:58160'}}},
+  originalText:'{}\n',
+  appliedText:'stale'
+ }));
+ let bootstraps=0;
+ const exec=(cmd,args)=>{
+  if(args[0]==='bootstrap'){
+   bootstraps++;
+   fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});
+   fs.writeFileSync(path.join(p.root,'supervisor.lock','pid'),String(process.pid));
+   return {status:0};
+  }
+  return {status:1};
+ };
+ await activate(p,'/new/release','gui/999',exec);
+ assert.equal(bootstraps,1);
+ assert.match(fs.readFileSync(p.plist,'utf8'),/\/new\/release\/bridge\.js/);
+ assert.ok(fs.existsSync(path.join(p.root,'settings-journal.json')),'the unreadable journal is kept for the supervisor to retry');
+});
 test('bootstrap kickstarts a registered job that launchd kept without a process',{skip:!IS_DARWIN,timeout:15000},async t=>{
  const p=fakePaths(t);
  const calls=[];

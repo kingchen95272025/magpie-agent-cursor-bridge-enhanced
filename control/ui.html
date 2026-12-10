@@ -30,6 +30,7 @@
     <button id="stop" type="button">停止</button>
     <button id="status" type="button">状态</button>
     <button id="restart" class="danger" type="button">重启</button>
+    <button id="forceReset" class="danger" type="button" title="停止所有桥接进程，备份并重置运行态后全新启动">强制重置</button>
     <span id="busy" class="busy" hidden>执行中，请稍候…</span>
     <button id="back" class="ghost right" type="button" title="回到 Magpie 面板修改控制端口">端口设置</button>
   </section>
@@ -545,6 +546,27 @@
   <div class="store-dialog-foot">
     <button id="storeVacuumGo" class="danger" type="button" disabled>确认压缩</button>
     <span class="hint" id="storeVacuumResult"></span>
+  </div>
+</dialog>
+
+<dialog id="resetDialog" class="store-dialog store-confirm-dialog reset-dialog">
+  <div class="store-dialog-head">
+    <div class="store-dialog-title">
+      <strong>强制重置并启动</strong>
+      <span class="hint">升级或运行态损坏后桥接起不来时使用</span>
+    </div>
+    <button id="resetCancel" class="ghost reset-close" type="button" aria-label="关闭" title="关闭">×</button>
+  </div>
+  <div class="store-dialog-body">
+    <div class="store-delete-summary">
+      <p>将停止：后台服务（launchd / systemd）、监管进程、原生引擎，以及所有残留的桥接进程。</p>
+      <p>将备份并重置：status.json、effective.json、agent-env、settings-journal.json、supervisor.lock。</p>
+      <p>保留：模型连接、可编辑参数、数据库与日志。</p>
+    </div>
+    <span class="hint">备份保存到 ~/.config/magpie-cursor-bridge/backups/reset-时间戳/；重置后立即重新安装并启动后台服务。仅在常规「重启」无法恢复时使用。</span>
+  </div>
+  <div class="store-dialog-foot">
+    <button id="resetGo" class="danger" type="button">确认重置</button>
   </div>
 </dialog>
 

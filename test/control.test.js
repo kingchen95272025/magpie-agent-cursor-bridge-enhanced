@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, createTtlCache, paths, readConnection} from '../control/server.js';
+import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses} from '../control/server.js';
 import {HOOK_BEGIN} from '../lib/cursor-agent.js';
 import platformModule from '../lib/platform.js';
 
@@ -860,4 +860,116 @@ test('busy state is visible on /api/status and later actions get a structured 40
   assert.equal(done.status, 200, done.body);
   const after = JSON.parse((await request(port, {path: '/api/status', headers})).body);
   assert.equal(after.busy, null, 'the lock is released when the action finishes');
+});
+
+// The reset sweep must never touch the Magpie host (control/host.js), the
+// control server itself or unrelated node processes; only this install's
+// releases, the native engine binary and this source tree's supervisor qualify.
+test('stray process sweep only matches this install', () => {
+  const share = '/Users/test/.local/share/magpie-cursor-bridge';
+  const repoRoot = '/Users/test/Code/magpie-agent-cursor-bridge-enhanced';
+  const output = [
+    '999 /usr/bin/node bridge.js supervise',
+    '998 /usr/bin/node /opt/x/cursor-magpie-bridge',
+    '111 /Users/test/.local/share/magpie-cursor-bridge/releases/0.2.67-x/bin/runtime bridge.js supervise',
+    '222 /Users/test/.local/share/magpie-cursor-bridge/releases/0.2.67-x/bin/cursor-magpie-bridge /tmp/effective.json',
+    '333 /Applications/magpie.app/Contents/MacOS/magpie',
+    '444 /usr/bin/node /Users/test/.local/share/magpie-cursor-bridge/control/host.js',
+    `555 node ${repoRoot}/bridge.js supervise`,
+    '556 node /Users/test/Code/another-bridge-copy/bridge.js supervise',
+    '666 /usr/bin/node /opt/tools/bridge.js status'
+  ].join('\n');
+  assert.deepEqual(
+    parseBridgeProcesses(output, {share, repoRoot, selfPid: 999, parentPid: 998}).map((entry) => entry.pid),
+    [111, 222, 555]
+  );
+});
+
+function resetHome(t) {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  return {home, p: paths(repoRoot)};
+}
+
+test('force reset backs up runtime state, restores the proxy and starts fresh', async (t) => {
+  const {home, p} = resetHome(t);
+  const settings = path.join(home, 'cursor-settings.json');
+  const applied = '{\n  "http.proxy": "http://127.0.0.1:58160"\n}\n';
+  const original = '{}\n';
+  fs.writeFileSync(settings, applied);
+  fs.writeFileSync(path.join(p.root, 'settings-journal.json'), JSON.stringify({
+    settings,
+    entries: {'http.proxy': {before: {exists: false}, applied: {exists: true, value: 'http://127.0.0.1:58160'}}},
+    originalText: original,
+    appliedText: applied
+  }));
+  fs.writeFileSync(path.join(p.root, 'effective.json'), '{"models":[]}');
+  fs.writeFileSync(path.join(p.root, 'agent-env'), 'export HTTPS_PROXY=http://127.0.0.1:58160');
+  fs.writeFileSync(path.join(p.root, 'bridge-settings.json'), '{"runMode":"lite"}');
+  fs.mkdirSync(path.join(p.root, 'supervisor.lock'), {recursive: true});
+  fs.writeFileSync(path.join(p.root, 'supervisor.lock', 'pid'), '12345');
+
+  let stopped = 0;
+  let setup = 0;
+  const result = await resetBridge(repoRoot, {
+    stop: async () => { stopped += 1; return {stopped: true, failures: []}; },
+    setup: async () => { setup += 1; return {ok: true, code: 0, stdout: 'installed v9.9.9', stderr: '', error: ''}; },
+    exec: async () => ({ok: true, code: 0, stdout: '', stderr: '', error: ''}),
+    now: () => new Date(2026, 11, 10, 10, 13, 42)
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(stopped, 1);
+  assert.equal(setup, 1);
+  const backup = path.join(p.root, 'backups', 'reset-20261210-101342');
+  assert.equal(result.reset.backup, backup);
+  for (const name of ['status.json', 'effective.json', 'agent-env', 'settings-journal.json', 'supervisor.lock']) {
+    assert.ok(fs.existsSync(path.join(backup, name)), `${name} was backed up`);
+    assert.equal(fs.existsSync(path.join(p.root, name)), false, `${name} is gone`);
+  }
+  assert.ok(fs.existsSync(path.join(p.root, 'connection.json')), 'the Magpie connection is preserved');
+  assert.ok(fs.existsSync(path.join(p.root, 'bridge-settings.json')), 'user parameters are preserved');
+  assert.equal(fs.readFileSync(settings, 'utf8'), original, 'the proxy is restored');
+  assert.deepEqual(result.reset.warnings, []);
+});
+
+test('force reset starts even when the settings file is malformed', async (t) => {
+  const {home, p} = resetHome(t);
+  const settings = path.join(home, 'cursor-settings.json');
+  fs.writeFileSync(settings, '{\n  "http.proxy": "http://127.0.0.1:58160",\n');
+  fs.writeFileSync(path.join(p.root, 'settings-journal.json'), JSON.stringify({
+    settings,
+    entries: {'http.proxy': {before: {exists: false}, applied: {exists: true, value: 'http://127.0.0.1:58160'}}},
+    originalText: '{}\n',
+    appliedText: 'stale'
+  }));
+
+  let setup = 0;
+  const result = await resetBridge(repoRoot, {
+    stop: async () => ({stopped: true, failures: []}),
+    setup: async () => { setup += 1; return {ok: true, code: 0, stdout: '', stderr: '', error: ''}; },
+    exec: async () => ({ok: true, code: 0, stdout: '', stderr: '', error: ''})
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(setup, 1);
+  assert.equal(result.reset.restore.ok, false);
+  assert.match(result.reset.warnings.join(' '), /Cursor 代理设置未能还原/);
+  assert.equal(fs.existsSync(path.join(p.root, 'settings-journal.json')), false);
+});
+
+test('console exposes a confirmed force reset action', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  assert.match(html, /<button[^>]*id="forceReset"[^>]*>/);
+  assert.match(html, /id="resetDialog"/);
+  assert.match(html, /<button[^>]*id="resetGo"[^>]*class="danger"[^>]*>/);
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  assert.match(ui, /\$\('forceReset'\)\.addEventListener\('click'/);
+  assert.match(ui, /\$\('resetGo'\)\.addEventListener\('click',[\s\S]{0,120}runAction\('reset'\)/);
+  assert.match(ui, /reset: '强制重置'/);
 });

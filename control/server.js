@@ -535,6 +535,148 @@ export function bridgeRunning(repoRoot) {
   return (!!enginePid && alive(enginePid)) || (!!supervisorPid && alive(supervisorPid));
 }
 
+// The console's last-resort button. An upgrade or a corrupted runtime state can
+// leave the service pointing at a release whose supervisor never comes back,
+// and the normal stop/start path refuses to touch processes it has no pid for.
+// This path stops the service, kills every stray process from this install's
+// releases, backs up and clears the runtime state, then runs setup from
+// scratch. User parameters (bridge-settings.json) and the Magpie connection
+// (connection.json) are deliberately preserved; the database and logs too.
+const RESET_STATE_ENTRIES = ['status.json', 'effective.json', 'agent-env', 'settings-journal.json', 'supervisor.lock'];
+
+function resetStamp(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+// Reduce `ps`/PowerShell output to the pids that belong to this install:
+// - anything launched from <share>/releases (the staged supervisor/engine);
+// - the native engine binary by name (a copy left outside releases);
+// - a manual `bridge.js supervise` from this very source tree.
+// The Magpie host that serves this console runs control/host.js, so it can
+// never match; the current process and its parent are excluded as well.
+export function parseBridgeProcesses(output, {share, repoRoot, selfPid = process.pid, parentPid = process.ppid} = {}) {
+  const releaseRoot = share ? path.join(share, 'releases') : '';
+  const sourceBridge = repoRoot ? path.join(repoRoot, 'bridge.js') : '';
+  const matches = [];
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const command = match[2].trim();
+    if (!Number.isInteger(pid) || pid <= 0 || pid === selfPid || pid === parentPid) continue;
+    const ours = (releaseRoot && command.includes(releaseRoot))
+      || command.includes('cursor-magpie-bridge')
+      || (sourceBridge && command.includes(sourceBridge) && command.includes('supervise'));
+    if (ours) matches.push({pid, command});
+  }
+  return matches;
+}
+
+async function listBridgeProcesses(p, exec = run) {
+  if (platform.IS_WIN) {
+    // Windows ships Windows PowerShell but pwsh-only setups exist; reuse the
+    // same lookup the installer uses instead of assuming powershell.exe.
+    const powershell = platform.findExecutable(['powershell.exe', 'powershell', 'pwsh']);
+    if (!powershell) return [];
+    const script = 'Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress';
+    const result = await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {timeout: 15000});
+    if (!result.ok) return [];
+    try {
+      const rows = JSON.parse(result.stdout || '[]');
+      const lines = (Array.isArray(rows) ? rows : [rows])
+        .filter((row) => row && typeof row.ProcessId !== 'undefined')
+        .map((row) => `${row.ProcessId} ${row.CommandLine || ''}`);
+      return parseBridgeProcesses(lines.join('\n'), {share: p.share, repoRoot: p.repo});
+    } catch { return []; }
+  }
+  const result = await exec('ps', ['-axo', 'pid=,command='], {timeout: 8000});
+  if (!result.ok) return [];
+  return parseBridgeProcesses(result.stdout, {share: p.share, repoRoot: p.repo});
+}
+
+async function killBridgeStragglers(p, exec = run) {
+  const listed = await listBridgeProcesses(p, exec);
+  const killed = [];
+  for (const {pid} of listed) {
+    try { process.kill(pid, 'SIGTERM'); killed.push(pid); } catch { /* already gone */ }
+  }
+  const until = Date.now() + 3000;
+  while (Date.now() < until && listed.some(({pid}) => alive(pid))) await wait(150);
+  for (const {pid} of listed) {
+    if (!alive(pid)) continue;
+    try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+  }
+  return killed;
+}
+
+function backupResetState(p, backupDir) {
+  fs.mkdirSync(backupDir, {recursive: true, mode: 0o700});
+  const copied = [];
+  for (const name of RESET_STATE_ENTRIES) {
+    const source = path.join(p.root, name);
+    if (!fs.existsSync(source)) continue;
+    fs.cpSync(source, path.join(backupDir, name), {recursive: true});
+    copied.push(name);
+  }
+  return copied;
+}
+
+function clearResetState(p) {
+  const warnings = [];
+  const restore = {ok: true, error: ''};
+  const journal = path.join(p.root, 'settings-journal.json');
+  try {
+    restoreProxy(journal);
+  } catch (error) {
+    // A malformed settings.json is exactly what this button is for: keep it
+    // from blocking the fresh start and tell the user what still needs fixing.
+    restore.ok = false;
+    restore.error = String(error.message || error);
+    warnings.push(`Cursor 代理设置未能还原（${restore.error}）；请检查 settings.json 语法，桥接重新连接后会重写代理项`);
+  }
+  for (const name of RESET_STATE_ENTRIES) {
+    try { fs.rmSync(path.join(p.root, name), {recursive: true, force: true}); }
+    catch (error) { warnings.push(`${name} 未能删除：${error.message}`); }
+  }
+  return {restore, warnings};
+}
+
+export async function resetBridge(repoRoot, {
+  stop = stopBridge,
+  setup = runSetup,
+  exec = run,
+  kill = killBridgeStragglers,
+  now = () => new Date()
+} = {}) {
+  const p = paths(repoRoot);
+  const warnings = [];
+  // bootout first: a KeepAlive job would otherwise respawn the supervisor the
+  // moment the stray sweep kills it.
+  const stopped = await stop(repoRoot);
+  if (stopped?.failures?.length) warnings.push(`常规停止未完成：${stopped.failures.join('；')}；已转为强制清理`);
+  const stragglers = await kill(p, exec);
+  const backup = path.join(p.root, 'backups', `reset-${resetStamp(now())}`);
+  let backedUp = [];
+  try {
+    backedUp = backupResetState(p, backup);
+  } catch (error) {
+    return {
+      ok: false, code: null, stdout: '', stderr: '',
+      error: `无法创建重置备份（${error.message}），已中止；后台已停止，运行态文件未改动`,
+      reset: {backup, backedUp, processes: stragglers, restore: null, warnings}
+    };
+  }
+  const cleared = clearResetState(p);
+  warnings.push(...cleared.warnings);
+  const result = await setup(repoRoot);
+  return {
+    ...result,
+    error: result.ok ? '' : (result.error || '重新安装或启动后台服务失败'),
+    reset: {backup, backedUp, processes: stragglers, restore: cleared.restore, warnings}
+  };
+}
+
 function sendJson(res, status, body) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -1396,13 +1538,13 @@ export function createControlServer({
       if (req.method === 'POST' && url.pathname === '/api/action') {
         const body = await readBody(req);
         const action = String(body.action || '');
-        if (!['start', 'status', 'restart', 'stop'].includes(action)) {
+        if (!['start', 'status', 'restart', 'stop', 'reset'].includes(action)) {
           return sendJson(res, 400, {ok: false, error: `未知操作：${action || '空'}`});
         }
         if (busyActive()) return busyReply(res);
         // The label is what a second console shows while the action runs; the
         // action itself stays the machine-readable value on the request.
-        const busyEntry = beginBusy({start: '启动', stop: '停止', status: '状态', restart: '重启'}[action] || action);
+        const busyEntry = beginBusy({start: '启动', stop: '停止', status: '状态', restart: '重启', reset: '强制重置'}[action] || action);
         log(`control action: ${action}`);
         try {
           let result;
@@ -1413,7 +1555,15 @@ export function createControlServer({
             const p = paths(repoRoot);
             // A force-killed supervisor cannot run its finally block; restore the
             // journal explicitly and leave a stopped status the panel can show.
-            restoreProxy(path.join(p.root, 'settings-journal.json'));
+            // A malformed settings.json must not turn a completed stop into a
+            // failure report: the processes are gone, so record the state and
+            // surface the restore problem as text.
+            let restoreError = '';
+            try { restoreProxy(path.join(p.root, 'settings-journal.json')); }
+            catch (error) {
+              restoreError = String(error?.message || error);
+              log(`stop: proxy restore failed: ${restoreError}`);
+            }
             if (stopped.failures.length) {
               // Recording "stopped" here would lie to the next status poll and
               // hide the processes that survived; report them instead.
@@ -1421,7 +1571,12 @@ export function createControlServer({
             } else {
               const current = readJson(p.status) || {};
               atomic(p.status, JSON.stringify({...current, state: 'stopped', updated: new Date().toISOString()}, null, 2));
-              result = {ok: true, code: 0, stdout: '后台已停止，Grok Build 代理已还原。', stderr: '', error: ''};
+              result = {
+                ok: true, code: 0, stderr: '', error: '',
+                stdout: restoreError
+                  ? `后台已停止；Cursor 代理设置未能还原（${restoreError}），请检查 settings.json 语法。`
+                  : '后台已停止，Grok Build 代理已还原。'
+              };
             }
           } else if (action === 'restart') {
             const stopped = await stopBridge(repoRoot);
@@ -1430,6 +1585,11 @@ export function createControlServer({
             result = stopped.failures.length
               ? {ok: false, code: null, stdout: '', stderr: '', error: `后台未能完全停止，未执行重启：${stopped.failures.join('；')}`, stop: stopped}
               : await runSetup(repoRoot);
+          } else if (action === 'reset') {
+            // The last-resort path: it keeps going when the normal stop leaves
+            // processes behind, and it never lets a corrupted journal block
+            // the fresh install (see resetBridge).
+            result = await resetBridge(repoRoot);
           } else {
             result = await runSetup(repoRoot);
           }

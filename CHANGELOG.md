@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.68（控制台新增「强制重置」兜底启动）
+
+- **背景**：用户反馈从 0.2.37 升级到 0.2.67 后桥接无法启动：控制台显示「后台服务未加载 / 后台监视器未运行 / 原生引擎启动失败」，顶部提示 `invalid settings JSONC`，版本仍停留在 0.2.37。该错误来自 `lib/settings.js` 的 `document()`——Cursor 的 `settings.json` 在升级瞬间不是合法 JSONC（BOM、空文件或语法错误）时抛出；而安装脚本 `activate()` 在 `launchctl bootout` 之后裸调用 `restoreProxy()`，一旦抛错，安装会停在「旧服务已卸载、新 plist 尚未写入」的半途，后台服务自然无法启动。
+- **根因修复（安装器容错）**：`activate()` 在停止旧服务后调用 `restoreProxy()` 不再是裸调用——还原失败只输出警告，继续写入新的 plist / unit 并启动；supervisor 启动后会重试还原。控制台「停止」动作同样容错：`settings.json` 损坏时仍记录 stopped 状态，并在输出中提示修复语法。这样普通「启动 / 重启 / 升级」不会再停在「旧服务已停、新服务未装」的半途。
+- **新增「强制重置」按钮**：控制台动作栏新增「强制重置」（弹窗二次确认），用于常规「重启」无法恢复的场景：停止后台服务 → 扫描并结束所有来自本桥接 release 目录的残留 supervisor / 原生引擎进程（pid 文件丢失也能清理，且不会误杀 Magpie 宿主或控制服务）→ 将 `status.json`、`effective.json`、`agent-env`、`settings-journal.json`、`supervisor.lock` 备份到 `backups/reset-<时间戳>/` → 尽力还原 Cursor 代理设置（`settings.json` 损坏时只提示、不阻塞启动）→ 删除运行态文件 → 重新执行安装并启动。模型连接（`connection.json`）、可编辑参数（`bridge-settings.json`）、数据库与日志均保留。
+- **服务端**：`POST /api/action` 新增 `reset` 动作，复用 `stopBridge`、`restoreProxy` 与 `runSetup`；残留进程扫描在 Windows 上通过 `powershell.exe` / `powershell` / `pwsh` 依次查找（旧版只认 `powershell`），源码目录只匹配本仓库的 `bridge.js supervise`，避免误杀同机其他副本。
+- **测试**：新增残留进程匹配、重置备份与代理还原、坏 settings 仍能启动、按钮与确认弹窗绑定四组用例；全量通过。
+- 引擎不变（`engineVersion` 0.2.24）。
+- 版本号升至 0.2.68。
+
 ## 0.2.67（修复 Anthropic 请求格式默认开启最高档思考）
 
 - **现象**：用户在控制台把某个模型的请求格式设为 Anthropic 后，Grok Build（Cursor）的 Agent 会读取大量文件、探索范围明显变大，与「AI Agent 会读好多没用的东西」的反馈一致。

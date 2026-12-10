@@ -172,7 +172,7 @@
 
   function setBusy(value) {
     const locked = !!(value || isBusy());
-    for (const id of ['start', 'stop', 'status', 'restart', 'agentConnect', 'saveModelNames', 'updateRun']) {
+    for (const id of ['start', 'stop', 'status', 'restart', 'forceReset', 'agentConnect', 'saveModelNames', 'updateRun']) {
       if ($(id)) $(id).disabled = locked;
     }
     for (const button of document.querySelectorAll('.row-save')) button.disabled = locked;
@@ -697,7 +697,7 @@
     }
     busy = action;
     setBusy(true);
-    const label = {start: '启动', stop: '停止', status: '状态', restart: '重启'}[action];
+    const label = {start: '启动', stop: '停止', status: '状态', restart: '重启', reset: '强制重置'}[action] || action;
     const win = lastOverview?.platform === 'win32';
     const linux = lastOverview?.platform === 'linux';
     const command = action === 'status'
@@ -710,7 +710,9 @@
           ? (win ? '停止后台进程 + install.js setup'
             : linux ? 'systemctl --user stop + 杀掉后台进程 + bash setup.command'
             : 'launchctl bootout + 杀掉后台进程 + bash setup.command')
-          : (win ? 'install.js setup' : 'bash setup.command')));
+          : (action === 'reset'
+            ? `${win ? '结束所有桥接进程' : 'launchctl bootout + 结束所有桥接进程'} + 备份并重置运行态 + ${win ? 'install.js setup' : 'bash setup.command'}`
+            : (win ? 'install.js setup' : 'bash setup.command'))));
     output(`$ ${command}\n执行中…`);
     notice('');
     try {
@@ -718,7 +720,20 @@
       const text = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
       output(`${result.ok ? '[成功]' : '[失败]'} ${result.error || ''}\n${text || '（无输出）'}`.trim(), result.ok ? '' : 'error');
       if (result.overview) render(result.overview);
-      if (result.ok) notice(`${label}完成`, 'ok');
+      if (result.ok) {
+        if (action === 'reset') {
+          const backup = result.reset?.backup ? prettyPath(result.reset.backup) : '';
+          const warnings = result.reset?.warnings || [];
+          notice(warnings.length
+            ? `${label}完成${backup ? `，运行态已备份到 ${backup}` : ''}；注意：${warnings.join('；')}`
+            : `${label}完成${backup ? `：运行态已备份到 ${backup}` : ''}，后台已重新启动`,
+            warnings.length ? 'warning' : 'ok');
+        } else {
+          notice(`${label}完成`, 'ok');
+        }
+      } else {
+        notice(`${label}失败：${result.error || '未知错误'}`, 'error');
+      }
     } catch (error) {
       const lock = error.code === 'busy' ? error.payload?.busy : null;
       if (lock) {
@@ -2651,6 +2666,21 @@
     for (const [id, action] of [['start', 'start'], ['stop', 'stop'], ['status', 'status'], ['restart', 'restart']]) {
       $(id).addEventListener('click', () => runAction(action));
     }
+    // The reset path is destructive enough to deserve its own confirmation;
+    // it kills every stray bridge process and clears the runtime state.
+    $('forceReset').addEventListener('click', () => {
+      if (isBusy()) return;
+      const dialog = $('resetDialog');
+      if (!dialog.open) dialog.showModal();
+    });
+    $('resetCancel').addEventListener('click', () => $('resetDialog').close());
+    $('resetGo').addEventListener('click', () => {
+      $('resetDialog').close();
+      runAction('reset');
+    });
+    $('resetDialog').addEventListener('click', (event) => {
+      if (event.target === $('resetDialog')) $('resetDialog').close();
+    });
     $('agentConnect').addEventListener('click', connectAgent);
     const repo = window.__BRIDGE_REPO__ || '';
     if (repo) {
