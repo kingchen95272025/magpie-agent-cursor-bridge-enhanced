@@ -92,7 +92,7 @@ print(next((a.get('id') for a in assets if a.get('name')==sys.argv[2]),''))
 PY
 )"
   if [ -n "$existing_id" ]; then
-    echo "删除同名旧资产：$name（$existing_id）"
+    echo "删除同名旧资产：${name}（${existing_id}）"
     curl_json -X DELETE "$api/releases/assets/$existing_id" >/dev/null
   fi
   echo "上传 $key -> $name"
@@ -105,4 +105,4 @@ PY
     "https://uploads.github.com/repos/$repo/releases/$release_id/assets?name=$name" >/dev/null
   echo "完成 $name"
 done < "$work/plan.tsv"
-echo "全部资产已上传到 $tag。"
+echo "全部资产已上传到 ${tag}。"

@@ -622,6 +622,14 @@ GITHUB_TOKEN_kingchen95272025=... bash scripts/upload-engine-assets.sh vX.Y.Z
 
 脚本只上传 `integrity.json.engineAssets.files[key].release == vX.Y.Z` 的平台，逐个校验 SHA-256，并在同名资产存在时先删除。上传完成后，用户运行 `setup.command` 才能自动下载到新引擎；引擎未重建的版本可以不执行。
 
+推荐先建**草稿** Release（draft），再上传，最后发布：
+
+```sh
+RELEASE_ID=<草稿 Release id> bash scripts/upload-engine-assets.sh vX.Y.Z
+```
+
+这样 `vX.Y.Z` tag 只在资产就绪后才创建，用户不会拿到缺资产的版本。
+
 ### 4.4 修改引擎的正确姿势
 
 **不要直接改编译产物，也不要在本仓库给上游打补丁**。原生引擎的源码、构建与发布都在 `cursor-byok-enhanced`：
