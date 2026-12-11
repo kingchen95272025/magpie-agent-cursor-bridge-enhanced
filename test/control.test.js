@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses} from '../control/server.js';
+import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState} from '../control/server.js';
 import {HOOK_BEGIN} from '../lib/cursor-agent.js';
 import platformModule from '../lib/platform.js';
 
@@ -972,4 +972,69 @@ test('console exposes a confirmed force reset action', () => {
   assert.match(ui, /\$\('forceReset'\)\.addEventListener\('click'/);
   assert.match(ui, /\$\('resetGo'\)\.addEventListener\('click',[\s\S]{0,120}runAction\('reset'\)/);
   assert.match(ui, /reset: '强制重置'/);
+});
+
+test('update state follows the detached installer on disk', t => {
+  const {p} = resetHome(t);
+  fs.mkdirSync(p.root, {recursive: true});
+  assert.equal(readUpdateState(p).state, 'idle');
+  const base = {
+    from: '0.2.69',
+    to: '0.2.70',
+    started: new Date().toISOString(),
+    workerPid: process.pid,
+    log: path.join(p.root, 'update.log'),
+    exit: path.join(p.root, 'update.exit')
+  };
+  fs.writeFileSync(base.log, 'installing\n');
+  fs.writeFileSync(path.join(p.root, 'update.json'), JSON.stringify({...base, state: 'running'}));
+  assert.equal(readUpdateState(p).state, 'running');
+
+  fs.writeFileSync(base.exit, '0\n');
+  const done = readUpdateState(p);
+  assert.equal(done.state, 'done');
+  assert.equal(done.from, '0.2.69');
+  assert.equal(done.to, '0.2.70');
+  assert.match(fs.readFileSync(path.join(p.root, 'update.json'), 'utf8'), /"state": "done"/);
+
+  fs.writeFileSync(path.join(p.root, 'update.json'), JSON.stringify({...base, state: 'running'}));
+  fs.writeFileSync(base.log, 'setup failed: boom\n');
+  fs.writeFileSync(base.exit, '1\n');
+  const failed = readUpdateState(p);
+  assert.equal(failed.state, 'failed');
+  assert.match(failed.error, /退出码 1/);
+  assert.match(failed.logTail, /boom/);
+});
+
+test('update state treats a dead worker without an exit marker as failed', t => {
+  const {p} = resetHome(t);
+  fs.mkdirSync(p.root, {recursive: true});
+  fs.writeFileSync(path.join(p.root, 'update.json'), JSON.stringify({
+    state: 'running',
+    from: '0.2.69',
+    to: '0.2.70',
+    started: new Date().toISOString(),
+    workerPid: 99999999,
+    log: path.join(p.root, 'update.log'),
+    exit: path.join(p.root, 'update.exit')
+  }));
+  const result = readUpdateState(p);
+  assert.equal(result.state, 'failed');
+  assert.match(result.error, /未留下完成标记/);
+});
+
+test('update worker records the installer exit code', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-update-worker-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const log = path.join(dir, 'update.log');
+  const exit = path.join(dir, 'update.exit');
+  const worker = path.join(repoRoot, 'control/update-worker.js');
+  const code = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [worker, process.execPath, JSON.stringify(['-e', 'process.exit(0)']), log, exit], {stdio: 'ignore'});
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  assert.equal(code, 0);
+  assert.equal(fs.readFileSync(exit, 'utf8').trim(), '0');
+  assert.ok(fs.existsSync(log));
 });

@@ -444,6 +444,95 @@ export function runSetup(repoRoot) {
   });
 }
 
+// One-click upgrades run the installer in a detached worker: Magpie replaces
+// its plugin host when the environment changes, and a child of that host would
+// die with it mid-activation. The console polls the state file instead of
+// waiting on a long request that the host swap can abort.
+const UPDATE_RUNNING_LIMIT = 15 * 60 * 1000;
+function updateFiles(p) {
+  return {
+    state: path.join(p.root, 'update.json'),
+    log: path.join(p.root, 'update.log'),
+    exit: path.join(p.root, 'update.exit')
+  };
+}
+function processAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+}
+export function readUpdateState(p) {
+  const files = updateFiles(p);
+  const saved = readJson(files.state);
+  if (!saved) return {ok: true, state: 'idle', installed: readJson(p.installation)?.version || null};
+  const installed = readJson(p.installation)?.version || null;
+  const exitText = fs.existsSync(files.exit) ? String(fs.readFileSync(files.exit, 'utf8')).trim() : '';
+  const exit = exitText === '' ? null : Number(exitText);
+  const tail = tailFile(files.log, {lines: 30});
+  let state = saved.state || 'idle';
+  let error = saved.error || '';
+  if (state === 'running') {
+    if (Number.isInteger(exit)) {
+      state = exit === 0 ? 'done' : 'failed';
+      if (exit !== 0) error = `安装失败（退出码 ${exit}）`;
+    } else if (!processAlive(saved.workerPid)) {
+      // The worker writes the exit marker before exiting, so a missing marker
+      // and a dead pid mean it was killed or the machine restarted.
+      state = 'failed';
+      error = '升级进程已退出，未留下完成标记';
+    } else if (saved.started && Number.isFinite(Date.parse(saved.started)) && Date.now() - Date.parse(saved.started) > UPDATE_RUNNING_LIMIT) {
+      state = 'failed';
+      error = '升级超时（超过 15 分钟）';
+    }
+  }
+  const finished = state === 'running' ? null : (saved.finished || new Date().toISOString());
+  if (state !== saved.state) {
+    try {
+      atomic(files.state, JSON.stringify({...saved, state, finished, ...(error ? {error} : {})}, null, 2) + '\n');
+    } catch { /* the poll result is still useful */ }
+  }
+  return {
+    ok: true,
+    state,
+    from: saved.from || null,
+    to: saved.to || null,
+    started: saved.started || null,
+    finished,
+    installed,
+    error,
+    log: files.log,
+    logTail: redact(String(tail?.text || '').slice(-2000))
+  };
+}
+function startDetachedSetup({source, p, from, to}) {
+  const {command, args} = installerCommand(source, 'setup');
+  if (!fs.existsSync(args[0])) throw new Error(`找不到 ${args[0]}`);
+  const worker = path.join(source, 'control/update-worker.js');
+  if (!fs.existsSync(worker)) throw new Error('缺少 update-worker.js，无法在后台升级；请重新安装插件');
+  const files = updateFiles(p);
+  fs.mkdirSync(p.root, {recursive: true, mode: 0o700});
+  fs.rmSync(files.exit, {force: true});
+  fs.writeFileSync(files.log, '', {mode: 0o600});
+  const child = spawn(process.execPath, [worker, command, JSON.stringify(args), files.log, files.exit], {
+    cwd: source,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: {...process.env, TERM: 'dumb'}
+  });
+  child.unref();
+  const state = {
+    state: 'running',
+    from,
+    to,
+    started: new Date().toISOString(),
+    workerPid: child.pid,
+    log: files.log,
+    exit: files.exit
+  };
+  atomic(files.state, JSON.stringify(state, null, 2) + '\n');
+  return state;
+}
+
 function runStatus(repoRoot) {
   const p = paths(repoRoot);
   if (!platform.serviceSupported) {
@@ -1502,6 +1591,10 @@ export function createControlServer({
         }
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/update/state') {
+        return sendJson(res, 200, readUpdateState(paths(repoRoot)));
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/update') {
         const body = await readBody(req);
         if (body.confirm !== true) return sendJson(res, 400, {ok: false, error: '升级需要显式确认'});
@@ -1516,6 +1609,10 @@ export function createControlServer({
             return sendJson(res, 409, {ok: false, error: '当前安装方式不支持一键升级，请按提示命令手动升级', command: info.command});
           }
           const p = paths(repoRoot);
+          const running = readUpdateState(p);
+          if (running.state === 'running') {
+            return sendJson(res, 409, {ok: false, code: 'busy', error: '升级正在进行，请稍候', update: running});
+          }
           const installation = readJson(p.installation);
           const source = installation?.source || repoRoot;
           const fetched = await run('git', ['-C', source, 'fetch', '--tags', 'origin'], {timeout: 60000});
@@ -1526,13 +1623,13 @@ export function createControlServer({
           if (manifest?.version !== info.latest) {
             throw new Error(`源码版本为 ${manifest?.version || '未知'}，不是 ${info.latest}`);
           }
-          const setup = await runSetup(source);
+          // The installer runs detached; the request returns as soon as it is
+          // started, and the console polls /api/update/state. This survives a
+          // Magpie host replacement during activation.
+          const state = startDetachedSetup({source, p, from: info.current, to: info.latest});
           updateCache = {at: 0, data: null};
-          log(`update: ${info.current} -> ${info.latest} setup=${setup.ok ? 'ok' : 'failed'}`);
-          if (!setup.ok) {
-            return sendJson(res, 500, {ok: false, error: `源码已更新到 ${info.latest}，但安装失败：${setup.error || '未知错误'}`, setup});
-          }
-          return sendJson(res, 200, {ok: true, updated: true, from: info.current, to: info.latest, setup});
+          log(`update: ${info.current} -> ${info.latest} detached pid=${state.workerPid}`);
+          return sendJson(res, 200, {ok: true, updated: true, pending: true, from: info.current, to: info.latest, log: state.log});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: String(error.message || error)});
         } finally {
@@ -1547,6 +1644,17 @@ export function createControlServer({
           return sendJson(res, 400, {ok: false, error: `未知操作：${action || '空'}`});
         }
         if (busyActive()) return busyReply(res);
+        // A detached upgrade keeps running after its request returned, so the
+        // in-memory lock is gone; the state file is the authoritative guard.
+        const updating = readUpdateState(paths(repoRoot));
+        if (updating.state === 'running') {
+          return sendJson(res, 409, {
+            ok: false,
+            code: 'busy',
+            busy: {label: '升级', startedAt: updating.started, elapsedMs: null},
+            error: '正在升级，请稍候'
+          });
+        }
         // The label is what a second console shows while the action runs; the
         // action itself stays the machine-readable value on the request.
         const busyEntry = beginBusy({start: '启动', stop: '停止', status: '状态', restart: '重启', reset: '强制重置'}[action] || action);
@@ -1878,7 +1986,20 @@ export function createControlServer({
           // Magpie's WebView, where target="_blank" is blocked.
           github: repoUrl
         };
-        const target = targets[String(body.target || '')];
+        let target;
+        if (body.target === 'release') {
+          // Only this repository's release pages may be handed to the OS opener;
+          // the console passes the URL it already received from GitHub.
+          const slug = repositorySlug();
+          const prefix = slug ? `https://github.com/${slug}/releases/` : '';
+          const urlText = String(body.url || '');
+          if (!prefix || !urlText.startsWith(prefix)) {
+            return sendJson(res, 400, {ok: false, error: '无效的 Release 地址'});
+          }
+          target = urlText;
+        } else {
+          target = targets[String(body.target || '')];
+        }
         if (!target) {
           return sendJson(res, 400, {
             ok: false,

@@ -22,6 +22,8 @@
   let busy = null;
   let serverBusy = null;
   let cleanupJob = null;
+  let updatePollTimer = null;
+  let updatePollFailures = 0;
   const CLEANUP_SEEN = 'cursor-bridge.cleanupSeen';
 
   function isBusy() {
@@ -2602,6 +2604,65 @@
     }
   }
 
+  function stopUpdatePolling() {
+    if (updatePollTimer) clearTimeout(updatePollTimer);
+    updatePollTimer = null;
+  }
+
+  function pollUpdateState() {
+    updatePollTimer = null;
+    api('/api/update/state').then((state) => {
+      updatePollFailures = 0;
+      if (state.state === 'running') {
+        $('updateState').textContent = '升级正在进行…（后台安装中，页面可能短暂断开）';
+        updatePollTimer = setTimeout(pollUpdateState, 1500);
+        return;
+      }
+      if (state.state === 'done') {
+        $('updateState').textContent = '升级完成，正在重新加载控制台…';
+        notice(`已升级到 v${state.to || ''}，后台已重启。`, 'ok');
+        setTimeout(() => location.reload(), 2500);
+        return;
+      }
+      if (state.state === 'failed') {
+        const lastLine = String(state.logTail || '').split(/\r?\n/).filter(Boolean).pop() || '';
+        $('updateState').textContent = `升级失败：${state.error || '安装未完成'}${lastLine ? `（${lastLine.slice(0, 200)}）` : ''}`;
+        stopUpdatePolling();
+        return;
+      }
+      $('updateState').textContent = '升级状态未知，请刷新页面查看版本';
+    }).catch(() => {
+      // A Magpie host swap can break the page's connection while the detached
+      // installer keeps running; keep polling instead of showing "Load failed".
+      updatePollFailures += 1;
+      $('updateState').textContent = '升级正在进行，控制台连接暂时中断；稍后刷新页面查看结果。';
+      updatePollTimer = setTimeout(pollUpdateState, Math.min(5000, 1500 * updatePollFailures));
+    });
+  }
+
+  function watchUpdate(state) {
+    stopUpdatePolling();
+    updatePollFailures = 0;
+    if (state?.to) $('updateRun').dataset.version = state.to;
+    $('updateRun').hidden = true;
+    $('updateState').textContent = '升级正在进行…（后台安装中）';
+    pollUpdateState();
+  }
+
+  async function resumeUpdate() {
+    try {
+      const state = await api('/api/update/state');
+      if (state.state !== 'running') return;
+      if (state.from) $('updateCurrent').textContent = `v${state.from}`;
+      if (state.to) $('updateLatest').textContent = `v${state.to}`;
+      $('updateHint').textContent = '升级已转入后台，正在安装；页面可能短暂断开。';
+      $('updateLink').hidden = true;
+      const dialog = $('updateDialog');
+      if (!dialog.open) dialog.showModal();
+      watchUpdate(state);
+    } catch { /* no update state */ }
+  }
+
   async function runUpdate() {
     const target = $('updateRun').dataset.version;
     if (!target) return;
@@ -2612,6 +2673,12 @@
       const data = await api('/api/update', {method: 'POST', body: {confirm: true}});
       if (!data.updated) {
         $('updateState').textContent = data.message || '已是最新版本';
+        return;
+      }
+      if (data.pending) {
+        // The server detached the installer; poll the on-disk state instead of
+        // waiting on a request that a Magpie host swap can abort.
+        watchUpdate(data);
         return;
       }
       $('updateState').textContent = '升级完成，正在重新加载控制台…';
@@ -2702,6 +2769,16 @@
     $('updateRun').addEventListener('click', runUpdate);
     $('updateLater').addEventListener('click', () => $('updateDialog').close());
     $('updateClose').addEventListener('click', () => $('updateDialog').close());
+    $('updateLink').addEventListener('click', async (event) => {
+      event.preventDefault();
+      const url = $('updateLink').href;
+      if (!url) return;
+      try {
+        await api('/api/open', {method: 'POST', body: {target: 'release', url}});
+      } catch (error) {
+        notice(`打开 Release 说明失败：${error.message}`, 'error');
+      }
+    });
     $('reload').addEventListener('click', () => location.reload());
     $('dbCard').addEventListener('toggle', () => {
       if ($('dbCard').open && !dbData && !cleaning) loadDatabase();
@@ -2945,6 +3022,7 @@
 
   applyTheme();
   wire();
+  resumeUpdate();
   loadStatus();
   startPolling();
   if ('ResizeObserver' in window) new ResizeObserver(tellSize).observe(document.documentElement);
