@@ -52,5 +52,12 @@ data.setdefault('platforms',{})['darwin-x64']=hashlib.sha256(binary.read_bytes()
 if data.get('platformEngineVersions'):
     data['platformEngineVersions'].pop('darwin-x64',None)
     if not data['platformEngineVersions']: data.pop('platformEngineVersions')
+# Publish this platform as a release asset instead of a committed binary.
+assets=data.setdefault('engineAssets',{})
+assets.setdefault('baseUrl','https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/download')
+assets.setdefault('files',{})['darwin-x64']={
+    'release': f"v{data['version']}",
+    'name': f"cursor-magpie-bridge-{engine_version}-darwin-x64",
+}
 (p/'integrity.json').write_text(json.dumps(data,indent=2)+'\n')
 PY

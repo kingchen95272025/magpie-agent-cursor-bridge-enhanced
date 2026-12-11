@@ -6,12 +6,12 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {paths,verifyPackage,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot} from '../lib/install.js';
+import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot} from '../lib/install.js';
+import {ensureEngine,pruneEngineCache,engineAssetName,engineAssetUrl,engineCachePath} from '../lib/engine-assets.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
 const source=fileURLToPath(new URL('..',import.meta.url));
 const engine=platformModule.enginePathFor(source);
-const stagedEngine=path.relative(source,engine);
 const runtimeName=platformModule.runtimeNameFor();
 const IS_WIN=platformModule.IS_WIN;
 const IS_DARWIN=platformModule.IS_DARWIN;
@@ -36,7 +36,31 @@ const fakePaths=t=>{
 };
 const hash=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const init=root=>spawnSync(engine,['--init-ca'],{encoding:'utf8',env:{...process.env,CURSOR_BYOK_DATA_DIR:root}});
-test('fresh machines generate distinct CAs without a BYOK install, database or trust changes',t=>{
+const fakeVersion='0.2.24';
+const fakeExec=(stdout=fakeVersion)=>(cmd,args,options)=>({status:0,stdout:`${stdout}\n`,stderr:''});
+// The engine is a release asset now, so installer tests build their own small
+// package copy and a matching integrity.json instead of depending on a
+// 50-80 MB binary in the checkout.
+function packageFixture(t) {
+ const dir=temp(t);
+ for(const name of [...payload,'integrity.json']) fs.cpSync(path.join(source,name),path.join(dir,name),{recursive:true});
+ const engineFile=platformModule.enginePathFor(dir);
+ fs.mkdirSync(path.dirname(engineFile),{recursive:true});
+ fs.writeFileSync(engineFile,`fake-engine-${fakeVersion}`);
+ const digest=hash(engineFile);
+ const key=platformModule.integrityKeyFor();
+ const suffix=key.startsWith('win32-')?'.exe':'';
+ const integrity=JSON.parse(fs.readFileSync(path.join(dir,'integrity.json'),'utf8'));
+ integrity.version=version;
+ integrity.engineVersion=fakeVersion;
+ integrity.engine=digest;
+ integrity.platforms={[key]:digest};
+ integrity.engineAssets={baseUrl:'https://example.test/releases/download',files:{[key]:{release:`v${version}`,name:`cursor-magpie-bridge-${fakeVersion}-${key}${suffix}`}}};
+ delete integrity.platformEngineVersions;
+ fs.writeFileSync(path.join(dir,'integrity.json'),JSON.stringify(integrity,null,2)+'\n');
+ return {dir,engine:engineFile,digest,key,integrity};
+}
+test('fresh machines generate distinct CAs without a BYOK install, database or trust changes',{skip:!fs.existsSync(engine)},t=>{
  const root=temp(t),one=path.join(root,'one'),two=path.join(root,'two');
  assert.equal(init(one).status,0);assert.equal(init(two).status,0);
  assert.equal(JSON.parse(init(one).stdout).ca,'untrusted');
@@ -49,13 +73,24 @@ test('fresh machines generate distinct CAs without a BYOK install, database or t
  assert.deepEqual(fs.readdirSync(one),['ca']);
  fs.unlinkSync(path.join(one,'ca/ca.crt'));assert.notEqual(init(one).status,0);assert.equal(hash(path.join(one,'ca/ca.key')),before);
 });
-test('package and native engine have the same pinned version and digest',()=>{
- assert.equal(verifyPackage(source).version,version);
+test('package metadata pins the engine version and asset plan',()=>{
  const integrity=JSON.parse(fs.readFileSync(path.join(source,'integrity.json'),'utf8'));
  assert.equal(integrity.version,version);
  assert.equal(integrity.engineVersion,'0.2.24');
  // Every platform was rebuilt for this release, so no per-platform pin remains.
  assert.equal(integrity.platformEngineVersions,undefined);
+ for(const key of ['darwin-arm64','darwin-x64','win32-x64','linux-x64','linux-arm64']) {
+  assert.ok(integrity.platforms[key],key);
+  assert.ok(integrity.engineAssets.files[key].release,key);
+  assert.match(integrity.engineAssets.files[key].name,new RegExp(`^cursor-magpie-bridge-0\\.2\\.24-${key}`));
+ }
+});
+test('verifyPackage validates a downloaded engine against integrity.json',t=>{
+ const fixture=packageFixture(t);
+ assert.equal(verifyPackage(fixture.dir,fakeExec()).version,version);
+ assert.throws(()=>verifyPackage(fixture.dir,fakeExec('0.2.23')),/版本不一致/);
+ fs.writeFileSync(fixture.engine,'tampered');
+ assert.throws(()=>verifyPackage(fixture.dir,fakeExec()),/校验失败/);
 });
 test('certificate trust uses SSL policy and argument arrays, and refuses failed authorization',{skip:!IS_DARWIN},t=>{
  const p=fakePaths(t),calls=[];let trusted=false;
@@ -163,16 +198,18 @@ test('linux activation falls back to a detached supervisor when no user manager 
 });
 test('staging reuses identical releases and never overwrites a running one',t=>{
  const p=fakePaths(t);const fakeRuntime=path.join(p.home,'runtime');fs.writeFileSync(fakeRuntime,'test');
- const one=stage(source,p,version,fakeRuntime),two=stage(source,p,version,fakeRuntime);
+ const fixture=packageFixture(t);
+ const stagedEngine=platformModule.engineRelativePathFor();
+ const one=stage(fixture.dir,p,version,fakeRuntime,fixture.engine),two=stage(fixture.dir,p,version,fakeRuntime,fixture.engine);
  assert.equal(two,one,'identical payloads reuse the staged copy');
- assert.equal(hash(path.join(one,stagedEngine)),hash(engine));
+ assert.equal(hash(path.join(one,stagedEngine)),fixture.digest);
  assert.ok(fs.existsSync(path.join(two,'vendor/jsonc-parser/package.json')));
  if(!IS_WIN) assert.equal(fs.statSync(path.join(two,'bin',runtimeName)).mode&0o777,0o755);
  // A different runtime identity or plugin version must stage a fresh copy.
  fs.writeFileSync(fakeRuntime,'test-v2');
- const changedRuntime=stage(source,p,version,fakeRuntime);
+ const changedRuntime=stage(fixture.dir,p,version,fakeRuntime,fixture.engine);
  assert.notEqual(changedRuntime,one);
- const changedVersion=stage(source,p,`${version}-next`,fakeRuntime);
+ const changedVersion=stage(fixture.dir,p,`${version}-next`,fakeRuntime,fixture.engine);
  assert.notEqual(changedVersion,one);
 });
 test('release pruning keeps only the activated release',t=>{
@@ -581,16 +618,74 @@ test('windows uninstall reports autostart files that survived removal',{skip:!IS
 
 test('GitHub installation stages the vendored JSONC parser without npm install',t=>{
  const p=fakePaths(t);const home=p.home,parent=path.join(home,'node_modules'),plugin=path.join(parent,'magpie-agent-cursor-bridge');
- fs.mkdirSync(plugin,{recursive:true});
- for(const name of fs.readdirSync(source)) {
-   if(['node_modules','.git'].includes(name)) continue;
-   fs.cpSync(path.join(source,name),path.join(plugin,name),{recursive:true});
- }
- assert.equal(verifyPackage(plugin).version,version);
+ const fixture=packageFixture(t);
+ fs.mkdirSync(parent,{recursive:true});
+ fs.cpSync(fixture.dir,plugin,{recursive:true});
+ const engineFile=platformModule.enginePathFor(plugin);
+ assert.equal(verifyPackage(plugin,fakeExec()).version,version);
  const runtime=path.join(home,'runtime');fs.writeFileSync(runtime,'test');
- const release=stage(plugin,p,version,runtime);
+ const release=stage(plugin,p,version,runtime,engineFile);
  assert.ok(fs.existsSync(path.join(release,'vendor/jsonc-parser/lib/umd/main.js')));
- assert.equal(stage(plugin,p,version,runtime),release,'a second setup reuses the release');
+ assert.equal(stage(plugin,p,version,runtime,engineFile),release,'a second setup reuses the release');
  fs.appendFileSync(path.join(plugin,'lib/config.js'),'\n// development change\n');
- assert.notEqual(stage(plugin,p,version,runtime),release,'changed plugin sources stage a fresh release');
+ assert.notEqual(stage(plugin,p,version,runtime,engineFile),release,'changed plugin sources stage a fresh release');
+});
+
+test('engine asset names and URLs follow engineVersion and per-platform release pins',()=>{
+ const integrity={version:'1.2.3',engineVersion:'0.2.24',engineAssets:{baseUrl:'https://example.test/releases/download',files:{}}};
+ assert.equal(engineAssetName(integrity,'darwin-arm64'),'cursor-magpie-bridge-0.2.24-darwin-arm64');
+ assert.equal(engineAssetName(integrity,'win32-x64'),'cursor-magpie-bridge-0.2.24-win32-x64.exe');
+ assert.equal(engineAssetUrl(integrity,'linux-x64'),'https://example.test/releases/download/v1.2.3/cursor-magpie-bridge-0.2.24-linux-x64');
+ const pinned={...integrity,engineAssets:{...integrity.engineAssets,files:{'linux-x64':{release:'v1.0.0',name:'custom-linux'}}}};
+ assert.equal(engineAssetUrl(pinned,'linux-x64'),'https://example.test/releases/download/v1.0.0/custom-linux');
+ assert.equal(engineAssetUrl({version:'1.2.3'},'linux-x64'),null);
+});
+test('ensureEngine prefers a verified offline asset over a stale source binary',async t=>{
+ const p=fakePaths(t);const fixture=packageFixture(t);
+ const key=platformModule.integrityKeyFor();
+ const good=path.join(temp(t),engineAssetName(fixture.integrity,key));
+ fs.cpSync(fixture.engine,good);
+ // A developer checkout binary that no longer matches integrity.json must be
+ // skipped instead of trusted.
+ fs.writeFileSync(fixture.engine,'stale-engine');
+ const result=await ensureEngine({source:fixture.dir,p,integrity:fixture.integrity,environment:{CURSOR_BRIDGE_ENGINE_ASSET_DIR:path.dirname(good)}});
+ assert.equal(result.origin,'local');
+ assert.equal(hash(result.path),fixture.digest);
+});
+test('ensureEngine downloads into the cache once and reuses it',async t=>{
+ const p=fakePaths(t);const fixture=packageFixture(t);
+ const key=platformModule.integrityKeyFor();
+ const sourceAsset=path.join(temp(t),'asset');
+ fs.cpSync(fixture.engine,sourceAsset);
+ fs.rmSync(fixture.engine);
+ const url=engineAssetUrl(fixture.integrity,key,{});
+ let downloads=0;
+ const download=async(seen,target)=>{downloads+=1;assert.equal(seen,url);fs.copyFileSync(sourceAsset,target);};
+ const first=await ensureEngine({source:fixture.dir,p,integrity:fixture.integrity,download,environment:{}});
+ assert.equal(first.origin,'download');
+ assert.equal(first.path,engineCachePath(p,fixture.integrity,key));
+ assert.equal(hash(first.path),fixture.digest);
+ const second=await ensureEngine({source:fixture.dir,p,integrity:fixture.integrity,download,environment:{}});
+ assert.equal(second.origin,'cache');
+ assert.equal(downloads,1,'a verified cache entry is reused');
+});
+test('ensureEngine rejects a downloaded file whose hash does not match',async t=>{
+ const p=fakePaths(t);const fixture=packageFixture(t);
+ fs.rmSync(fixture.engine);
+ await assert.rejects(
+  ensureEngine({source:fixture.dir,p,integrity:fixture.integrity,download:async(seen,target)=>fs.writeFileSync(target,'wrong-engine'),environment:{}}),
+  /SHA-256 不匹配/
+ );
+});
+test('engine cache pruning keeps the engine that was just staged',t=>{
+ const p=fakePaths(t);const key=platformModule.integrityKeyFor();
+ const keep=path.join(p.target,'engine-cache',key,'current');
+ fs.mkdirSync(path.dirname(keep),{recursive:true});
+ fs.writeFileSync(keep,'keep');
+ fs.writeFileSync(path.join(path.dirname(keep),'old'),'old');
+ fs.mkdirSync(path.join(p.target,'engine-cache','other-key'),{recursive:true});
+ fs.writeFileSync(path.join(p.target,'engine-cache','other-key','old'),'old');
+ assert.equal(pruneEngineCache(p,keep),2);
+ assert.deepEqual(fs.readdirSync(path.dirname(keep)),['current']);
+ assert.equal(fs.existsSync(path.join(p.target,'engine-cache','other-key')),false);
 });

@@ -217,7 +217,7 @@ cd <项目目录>
 bash setup.command
 ```
 
-初始化会完成：版本与 SHA-256 校验、生成本机 CA 并信任、stage 运行目录、注册 Magpie 插件、启动后台服务。之后在 **Magpie → Agents** 选择 **Grok Build（Cursor）· Magpie Bridge** 和一个模型，重启 Grok Build 即可。
+初始化会完成：版本与 SHA-256 校验、按当前平台下载原生引擎（首次约 50–80 MB，来自 GitHub Release 资产）、生成本机 CA 并信任、stage 运行目录、注册 Magpie 插件、启动后台服务。离线安装可把对应资产放到 `CURSOR_BRIDGE_ENGINE_ASSET_DIR` 指定目录后重跑 setup。之后在 **Magpie → Agents** 选择 **Grok Build（Cursor）· Magpie Bridge** 和一个模型，重启 Grok Build 即可。
 
 > 未选择模型时原生引擎处于「等待连接」待机状态，这不是故障。
 

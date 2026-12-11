@@ -77,5 +77,12 @@ data.setdefault('platforms',{})[f'linux-{arch}']=hashlib.sha256(binary.read_byte
 if data.get('platformEngineVersions'):
     data['platformEngineVersions'].pop(f'linux-{arch}',None)
     if not data['platformEngineVersions']: data.pop('platformEngineVersions')
+# Publish this platform as a release asset instead of a committed binary.
+assets=data.setdefault('engineAssets',{})
+assets.setdefault('baseUrl','https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/download')
+assets.setdefault('files',{})[f'linux-{arch}']={
+    'release': f"v{data['version']}",
+    'name': f"cursor-magpie-bridge-{engine_version}-linux-{arch}",
+}
 (p/'integrity.json').write_text(json.dumps(data,indent=2)+'\n')
 PY

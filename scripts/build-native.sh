@@ -31,5 +31,14 @@ data.setdefault('platforms',{})['darwin-arm64']=digest
 if data.get('platformEngineVersions'):
     data['platformEngineVersions'].pop('darwin-arm64',None)
     if not data['platformEngineVersions']: data.pop('platformEngineVersions')
+# The binary is published as a GitHub Release asset instead of being committed.
+# The name carries engineVersion, so a later release that reuses this engine
+# keeps pointing at the same file.
+assets=data.setdefault('engineAssets',{})
+assets.setdefault('baseUrl','https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/download')
+assets.setdefault('files',{})['darwin-arm64']={
+    'release': f"v{data['version']}",
+    'name': f"cursor-magpie-bridge-{engine_version}-darwin-arm64",
+}
 (p/'integrity.json').write_text(json.dumps(data,indent=2)+'\n')
 PY

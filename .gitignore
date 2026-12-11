@@ -1,5 +1,8 @@
 node_modules/
 .DS_Store
+# Native engines are release assets now, not repository content. Local builds
+# still write here, and setup falls back to it for development.
+bin/
 *.tgz
 *.zip
 VERIFICATION.txt

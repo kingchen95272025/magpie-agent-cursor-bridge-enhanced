@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.69（原生引擎改为按平台下载，仓库不再提交二进制）
+
+- **背景**：五平台引擎二进制此前随仓库提交，每个重建引擎的版本会给仓库增加约 265.8 MiB；历史 bin blob 已占全部历史对象的 99%，插件通过 GitHub 安装时也会检出全部平台二进制。
+- **分发改造**：`bin/` 不再入库（`.gitignore` 忽略，本地构建仍输出到该目录）。`integrity.json` 新增 `engineAssets`，按平台记录引擎所在的 Release 与资产名；安装时从 GitHub Release 下载当前平台引擎，用 `platforms[key]` 的 SHA-256 与 `engineVersion` 的 `--version` 双重校验。
+- **安装器**：新增 `lib/engine-assets.js`；`verifyPackageFiles()` 先校验源码载荷，`ensureEngine()` 依次尝试 `CURSOR_BRIDGE_ENGINE_ASSET_DIR`、源码 `bin/`、`engine-cache/`、Release 资产；下载优先 curl（代理/重定向/重试），失败回退 fetch；校验通过后原子写入缓存，激活成功后清理旧缓存。下载发生在停止旧服务之前，失败不会中断现有桥接。
+- **构建/发布**：四个 `build-native*.sh` 在重建引擎时写入对应平台的 `engineAssets`；新增 `scripts/upload-engine-assets.sh`，创建 Release 后按计划上传资产（支持 `DRY_RUN=1` 干跑），同名资产先删后传。
+- **兼容**：引擎版本仍为 0.2.24，协议、数据库、CA 与设置不变；旧版本升级会复用现有 CA 与数据，只需一次约 50–80 MB 的引擎下载。`magpie plugin update` 不执行 setup，升级后仍需点控制台「启动」或重跑 `setup.command`。
+- **测试**：安装器测试改为自造小引擎 fixture，不依赖仓库内二进制；新增资产命名/URL、离线目录、下载缓存、哈希不匹配、缓存清理用例；全量 `node --test` 通过。
+- 版本号升至 0.2.69。
+
 ## 0.2.68（控制台新增「强制重置」兜底启动）
 
 - **背景**：用户反馈从 0.2.37 升级到 0.2.67 后桥接无法启动：控制台显示「后台服务未加载 / 后台监视器未运行 / 原生引擎启动失败」，顶部提示 `invalid settings JSONC`，版本仍停留在 0.2.37。该错误来自 `lib/settings.js` 的 `document()`——Cursor 的 `settings.json` 在升级瞬间不是合法 JSONC（BOM、空文件或语法错误）时抛出；而安装脚本 `activate()` 在 `launchctl bootout` 之后裸调用 `restoreProxy()`，一旦抛错，安装会停在「旧服务已卸载、新 plist 尚未写入」的半途，后台服务自然无法启动。

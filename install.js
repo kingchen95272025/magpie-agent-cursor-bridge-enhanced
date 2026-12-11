@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {atomic,restoreProxy} from './lib/settings.js';
-import {paths,run,verifyPackage,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock} from './lib/install.js';
+import {paths,run,verifyPackageFiles,verifyEngine,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock} from './lib/install.js';
+import {ensureEngine,pruneEngineCache} from './lib/engine-assets.js';
 import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix} from './lib/cursor-agent.js';
 import {installWindowsLaunchEntry,removeWindowsLaunchEntry} from './lib/windows-launch.js';
 import {syncGrokConfig,removeGrokConfig} from './lib/grok-cli.js';
@@ -75,10 +76,15 @@ try {
         const grok=removeGrokConfig({home:p.home});
         console.log(`后台已卸载，Grok Build 代理已还原${wrapper.removed?'，Cursor CLI 包装器已移除':''}${hook.removed?'，Cursor 直接接管已关闭':''}${envHook.removed?'，Agents Window 代理环境注入已移除':''}${launchEntry?.restored?.length?'，Windows 开始菜单入口已恢复':''}${gateFix.removed?'，local-loop 覆盖已恢复':''}${orca.ok&&orca.removed?'，Orca 配置已清理':''}${entry.removed?(entry.reason==='missing-backup'?'，已删除 cursor-agent 包装器（官方备份缺失，请重新安装 CLI）':'，官方 cursor-agent 入口已恢复'):''}${grok.removed?'，grok 自定义模型配置已移除':''}。若从 Magpie 插件页安装，请同时移除该插件。证书、数据及恢复记录保留。`);
       } else {
-        verifyPackage(source);
-        initializeCertificate(platform.enginePathFor(source),p);
+        // Validate the text payload first: a broken package must fail before a
+        // 50-80 MB engine download. The engine itself is resolved from a local
+        // asset directory, a source checkout, the cache, or a release asset.
+        const pkg=verifyPackageFiles(source);
+        const engine=await ensureEngine({source,p,integrity:pkg.integrity});
+        verifyEngine(source,engine.path,run,pkg.integrity);
+        initializeCertificate(engine.path,p);
         // Copy the runtime locally so Magpie cache cleanup cannot break the LaunchAgent.
-        const release=stage(source,p,manifest.version,process.execPath);
+        const release=stage(source,p,manifest.version,process.execPath,engine.path);
         // A package installed by Magpie is already registered; ZIP installs register a stable local descriptor.
         // magpieConfigDir() already ends in /magpie; the plugin registry lives
         // beside it as <config-home>/magpie/plugins.json.
@@ -123,6 +129,9 @@ try {
         // filling the disk. stage() reuses an identical release, so this also
         // removes the copies older builds left behind.
         pruneReleases(p,release);
+        // The staged release owns its engine copy; older cached downloads are
+        // dead weight once activation succeeded.
+        pruneEngineCache(p,engine.path);
         atomic(path.join(p.root,'installation.json'),JSON.stringify({version:manifest.version,release,source,installed:new Date().toISOString()},null,2));
         // The wrapper is cheap and idempotent, and it is what lets the CLI use
         // the same models. A missing cursor-agent is not an install failure: the

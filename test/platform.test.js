@@ -7,6 +7,7 @@ import {
   pathsFor,
   systemdUnitFor,
   enginePathFor,
+  engineRelativePathFor,
   integrityKeyFor,
   magpieConfigDirFor,
   connectionFilesFor,
@@ -90,6 +91,12 @@ test('engine payload follows each platform architecture', () => {
   assert.equal(enginePathFor('/pkg', 'darwin', 'x64'), '/pkg/bin/darwin-x64/cursor-magpie-bridge');
   assert.equal(enginePathFor('/pkg', 'win32'), win.join('/pkg', 'bin', 'win32-x64', 'cursor-magpie-bridge.exe'));
   assert.equal(enginePathFor('/pkg', 'win32', 'arm64'), win.join('/pkg', 'bin', 'win32-x64', 'cursor-magpie-bridge.exe'));
+  // The staged release mirrors the relative path, so a downloaded engine can
+  // be copied to exactly the place bridge.js resolves.
+  assert.equal(engineRelativePathFor('linux', 'x64'), path.posix.join('bin', 'linux-x64', 'cursor-magpie-bridge'));
+  assert.equal(engineRelativePathFor('darwin', 'arm64'), path.posix.join('bin', 'cursor-magpie-bridge'));
+  assert.equal(engineRelativePathFor('darwin', 'x64'), path.posix.join('bin', 'darwin-x64', 'cursor-magpie-bridge'));
+  assert.equal(engineRelativePathFor('win32', 'arm64'), win.join('bin', 'win32-x64', 'cursor-magpie-bridge.exe'));
   assert.equal(systemdUnitFor('/home/u', 'linux', {XDG_CONFIG_HOME: '/xdg/c'}), '/xdg/c/systemd/user/local.magpie.cursor-bridge.service');
   assert.equal(systemdUnitFor('/Users/u', 'darwin', {}), null);
 });
