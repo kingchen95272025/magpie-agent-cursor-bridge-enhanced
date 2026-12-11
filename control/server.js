@@ -556,18 +556,23 @@ function resetStamp(date) {
 // The Magpie host that serves this console runs control/host.js, so it can
 // never match; the current process and its parent are excluded as well.
 export function parseBridgeProcesses(output, {share, repoRoot, selfPid = process.pid, parentPid = process.ppid} = {}) {
-  const releaseRoot = share ? path.join(share, 'releases') : '';
-  const sourceBridge = repoRoot ? path.join(repoRoot, 'bridge.js') : '';
+  // Process listings use the host separator, but a command line may carry the
+  // other one (Git Bash, mixed launchers). Normalizing both the expected paths
+  // and each command keeps the sweep exact on Windows and POSIX alike.
+  const normalize = (value) => String(value).replaceAll('\\', '/');
+  const releaseRoot = normalize(share ? path.join(share, 'releases') : '');
+  const sourceBridge = normalize(repoRoot ? path.join(repoRoot, 'bridge.js') : '');
   const matches = [];
   for (const line of String(output || '').split(/\r?\n/)) {
     const match = /^\s*(\d+)\s+(.+)$/.exec(line);
     if (!match) continue;
     const pid = Number(match[1]);
     const command = match[2].trim();
+    const normalized = normalize(command);
     if (!Number.isInteger(pid) || pid <= 0 || pid === selfPid || pid === parentPid) continue;
-    const ours = (releaseRoot && command.includes(releaseRoot))
-      || command.includes('cursor-magpie-bridge')
-      || (sourceBridge && command.includes(sourceBridge) && command.includes('supervise'));
+    const ours = (releaseRoot && normalized.includes(releaseRoot))
+      || normalized.includes('cursor-magpie-bridge')
+      || (sourceBridge && normalized.includes(sourceBridge) && normalized.includes('supervise'));
     if (ours) matches.push({pid, command});
   }
   return matches;
