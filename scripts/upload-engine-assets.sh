@@ -5,6 +5,7 @@
 #
 # Usage: scripts/upload-engine-assets.sh [vX.Y.Z]
 # Dry run (no network, no token): DRY_RUN=1 scripts/upload-engine-assets.sh vX.Y.Z
+# Draft release: RELEASE_ID=<id> scripts/upload-engine-assets.sh vX.Y.Z
 # Token: GITHUB_TOKEN_kingchen95272025 (preferred) or GITHUB_TOKEN.
 set -euo pipefail
 bridge_package="$(cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -71,10 +72,17 @@ curl_json() {
     -H 'X-GitHub-Api-Version: 2022-11-28' \
     "$@"
 }
-release_id="$(curl_json "$api/releases/tags/$tag" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" || {
-  echo "找不到 $tag 对应的 Release；请先创建 Release 再上传资产。" >&2
-  exit 1
-}
+# A draft release is invisible to the tag lookup endpoint, but its id accepts
+# uploads. Publishing after the upload creates the tag, so no user can install
+# a tag whose engine assets are still missing.
+if [ -n "${RELEASE_ID:-}" ]; then
+  release_id="$RELEASE_ID"
+else
+  release_id="$(curl_json "$api/releases/tags/$tag" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" || {
+    echo "找不到 $tag 对应的 Release；请先创建 Release 再上传资产。" >&2
+    exit 1
+  }
+fi
 curl_json "$api/releases/$release_id/assets?per_page=100" > "$work/assets.json"
 while IFS=$'\t' read -r key name local; do
   existing_id="$(python3 - "$work/assets.json" "$name" <<'PY'
