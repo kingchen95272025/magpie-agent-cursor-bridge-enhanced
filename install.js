@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {atomic,restoreProxy} from './lib/settings.js';
-import {paths,run,verifyPackageFiles,verifyEngine,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock} from './lib/install.js';
+import {paths,run,verifyPackageFiles,verifyEngine,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock,repositorySlug,pluginRegistration} from './lib/install.js';
 import {ensureEngine,pruneEngineCache} from './lib/engine-assets.js';
 import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix} from './lib/cursor-agent.js';
 import {installWindowsLaunchEntry,removeWindowsLaunchEntry} from './lib/windows-launch.js';
@@ -96,12 +96,15 @@ try {
         let duplicates=[];
         try {
           const list=JSON.parse(fs.readFileSync(path.join(configHome,'magpie/plugins.json'),'utf8')).plugins||[];
-          const ours=list.filter(entry=>{
-            const spec=String(entry?.spec||'');
-            try {return !!spec && [source,p.target].some(target=>path.resolve(spec)===path.resolve(target));} catch {return false;}
-          });
+          const slug=repositorySlug(manifest);
+          const registrations=list.map(entry=>pluginRegistration(entry?.spec,{manifest,source,target:p.target,slug}));
+          const ours=registrations.filter(registration=>registration.path||registration.github||registration.npm);
           duplicates=ours;
-          registered=registered||ours.some(entry=>path.resolve(String(entry.spec))===path.resolve(source));
+          // A GitHub or npm registration is the same plugin; adding the stable
+          // local copy beside it would load the agent twice and conflict.
+          // A target-only entry is the stable copy itself and still needs the
+          // refresh/copy below, so it does not count as registered here.
+          registered=registered||ours.some(registration=>registration.source||registration.github||registration.npm);
         } catch { /* no plugins.json yet */ }
         // A leftover registration of the stable copy beside a live source
         // registration loads the plugin twice: both control hosts fight over

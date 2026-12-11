@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot} from '../lib/install.js';
+import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot,repositorySlug,pluginRegistration} from '../lib/install.js';
 import {ensureEngine,pruneEngineCache,engineAssetName,engineAssetUrl,engineCachePath} from '../lib/engine-assets.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
@@ -688,4 +688,19 @@ test('engine cache pruning keeps the engine that was just staged',t=>{
  assert.equal(pruneEngineCache(p,keep),2);
  assert.deepEqual(fs.readdirSync(path.dirname(keep)),['current']);
  assert.equal(fs.existsSync(path.join(p.target,'engine-cache','other-key')),false);
+});
+
+test('plugin registration recognises GitHub and npm specs as the same package',()=>{
+ const manifest={name:'magpie-agent-cursor-bridge',repository:{url:'git+https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced.git'}};
+ const slug=repositorySlug(manifest);
+ assert.equal(slug,'kingchen95272025/magpie-agent-cursor-bridge-enhanced');
+ const base={manifest,slug,source:'/src/pkg',target:'/share/pkg'};
+ assert.equal(pluginRegistration('github:kingchen95272025/magpie-agent-cursor-bridge-enhanced',base).github,true);
+ assert.equal(pluginRegistration('github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.2.70',base).github,true);
+ assert.equal(pluginRegistration('github:other/repo',base).github,false);
+ assert.equal(pluginRegistration('magpie-agent-cursor-bridge@0.2.70',base).npm,true);
+ assert.equal(pluginRegistration('magpie-agent-cursor-bridge',base).npm,true);
+ assert.equal(pluginRegistration('/src/pkg',base).source,true);
+ assert.equal(pluginRegistration('/share/pkg',base).target,true);
+ assert.equal(pluginRegistration('github:kingchen95272025/magpie-agent-cursor-bridge-enhanced',base).path,false);
 });
