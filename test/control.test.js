@@ -1392,3 +1392,11 @@ test('stop action clears runtime fields from status and hints at reopening Grok 
   assert.equal(status.backend, undefined);
   assert.equal(fs.existsSync(envFile), false);
 });
+
+test('console model display-name card warns against official model name collisions', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  assert.match(html, /显示名请避免与官方模型同名/);
+  assert.match(html, /data-tip="[^"]*避免与 Grok Build 官方模型显示名同名/);
+  assert.match(ui, /显示名请避免与官方模型同名/);
+});

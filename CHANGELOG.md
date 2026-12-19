@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.93（修复官方模型共存时目录回退清空模型偏好与选中项回到 Auto；控制台提示避免显示名与官方同名；issue #40）
+
+- **修复（issue #40：开启「显示 Grok Build 官方模型」后，启动桥接时选中的模型回到 Auto、手动关闭的官方模型（如 GPT-5.6 Sol）又出现）**：
+  - **定位**：
+    - Cursor/Grok Build 客户端每次收到 `AvailableModels` 响应都会把 `aiSettings.modelOverrideDisabled` 过滤为「当前目录中存在的模型 name」，缺失的官方模型禁用记录会被永久删除；读取上次选中的模型时，若其 name 不在当前目录（且目录存在非 `default` 模型），会回退 `default`（Auto）。这与 issue 中 `modelOverrideDisabled` 为空、`defaultOn = true` 的快照一致。
+    - 官方共存模式下（引擎 `model_catalog.rs` 的 `catalog_response()`），官方上游网络错误、返回非 2xx 或合并/解帧失败时会回退「只有本地 Magpie 模型」的 200 目录；客户端把该响应当作完整目录，触发上述不可逆的偏好清理与 Auto 回退。
+    - 「Magpie 模型与 Grok Build 官方模型同名」不是这两个现象的直接根因：客户端偏好与选中项按模型 `name`（本地模型为 16 位 `model_hash`，官方为 slug）匹配，显示名（`client_display_name`）只用于展示与搜索。但引擎 `short_name()` 会把 `GPT-5.6 Sol · 供应商` 截成 `GPT-5.6 Sol`，与官方同名时菜单与 Settings → Models 会出现两个同名项，可能关闭其中一个却仍看到另一个。
+  - **引擎 0.2.42 修复**：`AvailableModels` / `GetUsableModels` 分别缓存最近一次成功的官方目录 payload（内存 + `<data>/model-catalog/<endpoint>.bin` 持久化，30 天 TTL，记录帧格式与 `Content-Type`）：
+    - 上游网络错误、合并/解帧失败、5xx / 429 / 408 时，用缓存官方目录 + 当前本地目录重新合并返回（日志 `using cached official catalog`）；没有缓存时保持原纯本地回退（`using local catalog`）；引擎重启后从磁盘恢复缓存；
+    - 401 / 403 等鉴权或客户端错误仍回退纯本地目录，不向未登录或无权限用户展示缓存的订阅模型；
+    - `unary_payload()` 支持 gzip 压缩帧（flags=1）解压后合并，解压失败按合并失败处理。
+  - **控制台提示**：「模型显示名」卡片行内提示与 `?` 说明补充：自定义显示名请避免与 Grok Build 官方模型显示名同名（含 `·` 截断说明与出现两个同名项时的现象说明）。
+- **测试**：
+  - 引擎新增上游失败/5xx/429 复用缓存、401/403 不泄露缓存、引擎重启后磁盘缓存、过期缓存忽略、gzip 压缩帧合并、缓存编码往返与损坏拒绝用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全部通过。
+  - 插件新增控制台模型显示名卡片同名提示断言；插件全量 424 项（399 通过、25 项按平台跳过、0 失败）。
+  - 引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全部通过（`model_catalog` 17 项含 6 项新增缓存/压缩帧用例）。
+- **实测**：
+  - 隔离引擎（darwin-arm64 0.2.42 + 本机已信任 CA，`CURSOR_BRIDGE_OFFICIAL_MODELS=1`，上游经不可达代理模拟失败）：预置官方目录缓存时 `AvailableModels` 返回 200，包含缓存官方模型 `cursor-gpt-5.6-sol` 与两个本地模型 hash，日志 `Cursor catalog upstream unavailable; using cached official catalog`；无缓存时返回 200 仅本地模型，日志 `using local catalog`；直连真实网络（未登录 401）时即使有缓存也只返回本地模型，日志 `Cursor catalog upstream rejected request; using local catalog status=401 Unauthorized`。
+  - 本机升级 0.2.93（引擎 0.2.42）：`cursor-agent-bridge -p --trust "Say OK only."` 返回 `OK`，`engine.log` 记录 `routing HTTP/2 Cursor Run to BYOK provider` 与 `Run ended outcome=Completed`。
+- **引擎**：升级至 0.2.42（`engine-0.2.42`，commit `0c78d07`），五平台引擎从该标签重建，`engineAssets` 指向 `v0.2.93` 的 `.gz` 资产。
+- 版本号升至 0.2.93。
+
 ## 0.2.92（旧会话续接不再无限悬挂；诊断包新增重连时间线与关联摘要；issue #38）
 
 - **修复（issue #38：引擎重启或旧会话重连后旧会话一直停在「Planning next moves」）**：

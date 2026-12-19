@@ -957,7 +957,7 @@ Rules:
       ? `${rows.length} 个模型${custom ? ` · ${custom} 个自定义` : ''}${hiddenCount ? ` · ${hiddenCount} 个隐藏` : ''}${unconnectedCount ? ` · ${unconnectedCount} 个未连接` : ''}`
       : '当前没有模型目录';
     $('modelNamesHint').textContent = rows.length
-      ? '拖动排序、勾选「菜单」、设置显示名与请求格式；「未连接」模型不会出现在 Grok Build 菜单。'
+      ? '拖动排序、勾选「菜单」、设置显示名与请求格式；显示名请避免与官方模型同名；「未连接」模型不会出现在 Grok Build 菜单。'
       : '当前没有可用的模型目录；连接模型或刷新页面后即可在这里自定义显示名。';
     filterModelRows();
   }
