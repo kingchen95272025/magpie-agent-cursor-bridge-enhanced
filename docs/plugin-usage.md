@@ -1,6 +1,6 @@
 # Grok Build（Cursor）· Magpie Bridge 插件使用教程
 
-> 适用版本：`0.2.91`。本文控制台截图来自真实实例；本地路径、PID、模型名与部分列表已脱敏或替换为示例数据。
+> 适用版本：`0.2.92`。本文控制台截图来自真实实例；本地路径、PID、模型名与部分列表已脱敏或替换为示例数据。
 
 ---
 
@@ -197,7 +197,7 @@ Bridge 会把 `group/<id>` 当作一个普通模型同步到 Grok Build 菜单�
 在 **Magpie → Plugins** 添加快捷安装地址（固定版本）：
 
 ```text
-github:<owner>/magpie-agent-cursor-bridge-enhanced#v0.2.91
+github:<owner>/magpie-agent-cursor-bridge-enhanced#v0.2.92
 ```
 
 完整地址见 README 顶部的安装地址，把末尾 tag 换成目标版本即可。
@@ -367,7 +367,11 @@ Bridge 控制台的入口有三个位置，打开的是同一个本机页面 `ht
 ~/.config/magpie-cursor-bridge/data/diagnostics/diagnostics-<时间>.json
 ```
 
-返回文件路径；不会包含 Magpie 网关密钥。
+返回文件路径；不会包含 Magpie 网关密钥。诊断包同时包含：
+
+- `timeline`：桥接状态切换（连接 / 待机 / 暂停 / 错误 / 停止，含引擎 PID、代理端口）、信号与协议采纳、Remote-SSH 隧道起停 / 同步失败等有界事件列表（最近 200 条，0600 权限，来自桥接根目录 `timeline.json`）；
+- `associations`：从引擎日志脱敏尾部提取的最近请求摘要（`request_id`、`conversation_id`、`model_id`、路由、`action`、运行 `outcome`、`routeTimeouts` 与 `tool_call_id`），便于按会话/轮次对齐客户端日志；只含标识与结果，不含消息内容；
+- `remoteSsh`：Remote-SSH 隧道与远端同步状态快照。
 
 ---
 
@@ -392,6 +396,7 @@ Bridge 控制台的入口有三个位置，打开的是同一个本机页面 `ht
 | 原生引擎「等待模型」 | 尚未配置供应商模型或尚未在 Magpie → Agents 选择模型；引擎已待机就绪，配置并连接模型后会自动同步，不是故障 |
 | 切回官方模型 / 混用模型继续对话报 `System message content must be a string, got array` | 旧版引擎写入的 checkpoint system 消息为数组，官方模型校验失败 | 升级 0.2.90 后在受影响会话先用任一 Magpie 模型发送一轮（如「继续」）刷新 checkpoint，再切回官方模型；新会话直接可用 |
 | 停止桥接后官方模型仍反复重连 | 0.2.90 及以前强杀 supervisor 时 `agent-env` 残留，`agents-window` 钩子继续注入旧代理端口 | 升级 0.2.91；临时删除 `agent-env` 后完全退出并重新打开 Grok Build |
+| 重启桥接/引擎或断线后，旧窗口的旧会话一直停在「Planning next moves」 | 旧会话续接的 `RunSSE`/`RunPoll` 使用旧 `request_id`，引擎重启后路由不存在；0.2.40 及以前的引擎会无限等待 | 升级 0.2.92（引擎 0.2.41）：20 秒后返回 `not_found` 结束帧，客户端结束该轮后可重新发送；控制台会提示「路由等待超时」，诊断包 `timeline` 可核对重启时间 |
 | 启动失败，日志提到证书 | 重新运行 `setup.command`；Windows 确认一次管理员授权，Linux 检查 `argv.json` / NSS |
 | 端口被占用 | 关闭重复的桥接实例；必要时在 Magpie 面板修改控制端口 |
 | 日志出现协议解码失败 | Grok Build 私有协议可能已变化；先运行分层自检，再升级桥接或回退 Grok Build |

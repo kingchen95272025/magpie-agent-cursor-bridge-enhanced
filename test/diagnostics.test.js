@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {tailFile, redact, classify} from '../control/diagnostics.js';
+import {tailFile, redact, classify, extractAssociations} from '../control/diagnostics.js';
 
 const temp = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-diagnostics-'));
@@ -135,4 +135,45 @@ test('classify maps known failures to actionable hints', () => {
   assert.deepEqual(hints.map((hint) => hint.id), ['certificate', 'port', 'protocol']);
   assert.match(hints[0].hint, /setup/);
   assert.deepEqual(classify('all good'), []);
+});
+
+test('classify recognises a route wait timeout from the engine log', () => {
+  const hints = classify('WARN no append registered a route before the wait timeout; ending RunSSE with not_found request_id="req-1" timeout_ms=20000');
+  assert.deepEqual(hints.map((hint) => hint.id), ['route-timeout']);
+  assert.match(hints[0].hint, /20 秒/);
+});
+
+test('extractAssociations summarises engine request, conversation and tool-call ids', () => {
+  const log = [
+    '2026-12-19T03:37:44.946740Z  INFO cursor_server::api::cursor::handlers: bidi append received request_id=4d25a379-137a-44e1-ba08-0478a48a3f4b conversation_id=74719174-27f0-41ab-a5f0-108d3bda6c02 action=user_message',
+    '2026-12-19T03:37:44.950000Z  INFO cursor_server::api::cursor::handlers: routing Cursor Run to BYOK provider request_id=4d25a379-137a-44e1-ba08-0478a48a3f4b model_id=cf89d39b98c199df',
+    '2026-12-19T03:37:45.000000Z  INFO run{run_id=4d25a379-137a-44e1-ba08-0478a48a3f4b:320ebe36 conversation_id=74719174-27f0-41ab-a5f0-108d3bda6c02}: cursor_server::run::tool_round: tool result committed call_id="call_00_abc123"',
+    '2026-12-19T03:37:52.253915Z  INFO run{run_id=4d25a379-137a-44e1-ba08-0478a48a3f4b:320ebe36 conversation_id=74719174-27f0-41ab-a5f0-108d3bda6c02}: cursor_server::run::engine: Run ended outcome=Completed usage=Some(Usage { input_tokens: Some(1) })',
+    '2026-12-19T03:37:53.000000Z  INFO cursor_server::api::cursor::handlers: routing Cursor Run to Cursor upstream request_id=4d25a379-137a-44e1-ba08-0478a48a3f4b model_id=official-hash',
+    '2026-12-19T03:42:00.000000Z  WARN cursor_server::api::cursor::handlers: no append registered a route before the wait timeout; ending RunSSE with not_found request_id=deadbeef-0000-4000-8000-000000000001 timeout_ms=20000'
+  ].join('\n');
+  const result = extractAssociations(log);
+  assert.equal(result.requests.length, 2);
+  const first = result.requests.find((entry) => entry.requestId === '4d25a379-137a-44e1-ba08-0478a48a3f4b');
+  assert.equal(first.conversationId, '74719174-27f0-41ab-a5f0-108d3bda6c02');
+  assert.equal(first.modelId, 'official-hash');
+  assert.equal(first.route, 'cursor_official');
+  assert.deepEqual(first.actions, ['user_message']);
+  assert.deepEqual(first.toolCallIds, ['call_00_abc123']);
+  assert.equal(first.outcome, 'Completed');
+  assert.equal(first.routeTimeouts, 0);
+  const second = result.requests.find((entry) => entry.requestId === 'deadbeef-0000-4000-8000-000000000001');
+  assert.equal(second.conversationId, null);
+  assert.equal(second.routeTimeouts, 1);
+  assert.equal(second.outcome, null);
+  assert.equal(result.toolCalls.length, 1);
+  assert.deepEqual(result.toolCalls[0], {
+    toolCallId: 'call_00_abc123',
+    requestId: '4d25a379-137a-44e1-ba08-0478a48a3f4b',
+    conversationId: '74719174-27f0-41ab-a5f0-108d3bda6c02',
+    agentId: null,
+    lastSeen: '2026-12-19T03:37:45.000000Z'
+  });
+  // The summary only carries identifiers and outcomes, never message content.
+  assert.doesNotMatch(JSON.stringify(result), /Usage|input_tokens/);
 });

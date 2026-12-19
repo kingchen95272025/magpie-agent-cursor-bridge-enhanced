@@ -17,7 +17,8 @@ import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls} from './database.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
-import {tailFile, redact, classify} from './diagnostics.js';
+import {tailFile, redact, classify, extractAssociations} from './diagnostics.js';
+import {readTimeline} from '../lib/timeline.js';
 import {runSelfTest} from './selftest.js';
 import platform from '../lib/platform.js';
 import {discoverSshHosts, readRemoteState, normalizeRemoteSsh, validRemoteHost, validRemotePort, DEFAULT_REMOTE_PORT} from '../lib/remote-ssh.js';
@@ -1248,6 +1249,10 @@ export function createControlServer({
       for (const hint of classify(entry.text)) hints.set(hint.id, hint);
     }
     const integrity = readJson(path.join(p.repo, 'integrity.json'));
+    // Engine log lines from analytics can be tens of kilobytes each, so the
+    // 300-line display tail may cover only a few seconds. Scan a wider tail
+    // for the request/tool-call associations (issue #38).
+    const associationTail = tailFile(p.engineLog, {lines: 2000, maxBytes: 2 * 1024 * 1024});
     return {
       ok: true,
       generated: new Date().toISOString(),
@@ -1257,7 +1262,10 @@ export function createControlServer({
       settings: readBridgeSettings(p.root),
       logs,
       hints: [...hints.values()],
-      retention: readJson(p.retention)
+      retention: readJson(p.retention),
+      timeline: readTimeline(p.root).events,
+      remoteSsh: readRemoteState(p.root),
+      associations: extractAssociations(redact(associationTail.text))
     };
   }
 

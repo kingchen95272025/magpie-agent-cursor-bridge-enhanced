@@ -10,6 +10,7 @@ import {createControlServer, createTtlCache, paths, readConnection, resetBridge,
 import {HOOK_BEGIN, envFileFor} from '../lib/cursor-agent.js';
 import {BLOCK_BEGIN, BLOCK_END} from '../lib/grok-cli.js';
 import platformModule from '../lib/platform.js';
+import {recordTimeline} from '../lib/timeline.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SQLITE = platformModule.current.sqlite3();
@@ -380,6 +381,60 @@ test('logs are redacted and diagnostics omit gateway credentials', async (t) => 
   assert.ok(exported.file.startsWith(path.join(root, 'data', 'diagnostics')));
   assert.ok(fs.existsSync(exported.file));
   assert.doesNotMatch(fs.readFileSync(exported.file, 'utf8'), /secret-gateway-key/);
+});
+
+test('diagnostics include a reconnect timeline, request associations and remote ssh state', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const root = platformModule.pathsFor(home).config;
+  fs.writeFileSync(path.join(root, 'engine.log'), [
+    '2026-12-19T03:37:44.946740Z  INFO cursor_server::api::cursor::handlers: bidi append received request_id=req-1 conversation_id=conv-1 action=user_message',
+    '2026-12-19T03:37:45.000000Z  INFO cursor_server::api::cursor::handlers: routing Cursor Run to BYOK provider request_id=req-1 model_id=model-a',
+    '2026-12-19T03:37:50.000000Z  INFO run{run_id=req-1:abc123 conversation_id=conv-1}: cursor_server::run::tool_round: tool result committed call_id="call_1"',
+    '2026-12-19T03:37:51.000000Z  INFO cursor_server::cursor::tools::tool_call_result::exec::render: subagent result tool_call_id=call_2 agent_id=conv-1',
+    '2026-12-19T03:37:56.000000Z  WARN cursor_server::api::cursor::handlers: no append registered a route before the wait timeout; ending RunSSE with not_found request_id=req-2 timeout_ms=20000'
+  ].join('\n') + '\n');
+  recordTimeline(root, {type: 'status', at: '2026-12-19T03:36:23.000Z', state: 'connected', pid: 42, proxy: 'http://127.0.0.1:58160'});
+  recordTimeline(root, {type: 'signal', at: '2026-12-19T03:37:00.000Z', signal: 'SIGTERM'});
+  fs.writeFileSync(path.join(root, 'remote-ssh.json'), JSON.stringify({
+    version: 1, updated: '2026-12-19T03:36:23.000Z',
+    hosts: {gpu: {enabled: true, status: 'running', synced: true, remotePort: 18672}}
+  }));
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+
+  const diagnostics = JSON.parse((await request(port, {path: '/api/diagnostics', headers})).body);
+  assert.equal(diagnostics.ok, true);
+  assert.deepEqual(diagnostics.timeline.map((entry) => [entry.at, entry.type]), [
+    ['2026-12-19T03:36:23.000Z', 'status'],
+    ['2026-12-19T03:37:00.000Z', 'signal']
+  ]);
+  assert.equal(diagnostics.timeline[0].state, 'connected');
+  assert.equal(diagnostics.timeline[0].pid, 42);
+  assert.equal(diagnostics.timeline[1].signal, 'SIGTERM');
+  assert.equal(diagnostics.remoteSsh.hosts.gpu.status, 'running');
+  assert.equal(diagnostics.associations.requests.length, 2);
+  const first = diagnostics.associations.requests.find((entry) => entry.requestId === 'req-1');
+  assert.equal(first.conversationId, 'conv-1');
+  assert.equal(first.modelId, 'model-a');
+  assert.equal(first.route, 'local_byok');
+  assert.deepEqual(first.actions, ['user_message']);
+  assert.deepEqual(first.toolCallIds, ['call_1']);
+  const second = diagnostics.associations.requests.find((entry) => entry.requestId === 'req-2');
+  assert.equal(second.routeTimeouts, 1);
+  assert.equal(diagnostics.associations.toolCalls.length, 2);
+  const subagentCall = diagnostics.associations.toolCalls.find((entry) => entry.toolCallId === 'call_2');
+  assert.equal(subagentCall.agentId, 'conv-1');
+  assert.equal(subagentCall.requestId, null);
+  assert.ok(diagnostics.hints.some((hint) => hint.id === 'route-timeout'));
 });
 
 test('control settings validate and are written to the bridge root', async (t) => {

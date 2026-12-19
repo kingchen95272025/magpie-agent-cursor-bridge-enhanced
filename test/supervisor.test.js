@@ -252,6 +252,27 @@ test('a display-name change hot-swaps the catalogue without restarting',async()=
   assert.equal(h.state.effective[1].models[0].name,'Opus');
 });
 
+test('switching the selected Magpie model hot-swaps the catalogue without restarting the engine',async()=>{
+  let reads=0;
+  const h=harness({
+    isEnding:(state)=>state.effective.length>=2,
+    connection:()=>{
+      reads+=1;
+      return JSON.stringify({
+        enabled:true,gateway:'http://127.0.0.1:3425/v1',key:'test-only',
+        model:reads===1?'m1':'m2',
+        models:[{id:'m1'},{id:'m2'}]
+      });
+    },
+    catalogue:async(connection)=>({model:connection.model,models:connection.models})
+  });
+  await h.supervisor.run();
+  assert.equal(h.state.spawns.length,1,'switching selected models restarts nothing');
+  assert.deepEqual(h.state.effective.map((entry)=>entry.model),['m1','m2']);
+  assert.equal(h.state.children[0].kills.length,1,'only the final shutdown terminated the engine');
+  assert.ok(h.state.proxies.every((proxy)=>proxy==='http://127.0.0.1:58160'),'the proxy address stays identical');
+});
+
 test('an external proxy change pauses and restores Cursor settings',async()=>{
   const h=harness({
     isEnding:(state)=>state.publishes.some(entry=>entry.state==='paused'),

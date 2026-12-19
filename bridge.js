@@ -18,6 +18,7 @@ import {syncGrokConfig} from './lib/grok-cli.js';
 import {installWindowsLaunchEntry} from './lib/windows-launch.js';
 import {reconcileOrca} from './lib/orca.js';
 import {createRemoteSshManager} from './lib/remote-ssh.js';
+import {recordTimeline} from './lib/timeline.js';
 import {version} from './version.js';
 
 const packageDir=path.dirname(fileURLToPath(import.meta.url));
@@ -85,7 +86,16 @@ function syncGrokCli(state) {
   else if(result.removed) console.log(`grok models restored: ${result.path}`);
   else if(!result.ok&&result.reason!=='not-installed') console.error(`grok models sync skipped: ${result.error||result.reason}`);
 }
-const status=(state,extra={})=>{const signature=JSON.stringify({version,state,...extra});if(signature!==lastStatus){atomic(file('status.json'),JSON.stringify({version,state,...extra,updated:new Date().toISOString()},null,2));lastStatus=signature;syncAgentEnv(extra);syncGrokCli(state);}};
+const status=(state,extra={})=>{const signature=JSON.stringify({version,state,...extra});if(signature!==lastStatus){
+  const updated=new Date().toISOString();
+  atomic(file('status.json'),JSON.stringify({version,state,...extra,updated},null,2));
+  lastStatus=signature;
+  // Record only real transitions (the signature dedupes the two-second poll):
+  // this is the timeline diagnostics use to explain engine restarts and
+  // disconnects that have no timestamp in supervisor.log (issue #38).
+  recordTimeline(root,{type:'status',at:updated,state,mode:extra.mode,engineMode:extra.engineMode,engineOfficialModels:extra.engineOfficialModels,model:extra.model,models:extra.models,proxy:extra.proxy,backend:extra.backend,pid:extra.pid,reason:extra.reason,warning:extra.warning});
+  syncAgentEnv(extra);syncGrokCli(state);
+}};
 // On Windows Magpie's agent sandbox writes connection.json to its own
 // fallback path (see connectionFilesFor); accept the first file that exists.
 // A rooted install (tests, portable copies) must not fall back to the real
@@ -266,6 +276,7 @@ if(command==='status') {
     environment:process.env,
     log:message=>console.log(`[bridge] ${message}`),
     errorLog:message=>console.error(`[bridge] ${message}`),
+    recordEvent:event=>recordTimeline(root,{type:'remote-ssh',...event}),
     manageExit:true
   });
   const supervisor=createSupervisor({
@@ -299,6 +310,7 @@ if(command==='status') {
       if(adopted&&adopted!==configured) {
         writeBridgeSettings(root,{...readBridgeSettings(root),httpProtocol:adopted});
         console.log(`[bridge] adopted Grok Build HTTP protocol: ${adopted}`);
+        recordTimeline(root,{type:'protocol',httpProtocol:adopted});
       }
       const result=applyProxy(settings,journal,proxy,adopted||configured);
       try {
@@ -345,6 +357,7 @@ if(command==='status') {
     // at a dead proxy port (issue #37). The removal is synchronous and every
     // later publish skips re-writing while stopping.
     stopping=true;
+    recordTimeline(root,{type:'signal',signal});
     try { removeAgentEnv(root); } catch { /* best effort before shutdown */ }
     try { syncGrokCli('stopped'); } catch { /* best effort before shutdown */ }
   });

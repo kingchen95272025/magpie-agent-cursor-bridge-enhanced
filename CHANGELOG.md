@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.92（旧会话续接不再无限悬挂；诊断包新增重连时间线与关联摘要；issue #38）
+
+- **修复（issue #38：引擎重启或旧会话重连后旧会话一直停在「Planning next moves」）**：
+  - **现象**：新窗口可用，但同一 SSH 工作区里一个分支有工具调用进展，原会话长时间停在「Planning next moves」+ Stop；手动 Stop 后恢复可输入，历史保留。renderer 日志出现 `[AgentHostService] host turnStarted event mismatched turnId`。
+  - **分层定位**：
+    - `host turnStarted event mismatched turnId` 属于 Grok Build（Cursor）客户端 `AgentHostService` 会话事件（`agent_v1.proto` 的 `AgentHostSessionEvent.turn_started / turn_settled`，按 `turn_id` 关联）；桥接引擎只处理 `AgentService/Run` 推理流（按 `request_id` / `conversation_id` / `run_id` 组织），不产生也不解析 `turn_started`，这条日志只能说明客户端侧 turn 状态机在恢复时对不上。
+    - 桥接/引擎侧与现象高度吻合的薄弱点：引擎路由表（`local` / `upstream`）只在进程内存中，`TransportRegistry::wait_route()` 等不到匹配的 `BidiAppend`/HTTP2 `Run` 注册路由时会无限等待。引擎重启（控制台改设置、升级、崩溃自愈）或旧 transport 结束后，客户端若对旧 `request_id` 续接 `RunSSE`/`RunPoll`（不再重发 `BidiAppend`），请求连响应头都不返回，界面停在「Planning next moves」直到手动 Stop；新窗口/新分支发出新的 append 建立路由，所以正常。引擎优雅退出（SIGTERM）会向现有 SSE 发送 cancelled 结束帧，但强杀、崩溃或网络断开时客户端收不到，就走续接路径。
+    - 另：引擎按 `conversation_id` 只保留一个 active run（新 run 会取消不同 `run_id` 的旧 run，旧消息返回 `StaleTarget`，已有测试）；若分支与原会话共用 `conversation_id` 才会互相取消，需实际日志确认。
+  - **引擎 0.2.41 修复**：`TransportRegistry::wait_route()` 改为有界等待（默认 20 秒，`set_route_wait_timeout()` 可调，测试注入短值），超时返回 `None`；`RunSSE`/`RunPoll` handler 超时后返回 HTTP 200 的 Connect `not_found` 结束帧（`route_unavailable_response`，message 为 `run request is no longer available; the bridge engine may have restarted`），并记录 `no append registered a route before the wait timeout` warn 日志（含 `request_id`、`timeout_ms`）与 trace 结束原因。正常「流先于 append 到达」的竞态（`RunPoll`/`RunSSE` 先打开、append 随后注册路由）仍在等待窗口内正常恢复。
+- **诊断增强（对应 issue #38 验收建议 4）**：
+  - 新增 `lib/timeline.js`：桥接根目录 `timeline.json`（0600、原子写，保留最近 200 条），仅在状态签名变化（绝不在 2 秒轮询上写盘）、`SIGTERM`/`SIGINT`、外部协议采纳、Remote-SSH 隧道起停/同步失败/清理/重同步等时点追加事件；字段经 `redact` 后截断。
+  - `control/diagnostics.js` 新增 `extractAssociations()`：从引擎日志（2 MiB 尾部、已脱敏）提取最近请求摘要 `associations.requests`（`requestId`、`conversationId`、`modelId`、路由 `local_byok`/`cursor_official`、`actions`、`outcome`、`routeTimeouts`、`toolCallIds`、`firstSeen`/`lastSeen`）与 `associations.toolCalls`（`toolCallId`、`requestId`、`conversationId`、`agentId`）；只保留标识与结果，不含请求/消息内容。
+  - `buildDiagnostics()` 新增 `timeline`、`associations`、`remoteSsh`；`classify()` 新增「路由等待超时」提示，引擎日志的 `no append registered a route before the wait timeout` 会在控制台归类显示。
+- **回归测试（对应 issue #38 场景）**：
+  - 插件新增：`switching the selected Magpie model hot-swaps the catalogue without restarting the engine`（同一长会话切换 Magpie 模型/目录热更新，引擎不重启、代理地址不变）、Remote-SSH 管理器时间线事件记录（隧道启动 / 档案同步 / 隧道失败 / 档案移除）、诊断包 `timeline` / `associations` / `remoteSsh` / `route-timeout` 提示、`extractAssociations` 解析与时间线模块（截断、脱敏、损坏容错）用例。
+  - 引擎新增：`run_sse_for_an_unknown_request_ends_with_not_found_after_route_timeout`、`run_poll_for_an_unknown_request_ends_with_not_found_after_route_timeout`。
+  - 插件全量 423 项（398 通过、25 项按平台跳过、0 失败）；引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全部通过。
+- **实测**：
+  - 隔离引擎（darwin-arm64 0.2.41）：未知 `request_id` 的 `RunSSE` / `RunPoll` 均在 20.0 秒后返回 200 + Connect `not_found` 结束帧，日志记录 warn（`timeout_ms=20000`）。
+  - 本机升级 0.2.92：`cursor-agent-bridge -p --trust "Say OK only."` 真实对话返回 `OK`，`engine.log` 记录 `routing HTTP/2 Cursor Run to BYOK provider` 与 `Run ended outcome=Completed`；控制台 `/api/diagnostics` 返回 `timeline`（状态事件）、`associations`（含该会话 `request_id`/`conversation_id`/`model_id`/`outcome=Completed`）、`remoteSsh`，并识别「路由等待超时」提示。
+- **说明**：#38 提到的 `AgentHostService` 客户端 turn 状态机与跨休眠 / Wi-Fi 切换后的旧流迟到事件不在桥接可控范围；本次从可观测性（时间线 / 关联摘要）与引擎悬挂两处收敛风险。分支并行是否共用 `conversation_id` 可按诊断包 `associations.requests[].conversationId` 核对。
+- **引擎**：升级至 0.2.41（`engine-0.2.41`，commit `4f088b7`），五平台引擎从该标签重建，`engineAssets` 指向 `v0.2.92` 的 `.gz` 资产。
+- 版本号升至 0.2.92。
+
 ## 0.2.91（修复停止桥接后残留代理注入导致官方模型反复重连；issue #37）
 
 - **修复（issue #37）**：macOS 上点击「停止」后控制台提示「后台已停止，Grok Build 代理已还原」、代理端口也无监听，但 `~/.zshrc` 的 `cursor-bridge agents-window` 段仍从残留的 `agent-env` 注入旧 `HTTPS_PROXY`；Grok Build 使用官方模型时持续 `connect ECONNREFUSED` 并反复重连。

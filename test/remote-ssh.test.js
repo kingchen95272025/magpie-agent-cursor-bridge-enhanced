@@ -243,6 +243,44 @@ test('manager starts an ssh tunnel for the current proxy port and syncs the remo
   manager.shutdown();
 });
 
+test('manager records tunnel and profile transitions for the diagnostics timeline', async (t) => {
+  const {root} = workspace(t);
+  fs.mkdirSync(path.join(root, 'data', 'ca'), {recursive: true});
+  fs.writeFileSync(path.join(root, 'data', 'ca', 'ca.crt'), 'CA-CERT');
+  const {spawnProcess, children} = fakeSpawn();
+  const events = [];
+  let allowSync = true;
+  let clock = 1000;
+  const manager = createRemoteSshManager({
+    root,
+    caFile: path.join(root, 'data', 'ca', 'ca.crt'),
+    findSsh: () => '/usr/bin/ssh',
+    spawnProcess,
+    runSsh: async () => (allowSync
+      ? {code: 0, stdout: '', stderr: ''}
+      : {code: 255, stdout: '', stderr: 'Permission denied (publickey).'}),
+    recordEvent: (event) => events.push(event),
+    now: () => clock
+  });
+  const settings = {remoteSsh: {hosts: ['gpu'], port: 18672}};
+  manager.reconcile({settings, proxy: 'http://127.0.0.1:18671'});
+  children[0].emit('spawn');
+  await tick();
+  assert.ok(events.some((event) => event.event === 'tunnel-running' && event.host === 'gpu' && event.remotePort === 18672));
+  assert.ok(events.some((event) => event.event === 'profile-synced' && event.host === 'gpu' && event.port === 18672));
+
+  children[0].stderr.write('Permission denied (publickey).\n');
+  children[0].emit('exit', 255, null);
+  assert.ok(events.some((event) => event.event === 'tunnel-failed' && event.host === 'gpu'));
+  assert.match(events.find((event) => event.event === 'tunnel-failed').error, /Permission denied/);
+
+  allowSync = true;
+  manager.reconcile({settings: {remoteSsh: {hosts: [], port: 18672}}, proxy: null});
+  await tick();
+  assert.ok(events.some((event) => event.event === 'profile-removed' && event.host === 'gpu'));
+  manager.shutdown();
+});
+
 test('manager handles tunnel failures, resync requests, and clears stale cleanup errors', async (t) => {
   const {root} = workspace(t);
   fs.mkdirSync(path.join(root, 'data', 'ca'), {recursive: true});

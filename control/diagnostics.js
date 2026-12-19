@@ -93,6 +93,107 @@ export function redact(text) {
   return redactOnce(text, 0);
 }
 
+// Summarises the session / request / tool-call identifiers already present in
+// the (redacted) engine log tail, so a diagnostics bundle can be read per run
+// without scrolling log lines. Only identifiers, actions and outcomes are
+// copied; request bodies and message contents are never included.
+const ASSOCIATION_FIELDS = new Set([
+  'request_id', 'run_id', 'conversation_id', 'model_id', 'action', 'outcome',
+  'completion_tool_call_id', 'tool_call_id', 'call_id', 'exec_id', 'agent_id', 'timeout_ms'
+]);
+
+function parseFields(line) {
+  const fields = {};
+  const pattern = /\b([a-z][a-z0-9_]*)=("([^"]*)"|[^\s,}]+)/g;
+  let match;
+  while ((match = pattern.exec(line))) {
+    const key = match[1];
+    if (!ASSOCIATION_FIELDS.has(key) || key in fields) continue;
+    const value = match[3] !== undefined ? match[3] : match[2];
+    if (value && value !== '""' && value !== 'None') fields[key] = value;
+  }
+  return fields;
+}
+
+function pushUnique(list, value, limit) {
+  if (!value || list.includes(value)) return;
+  list.push(value);
+  if (list.length > limit) list.shift();
+}
+
+export function extractAssociations(text, {limit = 40} = {}) {
+  const requests = new Map();
+  const toolCalls = new Map();
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    if (!/request_id=|run_id=|conversation_id=|tool_call_id=|call_id=|exec_id=/.test(line)) continue;
+    const stamp = /^(\d{4}-\d{2}-\d{2}T[\d:.]+Z)/.exec(line)?.[1] || null;
+    const fields = parseFields(line);
+    const runRequestId = fields.run_id ? fields.run_id.split(':')[0] : null;
+    const requestId = fields.request_id || runRequestId || null;
+    const conversationId = fields.conversation_id || null;
+    const modelId = fields.model_id || null;
+    const isRoute = /routing .* to (BYOK provider|Cursor upstream)/.test(line);
+    const isTimeout = /no append registered a route before the wait timeout/.test(line);
+    const isAppend = /bidi append received/.test(line);
+    const isEnded = /Run ended /.test(line);
+    const toolCallId = fields.tool_call_id || fields.call_id || fields.exec_id || fields.completion_tool_call_id || null;
+    let request = null;
+    if (requestId) {
+      request = requests.get(requestId);
+      if (!request) {
+        request = {
+          requestId,
+          conversationId: null,
+          modelId: null,
+          route: null,
+          actions: [],
+          toolCallIds: [],
+          outcome: null,
+          routeTimeouts: 0,
+          firstSeen: stamp,
+          lastSeen: stamp
+        };
+      }
+      if (conversationId) request.conversationId = conversationId;
+      if (modelId) request.modelId = modelId;
+      if (isRoute) request.route = /BYOK provider/.test(line) ? 'local_byok' : 'cursor_official';
+      if (isAppend && fields.action && fields.action !== 'none') pushUnique(request.actions, fields.action, 8);
+      if (isEnded && fields.outcome) request.outcome = fields.outcome;
+      if (isTimeout) request.routeTimeouts += 1;
+      if (toolCallId) pushUnique(request.toolCallIds, toolCallId, 16);
+      if (stamp) {
+        if (!request.firstSeen) request.firstSeen = stamp;
+        request.lastSeen = stamp;
+      }
+      // Keep the map ordered by most recent activity.
+      requests.delete(requestId);
+      requests.set(requestId, request);
+    }
+    if (toolCallId) {
+      const toolCall = toolCalls.get(toolCallId) || {
+        toolCallId,
+        requestId: requestId || null,
+        conversationId: conversationId || null,
+        agentId: fields.agent_id || null,
+        lastSeen: stamp
+      };
+      if (!toolCall.requestId && requestId) toolCall.requestId = requestId;
+      if (!toolCall.conversationId && conversationId) toolCall.conversationId = conversationId;
+      if (!toolCall.agentId && fields.agent_id) toolCall.agentId = fields.agent_id;
+      if (stamp) toolCall.lastSeen = stamp;
+      toolCalls.delete(toolCallId);
+      toolCalls.set(toolCallId, toolCall);
+    }
+  }
+  const requestList = [...requests.values()];
+  const toolCallList = [...toolCalls.values()];
+  return {
+    requests: requestList.slice(-limit),
+    toolCalls: toolCallList.slice(-limit),
+    truncated: requestList.length > limit || toolCallList.length > limit
+  };
+}
+
 const HINTS = [
   {
     id: 'certificate',
@@ -123,6 +224,12 @@ const HINTS = [
     pattern: /connection stalled|stalled/i,
     label: '连接停滞',
     hint: '下行长时间没有数据。检查 engine.log 中是否有上行解码或网关错误，必要时重启后台。'
+  },
+  {
+    id: 'route-timeout',
+    pattern: /no append registered a route before the wait timeout/i,
+    label: '路由等待超时',
+    hint: '旧窗口或旧会话续接的请求在引擎重启后已不存在，引擎等待 20 秒后返回结束帧（not_found）。客户端会结束该轮，重新发送即可；若反复出现，查看时间线中桥接/引擎是否频繁重启。'
   },
   {
     id: 'timeout',
