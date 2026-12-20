@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.97（Auto-Review 恢复重放复用审批决定、审批下发日志与普通手动审批兼容实验开关；引擎 0.2.44；issue #44 补充反馈）
+
+- **改进（issue #44 补充反馈：官方 Auto-Review 超时转人工后聊天面板没有可操作审批按钮，会话恢复后同一 tool_call_id 再次审核并再次超时）**：
+  - **引擎 0.2.44（`cursor-byok-enhanced` commit `a8a5db9`，标签 `engine-0.2.44`）**：
+    - **恢复重放复用审批决定**：`AutoReviewState` 按 `(conversation_id, tool_call_id)` 记录最近手动审批决定（`Block{reason}` 或实验模式 `Plain`，TTL 10 分钟）；`RunAction::Resume` 重放 pending 工具轮时命中缓存直接复用，不再调用分类器、不再等待一次超时；日志输出 `auto review approval decision reused for resumed tool call` 与 `reused` 字段。
+    - **恢复与审批下发日志**：`RunAction::Resume` 重放 pending tool round 时输出 `resuming pending tool round from conversation state`（`run_id` / `calls` / `tool_call_ids`）；`ToolDispatcher::start` 派发 `Block` / `PlainManualApproval` 后输出 `auto review manual approval request dispatched`（`tool_call_id` / `tool` / `message_id` / `reason` / `plain_manual_approval`），便于与客户端是否收到审批请求对证。
+    - **实验开关 `plainApprovalOnFailure`（默认关闭）**：开启后，分类器**失败**（超时 / 网络 / 5xx / 空响应 / 无效响应，不含分类器明确拒绝）转手动审批时不写 `smart_mode_approval`（仅 `skip_approval=false` + `smart_mode_classifier_allowed=false`），让客户端走默认手动审批卡片；明确的 `ALLOW` / `BLOCK` 判定不受影响。
+  - **插件控制台（「Auto-Review」卡片）**：
+    - 新增「普通手动审批兼容（实验）」开关（`plainApprovalOnFailure`，默认关闭），提示说明其只影响分类失败路径、用于排查客户端审批按钮不显示；配置随 `bridge-settings.json` 保存并纳入 supervisor 重启签名。
+  - **测试**：引擎新增恢复重放复用 Block 决定、plain 模式下发与编码、配置序列化等断言（259 单测 + 全部集成测试通过）；插件更新默认配置 / 归一化 / 严格校验 / 控制台保存与 supervisor 签名断言，全量 446 项（420 通过、26 项按平台跳过、0 失败）。
+- **引擎**：升级至 0.2.44（五平台重建，`engineAssets` 指向 `v0.2.97` 的 `.gz` 资产）。
+
 ## 0.2.96（Auto-Review 分类器容错：超时可配置、瞬时失败重试一次、可选备用 Magpie 审核与失败原因细化；引擎 0.2.43；issue #44）
 
 - **改进（issue #44：Official Auto-Review 分类器偶发超时后直接转人工，失败原因不可区分）**：

@@ -33,7 +33,7 @@ test('agent review instructions default to empty and are length limited', (t) =>
 
 test('auto review classifier defaults to official and validates mode, model, timeouts and backup', (t) => {
   const root = setup(t);
-  const defaultsAutoReview = {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}};
+  const defaultsAutoReview = {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false};
   assert.deepEqual(defaults.autoReview, defaultsAutoReview);
   assert.deepEqual(normalize({}).autoReview, defaultsAutoReview);
   assert.deepEqual(normalize({autoReview: {mode: 'magpie', model: ' group/opus '}}).autoReview, {...defaultsAutoReview, mode: 'magpie', model: 'group/opus'});
@@ -54,6 +54,8 @@ test('auto review classifier defaults to official and validates mode, model, tim
   // Retry is on by default; backup review is opt-in and needs its own model.
   assert.equal(normalize({autoReview: {retryOnce: 'yes'}}).autoReview.retryOnce, true);
   assert.throws(() => write(root, {autoReview: {retryOnce: 'on'}}), /重试需为开关值/);
+  assert.equal(normalize({autoReview: {plainApprovalOnFailure: 'yes'}}).autoReview.plainApprovalOnFailure, false);
+  assert.throws(() => write(root, {autoReview: {plainApprovalOnFailure: 'on'}}), /普通手动审批兼容开关需为开关值/);
   assert.equal(normalize({autoReview: {backup: {enabled: true}}}).autoReview.backup.enabled, false);
   assert.throws(() => write(root, {autoReview: {backup: {enabled: true, model: '  '}}}), /必须指定备用模型/);
   const withOptions = write(root, {autoReview: {
@@ -61,7 +63,8 @@ test('auto review classifier defaults to official and validates mode, model, tim
     officialTimeoutSeconds: 30,
     magpieTimeoutSeconds: 20,
     retryOnce: false,
-    backup: {enabled: true, model: ' group/backup '}
+    backup: {enabled: true, model: ' group/backup '},
+    plainApprovalOnFailure: true
   }});
   assert.deepEqual(withOptions.autoReview, {
     mode: 'official',
@@ -69,7 +72,8 @@ test('auto review classifier defaults to official and validates mode, model, tim
     officialTimeoutSeconds: 30,
     magpieTimeoutSeconds: 20,
     retryOnce: false,
-    backup: {enabled: true, model: 'group/backup'}
+    backup: {enabled: true, model: 'group/backup'},
+    plainApprovalOnFailure: true
   });
 });
 
@@ -83,7 +87,7 @@ test('missing or malformed bridge settings fall back to defaults', (t) => {
 test('out-of-range values fall back per key when read', (t) => {
   const root = setup(t);
   fs.writeFileSync(settingsFile(root), JSON.stringify({refreshSeconds: 30, gatewayGraceSeconds: 9999, logLimitMB: 8}));
-  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
 });
 
 test('official models are off by default and validated strictly', (t) => {
@@ -139,7 +143,7 @@ test('writes validate strictly, round-trip and keep the file private', (t) => {
   const root = setup(t);
   assert.throws(() => write(root, {refreshSeconds: 1}), /5–300/);
   const saved = write(root, {runMode: 'lite', subagentMode: 'sync', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8});
-  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
   assert.deepEqual(read(root), saved);
   if (process.platform !== 'win32') assert.equal(fs.statSync(settingsFile(root)).mode & 0o777, 0o600);
   assert.deepEqual(normalize({}), defaults);

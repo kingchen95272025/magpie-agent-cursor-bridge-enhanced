@@ -911,6 +911,7 @@ Rules:
     $('autoReviewOfficialTimeout').value = clampAutoReviewTimeout(value?.officialTimeoutSeconds, 15);
     $('autoReviewMagpieTimeout').value = clampAutoReviewTimeout(value?.magpieTimeoutSeconds, 15);
     $('autoReviewRetry').value = value?.retryOnce === false ? 'off' : 'on';
+    $('autoReviewPlainApproval').value = value?.plainApprovalOnFailure ? 'on' : 'off';
     const backup = value?.backup || {};
     $('autoReviewBackupEnabled').value = backup.enabled ? 'on' : 'off';
     fillAutoReviewBackupModels(backup.model || '');
@@ -956,6 +957,7 @@ Rules:
     const officialTimeoutSeconds = Number($('autoReviewOfficialTimeout')?.value);
     const magpieTimeoutSeconds = Number($('autoReviewMagpieTimeout')?.value);
     const retryOnce = $('autoReviewRetry')?.value !== 'off';
+    const plainApprovalOnFailure = $('autoReviewPlainApproval')?.value === 'on';
     const backupEnabled = $('autoReviewBackupEnabled')?.value === 'on';
     const backupModel = $('autoReviewBackupModel')?.value.trim() || '';
     if (mode === 'magpie' && !model) {
@@ -982,7 +984,8 @@ Rules:
             officialTimeoutSeconds,
             magpieTimeoutSeconds,
             retryOnce,
-            backup: {enabled: backupEnabled, model: backupModel}
+            backup: {enabled: backupEnabled, model: backupModel},
+            plainApprovalOnFailure
           }
         }
       });

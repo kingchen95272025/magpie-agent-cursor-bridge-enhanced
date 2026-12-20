@@ -295,7 +295,8 @@ if(command==='status') {
         officialTimeoutSeconds:config.autoReview?.officialTimeoutSeconds??15,
         magpieTimeoutSeconds:config.autoReview?.magpieTimeoutSeconds??15,
         retryOnce:config.autoReview?.retryOnce??true,
-        backup:{enabled:Boolean(config.autoReview?.backup?.enabled),model:config.autoReview?.backup?.model||''}
+        backup:{enabled:Boolean(config.autoReview?.backup?.enabled),model:config.autoReview?.backup?.model||''},
+        plainApprovalOnFailure:Boolean(config.autoReview?.plainApprovalOnFailure)
       };
       if(!connection.models.length) return {...connection,agentReview,autoReview};
       const catalogue=await gatewayModels(connection);

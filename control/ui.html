@@ -386,6 +386,15 @@
           </select></label>
         </div>
       </div>
+      <div class="settings-row">
+        <div class="setting">
+          <span class="label">普通手动审批兼容（实验）<span class="tip" role="button" tabindex="0" aria-label="Auto-Review 普通手动审批兼容说明" data-tip="默认关闭。仅用于排查「分类器失败后审批卡片不显示按钮」的问题：开启后，Auto-Review 分类器超时/失败转手动审批时不再附带分类原因（不写 smart_mode_approval），客户端按普通手动审批卡片显示（通常只有通用提示）；分类器明确的放行或拒绝结论不受影响。">?</span></span>
+          <label class="field select" for="autoReviewPlainApproval"><select id="autoReviewPlainApproval" aria-label="Auto-Review 普通手动审批兼容（实验）">
+            <option value="off">关闭（默认，携带分类原因）</option>
+            <option value="on">开启（分类失败时不写分类原因）</option>
+          </select></label>
+        </div>
+      </div>
       <span class="hint">Auto-Review 只决定动作是否需要手动审批；允许列表（allowlist）仍会生效。失败转手动审批时，审批卡片会写明分类来源、失败类型（超时/鉴权失败/空响应等）与耗时；没有 Cursor 订阅时请选择 Magpie 模型。保存后引擎自动重启生效。</span>
       <div class="model-names-actions">
         <span id="autoReviewHint" class="hint"></span>
