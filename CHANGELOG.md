@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1（修复多工具调用工具轮竞态导致子代理中断；轻量模式保留 error 级日志；引擎 0.2.48）
+
+- **修复（多子代理并发仍报 `Stopped with error` / `settled tool round has no completion barrier`）**：
+  - **根因**：引擎 `conversation/output.rs` 处理 `CommitCause::ToolResult` 时，用重新查询的 `tool_round` 实时快照 `status == Settled` 判断本次提交是否结清本轮。同一轮 ≥2 个工具调用时，结果 A 提交（未结清，无 barrier）后结果 B 很快提交（结清，带 barrier）；输出任务若在 B 提交后才处理 A，则看到已结清快照而 A 没有 barrier，抛出 Protocol 错误并中断整条 Run 流。客户端 daemon 日志本轮捕获 93 次 `ConnectError: [invalid_argument] settled tool round has no completion barrier`，resume 重试到 attempt 8 后子代理 `Stopped with error`。轻量模式单连接 SQLite 让输出只读查询排在结清提交之后，几乎必现；默认模式 WAL 多连接同样存在该竞态但偶发。
+  - **引擎 0.2.48（`cursor-byok-enhanced` commit `02b3521`，标签 `engine-0.2.48`）**：
+    - `tool_round_settled` 改为取自本次提交事件自带的 `state.barrier.is_required()`（引擎仅在 `committed.settled == true` 时附加 barrier），删除基于过期快照的误报错误分支；快照只用于读取工具调用详情；`BreakMessages` 中断路径按每条结果的 barrier 处理结清。
+    - 新增 `server/tests/tool_round_barrier.rs`：一轮两个 Read 调用、两个结果连续回传；轻量单线程修复前首轮必现失败，修复后轻量/默认/并发场景通过；引擎全量 `cargo test -p cursor-server` 406 项通过。
+  - **轻量模式日志策略调整**：引擎 `init_diagnostics` 的轻量过滤器从 `off` 改为 `cursor_server=error`，正常转发仍零日志，仅协议/存储等错误写入 stderr 并由插件落入 `engine.log`；迁移诊断输出、观测明细与 Cursor trace 仍保持关闭；插件不再丢弃轻量模式引擎 stderr（错误日志写 `engine.log`），`timeline.json` 与 Windows 控制台镜像日志仍不写。
+  - **轻量模式代理端口跨重启保留（插件）**：`status.json` 在断开/停止时保留 `lastProxy`，supervisor 下次启动优先复用该端口；修复重装或重启后端口变化导致已启动的 `grok-agents` 守护进程仍用旧环境、请求绕过本地代理直连 Cursor 上游而报 `AI Model Not Found / Unknown model ID` 的问题（已实测两次 supervisor 重启端口保持不变）。
+- **插件**：轻量模式错误日志恢复写入 `engine.log`，控制台说明同步更新；版本号升至 0.3.1。
+- **引擎**：升级至 0.2.48（五平台重建，`engineAssets` 指向 `v0.3.1` 的 `.gz` 资产）。
+- **测试**：引擎 `cargo fmt --check`、`cargo clippy -D warnings`、全量 406 项通过；插件全量 448 项（422 通过、26 平台跳过、0 失败）通过；本机 macOS（Apple Silicon）真机验证通过。
+- 版本号升至 0.3.1。
+
 ## 0.3.0（轻量模式极致轻量化与静默；引擎 0.2.47）
 
 - **轻量模式从「仅换存储后端」升级为真正的轻量路径（`CURSOR_BRIDGE_RUN_MODE=lite`，默认模式行为不变）**：

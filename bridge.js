@@ -30,13 +30,16 @@ let lastStatus='';
 // engine is torn down. Every later status publish must also honour it so a
 // still-running start() cannot re-write the injected files after the signal.
 let stopping=false;
-// Lite mode is the silent path: no engine.log, timeline.json or mirrored
-// console files. Updated from readSettings on every supervisor pass (and once
-// at startup) so every writer below can skip disk work in lite mode.
+// Lite mode keeps no timeline or mirrored console files; the engine itself
+// only emits error-level lines, which still go to engine.log via
+// onEngineStderr. Updated from readSettings on every supervisor pass (and
+// once at startup) so timeline/console writers can skip disk work in lite.
 let activeRunMode='default';
-// The mode of the engine process currently spawned, so engine stderr is
-// discarded as soon as lite is applied (the engine also runs with tracing off).
-let spawnedEngineMode='default';
+// Last proxy address seen while connected. Persisted into status.json even
+// when the supervisor stops/disconnects so the next lite-mode engine reuses
+// the same port; Cursor and the grok-agents daemon keep that proxy until the
+// client restarts, and a changed port makes their requests miss the bridge.
+let lastProxy='';
 // cursor-agent cannot read Cursor's settings.json, so its injection point is a
 // sourced environment file. Keeping it in lockstep with status.json means the
 // port is always current and a stopped/error bridge never leaves the CLI
@@ -93,9 +96,9 @@ function syncGrokCli(state) {
   else if(result.removed) console.log(`grok models restored: ${result.path}`);
   else if(!result.ok&&result.reason!=='not-installed') console.error(`grok models sync skipped: ${result.error||result.reason}`);
 }
-const status=(state,extra={})=>{const signature=JSON.stringify({version,state,...extra});if(signature!==lastStatus){
+const status=(state,extra={})=>{if(typeof extra.proxy==='string'&&extra.proxy) lastProxy=extra.proxy;const signature=JSON.stringify({version,state,...extra,lastProxy});if(signature!==lastStatus){
   const updated=new Date().toISOString();
-  atomic(file('status.json'),JSON.stringify({version,state,...extra,updated},null,2));
+  atomic(file('status.json'),JSON.stringify({version,state,...extra,lastProxy,updated},null,2));
   lastStatus=signature;
   // Record only real transitions (the signature dedupes the two-second poll):
   // this is the timeline diagnostics use to explain engine restarts and
@@ -284,7 +287,15 @@ if(command==='status') {
   // be read back from SQLite. Carry the last port across restarts: Cursor does
   // not re-read http.proxy until it restarts.
   let preferredProxyPort='';
-  try {const last=JSON.parse(fs.readFileSync(file('status.json'),'utf8'));const url=new URL(last.proxy);if(url.port) preferredProxyPort=url.port;} catch {}
+  try {
+    const last=JSON.parse(fs.readFileSync(file('status.json'),'utf8'));
+    const previous=typeof last.proxy==='string'&&last.proxy?last.proxy:(typeof last.lastProxy==='string'?last.lastProxy:'');
+    if(previous) {
+      lastProxy=previous;
+      const url=new URL(previous);
+      if(url.port) preferredProxyPort=url.port;
+    }
+  } catch {}
   const remoteSsh=createRemoteSshManager({
     root,
     home:homeDir(),
@@ -367,16 +378,13 @@ if(command==='status') {
     // The engine stays in follow-client mode so switching protocols never
     // restarts it; explicit choices are enforced through Cursor's settings
     // keys (and the relaunched daemon), not through GetServerConfig.
-    spawnEngine:({mode,subagentMode,showOfficialModels,preferredProxyPort:port})=>{
-      spawnedEngineMode=mode;
-      return spawn(platform.enginePathFor(packageDir),[file('effective.json')],{
-        env:withLoopbackNoProxy({...process.env,CURSOR_BYOK_DATA_DIR:file('data'),CURSOR_BRIDGE_RUN_MODE:mode,CURSOR_BRIDGE_SUBAGENT_MODE:subagentMode,CURSOR_BRIDGE_OFFICIAL_MODELS:showOfficialModels?'1':'0',CURSOR_BRIDGE_HTTP_PROTOCOL:'auto',...(port?{CURSOR_BRIDGE_PROXY_PORT:port}:{})}),stdio:['pipe','pipe','pipe'],windowsHide:true
-      });
-    },
+    spawnEngine:({mode,subagentMode,showOfficialModels,preferredProxyPort:port})=>spawn(platform.enginePathFor(packageDir),[file('effective.json')],{
+      env:withLoopbackNoProxy({...process.env,CURSOR_BYOK_DATA_DIR:file('data'),CURSOR_BRIDGE_RUN_MODE:mode,CURSOR_BRIDGE_SUBAGENT_MODE:subagentMode,CURSOR_BRIDGE_OFFICIAL_MODELS:showOfficialModels?'1':'0',CURSOR_BRIDGE_HTTP_PROTOCOL:'auto',...(port?{CURSOR_BRIDGE_PROXY_PORT:port}:{})}),stdio:['pipe','pipe','pipe'],windowsHide:true
+    }),
     // Native diagnostics can contain request information; keep them in a private local file.
-    // Lite mode discards stderr (the engine runs with tracing off); the pipe is
-    // still drained so the child never blocks on a full buffer.
-    onEngineStderr:chunk=>{if(spawnedEngineMode==='lite') return; appendEngineLog(chunk);},
+    // Lite mode's engine emits only error-level lines, so engine.log stays
+    // empty during normal forwarding but still captures failures.
+    onEngineStderr:appendEngineLog,
     wait,
     isEnding:()=>ending
   });

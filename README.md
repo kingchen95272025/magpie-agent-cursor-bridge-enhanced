@@ -5,7 +5,7 @@
 - **当前版本**：`0.2.98`（本地增强版）
 - **适配范围**：Grok Build（Cursor）3.28.x ～ 3.35.4（已适配 3.34.23 / 3.35.4）；控制台会读取本机实际版本，超出范围时标记「未验证」并建议先运行自检
 - **平台支持**：macOS（Apple Silicon 与 Intel x64，LaunchAgent 守护；Intel 引擎从对应 Release 资产按平台下载）、Windows x64（登录自启动用启动文件夹 VBS，被安全软件拦截时自动回退到 `HKCU` Run 注册表项；控制台的「启动 / 重启」经按需计划任务拉起后台，Magpie 更换插件宿主不会影响桥接；0.2.51 起 Agents Window 通过接管开始菜单启动入口注入代理，控制台支持 Windows 运行态诊断；引擎从 win32-x64 Release 资产按平台下载，无需管理员权限即可常驻；首次信任证书需一次管理员确认）与 Linux x64/arm64（systemd 用户单元守护，引擎从 linux-<arch> Release 资产按平台下载；证书写入 Grok Build `argv.json` 与用户 NSS 库，无需 root；无 systemd 用户实例时回退为分离进程）
-- **与上游的关系**：基于 [nodlles/magpie-agent-cursor-bridge](https://github.com/nodlles/magpie-agent-cursor-bridge) `v0.2.2` 与本机 fork 增补；底层引擎直接使用 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（其本身基于 [leookun/cursor-byok v1.0.1](https://github.com/leookun/cursor-byok/tree/v1.0.1) 归档版的独立分支），构建时固定克隆其对应引擎标签（当前 `engine-0.2.47`），不再对上游打补丁；Linux 适配参考 [Ice0828/magpie-agent-cursor-bridge-linux](https://github.com/Ice0828/magpie-agent-cursor-bridge-linux)
+- **与上游的关系**：基于 [nodlles/magpie-agent-cursor-bridge](https://github.com/nodlles/magpie-agent-cursor-bridge) `v0.2.2` 与本机 fork 增补；底层引擎直接使用 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（其本身基于 [leookun/cursor-byok v1.0.1](https://github.com/leookun/cursor-byok/tree/v1.0.1) 归档版的独立分支），构建时固定克隆其对应引擎标签（当前 `engine-0.2.48`），不再对上游打补丁；Linux 适配参考 [Ice0828/magpie-agent-cursor-bridge-linux](https://github.com/Ice0828/magpie-agent-cursor-bridge-linux)
 - **本仓库定位**：公开增强版，GitHub topic 已标记 `magpie-plugin`；可从 Magpie 插件页安装 `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.2.98`，也支持本机源码安装
 - **变更记录**：[CHANGELOG.md](CHANGELOG.md)
 
@@ -230,7 +230,7 @@ Grok Build 请求里的 `requested_model.model_id` 是桥接生成的 `model_has
   installation.json               # 当前安装版本与 release 路径
   settings-journal.json           # Grok Build 代理恢复记录（连接时存在）
   status.json                     # 后台运行状态
-  engine.log                      # 原生桥接诊断（0600，4 MiB 轮转；轻量模式不写）
+  engine.log                      # 原生桥接诊断（0600，4 MiB 轮转；轻量模式仅写 error 级）
   data/ca/                        # 本机证书与私钥
   data/bridge.db                  # 会话、调用、检查点（会持续增长）
 ```
@@ -239,7 +239,7 @@ Grok Build 请求里的 `requested_model.model_id` 是桥接生成的 `model_has
 - CA 与私钥仅存在本机，首次安装时请求 macOS 信任；
 - 桥接只对 Grok Build 域名做协议转换，其余流量原样转发；
 - `bridge.db` 会记录完整会话与调用，属于敏感数据，注意备份与清理；
-- **轻量模式**（控制台可切换）把 SQLite 整体放入引擎进程内存（单连接固定池）：不创建、不写入 `bridge.db`，请求转发、工具轮次、上下文压缩与会话状态在进程内完整可用；同时关闭引擎 tracing 日志（不写 `engine.log`、丢弃 stderr）与状态时间线，不记录请求/响应正文、首字计时与 Cursor trace（`llm_calls` 仅保留每次模型调用 `start` / `usage` / `finish` 的最小记录）；引擎重启后会话历史清空，旧 `bridge.db` 保留但不再增长。
+- **轻量模式**（控制台可切换）把 SQLite 整体放入引擎进程内存（单连接固定池）：不创建、不写入 `bridge.db`，请求转发、工具轮次、上下文压缩与会话状态在进程内完整可用；同时关闭状态时间线，不记录请求/响应正文、首字计时与 Cursor trace（`llm_calls` 仅保留每次模型调用 `start` / `usage` / `finish` 的最小记录）；正常转发零日志，仅 error 级日志写入 `engine.log`；引擎重启后会话历史清空，旧 `bridge.db` 保留但不再增长。
 
 ---
 
@@ -347,7 +347,7 @@ Magpie 的代理卡片内部是内置 UI，插件无法把控件插进那张卡�
 - **状态**：macOS / Linux 为 `bash setup.command status`，Windows 为 `install.js status`，同时刷新运行概览
 - **重启**：终止 supervisor 与原生引擎后重新执行「启动」；macOS 额外 `launchctl bootout`，Linux 额外 `systemctl --user stop`
 - **强制重置**：桥接无法启动时的兜底按钮，弹窗确认后执行：停止后台服务（macOS `launchctl bootout`、Linux `systemctl --user stop`、Windows 结束计划任务与进程）→ 扫描并结束所有来自本桥接 release 目录的残留 supervisor / 原生引擎进程（pid 文件丢失也能清理）→ 把 `status.json`、`effective.json`、`agent-env`、`settings-journal.json`、`supervisor.lock` 备份到 `~/.config/magpie-cursor-bridge/backups/reset-<时间戳>/` → 尽力还原 Grok Build 的代理设置（`settings.json` 本身语法损坏时不阻塞启动，只给出提示）→ 删除上述运行态文件 → 重新执行「启动」。模型连接（`connection.json`）、可编辑参数（`bridge-settings.json`）、数据库与日志都会保留
-- **运行模式**：默认模式 / 轻量模式。轻量模式让原生引擎使用进程内存中的单连接 SQLite，不写 `data/bridge.db`；同时不写 `engine.log`、`timeline.json` 与 Windows 控制台镜像日志，关闭调用明细与 Cursor trace（仅保留每次模型调用最小用量记录），只保留核心转发与压缩估算锚点。切换后 supervisor 在 2 秒内自动重启引擎，当前对话可能中断一次。轻量模式会沿用上次的代理端口（端口占用时回退随机），避免 Grok Build 因端口变化而需要重启。
+- **运行模式**：默认模式 / 轻量模式。轻量模式让原生引擎使用进程内存中的单连接 SQLite，不写 `data/bridge.db`；同时不写 `timeline.json` 与 Windows 控制台镜像日志，关闭调用明细与 Cursor trace（仅保留每次模型调用最小用量记录），正常转发零日志、仅错误级日志写入 `engine.log`，只保留核心转发与压缩估算锚点。切换后 supervisor 在 2 秒内自动重启引擎，当前对话可能中断一次。轻量模式会沿用上次的代理端口（端口占用时回退随机），避免 Grok Build 因端口变化而需要重启。
 - **可编辑参数**：折叠卡片，默认收起，点击标题或右侧箭头展开；收起时标题右侧显示当前运行模式（如「默认模式 · 展开编辑」）。展开后按「运行与引擎 / 接管与集成 / 模型与日志 / 数据保留」四组多行排列，每项旁的 `?` 悬浮显示说明、点击可固定（再点或点击空白处关闭）。参数包括模型目录同步间隔（默认 15 秒）、网关断线容错（默认 60 秒）、引擎日志上限（默认 4 MiB）、调用日志保留（默认 7 天，0=不自动清理）、历史会话保留（默认 0=不自动清理）、接管 Orca 聊天（默认开启）、显示 Grok Build 官方模型（默认关闭），写入 `~/.config/magpie-cursor-bridge/bridge-settings.json`。运行模式与同步间隔、容错在下一轮循环生效（模式变更会重启引擎）；日志上限在下次后台启动时生效；保留策略由 supervisor 启动独立子进程后台分批执行，数据库操作不占用主循环、不中断对话、不执行 VACUUM，结果写入 `retention.json` 并显示在控制台「自动清理」一栏。`orcaTakeover` 是持久意图：保存后立即应用，Orca 运行中则在它退出后由 supervisor 自动完成，重跑 setup 也遵循该值。
 - **模型显示名、顺序、隐藏与请求格式**：控制台独立的「模型显示名」折叠卡片（默认收起，展开才读取模型目录）中，每个模型一行：拖动行首 `⋮⋮` 调整顺序、勾选「菜单」决定是否在 Grok Build 中显示、填写显示名、选择请求格式（未设置 / OpenAI chat-completions / Responses / Anthropic）、行内「保存」只更新该行名称；「测试」向 Magpie 网关发送一条极短请求并显示延迟；顶部搜索框可按模型 ID 或名称过滤；底部「保存全部」一次保存名称、顺序、隐藏项与请求格式。表格行顺序按 `modelOrder` 渲染（与 Grok Build 菜单一致，未列入的按目录顺序跟随）；不在 Magpie 已选/连接目录（`pickedModels`）中的模型显示「未连接」徽标，不会出现在 Grok Build 菜单，需先在 Magpie 的 Agents 页面为 Grok Build 勾选；Grok Build 自带 Settings → Models 的开关是 Cursor 本地状态，独立于本卡片的「菜单」勾选（关闭的模型会被 Cursor 排到列表末尾并隐藏）；当前连接选中的模型作为默认模型（引擎 0.2.32 起通过显式默认模型提供，不再强制排在菜单第一位）。配置写入 `bridge-settings.json` 的 `modelNames`、`modelOrder`、`modelHidden` 与 `modelEndpoints`，只影响传给引擎的目录，模型 ID、路由、计费与连接语义不变；请求格式未设置时保持桥接默认（OpenAI Responses 协议），只有显式选择后才改变该模型的协议；选择 Anthropic 时桥接只做协议映射，不额外附加 thinking 或 effort，思考档位仍由 Cursor 请求决定；模型 ID 由请求 URL 参与计算，切换请求格式后会重新生成该模型的 ID，保存后需到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID；当前选中的模型即使被隐藏也始终保留，避免路由失效。保存后 supervisor 更新 `effective.json`，引擎热更新模型目录，约 2–4 秒生效。
 - **快捷入口**：配置目录、数据目录、诊断目录、`engine.log`、`supervisor.log`、`supervisor-error.log`、安装目录、插件目录。
@@ -388,7 +388,7 @@ bash setup.command status    # 输出 status.json 原文
 
 排障时优先查看：
 
-- `~/.config/magpie-cursor-bridge/engine.log`（原生桥接诊断；0.2.7 起默认记录 `info` 级事件，可用 `RUST_LOG=cursor_server=debug` 提高详细度；轻量模式关闭 tracing，不写该文件）
+- `~/.config/magpie-cursor-bridge/engine.log`（原生桥接诊断；0.2.7 起默认记录 `info` 级事件，可用 `RUST_LOG=cursor_server=debug` 提高详细度；轻量模式仅保留 error 级日志）
 - `~/.config/magpie-cursor-bridge/supervisor-error.log`
 - `~/Library/Application Support/Cursor/logs/<时间戳>/`（Grok Build 侧）
 
@@ -681,8 +681,8 @@ Windows 的 Grok Build 不会解析登录 shell 环境（日志中的 `resolveSh
 `scripts/build-native.sh` 做的事：
 
 ```text
-1. git clone --branch engine-0.2.47 --depth 1 kingchen95272025/cursor-byok-enhanced
-2. 校验 HEAD == 0218d6391d96c070f88803817e591d4783ac8dae
+1. git clone --branch engine-0.2.48 --depth 1 kingchen95272025/cursor-byok-enhanced
+2. 校验 HEAD == 02b352142dcbdf264ce2fdc1cd5e6b656bae347e
 3. cargo build --release --locked -p cursor-server --bin cursor-magpie-bridge
 4. 复制到 bin/，校验 --version 与 integrity.json 的 engineVersion 一致
 5. 重写 integrity.json（version + engine + platforms.darwin-arm64 + engineAssets.darwin-arm64）
@@ -832,7 +832,7 @@ node test/manual-lifecycle.mjs
 | 模型选择器显示名 | `Opus · routing group · group/opus` | `Opus` | 展示名与路由标识解耦 |
 | 解码失败转储 | `.hex` 文本 | `.bin` 原始字节 | 3.29+ 的载荷本就不经过 hex |
 | Grok Build 3.27 / 3.28.x | ✅ | ✅ | 公共路径未改动 |
-| 运行模式 | 仅文件库 | 默认 + 轻量（单连接内存库 + 静默） | 轻量模式不写 `bridge.db`、`engine.log`、`timeline.json`，关闭调用明细与 Cursor trace，只保留核心转发与压缩锚点 |
+| 运行模式 | 仅文件库 | 默认 + 轻量（单连接内存库 + 错误级日志） | 轻量模式不写 `bridge.db`、`timeline.json`，关闭调用明细与 Cursor trace，正常转发零日志、仅 error 级写入 `engine.log`，只保留核心转发与压缩锚点 |
 | Multitask 后台子代理 | 完成后不接管，子代理停在 Stopped | 完成即唤醒父代理，状态回写 Success | 完成通知进入运行时，不再当作 unsupported action 丢弃 |
 | 子代理完成通知 header（3.33） | 双 header 强校验，completion 被 400 | 从请求体补全 tool call id，后续 append 复用已绑定 parent | 子代理不再显示 Stopped with error，客户端停止约 90 秒重试 |
 | 后台子代理完成后的回合结束（0.2.57） | 父 turn 延迟结束、续接窗口挂 15 分钟等推送唤醒 | 父 turn 正常结束，完成通知由客户端自行派发并在新 transport 上执行 | 两套唤醒机制互斥；改为客户端派发并做 5 分钟幂等去重 |
