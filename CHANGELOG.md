@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0（轻量模式极致轻量化与静默；引擎 0.2.47）
+
+- **轻量模式从「仅换存储后端」升级为真正的轻量路径（`CURSOR_BRIDGE_RUN_MODE=lite`，默认模式行为不变）**：
+  - **引擎日志静默**：引擎 `init_diagnostics` 在轻量模式使用 `off` 过滤器，不再格式化/输出任何 tracing 日志（stdout 的 `ready` / `catalogue` 事件不变）；`connect_lite` 跳过迁移诊断输出与 `log_sqlite_state` 的十余条 PRAGMA 查询。
+  - **观测明细短路**：`CallRecorder` 仅保留每次模型调用的 `start` / `usage` / `finish` 最小记录（供 `latest_context_usage` 压缩估算锚点与取消状态使用）；不记录请求体、响应头、首字/首有效响应计时与响应分片，不产生分片缓冲与定时任务；`CursorTraceService` 不启动 worker，trace recorder 初始即 DISABLED，事件零分配。
+  - **单连接内存 SQLite**：`connect_lite()` 连接池从 8 降为 1（固定连接不回收），消除 shared-cache 表级锁导致、且不走 `busy_timeout` 的 `SQLITE_LOCKED`，同时降低内存与调度开销。
+  - **插件侧静默**：supervisor 在轻量模式下丢弃引擎 stderr（仍持续读取避免管道阻塞），不创建/轮转 `engine.log`；不写 `timeline.json`（新增 `recordTimelineForMode` 统一守卫）与 Windows 控制台镜像日志；仅保留 `status.json` 供控制台展示状态。
+- **默认模式同样受益的通用优化（协议行为不变）**：
+  - 请求体单次序列化：OpenAI Chat / Responses / Anthropic provider 只序列化一次请求 JSON，HTTP 请求与 telemetry 共用同一份字节，不再为记录字节数二次 `serde_json::to_string`。
+  - 遥测写入失败降级：`CallRecorder` 所有存储写入失败改为 warn 后忽略，不再把观测失败传入模型流中断对话；分片缓冲失败后丢弃，避免无界增长。
+  - Cursor trace 关闭时零开销：`is_disabled()` 跳过负载拷贝、metadata 扫描与每响应 `TraceStreamSink` 任务。
+  - 新增迁移 `0010_llm_calls_conversation_created`（`conversation_id, created_at_ms DESC`），避免 `latest_context_usage` 随 `llm_calls` 增长全表扫描。
+- **引擎**：升级至 0.2.47（`cursor-byok-enhanced` commit `0218d63`，标签 `engine-0.2.47`；五平台资产 `engineAssets` 指向 `v0.3.0`）。
+- **测试**：引擎新增轻量模式 recorder / trace 服务 / 单连接并发读写测试，全量 `cargo test -p cursor-server` 通过；插件新增 `recordTimelineForMode` 轻量静默测试，全量 448 项（422 通过、26 项按平台跳过、0 失败）。
+- 版本号升至 0.3.0（主版本 0，二级版本 2→3，三级版本 99 已达上限自动进位）。
+
 ## 0.2.99（RunRequest 动作显式分类、取消别名路由与无正文诊断日志；引擎 0.2.46；issue #45/#46/#47）
 
 - **修复（issue #45/#46：旧 Run 取消后带旧 run_id 的恢复请求恢复 pending tool round，前台追问被忽略、无回复）**：

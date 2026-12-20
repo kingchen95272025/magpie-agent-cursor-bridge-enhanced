@@ -73,7 +73,7 @@
         <div class="settings-group-head"><span>运行与引擎</span></div>
         <div class="settings-row">
           <div class="setting">
-            <span class="label">运行模式<span class="tip" role="button" tabindex="0" aria-label="运行模式说明" data-tip="「默认模式」把会话历史写入 bridge.db；「轻量模式」把 SQLite 放在引擎进程内存，bridge.db 不再写入，引擎重启后会话历史清空。切换模式会自动重启引擎，当前对话可能中断一次。">?</span></span>
+            <span class="label">运行模式<span class="tip" role="button" tabindex="0" aria-label="运行模式说明" data-tip="「默认模式」把会话历史写入 bridge.db，并保留引擎日志、调用明细与 Cursor trace；「轻量模式」只保留核心转发：单连接内存 SQLite（不写 bridge.db），关闭引擎日志、调用明细与 Cursor trace（不写 engine.log 与状态时间线，仅保留每次模型调用最小用量记录），引擎重启后会话历史清空。切换模式会自动重启引擎，当前对话可能中断一次。">?</span></span>
             <label class="field select" for="runMode"><select id="runMode" aria-label="运行模式">
               <option value="default">默认模式</option>
               <option value="lite">轻量模式</option>
@@ -147,7 +147,7 @@
             <label class="field" for="gatewayGraceSeconds"><input id="gatewayGraceSeconds" type="number" min="10" max="600" step="1" inputmode="numeric" aria-label="网关断线容错（秒）"><span class="unit">秒</span></label>
           </div>
           <div class="setting">
-            <span class="label">引擎日志上限<span class="tip" role="button" tabindex="0" aria-label="引擎日志上限说明" data-tip="engine.log 超过该大小时轮转。下次后台启动生效。">?</span></span>
+            <span class="label">引擎日志上限<span class="tip" role="button" tabindex="0" aria-label="引擎日志上限说明" data-tip="engine.log 超过该大小时轮转。下次后台启动生效；轻量模式不写 engine.log，本项不生效。">?</span></span>
             <label class="field" for="logLimitMB"><input id="logLimitMB" type="number" min="1" max="64" step="1" inputmode="numeric" aria-label="引擎日志上限（MB）"><span class="unit">MB</span></label>
           </div>
         </div>

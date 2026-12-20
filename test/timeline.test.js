@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {readTimeline, recordTimeline, TIMELINE_FILE, TIMELINE_LIMIT} from '../lib/timeline.js';
+import {readTimeline, recordTimeline, recordTimelineForMode, TIMELINE_FILE, TIMELINE_LIMIT} from '../lib/timeline.js';
 
 const temp = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-timeline-'));
@@ -52,4 +52,13 @@ test('recordTimeline tolerates a corrupt timeline file', (t) => {
   const timeline = readTimeline(root);
   assert.equal(timeline.events.length, 1);
   assert.equal(timeline.events[0].state, 'connected');
+});
+
+test('recordTimelineForMode writes nothing in lite mode', (t) => {
+  const root = temp(t);
+  assert.equal(recordTimelineForMode(root, {type: 'status', state: 'connected'}, 'lite'), null);
+  assert.equal(fs.existsSync(path.join(root, TIMELINE_FILE)), false);
+  const entry = recordTimelineForMode(root, {type: 'status', state: 'connected'}, 'default');
+  assert.equal(entry.type, 'status');
+  assert.equal(readTimeline(root).events.length, 1);
 });

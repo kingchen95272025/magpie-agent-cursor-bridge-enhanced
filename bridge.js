@@ -18,7 +18,7 @@ import {syncGrokConfig} from './lib/grok-cli.js';
 import {installWindowsLaunchEntry} from './lib/windows-launch.js';
 import {reconcileOrca} from './lib/orca.js';
 import {createRemoteSshManager} from './lib/remote-ssh.js';
-import {recordTimeline} from './lib/timeline.js';
+import {recordTimelineForMode} from './lib/timeline.js';
 import {version} from './version.js';
 
 const packageDir=path.dirname(fileURLToPath(import.meta.url));
@@ -30,6 +30,13 @@ let lastStatus='';
 // engine is torn down. Every later status publish must also honour it so a
 // still-running start() cannot re-write the injected files after the signal.
 let stopping=false;
+// Lite mode is the silent path: no engine.log, timeline.json or mirrored
+// console files. Updated from readSettings on every supervisor pass (and once
+// at startup) so every writer below can skip disk work in lite mode.
+let activeRunMode='default';
+// The mode of the engine process currently spawned, so engine stderr is
+// discarded as soon as lite is applied (the engine also runs with tracing off).
+let spawnedEngineMode='default';
 // cursor-agent cannot read Cursor's settings.json, so its injection point is a
 // sourced environment file. Keeping it in lockstep with status.json means the
 // port is always current and a stopped/error bridge never leaves the CLI
@@ -93,7 +100,7 @@ const status=(state,extra={})=>{const signature=JSON.stringify({version,state,..
   // Record only real transitions (the signature dedupes the two-second poll):
   // this is the timeline diagnostics use to explain engine restarts and
   // disconnects that have no timestamp in supervisor.log (issue #38).
-  recordTimeline(root,{type:'status',at:updated,state,mode:extra.mode,engineMode:extra.engineMode,engineOfficialModels:extra.engineOfficialModels,model:extra.model,models:extra.models,proxy:extra.proxy,backend:extra.backend,pid:extra.pid,reason:extra.reason,warning:extra.warning});
+  recordTimelineForMode(root,{type:'status',at:updated,state,mode:extra.mode,engineMode:extra.engineMode,engineOfficialModels:extra.engineOfficialModels,model:extra.model,models:extra.models,proxy:extra.proxy,backend:extra.backend,pid:extra.pid,reason:extra.reason,warning:extra.warning},activeRunMode);
   syncAgentEnv(extra);syncGrokCli(state);
 }};
 // On Windows Magpie's agent sandbox writes connection.json to its own
@@ -154,12 +161,20 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
 function mirrorConsoleToFiles() {
   const limit=4*1024*1024;
   const open=(name)=>{
-    const target=file(name);
-    try {
-      try {if(fs.statSync(target).size>limit) fs.renameSync(target,`${target}.1`);} catch { /* first run */ }
-      const fd=fs.openSync(target,'a',0o600);
-      return (text)=>{try {fs.writeSync(fd,text);} catch { /* logging must never take the supervisor down */ }};
-    } catch { return ()=>{}; }
+    let fd=null;
+    return (text)=>{
+      // Lite mode writes nothing to disk; the fd is opened lazily so no log
+      // file is created (or rotated) while lite is active.
+      if(activeRunMode==='lite') return;
+      try {
+        if(fd===null) {
+          const target=file(name);
+          try {if(fs.statSync(target).size>limit) fs.renameSync(target,`${target}.1`);} catch { /* first run */ }
+          fd=fs.openSync(target,'a',0o600);
+        }
+        fs.writeSync(fd,text);
+      } catch { /* logging must never take the supervisor down */ }
+    };
   };
   const out=open('supervisor.log');
   const err=open('supervisor-error.log');
@@ -257,6 +272,7 @@ if(command==='status') {
 } else if(command==='supervise') {
   fs.mkdirSync(root,{recursive:true,mode:0o700});
   if(!platform.IS_WIN) process.umask(0o077);
+  try {activeRunMode=readBridgeSettings(root).runMode;} catch { /* keep the default */ }
   if(platform.IS_WIN) mirrorConsoleToFiles();
   ensureAgentsWindowHook();
   const lock=file('supervisor.lock');
@@ -276,12 +292,16 @@ if(command==='status') {
     environment:process.env,
     log:message=>console.log(`[bridge] ${message}`),
     errorLog:message=>console.error(`[bridge] ${message}`),
-    recordEvent:event=>recordTimeline(root,{type:'remote-ssh',...event}),
+    recordEvent:event=>recordTimelineForMode(root,{type:'remote-ssh',...event},activeRunMode),
     manageExit:true
   });
   const supervisor=createSupervisor({
     initialProxyPort:preferredProxyPort,
-    readSettings:()=>readBridgeSettings(root),
+    readSettings:()=>{
+      const settings=readBridgeSettings(root);
+      activeRunMode=settings.runMode;
+      return settings;
+    },
     readConnection,
     // gatewayModels returns the whole connection object; only its models array
     // takes the display-name and order overrides. With an empty catalogue
@@ -318,7 +338,7 @@ if(command==='status') {
       if(adopted&&adopted!==configured) {
         writeBridgeSettings(root,{...readBridgeSettings(root),httpProtocol:adopted});
         console.log(`[bridge] adopted Grok Build HTTP protocol: ${adopted}`);
-        recordTimeline(root,{type:'protocol',httpProtocol:adopted});
+        recordTimelineForMode(root,{type:'protocol',httpProtocol:adopted},activeRunMode);
       }
       const result=applyProxy(settings,journal,proxy,adopted||configured);
       try {
@@ -347,11 +367,16 @@ if(command==='status') {
     // The engine stays in follow-client mode so switching protocols never
     // restarts it; explicit choices are enforced through Cursor's settings
     // keys (and the relaunched daemon), not through GetServerConfig.
-    spawnEngine:({mode,subagentMode,showOfficialModels,preferredProxyPort:port})=>spawn(platform.enginePathFor(packageDir),[file('effective.json')],{
-      env:withLoopbackNoProxy({...process.env,CURSOR_BYOK_DATA_DIR:file('data'),CURSOR_BRIDGE_RUN_MODE:mode,CURSOR_BRIDGE_SUBAGENT_MODE:subagentMode,CURSOR_BRIDGE_OFFICIAL_MODELS:showOfficialModels?'1':'0',CURSOR_BRIDGE_HTTP_PROTOCOL:'auto',...(port?{CURSOR_BRIDGE_PROXY_PORT:port}:{})}),stdio:['pipe','pipe','pipe'],windowsHide:true
-    }),
+    spawnEngine:({mode,subagentMode,showOfficialModels,preferredProxyPort:port})=>{
+      spawnedEngineMode=mode;
+      return spawn(platform.enginePathFor(packageDir),[file('effective.json')],{
+        env:withLoopbackNoProxy({...process.env,CURSOR_BYOK_DATA_DIR:file('data'),CURSOR_BRIDGE_RUN_MODE:mode,CURSOR_BRIDGE_SUBAGENT_MODE:subagentMode,CURSOR_BRIDGE_OFFICIAL_MODELS:showOfficialModels?'1':'0',CURSOR_BRIDGE_HTTP_PROTOCOL:'auto',...(port?{CURSOR_BRIDGE_PROXY_PORT:port}:{})}),stdio:['pipe','pipe','pipe'],windowsHide:true
+      });
+    },
     // Native diagnostics can contain request information; keep them in a private local file.
-    onEngineStderr:appendEngineLog,
+    // Lite mode discards stderr (the engine runs with tracing off); the pipe is
+    // still drained so the child never blocks on a full buffer.
+    onEngineStderr:chunk=>{if(spawnedEngineMode==='lite') return; appendEngineLog(chunk);},
     wait,
     isEnding:()=>ending
   });
@@ -365,7 +390,7 @@ if(command==='status') {
     // at a dead proxy port (issue #37). The removal is synchronous and every
     // later publish skips re-writing while stopping.
     stopping=true;
-    recordTimeline(root,{type:'signal',signal});
+    recordTimelineForMode(root,{type:'signal',signal},activeRunMode);
     try { removeAgentEnv(root); } catch { /* best effort before shutdown */ }
     try { syncGrokCli('stopped'); } catch { /* best effort before shutdown */ }
   });
