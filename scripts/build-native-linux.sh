@@ -28,8 +28,8 @@ else
   esac
   rust_target=""
 fi
-git clone --branch engine-0.2.44 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
-[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = a8a5db9b02a317a87a636ee95a17f8d47dbecce2 ]
+git clone --branch engine-0.2.45 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
+[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = c38513a67fc8ced14e87b25f35b80a59a19cbcfb ]
 # Share one target directory between the test and release builds: otherwise
 # every dependency is compiled twice in a fresh container.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$bridge_build/target}"

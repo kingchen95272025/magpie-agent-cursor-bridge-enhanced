@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.98（后台完成与前台续聊并发加固：HTTP/2 多流、跨 transport 排队与 InjectContext 重定向、日志补齐；引擎 0.2.45；issue #45）
+
+- **修复（issue #45：0.2.97 后台完成通知触发独立运行后，前台续聊长时间无输出，工具仍在执行）**：
+  - **分析**：`rejecting bidi append with incomplete parent headers` 是 0.2.57 / 引擎 0.2.21 起对无 parent headers 的客户端派发后台完成的预期回退（当普通 root Run 执行）；任何到达引擎的前台 Run / 新 generation 都会经 `ConversationRegistry::activate` 与 `store::claim_run` 抢占后台 Run。后台 Run 持续执行工具而前台未出现新 user 记录，说明前台续聊未成为 Run 或被静默丢弃。
+  - **引擎 0.2.45（`cursor-byok-enhanced` commit `c38513a`，标签 `engine-0.2.45`）**：
+    - **HTTP/2 路由加固**：帧改用 transport 级单调 seqno（`AUTO_SEQNO` + `TransportHandle::allocate_append_seqno`），同 `x-request-id` 第二流不会再按从 0 重置的旧序号被静默丢弃；`OrderedInbox` 报告 Stale / Duplicate 并记录 warn。无模型首帧的 HTTP/2 流增加有界等待（默认 500ms，`set_model_peek_timeout` 可调），超时按本地路由并返回响应；RunRequest / ConversationAction 日志补齐 action、conversation_id、injection_id、expected_run_id、user_message_id。
+    - **跨 transport 排队与 ownership**：`ActiveRun` 记录拥有者 transport，`ConversationRegistry` 保留 request / run id → conversation 别名（容量 1024）；新增 `TransportCommand::ForwardAction`，非 owning transport 上的 `UserMessageAction` / `BackgroundTaskCompletionAction` / `InjectContextAction` / `CancelAction` / `CancelSubagentAction` 转发给同 conversation 的活跃 transport。
+    - **InjectContext 重定向与去重**：同 conversation 的 `expected_run_id` 指向旧 run 时重定向到当前活跃 request_id 并接收；不同 conversation 或未知 run 仍拒绝并记录 `context injection rejected`。注入 / 用户消息按 `injection_id` / `message_id` 去重，`queued / delivered / rejected / user_message_appended` 状态事件同时回发来源流与拥有者流。
+    - **日志**：客户端派发后台完成无 parent headers 时改为 info（`client-dispatched background completion has no parent headers; running on its own transport`），不再误报 WARN；`activate` 取消旧 Run、注入 forward / retarget / deliver / reject、重复用户消息、HTTP/2 action 接收与乱序丢弃补日志。
+  - **测试**：引擎新增 inbox Stale/Duplicate 单测、HTTP/2 无模型首帧与同 request_id 第二流用例、InjectContext 同 conversation 重定向与非 owner transport 转发/状态回显集成用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings` 通过；`--lib` 263、`interrupt` 19、`conversation_delivery` 4、`agent_stream` 4 通过；全量 `--no-fail-fast` 仅本机 Windows 工作区 CRLF prompt 模板导致的既有 `prefix_stability` 断言失败，与本次改动无关。插件更新固定引擎标签 / commit、`integrity.json` 与版本断言；插件全量 446 项（390 通过、56 项按平台跳过、0 失败）。
+- **引擎**：升级至 0.2.45（五平台重建，`engineAssets` 指向 `v0.2.98` 的 `.gz` 资产）。
+- 版本号升至 0.2.98。
+
 ## 0.2.97（Auto-Review 恢复重放复用审批决定、审批下发日志与普通手动审批兼容实验开关；引擎 0.2.44；issue #44 补充反馈）
 
 - **改进（issue #44 补充反馈：官方 Auto-Review 超时转人工后聊天面板没有可操作审批按钮，会话恢复后同一 tool_call_id 再次审核并再次超时）**：
