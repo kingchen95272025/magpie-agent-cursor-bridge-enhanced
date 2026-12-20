@@ -21,6 +21,7 @@ import {tailFile, redact, classify, extractAssociations} from './diagnostics.js'
 import {readTimeline} from '../lib/timeline.js';
 import {runSelfTest} from './selftest.js';
 import platform from '../lib/platform.js';
+import {ensureEngine, engineAssetName, engineBinaryName, engineAssetCompression, engineCachePath} from '../lib/engine-assets.js';
 import {discoverSshHosts, readRemoteState, normalizeRemoteSsh, validRemoteHost, validRemotePort, DEFAULT_REMOTE_PORT} from '../lib/remote-ssh.js';
 
 // The control console is served from the Magpie plugin host. It runs the
@@ -36,7 +37,16 @@ import {discoverSshHosts, readRemoteState, normalizeRemoteSsh, validRemoteHost, 
 const TOKEN_HEADER = 'x-magpiebridge-token';
 const LABEL = 'local.magpie.cursor-bridge';
 const MAX_BODY = 16 * 1024;
-const ACTION_TIMEOUT = 180000;
+const ENGINE_IMPORT_LIMIT = 64 * 1024 * 1024;
+// Setup (including the engine download) runs in a detached worker with its own
+// long timeout. The console polls the job state file instead of killing a
+// child at 180 seconds — that cap used to truncate slow downloads and leave
+// half-written temp files behind (issue #43).
+const INSTALL_JOB_ACTIONS = {auto: '自动初始化', start: '启动', restart: '重启', reset: '强制重置', setup: '后台初始化', import: '手动导入引擎'};
+const INSTALL_WORKER_TIMEOUT_MS = 40 * 60 * 1000;
+const INSTALL_RUNNING_LIMIT = 45 * 60 * 1000;
+const AUTO_SETUP_ATTEMPTS = 2;
+const AUTO_SETUP_RETRY_MS = 15000;
 
 export function paths(repoRoot) {
   // CURSOR_BRIDGE_HOME keeps tests (and a portable copy) away from the real
@@ -62,6 +72,12 @@ export function paths(repoRoot) {
     status: path.join(root, 'status.json'),
     installation: path.join(root, 'installation.json'),
     autoSetup: path.join(root, 'auto-setup.json'),
+    installJob: path.join(root, 'install-job.json'),
+    installLog: path.join(root, 'install-job.log'),
+    installExit: path.join(root, 'install-job.exit'),
+    engineDownload: path.join(root, 'engine-download.json'),
+    lastModel: path.join(root, 'last-model.json'),
+    activation: path.join(root, 'activation.json'),
     retention: path.join(root, 'retention.json'),
     connection: connections[0],
     connections,
@@ -98,6 +114,166 @@ const alive = (pid) => {
   try { process.kill(pid, 0); return true; } catch { return false; }
 };
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function installJobFiles(p) {
+  return {
+    state: p.installJob || path.join(p.root, 'install-job.json'),
+    log: p.installLog || path.join(p.root, 'install-job.log'),
+    exit: p.installExit || path.join(p.root, 'install-job.exit')
+  };
+}
+
+// The most useful installer failure line: curl's progress bar is written with
+// `\r` and thousands of redraws, and the final line of a download failure is
+// only the generic "check network" hint. Prefer the line naming the actual
+// cause (SHA-256 mismatch, curl exit code, HTTP status, timeout …).
+function lastLogLine(text) {
+  const lines = String(text || '').replace(/\r/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean)
+    .filter((line) => !/^[#\s]*\d+(?:\.\d+)?%?$/.test(line)
+      && !/^#+$/.test(line)
+      && !/^#{2,}\s/.test(line));
+  const failure = lines.slice().reverse().find((line) => /(失败|错误|不匹配|未受信任|未完成|无法|缺少|找不到|不存在|超时|timed out|ECONN|ENOTFOUND|EAI_AGAIN|curl 退出码|HTTP\s+\d{3}|校验|异常|error)/i.test(line));
+  return (failure || lines.slice(-1)[0] || '').slice(0, 300);
+}
+
+export function readEngineDownloadState(p) {
+  const file = p.engineDownload || path.join(p.root, 'engine-download.json');
+  const data = readJson(file);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  return {
+    asset: typeof data.asset === 'string' ? data.asset : null,
+    url: typeof data.url === 'string' ? data.url : null,
+    state: typeof data.state === 'string' ? data.state : null,
+    failed: data.failed === true,
+    error: typeof data.error === 'string' ? data.error : '',
+    attempt: Number.isInteger(data.attempt) ? data.attempt : null,
+    attempts: Number.isInteger(data.attempts) ? data.attempts : null,
+    bytes: Number.isFinite(data.bytes) ? data.bytes : null,
+    total: Number.isFinite(data.total) ? data.total : null,
+    percent: Number.isFinite(data.percent) ? data.percent : null,
+    updated: typeof data.updated === 'string' ? data.updated : null
+  };
+}
+
+// Read the detached install job exactly like readUpdateState reads the
+// one-click upgrade: the worker writes an exit marker, and a dead worker
+// without one is a failed job, not an endless "running" lock.
+export function readInstallJobState(p, {now = Date.now} = {}) {
+  const files = installJobFiles(p);
+  const saved = readJson(files.state);
+  const stamp = typeof now === 'function' ? now() : now;
+  if (!saved) {
+    return {
+      state: 'idle', action: null, version: null, from: null, to: null, attempt: null,
+      startedAt: null, finishedAt: null, workerPid: null, exit: null,
+      error: '', detail: '', errorText: '', logTail: '', progress: null
+    };
+  }
+  const exitText = fs.existsSync(files.exit) ? String(fs.readFileSync(files.exit, 'utf8')).trim() : '';
+  const exit = exitText === '' ? null : Number(exitText);
+  const savedState = saved.state || 'idle';
+  let state = savedState;
+  let error = typeof saved.error === 'string' ? saved.error : '';
+  if (state === 'running') {
+    if (Number.isInteger(exit)) {
+      state = exit === 0 ? 'done' : 'failed';
+      if (exit !== 0) {
+        error = exit === 124
+          ? `命令超时（超过 ${Math.round(INSTALL_WORKER_TIMEOUT_MS / 60000)} 分钟）`
+          : `命令退出码 ${exit}`;
+      }
+    } else if (!processAlive(saved.workerPid)) {
+      // The worker writes the exit marker before exiting, so a missing marker
+      // and a dead pid mean it was killed or the machine restarted.
+      state = 'failed';
+      error = '安装进程已退出，未留下完成标记';
+    } else if (saved.startedAt && Number.isFinite(Date.parse(saved.startedAt)) && stamp - Date.parse(saved.startedAt) > INSTALL_RUNNING_LIMIT) {
+      state = 'failed';
+      error = `初始化超时（超过 ${Math.round(INSTALL_RUNNING_LIMIT / 60000)} 分钟）`;
+    }
+  }
+  const finished = state === 'running' ? null : (saved.finishedAt || new Date(stamp).toISOString());
+  if (state !== savedState) {
+    try {
+      atomic(files.state, JSON.stringify({...saved, state, finished, ...(error ? {error} : {})}, null, 2) + '\n');
+    } catch { /* the poll result is still useful */ }
+  }
+  const tail = tailFile(files.log, {lines: state === 'running' ? 16 : 250, maxBytes: state === 'running' ? 8000 : 160000});
+  const rawTail = String(tail?.text || '');
+  const download = readEngineDownloadState(p);
+  return {
+    state,
+    action: saved.action || 'setup',
+    version: saved.version || saved.to || null,
+    from: saved.from || null,
+    to: saved.to || null,
+    attempt: Number.isInteger(saved.attempt) ? saved.attempt : 1,
+    startedAt: saved.startedAt || null,
+    finishedAt: finished,
+    workerPid: saved.workerPid || null,
+    exit,
+    error,
+    detail: lastLogLine(rawTail),
+    errorText: [error, lastLogLine(rawTail)].filter(Boolean).join('：'),
+    logTail: redact(rawTail.replace(/\r/g, '\n')).slice(-4000),
+    progress: download && !download.failed ? download : null,
+    ...(download && download.failed ? {downloadFailed: true, downloadError: download.error || ''} : {})
+  };
+}
+
+// Spawn the same detached worker the one-click upgrade uses. The worker keeps
+// running if Magpie replaces its plugin host mid-activation, and the console
+// follows install-job.json instead of holding a 180-second child timeout.
+export function startInstallJob({repoRoot, p = paths(repoRoot), action = 'setup', attempt = 1, log = console.log, environment = process.env} = {}) {
+  const files = installJobFiles(p);
+  const {command, args} = installerCommand(repoRoot, 'setup');
+  if (!fs.existsSync(args[0])) throw new Error(`找不到 ${args[0]}`);
+  const worker = path.join(here, 'update-worker.js');
+  if (!fs.existsSync(worker)) throw new Error('缺少 update-worker.js，无法在后台初始化；请重新安装插件');
+  fs.mkdirSync(p.root, {recursive: true, mode: 0o700});
+  fs.rmSync(files.exit, {force: true});
+  fs.writeFileSync(files.log, '', {mode: 0o600});
+  const installed = readJson(p.installation)?.version || null;
+  const manifest = readJson(path.join(repoRoot, 'package.json'))?.version || null;
+  const child = spawn(process.execPath, [worker, command, JSON.stringify(args), files.log, files.exit], {
+    cwd: repoRoot,
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: {...environment, TERM: 'dumb', BRIDGE_WORKER_TIMEOUT_MS: String(INSTALL_WORKER_TIMEOUT_MS)}
+  });
+  child.on('error', (error) => log(`install worker spawn failed: ${error.message}`));
+  child.unref();
+  const state = {
+    state: 'running',
+    action,
+    attempt,
+    version: manifest,
+    from: installed,
+    to: manifest,
+    startedAt: new Date().toISOString(),
+    workerPid: child.pid,
+    log: files.log,
+    exit: files.exit
+  };
+  atomic(files.state, JSON.stringify(state, null, 2) + '\n');
+  log(`install job started: action=${action} pid=${child.pid}`);
+  return state;
+}
+
+async function waitForInstallJob(p, {pollMs = 600} = {}) {
+  for (;;) {
+    const job = readInstallJobState(p);
+    if (job.state !== 'running') {
+      const files = installJobFiles(p);
+      const tail = tailFile(files.log, {lines: 400, maxBytes: 240000});
+      const stdout = String(tail?.text || '').replace(/\r/g, '\n');
+      if (job.state === 'done') return {ok: true, code: 0, stdout, stderr: '', error: '', job};
+      return {ok: false, code: Number.isInteger(job.exit) ? job.exit : null, stdout, stderr: '', error: job.error || '后台初始化失败', detail: job.detail || '', job};
+    }
+    await wait(pollMs);
+  }
+}
 
 function run(command, args, {timeout = 15000} = {}) {
   return new Promise((resolve) => {
@@ -209,20 +385,40 @@ function repositoryUrl(root) {
   return match ? `https://github.com/${match[1]}/${match[2]}` : '';
 }
 
+// Remember the last model Magpie actually connected so the console can offer
+// a one-click reconnect after Magpie resets connection.json (for example when
+// a plugin update reloads the agent). Only the model id is kept locally.
+function rememberLastModel(p, model) {
+  if (!p?.lastModel || typeof model !== 'string' || !model.trim()) return;
+  try {
+    const saved = readJson(p.lastModel);
+    if (saved?.model === model) return;
+    atomic(p.lastModel, JSON.stringify({model, updated: new Date().toISOString()}, null, 2) + '\n');
+  } catch { /* best effort */ }
+}
+
 function safeConnection(repoRoot) {
-  const data = readConnection(paths(repoRoot).connections);
-  if (!data) return {exists: false};
+  const p = paths(repoRoot);
+  const data = readConnection(p.connections);
+  if (!data) return {exists: false, blank: false};
+  const enabled = data.enabled === true;
+  const model = typeof data.model === 'string' ? data.model : null;
+  if (enabled && model) rememberLastModel(p, model);
   return {
     exists: true,
-    enabled: data.enabled === true,
-    model: typeof data.model === 'string' ? data.model : null,
+    enabled,
+    // `{}` (or any object without a live connection) is what Magpie may leave
+    // after reloading an agent: surface it separately so the console can say
+    // "connection is empty" instead of only "not connected".
+    blank: !enabled && !data.gateway && !data.key && !data.model,
+    model,
     models: Array.isArray(data.models) ? data.models.length : 0,
     // `models` above is a count for the overview. The console also needs the
     // catalogue itself to edit display names while the gateway is offline.
     modelList: Array.isArray(data.models)
       ? data.models
-        .filter((model) => model && typeof model.id === 'string' && model.id)
-        .map((model) => ({id: model.id, name: typeof model.name === 'string' && model.name ? model.name : model.id}))
+        .filter((entry) => entry && typeof entry.id === 'string' && entry.id)
+        .map((entry) => ({id: entry.id, name: typeof entry.name === 'string' && entry.name ? entry.name : entry.id}))
       : [],
     gateway: typeof data.gateway === 'string' ? data.gateway : null
   };
@@ -364,14 +560,29 @@ async function overview(repoRoot, port) {
     ? {
       version: savedAutoSetup.version,
       state: savedAutoSetup.state || null,
+      attempt: Number.isInteger(savedAutoSetup.attempt) ? savedAutoSetup.attempt : null,
       startedAt: savedAutoSetup.startedAt || null,
       finishedAt: savedAutoSetup.finishedAt || null,
-      error: savedAutoSetup.error || null
+      error: savedAutoSetup.error || null,
+      logTail: typeof savedAutoSetup.log === 'string' ? savedAutoSetup.log.slice(-2000) : ''
     }
     : null;
+  const packageIntegrity = readJson(path.join(repoRoot, 'integrity.json'));
+  const targetEngineVersion = typeof packageIntegrity?.engineVersion === 'string' && packageIntegrity.engineVersion
+    ? packageIntegrity.engineVersion : null;
+  const installedVersion = typeof installation?.version === 'string' ? installation.version : null;
+  const connection = safeConnection(repoRoot);
+  const lastModel = readJson(p.lastModel)?.model || null;
+  const installJobState = readInstallJobState(p);
   return {
     now: new Date().toISOString(),
-    version: typeof installation?.version === 'string' ? installation.version : null,
+    // `version` stays the installed backend version for older callers; the
+    // console also receives the plugin package version so an unfinished
+    // upgrade is visible instead of showing only the old 0.2.x number.
+    version: installedVersion,
+    packageVersion: version,
+    upgradePending: version !== installedVersion,
+    targetEngineVersion,
     installation: installation ? {
       version: installation.version || null,
       installed: installation.installed || null,
@@ -379,6 +590,16 @@ async function overview(repoRoot, port) {
       source: installation.source || null
     } : null,
     autoSetup,
+    installJob: {
+      state: installJobState.state,
+      action: installJobState.action,
+      startedAt: installJobState.startedAt,
+      finishedAt: installJobState.finishedAt,
+      error: installJobState.error,
+      detail: installJobState.detail
+    },
+    engineDownload: readEngineDownloadState(p),
+    lastModel,
     runtime: runtime ? {
       state: runtime.state || null,
       // version is the build the supervisor process was started from. After a
@@ -406,12 +627,13 @@ async function overview(repoRoot, port) {
       pid: enginePid,
       alive: !!enginePid && alive(enginePid),
       expected: engineCommand.includes('cursor-magpie-bridge'),
-      version: installedEngineVersion(repoRoot, installation)
+      version: installedEngineVersion(repoRoot, installation),
+      targetVersion: targetEngineVersion
     },
     launchAgent: agent,
     platform: platform.platform,
     serviceSupported: platform.serviceSupported,
-    connection: safeConnection(repoRoot),
+    connection,
     cursor: (() => {
       const version = grokBuildVersionFor({root: p.root, home: p.home});
       return {version, ...cursorCompatibility(version)};
@@ -448,31 +670,6 @@ async function overview(repoRoot, port) {
   };
 }
 
-function capture(child, resolve) {
-  let stdout = '';
-  let stderr = '';
-  let settled = false;
-  let timer = null;
-  const clip = (text) => text.length > 60000 ? text.slice(-60000) : text;
-  const finish = (value) => {
-    if (settled) return;
-    settled = true;
-    if (timer) clearTimeout(timer);
-    resolve({...value, stdout, stderr});
-  };
-  child.stdout?.on('data', (chunk) => { stdout = clip(stdout + chunk); });
-  child.stderr?.on('data', (chunk) => { stderr = clip(stderr + chunk); });
-  child.once('error', (error) => finish({ok: false, code: null, error: String(error.message || error)}));
-  child.once('close', (code) => finish(code === 0
-    ? {ok: true, code: 0, error: ''}
-    : {ok: false, code, error: `命令退出码 ${code ?? '未知'}`}));
-  timer = setTimeout(() => {
-    if (settled) return;
-    try { child.kill('SIGTERM'); } catch {}
-    finish({ok: false, code: null, error: '命令超时（180 秒）', timedOut: true});
-  }, ACTION_TIMEOUT);
-}
-
 function installerCommand(repoRoot, action) {
   const p = paths(repoRoot);
   if (!platform.IS_WIN) {
@@ -484,32 +681,43 @@ function installerCommand(repoRoot, action) {
   return {command: process.execPath, args: [path.join(repoRoot, 'install.js'), action]};
 }
 
-export function runSetup(repoRoot) {
+// Start (or attach to) the detached install job and wait for its state file.
+// The HTTP request no longer owns the installer: a Magpie host reload or a page
+// refresh must not kill an upgrade mid-activation, and a slow engine download
+// is no longer truncated at 180 seconds.
+export function runSetup(repoRoot, {action = 'setup'} = {}) {
   if (!platform.serviceSupported) {
     return Promise.resolve({ok: false, code: null, stdout: '', stderr: '', error: `当前平台（${platform.platform}）暂不支持自动安装后台服务`});
   }
-  const {command, args} = installerCommand(repoRoot, 'setup');
-  if (!fs.existsSync(args[0])) {
-    return Promise.resolve({ok: false, code: null, stdout: '', stderr: '', error: `找不到 ${args[0]}`});
+  const p = paths(repoRoot);
+  try {
+    const current = readInstallJobState(p);
+    if (current.state !== 'running') startInstallJob({repoRoot, p, action});
+  } catch (error) {
+    return Promise.resolve({ok: false, code: null, stdout: '', stderr: '', error: String(error?.message || error)});
   }
-  return new Promise((resolve) => {
-    const child = spawn(command, args, {
-      cwd: repoRoot,
-      env: {...process.env, TERM: 'dumb'},
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true
-    });
-    capture(child, resolve);
-  });
+  return waitForInstallJob(p);
+}
+
+// A failure is worth one automatic retry only when it can plausibly succeed on
+// the next attempt (network hiccup, timeout, interrupted transfer). A bad hash,
+// a 404 or a certificate refusal is deterministic and stops immediately.
+export function isTransientInstallError(text) {
+  const value = String(text || '');
+  if (!value) return false;
+  if (/HTTP\s*(400|401|403|404|410)\b/i.test(value)) return false;
+  if (/SHA-256|证书|版本不一致|缺少 integrity|无法在|暂不支持|找不到 Magpie|权限|EACCES|EPERM|语法|标记块/i.test(value)) return false;
+  return /下载失败|网络|超时|timed out|timeout|curl|fetch|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNRESET|socket|reset by peer|TLS|SSL|502|503|504|429|HTTP 5\d\d/i.test(value);
 }
 
 // First install and plugin upgrades (a Magpie marketplace update replaces the
 // package without running setup) are initialised and started automatically, so
 // the user never has to press 启动 first. The state file keeps the console
 // informed and stops host reloads or a second panel from starting another
-// installer for the same version; a failed attempt is reported once instead of
-// retrying in a loop (the user can still press 启动 to retry).
-export function maybeAutoSetup(repoRoot, {log = console.log, setup = runSetup, alive: isAlive = alive, now = Date.now} = {}) {
+// installer for the same version; a transient download failure gets one
+// automatic retry after a short backoff, while a deterministic failure is
+// reported once instead of retrying in a loop (the user can still press 启动).
+export function maybeAutoSetup(repoRoot, {log = console.log, setup = runSetup, alive: isAlive = alive, now = Date.now, sleep = wait, retryDelayMs = AUTO_SETUP_RETRY_MS} = {}) {
   if (!platform.serviceSupported) return Promise.resolve({state: 'skipped', reason: 'unsupported'});
   const p = paths(repoRoot);
   const installation = readJson(p.installation);
@@ -518,44 +726,73 @@ export function maybeAutoSetup(repoRoot, {log = console.log, setup = runSetup, a
   const saved = readJson(p.autoSetup);
   if (saved?.version === version) {
     if (saved.state === 'running' && Number.isInteger(saved.pid) && (saved.pid === process.pid || isAlive(saved.pid))) return Promise.resolve(saved);
-    if (saved.state === 'failed') return Promise.resolve(saved);
+    if (saved.state === 'failed') {
+      const attempts = Number(saved.attempt) || 1;
+      if (attempts >= AUTO_SETUP_ATTEMPTS || !isTransientInstallError(saved.error)) return Promise.resolve(saved);
+    }
   }
+  const priorFailed = saved?.version === version && saved.state === 'failed';
+  const attempt = priorFailed ? Math.min((Number(saved.attempt) || 1) + 1, AUTO_SETUP_ATTEMPTS) : 1;
+  const writeState = (entry) => {
+    try { atomic(p.autoSetup, JSON.stringify(entry, null, 2) + '\n'); }
+    catch (error) { log(`auto setup state write failed: ${error.message}`); }
+  };
   const startedAt = new Date(now()).toISOString();
-  const entry = {version, state: 'running', pid: process.pid, startedAt};
-  try { atomic(p.autoSetup, JSON.stringify(entry, null, 2)); } catch (error) { log(`auto setup state write failed: ${error.message}`); }
-  log(`auto setup: installing v${version}`);
-  return Promise.resolve()
+  writeState({version, state: 'running', pid: process.pid, attempt, startedAt});
+  log(`auto setup: installing v${version}${attempt > 1 ? ` (attempt ${attempt}/${AUTO_SETUP_ATTEMPTS})` : ''}`);
+  const runAttempt = (currentAttempt, stamp) => Promise.resolve()
     .then(() => setup(repoRoot))
-    .then((result) => {
+    .then(async (result) => {
       const current = readJson(p.autoSetup);
       if (current?.version !== version || current?.pid !== process.pid) return current || {state: 'skipped'};
       const logText = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
-      const detail = logText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).at(-1) || '';
+      const detail = lastLogLine(logText);
       const baseError = result.error || '后台初始化失败';
-      // The captured child reports a generic exit code; surface its last line
+      // The worker reports a generic exit code; surface its last line
       // (the download/certificate error the installer printed) to the console.
       const error = /^命令(退出码|超时)/.test(baseError) && detail
         ? `${baseError}：${detail.slice(0, 240)}`
         : baseError;
-      const next = result.ok
-        ? {version, state: 'ok', pid: null, startedAt, finishedAt: new Date(now()).toISOString()}
-        : {
-          version, state: 'failed', pid: null, startedAt, finishedAt: new Date(now()).toISOString(),
-          error, log: logText.slice(-4000)
-        };
-      try { atomic(p.autoSetup, JSON.stringify(next, null, 2)); } catch { /* the console still reports the live failure */ }
-      log(`auto setup: ${next.state}${next.error ? ` (${next.error})` : ''}`);
+      if (result.ok) {
+        const next = {version, state: 'ok', pid: null, attempt: currentAttempt, startedAt: stamp, finishedAt: new Date(now()).toISOString()};
+        writeState(next);
+        log('auto setup: ok');
+        return next;
+      }
+      if (currentAttempt < AUTO_SETUP_ATTEMPTS && isTransientInstallError(error)) {
+        const nextAttempt = currentAttempt + 1;
+        const delay = Math.max(0, Number(retryDelayMs) || 0);
+        writeState({
+          version, state: 'running', pid: process.pid, attempt: nextAttempt,
+          startedAt: new Date(now()).toISOString(),
+          retryAt: new Date(now() + delay).toISOString()
+        });
+        log(`auto setup: retrying in ${Math.round(delay / 1000)}s (attempt ${nextAttempt}/${AUTO_SETUP_ATTEMPTS})`);
+        if (delay > 0) await sleep(delay);
+        const waiting = readJson(p.autoSetup);
+        if (waiting?.version !== version || waiting?.pid !== process.pid || Number(waiting?.attempt) !== nextAttempt) {
+          return waiting || {state: 'skipped'};
+        }
+        return runAttempt(nextAttempt, new Date(now()).toISOString());
+      }
+      const next = {
+        version, state: 'failed', pid: null, attempt: currentAttempt, startedAt: stamp,
+        finishedAt: new Date(now()).toISOString(), error, log: logText.slice(-4000)
+      };
+      writeState(next);
+      log(`auto setup: failed (${error})`);
       return next;
     })
     .catch((error) => {
       const next = {
-        version, state: 'failed', pid: null, startedAt, finishedAt: new Date(now()).toISOString(),
-        error: String(error?.message || error)
+        version, state: 'failed', pid: null, attempt: currentAttempt, startedAt: stamp,
+        finishedAt: new Date(now()).toISOString(), error: String(error?.message || error)
       };
-      try { atomic(p.autoSetup, JSON.stringify(next, null, 2)); } catch { /* best effort */ }
+      writeState(next);
       log(`auto setup: failed (${next.error})`);
       return next;
     });
+  return runAttempt(attempt, startedAt);
 }
 
 // One-click upgrades run the installer in a detached worker: Magpie replaces
@@ -896,7 +1133,7 @@ export async function resetBridge(repoRoot, {
   const result = await setup(repoRoot);
   return {
     ...result,
-    error: result.ok ? '' : (result.error || '重新安装或启动后台服务失败'),
+    error: result.ok ? '' : [result.error || '重新安装或启动后台服务失败', result.detail].filter(Boolean).join('：'),
     reset: {backup, backedUp, processes: stragglers, restore: cleared.restore, warnings}
   };
 }
@@ -968,6 +1205,55 @@ function readBody(req, {limit = MAX_BODY} = {}) {
     req.on('error', (error) => {
       if (settled) return;
       settled = true;
+      reject(error);
+    });
+  });
+}
+
+// Binary uploads (manual engine import) are streamed to disk instead of being
+// buffered in memory: a release asset is up to ~45 MB unpacked.
+function readBinaryBody(req, file, {limit = ENGINE_IMPORT_LIMIT} = {}) {
+  return new Promise((resolve, reject) => {
+    let fd;
+    try { fd = fs.openSync(file, 'w', 0o600); }
+    catch (error) { reject(error); return; }
+    let size = 0;
+    let settled = false;
+    const fail = (message, statusCode) => {
+      if (settled) return;
+      settled = true;
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+      const error = new Error(message);
+      error.statusCode = statusCode;
+      reject(error);
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        req.resume();
+        fail(`引擎文件过大（上限 ${Math.round(limit / 1024 / 1024)} MB）`, 413);
+        return;
+      }
+      try { fs.writeSync(fd, chunk); }
+      catch (error) { fail(String(error?.message || error), 500); }
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      try { fs.closeSync(fd); } catch { /* already closed */ }
+      if (size === 0) {
+        const error = new Error('未收到引擎文件');
+        error.statusCode = 400;
+        reject(error);
+        return;
+      }
+      resolve({size});
+    });
+    req.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      try { fs.closeSync(fd); } catch { /* already closed */ }
       reject(error);
     });
   });
@@ -1108,8 +1394,17 @@ export function createControlServer({
     return status;
   }
 
+  function installJobNow() {
+    return readInstallJobState(paths(repoRoot), {now});
+  }
+
+  function runningInstallJob() {
+    const job = installJobNow();
+    return job.state === 'running' ? job : null;
+  }
+
   function busyActive() {
-    return !!busy || !!cleanupRunning();
+    return !!busy || !!cleanupRunning() || !!runningInstallJob();
   }
 
   // The detached worker finishes outside this process, so the overview and
@@ -1125,6 +1420,18 @@ export function createControlServer({
     databaseCache = {at: 0, data: null, deep: false};
     databasePending = null;
     overviewCache = {at: 0, data: null, pending: null};
+  }
+
+  // The install worker finishes outside this process; drop the cached
+  // overview once so the version card reflects the result immediately.
+  let installJobSeen = 'idle';
+  function noteInstallJobFinished(job) {
+    const signature = `${job?.state || 'idle'}|${job?.finishedAt || ''}`;
+    if (signature === installJobSeen) return;
+    installJobSeen = signature;
+    if (job?.state === 'done' || job?.state === 'failed') {
+      overviewCache = {at: 0, data: null, pending: null};
+    }
   }
 
   function beginBusy(label) {
@@ -1145,22 +1452,38 @@ export function createControlServer({
   }
 
   function busyInfo() {
+    const job = runningInstallJob();
+    const jobProgress = job?.progress ? {...job.progress} : null;
+    const jobExtra = job ? {action: job.action, ...(jobProgress ? {progress: jobProgress} : {})} : {};
     if (busy) {
       return {
         label: busy.label,
         startedAt: new Date(busy.startedAt).toISOString(),
-        elapsedMs: Math.max(0, now() - busy.startedAt)
+        elapsedMs: Math.max(0, now() - busy.startedAt),
+        ...jobExtra
       };
     }
     const running = cleanupRunning();
-    if (!running) return null;
-    const started = Date.parse(running.startedAt);
-    return {
-      label: '数据库清理',
-      startedAt: running.startedAt,
-      elapsedMs: Math.max(0, now() - (Number.isFinite(started) ? started : now())),
-      phase: running.phase || ''
-    };
+    if (running) {
+      const started = Date.parse(running.startedAt);
+      return {
+        label: '数据库清理',
+        startedAt: running.startedAt,
+        elapsedMs: Math.max(0, now() - (Number.isFinite(started) ? started : now())),
+        phase: running.phase || '',
+        ...jobExtra
+      };
+    }
+    if (job) {
+      const started = Date.parse(job.startedAt);
+      return {
+        label: INSTALL_JOB_ACTIONS[job.action] || '后台初始化',
+        startedAt: job.startedAt || new Date(now()).toISOString(),
+        elapsedMs: Math.max(0, now() - (Number.isFinite(started) ? started : now())),
+        ...jobExtra
+      };
+    }
+    return null;
   }
 
   function busyReply(res) {
@@ -1425,11 +1748,14 @@ export function createControlServer({
 
       if (req.method === 'GET' && url.pathname === '/api/status') {
         noteCleanupFinished();
+        const job = installJobNow();
+        noteInstallJobFinished(job);
         return sendJson(res, 200, {
           ok: true,
           overview: await cachedOverview(),
           busy: busyInfo(),
-          cleanup: cleanupSnapshot()
+          cleanup: cleanupSnapshot(),
+          job
         });
       }
 
@@ -1887,14 +2213,42 @@ export function createControlServer({
             const stopped = await stopBridge(repoRoot);
             // Starting on top of a live engine would replace its port/state
             // under it; a failed stop must abort the restart.
-            result = stopped.failures.length
-              ? {ok: false, code: null, stdout: '', stderr: '', error: `后台未能完全停止，未执行重启：${stopped.failures.join('；')}`, stop: stopped}
-              : await runSetup(repoRoot);
+            if (stopped.failures.length) {
+              result = {ok: false, code: null, stdout: '', stderr: '', error: `后台未能完全停止，未执行重启：${stopped.failures.join('；')}`, stop: stopped};
+            } else if (!platform.serviceSupported) {
+              result = {ok: false, code: null, stdout: '', stderr: '', error: `当前平台（${platform.platform}）暂不支持自动安装后台服务`};
+            } else {
+              try {
+                startInstallJob({repoRoot, action: 'restart'});
+                result = {
+                  ok: true, pending: true, code: 0, stdout: '', stderr: '', error: '',
+                  job: readInstallJobState(paths(repoRoot), {now})
+                };
+              } catch (error) {
+                result = {ok: false, code: null, stdout: '', stderr: '', error: String(error?.message || error)};
+              }
+            }
           } else if (action === 'reset') {
             // The last-resort path: it keeps going when the normal stop leaves
             // processes behind, and it never lets a corrupted journal block
             // the fresh install (see resetBridge).
             result = await resetBridge(repoRoot);
+          } else if (action === 'start') {
+            // The installer is a detached job; the request returns as soon as
+            // the worker starts and the console follows /api/status.
+            if (!platform.serviceSupported) {
+              result = {ok: false, code: null, stdout: '', stderr: '', error: `当前平台（${platform.platform}）暂不支持自动安装后台服务`};
+            } else {
+              try {
+                startInstallJob({repoRoot, action: 'start'});
+                result = {
+                  ok: true, pending: true, code: 0, stdout: '', stderr: '', error: '',
+                  job: readInstallJobState(paths(repoRoot), {now})
+                };
+              } catch (error) {
+                result = {ok: false, code: null, stdout: '', stderr: '', error: String(error?.message || error)};
+              }
+            }
           } else {
             result = await runSetup(repoRoot);
           }
@@ -1903,6 +2257,67 @@ export function createControlServer({
           overviewCache = {at: Date.now(), data: result.overview, pending: null};
           return sendJson(res, 200, result);
         } finally {
+          endBusy(busyEntry);
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/engine/import') {
+        if (busyActive()) return busyReply(res);
+        const p = paths(repoRoot);
+        const integrity = readJson(path.join(repoRoot, 'integrity.json'));
+        if (!integrity?.platforms) return sendJson(res, 400, {ok: false, error: '缺少 integrity.json，无法校验引擎文件'});
+        const key = platform.integrityKeyFor();
+        const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-engine-import-'));
+        const busyEntry = beginBusy('导入引擎');
+        try {
+          const upload = path.join(tempDir, 'upload.part');
+          const {size} = await readBinaryBody(req, upload);
+          const head = Buffer.alloc(2);
+          const handle = fs.openSync(upload, 'r');
+          try { fs.readSync(handle, head, 0, 2, 0); } finally { fs.closeSync(handle); }
+          const gz = head[0] === 0x1f && head[1] === 0x8b;
+          if (gz && engineAssetCompression(integrity, key) !== 'gzip') {
+            return sendJson(res, 400, {ok: false, error: '当前平台需要未压缩的引擎可执行文件，请选择正确的 Release 资产'});
+          }
+          const name = gz ? engineAssetName(integrity, key) : engineBinaryName(integrity, key);
+          const staged = path.join(tempDir, name);
+          fs.renameSync(upload, staged);
+          log(`engine import: received ${name} (${size} bytes)`);
+          // engine-assets resolves paths with `target` (the install dir); the
+          // console's paths() names it `share`.
+          const enginePaths = {home: p.home, root: p.root, target: p.share};
+          // localOnly: a rejected file must fail immediately instead of
+          // falling back to a download that hides the import mistake.
+          const verified = await ensureEngine({
+            source: repoRoot, p: enginePaths, integrity, localOnly: true,
+            environment: {...process.env, CURSOR_BRIDGE_ENGINE_ASSET_DIR: tempDir},
+            log: (line) => log(`engine import: ${line}`)
+          });
+          const cache = engineCachePath(enginePaths, integrity, key);
+          if (path.resolve(verified.path) !== path.resolve(cache)) {
+            // A plain executable is verified in the asset directory; keep a
+            // copy in the cache so the next setup needs no download.
+            fs.mkdirSync(path.dirname(cache), {recursive: true, mode: 0o700});
+            const copy = `${cache}.import-${process.pid}-${Date.now().toString(36)}`;
+            fs.copyFileSync(verified.path, copy);
+            fs.chmodSync(copy, 0o755);
+            fs.renameSync(copy, cache);
+          }
+          // Drop any leftover archive beside the cache entry; only the plain
+          // verified binary is kept.
+          try { fs.rmSync(path.join(path.dirname(cache), engineAssetName(integrity, key)), {force: true}); } catch { /* best effort */ }
+          startInstallJob({repoRoot, p, action: 'import'});
+          const job = readInstallJobState(p, {now});
+          log(`engine import verified (${verified.origin}), install job started`);
+          return sendJson(res, 200, {
+            ok: true, pending: true,
+            engine: {name: engineBinaryName(integrity, key), digest: verified.digest, origin: verified.origin},
+            job
+          });
+        } catch (error) {
+          return sendJson(res, error.statusCode || 400, {ok: false, error: String(error.message || error)});
+        } finally {
+          try { fs.rmSync(tempDir, {recursive: true, force: true}); } catch { /* best effort */ }
           endBusy(busyEntry);
         }
       }
@@ -1956,7 +2371,8 @@ export function createControlServer({
           if (!pid || !alive(pid)) {
             const setup = await runSetup(repoRoot);
             if (!setup.ok) {
-              return sendJson(res, 500, {ok: false, error: setup.error || '后台服务启动失败', stdout: setup.stdout, stderr: setup.stderr});
+              const error = [setup.error || '后台服务启动失败', setup.detail].filter(Boolean).join('：');
+              return sendJson(res, 500, {ok: false, error, stdout: setup.stdout, stderr: setup.stderr});
             }
           }
           await connectAgent(model);

@@ -31,12 +31,18 @@
     <button id="status" type="button">状态</button>
     <button id="restart" class="danger" type="button">重启</button>
     <button id="forceReset" class="danger" type="button" title="停止所有桥接进程，备份并重置运行态后全新启动">强制重置</button>
+    <button id="engineImport" type="button" hidden title="选择已下载的原生引擎 Release 资产（.gz）或解压后的可执行文件，校验后写入缓存并继续初始化">手动导入引擎</button>
+    <input id="engineFile" type="file" hidden accept=".gz,application/gzip,application/octet-stream">
     <span id="busy" class="busy" hidden>执行中，请稍候…</span>
     <button id="back" class="ghost right" type="button" title="回到 Magpie 面板修改控制端口">端口设置</button>
   </section>
 
   <div id="notice" class="notice" hidden></div>
   <pre id="output" class="output" hidden></pre>
+  <details id="installLog" class="card install-log-card" hidden>
+    <summary><h2>升级未完成 · 安装日志</h2><span class="hint">最近一次安装器的输出尾部</span></summary>
+    <pre id="installLogText" class="output"></pre>
+  </details>
 
   <section id="agentCard" class="card agent-card" hidden>
     <div class="card-head">
@@ -47,6 +53,7 @@
       <label><span class="label">Magpie 模型</span><span class="field select"><select id="agentModel"></select></span></label>
       <div class="form-actions">
         <button id="agentConnect" class="primary" type="button">连接模型</button>
+        <button id="agentReconnect" type="button" hidden>重连上次模型：<span id="agentReconnectModel"></span></button>
         <span id="agentHint" class="hint"></span>
       </div>
     </div>

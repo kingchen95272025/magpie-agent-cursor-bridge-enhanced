@@ -5,7 +5,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {atomic,restoreProxy} from './lib/settings.js';
-import {paths,run,verifyPackageFiles,verifyEngine,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock,repositorySlug,pluginRegistration} from './lib/install.js';
+import {paths,run,verifyPackageFiles,verifyEngine,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock,repositorySlug,pluginRegistration,writeActivationJournal,clearActivationJournal,recoverInterruptedActivation} from './lib/install.js';
 import {ensureEngine,pruneEngineCache} from './lib/engine-assets.js';
 import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix} from './lib/cursor-agent.js';
 import {installWindowsLaunchEntry,removeWindowsLaunchEntry} from './lib/windows-launch.js';
@@ -96,6 +96,11 @@ try {
         if(remoteFailed.length) console.warn(`警告：以下远端 SSH 主机的代理环境未能自动清理（${remoteFailed.join('、')}），请手动移除 ~/.magpie-cursor-bridge/ 与登录 profile 中的 magpie-cursor-bridge remote 标记块。`);
         console.log(`后台已卸载，Grok Build 代理已还原${wrapper.removed?'，Cursor CLI 包装器已移除':''}${hook.removed?'，Cursor 直接接管已关闭':''}${envHook.removed?'，Agents Window 代理环境注入已移除':''}${launchEntry?.restored?.length?'，Windows 开始菜单入口已恢复':''}${gateFix.removed?'，local-loop 覆盖已恢复':''}${orca.ok&&orca.removed?'，Orca 配置已清理':''}${entry.removed?(entry.reason==='missing-backup'?'，已删除 cursor-agent 包装器（官方备份缺失，请重新安装 CLI）':'，官方 cursor-agent 入口已恢复'):''}${grok.removed?'，grok 自定义模型配置已移除':''}${remoteCleaned?`，已清理 ${remoteCleaned} 台远端 SSH 配置`:''}。若从 Magpie 插件页安装，请同时移除该插件。证书、数据及恢复记录保留。`);
       } else {
+        // A previous setup killed mid-activation leaves a journal behind;
+        // restore the old service before anything slow (the engine download or
+        // a retry) so the console is not down for the whole attempt.
+        await recoverInterruptedActivation(p,{log:(line)=>console.log(line)});
+        try {fs.rmSync(path.join(p.root,'engine-download.json'),{force:true});} catch { /* stale progress */ }
         // Validate the text payload first: a broken package must fail before a
         // multi-megabyte engine download. The engine itself is resolved from a
         // local asset directory, a source checkout, the cache, or a release asset.
@@ -146,7 +151,21 @@ try {
           if(magpieReady) run(magpie,['plugin','add',p.target]);
           else console.log(`未找到 Magpie 可执行文件，请从 Magpie 插件页手动添加：${p.target}`);
         }
-        await activate(p,release,domain);
+        let previousInstallation=null;
+        try {previousInstallation=JSON.parse(fs.readFileSync(path.join(p.root,'installation.json'),'utf8'));} catch { /* first install */ }
+        writeActivationJournal(p,{version:manifest.version,previous:previousInstallation});
+        try {
+          await activate(p,release,domain);
+        } catch(error) {
+          // activate() already restores the previous plist/unit on a thrown
+          // failure; the journal only covers an abrupt kill.
+          clearActivationJournal(p);
+          throw error;
+        }
+        // Record the new installation before pruning old releases: an abrupt
+        // kill after this point must not look like an interrupted activation.
+        atomic(path.join(p.root,'installation.json'),JSON.stringify({version:manifest.version,release,source,installed:new Date().toISOString()},null,2));
+        clearActivationJournal(p);
         // Every platform stages the host runtime (~100 MB) on a version change;
         // keeping only the active release stops a handful of clicks from
         // filling the disk. stage() reuses an identical release, so this also
@@ -155,7 +174,6 @@ try {
         // The staged release owns its engine copy; older cached downloads are
         // dead weight once activation succeeded.
         pruneEngineCache(p,engine.path);
-        atomic(path.join(p.root,'installation.json'),JSON.stringify({version:manifest.version,release,source,installed:new Date().toISOString()},null,2));
         // The wrapper is cheap and idempotent, and it is what lets the CLI use
         // the same models. A missing cursor-agent is not an install failure: the
         // wrapper simply forwards to it once the user installs the CLI.

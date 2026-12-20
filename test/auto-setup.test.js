@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {maybeAutoSetup, paths} from '../control/server.js';
+import {maybeAutoSetup, isTransientInstallError, paths} from '../control/server.js';
 import {version} from '../version.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -119,17 +119,75 @@ test('a failed attempt is recorded and not retried automatically for the same ve
 
 test('a generic exit error carries the installer output line', async (t) => {
   fakeHome(t);
+  let calls = 0;
   const result = await maybeAutoSetup(repoRoot, {
     log: () => {},
-    setup: async () => ({
-      ok: false,
-      error: '命令退出码 1',
-      stdout: 'preparing\n',
-      stderr: '原生引擎下载失败：HTTP 404 Not Found\n'
-    })
+    setup: async () => {
+      calls += 1;
+      return {
+        ok: false,
+        error: '命令退出码 1',
+        stdout: 'preparing\n',
+        stderr: '原生引擎下载失败：HTTP 404 Not Found\n'
+      };
+    }
   });
   assert.equal(result.state, 'failed');
   assert.match(result.error, /^命令退出码 1：原生引擎下载失败：HTTP 404 Not Found/);
+  assert.equal(calls, 1, 'deterministic HTTP 404 is not retried');
+});
+
+test('a transient download failure gets one automatic retry', async (t) => {
+  const p = fakeHome(t);
+  const release = fakeRelease(path.join(p.share, 'releases', 'test-release'));
+  let calls = 0;
+  const logs = [];
+  const result = await maybeAutoSetup(repoRoot, {
+    log: (line) => logs.push(line),
+    retryDelayMs: 0,
+    setup: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {ok: false, error: '命令退出码 1', stdout: '', stderr: '原生引擎下载失败：curl 退出码 28：Operation timed out\n'};
+      }
+      fs.writeFileSync(p.installation, JSON.stringify({version, release, source: repoRoot}));
+      return {ok: true, stdout: 'installed', stderr: ''};
+    }
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.state, 'ok');
+  assert.equal(result.attempt, 2);
+  assert.ok(logs.some((line) => /retrying/i.test(line)));
+  const saved = JSON.parse(fs.readFileSync(p.autoSetup, 'utf8'));
+  assert.equal(saved.state, 'ok');
+  assert.equal(saved.attempt, 2);
+});
+
+test('a transient download failure stops after the single automatic retry', async (t) => {
+  const p = fakeHome(t);
+  let calls = 0;
+  const result = await maybeAutoSetup(repoRoot, {
+    log: () => {},
+    retryDelayMs: 0,
+    setup: async () => {
+      calls += 1;
+      return {ok: false, error: '命令退出码 1', stdout: '', stderr: '原生引擎下载失败：fetch 下载失败：ECONNRESET\n'};
+    }
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.state, 'failed');
+  assert.equal(result.attempt, 2);
+  assert.match(result.error, /^命令退出码 1：原生引擎下载失败/);
+  const saved = JSON.parse(fs.readFileSync(p.autoSetup, 'utf8'));
+  assert.equal(saved.state, 'failed');
+  assert.equal(saved.attempt, 2);
+  const again = await maybeAutoSetup(repoRoot, {
+    log: () => {},
+    retryDelayMs: 0,
+    setup: async () => { calls += 1; return {ok: true}; }
+  });
+  assert.equal(again.state, 'failed');
+  assert.equal(calls, 2, 'the automatic retry budget is exhausted');
 });
 
 test('a live installer from another host process blocks a duplicate attempt', async (t) => {
@@ -162,4 +220,12 @@ test('a dead installer record is replaced by a fresh attempt', async (t) => {
   });
   assert.equal(calls, 1);
   assert.equal(result.state, 'ok');
+});
+
+test('install failures are classified as transient or deterministic', () => {
+  assert.equal(isTransientInstallError('命令退出码 1：原生引擎下载失败：curl 退出码 28：Operation timed out'), true);
+  assert.equal(isTransientInstallError('命令退出码 1：原生引擎下载失败：fetch 下载失败：ECONNRESET'), true);
+  assert.equal(isTransientInstallError('命令退出码 1：原生引擎下载失败：下载文件的 SHA-256 不匹配（a != b）'), false);
+  assert.equal(isTransientInstallError('命令退出码 1：原生引擎下载失败：HTTP 404 Not Found'), false);
+  assert.equal(isTransientInstallError('证书未受信任'), false);
 });

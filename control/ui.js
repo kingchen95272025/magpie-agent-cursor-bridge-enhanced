@@ -65,12 +65,15 @@ Rules:
   let busy = null;
   let serverBusy = null;
   let cleanupJob = null;
+  let activeJob = null;
+  let jobPollTimer = null;
+  let jobReportedKey = '';
   let updatePollTimer = null;
   let updatePollFailures = 0;
   const CLEANUP_SEEN = 'cursor-bridge.cleanupSeen';
 
   function isBusy() {
-    return !!(busy || serverBusy || cleanupJob);
+    return !!(busy || serverBusy || cleanupJob || activeJob);
   }
 
   const CLEANUP_PHASES = {
@@ -350,9 +353,20 @@ Rules:
     return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
   }
 
+  function progressText(progress) {
+    if (!progress) return '';
+    const bytesText = Number.isFinite(progress.bytes) ? bytes(progress.bytes) : '';
+    const totalText = Number.isFinite(progress.total) && progress.total > 0 ? bytes(progress.total) : '';
+    if (Number.isFinite(progress.percent)) {
+      const detail = bytesText ? `（${bytesText}${totalText ? ` / ${totalText}` : ''}）` : '';
+      return `引擎下载 ${progress.percent}%${detail}`;
+    }
+    return bytesText ? `已下载 ${bytesText}` : '';
+  }
+
   function setBusy(value) {
     const locked = !!(value || isBusy());
-    for (const id of ['start', 'stop', 'status', 'restart', 'forceReset', 'agentConnect', 'saveModelNames', 'updateRun']) {
+    for (const id of ['start', 'stop', 'status', 'restart', 'forceReset', 'agentConnect', 'agentReconnect', 'engineImport', 'saveModelNames', 'updateRun']) {
       if ($(id)) $(id).disabled = locked;
     }
     for (const button of document.querySelectorAll('.row-save')) button.disabled = locked;
@@ -361,11 +375,16 @@ Rules:
       $('restart').disabled = true;
     }
     $('busy').hidden = !locked;
-    $('busy').textContent = serverBusy && !busy
-      ? (serverBusy.label === '数据库清理'
+    const progress = progressText(serverBusy?.progress);
+    if (!locked) {
+      $('busy').textContent = '';
+    } else if (serverBusy && !busy) {
+      $('busy').textContent = serverBusy.label === '数据库清理'
         ? `正在执行「数据库清理」${serverBusy.phase ? ` · ${cleanupPhaseText(serverBusy.phase)}` : ''} · 已耗时 ${cleanupElapsed(Date.now() - (serverBusy.elapsedMs || 0))}…`
-        : `正在执行「${serverBusy.label}」，请稍候…`)
-      : '执行中，请稍候…';
+        : `正在执行「${serverBusy.label}」${progress ? ` · ${progress}` : ''}，请稍候…`;
+    } else {
+      $('busy').textContent = progress ? `执行中 · ${progress}，请稍候…` : '执行中，请稍候…';
+    }
     updateDbControls();
   }
 
@@ -449,21 +468,26 @@ Rules:
       const select = $('agentModel');
       const previous = select.value;
       select.replaceChildren(...data.models.map((model) => new Option(model.name || model.id, model.id)));
+      const blank = lastOverview?.connection?.blank === true;
+      const lastModel = lastOverview?.lastModel || null;
       if (data.current) select.value = data.current;
       else if (previous) select.value = previous;
+      else if (blank && lastModel && data.models.some((model) => model.id === lastModel)) select.value = lastModel;
       agentModels = {at: Date.now(), models: data.models, connected: Array.isArray(data.connected) ? data.connected : null};
-      $('agentHint').textContent = data.models.length
-        ? '连接后模型会自动同步到 Grok Build 菜单'
-        : 'Magpie 里还没有可用的模型；可在 Magpie 添加供应商或模型后再连接';
+      $('agentHint').textContent = blank
+        ? `Magpie 连接配置为空（connection.json 为空对象）；请在 Magpie → Agents 重新选择模型${lastModel ? '，或点「重连上次模型」' : ''}`
+        : (data.models.length
+          ? '连接后模型会自动同步到 Grok Build 菜单'
+          : 'Magpie 里还没有可用的模型；可在 Magpie 添加供应商或模型后再连接');
     } catch (error) {
       agentModels = {at: 0, models: null, connected: null};
       $('agentHint').textContent = `读取模型失败：${error.message}`;
     }
   }
 
-  async function connectAgent() {
+  async function connectAgent(modelOverride) {
     if (isBusy()) return;
-    const model = $('agentModel').value;
+    const model = typeof modelOverride === 'string' && modelOverride ? modelOverride : $('agentModel').value;
     if (!model) {
       notice('请先选择一个模型', 'warning');
       return;
@@ -564,19 +588,55 @@ Rules:
     const needsModel = overview.serviceSupported !== false && (!overview.connection?.exists || !overview.connection?.enabled);
     $('agentCard').hidden = !needsModel;
     if (needsModel) loadAgentModels();
+    const lastModel = overview.lastModel || null;
+    const reconnect = $('agentReconnect');
+    if (reconnect) {
+      reconnect.hidden = !(needsModel && lastModel);
+      reconnect.dataset.model = lastModel || '';
+      const label = $('agentReconnectModel');
+      if (label) label.textContent = lastModel || '';
+    }
 
     const autoSetup = overview.autoSetup;
+    const download = overview.engineDownload;
+    const progress = download && !download.failed ? progressText(download) : '';
+    const packageVersion = overview.packageVersion || null;
+    const installedVersion = overview.version || overview.installation?.version || null;
+    const upgradePending = typeof overview.upgradePending === 'boolean'
+      ? overview.upgradePending
+      : (!!packageVersion && packageVersion !== installedVersion);
+    const engineVersion = overview.engine?.version || null;
+    const targetEngineVersion = overview.targetEngineVersion || overview.engine?.targetVersion || null;
+    const engineText = engineVersion
+      ? `${engineVersion}${targetEngineVersion && targetEngineVersion !== engineVersion ? ` → ${targetEngineVersion}` : ''}`
+      : (targetEngineVersion ? `— → ${targetEngineVersion}` : '—');
+    const upgradeSummary = `插件包 v${packageVersion || '未知'}，已安装后台 v${installedVersion || '未安装'}，引擎 ${engineVersion || '—'}${targetEngineVersion && targetEngineVersion !== engineVersion ? ` → ${targetEngineVersion}` : ''}`;
     const autoText = autoSetup?.state === 'running'
-      ? '正在自动初始化桥接后台（首次安装或升级），完成后会自动启动…'
+      ? `正在自动初始化桥接后台（v${packageVersion || autoSetup.version || '…'}）${progress ? ` · ${progress}` : ''}…`
       : (autoSetup?.state === 'failed'
-        ? `后台初始化失败：${autoSetup.error || '未知错误'}；请点「启动」重试。`
+        ? `后台初始化失败（升级未完成：${upgradeSummary}）：${autoSetup.error || '未知错误'}。恢复步骤：检查网络或代理后点「启动」重试；或点「手动导入引擎」选择已下载的 Release 资产；也可把引擎文件放到 CURSOR_BRIDGE_ENGINE_ASSET_DIR 目录后重试。`
         : '');
+    const connectionBlank = overview.connection?.blank === true;
+    const jobRunning = overview.installJob?.state === 'running';
     const warning = runtime?.warning || runtime?.reason || '';
     if (warning) notice(warning, runtime?.state === 'error' ? 'error' : 'warning');
     else if (autoText) {
       notice(autoText, autoSetup.state === 'failed' ? 'error' : 'info');
       $('notice').dataset.auto = autoSetup.state;
+    } else if (upgradePending && !jobRunning) {
+      notice(`升级未完成：${upgradeSummary}。请点「启动」重试，或点「手动导入引擎」选择已下载的 Release 资产。`, 'warning');
+    } else if (connectionBlank) {
+      notice(`Magpie 连接配置为空（connection.json 为空对象）：请在 Magpie → Agents 重新选择模型${lastModel ? '，或点「重连上次模型」' : ''}。`, 'warning');
     } else if (!quiet || $('notice').dataset.kind === 'warning' || $('notice').dataset.auto) notice('');
+
+    const importButton = $('engineImport');
+    if (importButton) importButton.hidden = !(upgradePending || autoSetup?.state === 'failed' || overview.engineDownload?.failed === true);
+    const installLog = $('installLog');
+    if (installLog) {
+      const logText = autoSetup?.state === 'failed' && autoSetup.logTail ? autoSetup.logTail : '';
+      installLog.hidden = !logText;
+      if (logText) $('installLogText').textContent = prettyText(logText);
+    }
 
     serviceSupported = overview.serviceSupported !== false;
     for (const id of ['start', 'restart']) {
@@ -605,7 +665,6 @@ Rules:
     // A background process started by an older plugin build ignores settings
     // fields it does not know about. Make that visible instead of letting a
     // save look applied when the running supervisor cannot see it.
-    const installedVersion = overview.version || overview.installation?.version || null;
     const runtimeVersion = runtime?.version || null;
     const versionMismatch = !!(installedVersion && runtimeVersion && runtimeVersion !== installedVersion);
     const versionText = installedVersion || '—';
@@ -641,7 +700,6 @@ Rules:
       + ` 控制台「请求协议选择」：${configuredProtocolLabel}。${networkSource ? ` ${networkSource}。` : ''}`
       + (protocolMismatch ? ' 当前实际协议与所选协议不一致：桥接正在自动重载 Grok Build Agent Host 完成切换（约 2–4 秒）；若长时间未变化，请查看后台日志。' : '');
 
-    const engineVersion = overview.engine?.version || null;
     const overviewRoot = $('overview');
     overviewRoot.replaceChildren(
       overviewSection('运行状态', [
@@ -686,14 +744,25 @@ Rules:
         item('后端端口', endpointText(runtime?.backend), {mono: true, title: runtime?.backend || ''})
       ]),
       overviewSection('版本与环境', [
-        item('版本', versionMismatch ? `${versionText} · 后台 ${runtimeVersion}` : versionText, {
+        item('插件包', packageVersion || '—', {
           mono: true,
-          tone: versionMismatch ? 'warn' : '',
-          title: versionMismatch ? '后台进程仍在运行旧版本：重启后台后，新参数才会生效' : ''
+          title: packageVersion ? '当前加载的插件包版本（version.js / package.json）' : ''
         }),
-        item('引擎版本', engineVersion || '—', {
+        item('已安装后台', `${versionText}${upgradePending ? ' · 升级未完成' : ''}${versionMismatch ? ` · 运行中 ${runtimeVersion}` : ''}`, {
           mono: true,
-          title: engineVersion ? '随当前安装发布的底层原生引擎版本（integrity.json 的 engineVersion）' : ''
+          tone: upgradePending || versionMismatch ? 'warn' : '',
+          title: upgradePending
+            ? `插件包为 v${packageVersion || '未知'}，已安装后台仍为 v${installedVersion || '未安装'}；请点「启动」重试，或「手动导入引擎」。`
+            : (versionMismatch ? '后台进程仍在运行旧版本：重启后台后，新参数才会生效' : '')
+        }),
+        item('引擎版本', engineVersion
+          ? `${engineVersion}${targetEngineVersion && targetEngineVersion !== engineVersion ? ` → ${targetEngineVersion}` : ''}`
+          : (targetEngineVersion ? `— → ${targetEngineVersion}` : '—'), {
+          mono: true,
+          tone: targetEngineVersion && engineVersion && targetEngineVersion !== engineVersion ? 'warn' : '',
+          title: engineVersion
+            ? '随当前安装发布的底层原生引擎版本（integrity.json 的 engineVersion）；箭头后为插件包要求的目标版本'
+            : ''
         }),
         item('release', overview.installation?.release
           ? (releaseName(overview.installation.release) || shorten(prettyPath(overview.installation.release)))
@@ -1095,6 +1164,7 @@ Rules:
       render(data.overview, {quiet});
       maybeReportCleanup(data);
       setBusy(!!busy);
+      if (data.job?.state === 'running' && !activeJob) startJobWatcher(data.job);
       // Non-blocking: the switches in the settings card need both CLI states,
       // but a slow `--version` probe must not delay the status render.
       loadAgentCli();
@@ -1114,6 +1184,107 @@ Rules:
     box.hidden = false;
     box.dataset.kind = kind;
     box.textContent = text;
+  }
+
+  function jobLabel(action) {
+    return {auto: '自动初始化', start: '启动', restart: '重启', reset: '强制重置', setup: '后台初始化', import: '手动导入引擎'}[action] || '后台初始化';
+  }
+
+  function showJobProgress(job) {
+    const label = jobLabel(job.action);
+    const progress = progressText(job.progress);
+    $('busy').hidden = false;
+    $('busy').textContent = `正在执行「${label}」${progress ? ` · ${progress}` : ''}，请稍候…`;
+    output(`$ ${label}\n后台执行中${progress ? `：${progress}` : '…'}`);
+  }
+
+  // The installer runs in a detached worker; follow /api/status until the job
+  // state file reports done/failed. Survives page refreshes: loadStatus starts
+  // the same watcher when it sees a running job.
+  function startJobWatcher(job) {
+    if (!job || job.state !== 'running') return;
+    const identity = (entry) => `${entry?.startedAt || ''}|${entry?.workerPid || ''}|${entry?.action || ''}`;
+    if (activeJob && identity(activeJob) === identity(job)) return;
+    if (jobPollTimer) clearTimeout(jobPollTimer);
+    activeJob = {...job};
+    serverBusy = {
+      label: jobLabel(job.action),
+      startedAt: job.startedAt || new Date().toISOString(),
+      elapsedMs: 0,
+      action: job.action,
+      ...(job.progress ? {progress: job.progress} : {})
+    };
+    setBusy(!!busy);
+    showJobProgress(job);
+    const tick = async () => {
+      jobPollTimer = null;
+      let data;
+      try {
+        data = await api('/api/status');
+      } catch (error) {
+        if (error?.stale) return;
+        jobPollTimer = setTimeout(tick, 2000);
+        return;
+      }
+      serverBusy = data.busy || null;
+      if (data.overview) render(data.overview, {quiet: true});
+      const current = data.job || null;
+      if (current && current.state === 'running') {
+        activeJob = {...current};
+        showJobProgress(current);
+        setBusy(!!busy);
+        jobPollTimer = setTimeout(tick, 800);
+        return;
+      }
+      const label = jobLabel(current?.action || activeJob?.action);
+      activeJob = null;
+      const tail = current?.logTail || '';
+      if (current?.state === 'done') {
+        output(`[成功] ${label}完成\n${tail}`.trim());
+        notice(`${label}完成`, 'ok');
+      } else {
+        const error = current ? `${current.error || '安装失败'}${current.detail ? `：${current.detail}` : ''}` : '安装任务状态丢失';
+        output(`[失败] ${error}\n${tail}`.trim(), 'error');
+        notice(`${label}失败：${error}`, 'error');
+      }
+      setBusy(!!busy);
+      loadStatus({quiet: true});
+    };
+    jobPollTimer = setTimeout(tick, 400);
+  }
+
+  async function uploadEngineFile(file) {
+    if (!file || isBusy()) return;
+    busy = '导入引擎';
+    setBusy(true);
+    notice('');
+    output(`正在上传并校验引擎文件：${file.name}（${bytes(file.size)}）…`);
+    try {
+      const response = await fetch(apiPath('/api/engine/import'), {
+        method: 'POST',
+        headers: {'content-type': 'application/octet-stream', [tokenHeader]: TOKEN},
+        body: file,
+        cache: 'no-store'
+      });
+      let data = null;
+      try { data = await response.json(); } catch { /* non-JSON error body */ }
+      if (response.status === 403 && data?.error === '控制口令无效') {
+        if (reloadForStaleToken()) return;
+      }
+      if (!response.ok || !data || data.ok === false) {
+        throw new Error(data?.error || `HTTP ${response.status}`);
+      }
+      output(`[成功] 引擎文件已导入${data.engine?.digest ? '，SHA-256 校验通过' : ''}，正在初始化后台…`);
+      notice('引擎文件校验通过，正在初始化后台…');
+      if (data.job) startJobWatcher(data.job);
+    } catch (error) {
+      output(`[失败] 导入引擎失败：${error.message}`, 'error');
+      notice(`导入引擎失败：${error.message}`, 'error');
+    } finally {
+      busy = null;
+      setBusy(false);
+      loadStatus({quiet: true});
+    }
   }
 
   async function runAction(action) {
@@ -1144,6 +1315,14 @@ Rules:
     notice('');
     try {
       const result = await api('/api/action', {method: 'POST', body: {action}});
+      if (result.pending && result.job) {
+        // The installer is a detached worker; the HTTP request returns as soon
+        // as it starts and this page follows the job state file.
+        output(`$ ${command}\n已转入后台执行…`);
+        if (result.overview) render(result.overview);
+        startJobWatcher(result.job);
+        return;
+      }
       const text = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
       output(`${result.ok ? '[成功]' : '[失败]'} ${result.error || ''}\n${text || '（无输出）'}`.trim(), result.ok ? '' : 'error');
       if (result.overview) render(result.overview);
@@ -3378,6 +3557,22 @@ Rules:
       if (event.target === $('resetDialog')) $('resetDialog').close();
     });
     $('agentConnect').addEventListener('click', connectAgent);
+    $('agentReconnect').addEventListener('click', () => {
+      const model = $('agentReconnect').dataset.model || '';
+      if (!model) return;
+      if ([...$('agentModel').options].some((option) => option.value === model)) $('agentModel').value = model;
+      connectAgent(model);
+    });
+    $('engineImport').addEventListener('click', () => {
+      if (isBusy()) return;
+      const input = $('engineFile');
+      input.value = '';
+      input.click();
+    });
+    $('engineFile').addEventListener('change', () => {
+      const file = $('engineFile').files?.[0];
+      if (file) uploadEngineFile(file);
+    });
     const repo = window.__BRIDGE_REPO__ || '';
     if (repo) {
       $('github').href = repo;
@@ -3675,9 +3870,13 @@ Rules:
   function startPolling() {
     clearTimeout(pollTimer);
     const tick = async () => {
-      if (document.visibilityState === 'visible' && !busy) await loadStatus({quiet: true});
-      // A hidden panel or an idle bridge does not need five-second polling.
-      const delay = document.visibilityState === 'visible' ? 5000 : 30000;
+      if (document.visibilityState === 'visible' && !busy && !activeJob) await loadStatus({quiet: true});
+      // A hidden panel does not need polling; a running install job polls
+      // through its own watcher, while other server jobs refresh a bit faster
+      // so download progress stays current.
+      const delay = document.visibilityState === 'visible'
+        ? (serverBusy || cleanupJob ? 1500 : 5000)
+        : 30000;
       pollTimer = setTimeout(tick, delay);
     };
     pollTimer = setTimeout(tick, 5000);

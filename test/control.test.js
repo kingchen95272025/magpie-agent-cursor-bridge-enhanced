@@ -4,9 +4,12 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import {createHash} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, stopBridge} from '../control/server.js';
+import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge} from '../control/server.js';
+import {version} from '../version.js';
 import {HOOK_BEGIN, envFileFor} from '../lib/cursor-agent.js';
 import {BLOCK_BEGIN, BLOCK_END} from '../lib/grok-cli.js';
 import platformModule from '../lib/platform.js';
@@ -1104,9 +1107,9 @@ test('busy state is visible on /api/status and later actions get a structured 40
   }));
   const fakeRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-control-repo-'));
   t.after(() => fs.rmSync(fakeRepo, {recursive: true, force: true}));
-  // Hold the action long enough for a second request to observe the lock.
-  fs.writeFileSync(path.join(fakeRepo, 'setup.command'), '#!/bin/sh\nsleep 0.8\nexit 0\n', {mode: 0o755});
-  fs.writeFileSync(path.join(fakeRepo, 'install.js'), 'setTimeout(() => process.exit(0), 800);\n');
+  // Hold the job long enough for a second request to observe the lock.
+  fs.writeFileSync(path.join(fakeRepo, 'setup.command'), '#!/bin/sh\nsleep 1.2\nexit 0\n', {mode: 0o755});
+  fs.writeFileSync(path.join(fakeRepo, 'install.js'), 'setTimeout(() => process.exit(0), 1200);\n');
 
   const {server, port} = await createControlServer({repoRoot: fakeRepo, port: 0, log: () => {}});
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -1117,10 +1120,17 @@ test('busy state is visible on /api/status and later actions get a structured 40
   const idle = JSON.parse((await request(port, {path: '/api/status', headers})).body);
   assert.equal(idle.busy, null);
 
-  const pending = request(port, {
+  // The action starts a detached job and returns immediately; the job state
+  // file (and /api/status) is what reports the lock and the result.
+  const started = await request(port, {
     method: 'POST', path: '/api/action', headers,
     body: JSON.stringify({action: 'restart'})
   });
+  assert.equal(started.status, 200, started.body);
+  const startedBody = JSON.parse(started.body);
+  assert.equal(startedBody.ok, true);
+  assert.equal(startedBody.pending, true);
+  assert.equal(startedBody.job.state, 'running');
   let locked = null;
   const until = Date.now() + 3000;
   while (Date.now() < until) {
@@ -1128,7 +1138,7 @@ test('busy state is visible on /api/status and later actions get a structured 40
     if (info.busy) { locked = info.busy; break; }
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
-  assert.ok(locked, 'the lock became visible while the action was still running');
+  assert.ok(locked, 'the lock became visible while the job was still running');
   assert.equal(locked.label, '重启');
   assert.equal(typeof locked.startedAt, 'string');
   assert.ok(locked.elapsedMs >= 0);
@@ -1143,10 +1153,16 @@ test('busy state is visible on /api/status and later actions get a structured 40
   assert.equal(blockedBody.busy.label, '重启');
   assert.match(blockedBody.error, /正在执行「重启」，请稍候/);
 
-  const done = await pending;
-  assert.equal(done.status, 200, done.body);
-  const after = JSON.parse((await request(port, {path: '/api/status', headers})).body);
-  assert.equal(after.busy, null, 'the lock is released when the action finishes');
+  let after = null;
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    after = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+    if (!after.busy) break;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+  assert.equal(after.busy, null, 'the lock is released when the job finishes');
+  assert.equal(after.job.state, 'done');
+  assert.equal(after.job.action, 'restart');
 });
 
 // The reset sweep must never touch the Magpie host (control/host.js), the
@@ -1324,6 +1340,195 @@ test('update worker records the installer exit code', async t => {
   assert.equal(code, 0);
   assert.equal(fs.readFileSync(exit, 'utf8').trim(), '0');
   assert.ok(fs.existsSync(log));
+});
+
+test('update worker enforces the total timeout and records exit 124', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-worker-timeout-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const log = path.join(dir, 'job.log');
+  const exit = path.join(dir, 'job.exit');
+  const worker = path.join(repoRoot, 'control/update-worker.js');
+  const code = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [worker, process.execPath, JSON.stringify(['-e', 'setInterval(() => {}, 1000)']), log, exit], {
+      stdio: 'ignore',
+      env: {...process.env, BRIDGE_WORKER_TIMEOUT_MS: '300'}
+    });
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  assert.equal(code, 0);
+  assert.equal(fs.readFileSync(exit, 'utf8').trim(), '124');
+  assert.match(fs.readFileSync(log, 'utf8'), /超过总时限/);
+});
+
+test('install job state follows the detached installer on disk', t => {
+  const {p} = resetHome(t);
+  fs.mkdirSync(p.root, {recursive: true});
+  assert.equal(readInstallJobState(p).state, 'idle');
+  const base = {
+    action: 'start', version: '0.2.95', from: '0.2.92', to: '0.2.95', attempt: 1,
+    startedAt: new Date().toISOString(), workerPid: process.pid,
+    log: p.installLog, exit: p.installExit
+  };
+  fs.writeFileSync(base.log, '正在下载原生引擎…\n');
+  fs.writeFileSync(p.installJob, JSON.stringify({...base, state: 'running'}));
+  fs.writeFileSync(p.engineDownload, JSON.stringify({state: 'downloading', attempt: 1, attempts: 3, bytes: 1600000, total: 11643750, percent: 13.8}));
+  const running = readInstallJobState(p);
+  assert.equal(running.state, 'running');
+  assert.equal(running.action, 'start');
+  assert.equal(running.progress.percent, 13.8);
+  assert.equal(running.progress.bytes, 1600000);
+
+  fs.writeFileSync(base.exit, '0\n');
+  const done = readInstallJobState(p);
+  assert.equal(done.state, 'done');
+  assert.equal(done.action, 'start');
+  assert.match(fs.readFileSync(p.installJob, 'utf8'), /"state": "done"/);
+
+  fs.writeFileSync(p.installJob, JSON.stringify({...base, state: 'running'}));
+  fs.writeFileSync(base.log, 'preparing\n原生引擎下载失败：fetch 下载失败：ECONNRESET（已尝试 3 次）\n请检查网络或代理\n');
+  fs.writeFileSync(p.installExit, '1\n');
+  fs.writeFileSync(p.engineDownload, JSON.stringify({state: 'failed', failed: true, error: '原生引擎下载失败：fetch 下载失败：ECONNRESET', percent: 42}));
+  const failed = readInstallJobState(p);
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.error, '命令退出码 1');
+  assert.equal(failed.detail, '原生引擎下载失败：fetch 下载失败：ECONNRESET（已尝试 3 次）');
+  assert.match(failed.errorText, /命令退出码 1：原生引擎下载失败：fetch 下载失败：ECONNRESET/);
+  assert.equal(failed.downloadFailed, true);
+  assert.match(failed.logTail, /ECONNRESET/);
+});
+
+test('install job state marks dead workers failed and stalled jobs timed out', t => {
+  const {p} = resetHome(t);
+  fs.mkdirSync(p.root, {recursive: true});
+  fs.writeFileSync(p.installJob, JSON.stringify({state: 'running', action: 'start', startedAt: new Date().toISOString(), workerPid: 99999999, log: p.installLog, exit: p.installExit}));
+  const dead = readInstallJobState(p);
+  assert.equal(dead.state, 'failed');
+  assert.match(dead.error, /未留下完成标记/);
+  fs.rmSync(p.installExit, {force: true});
+  const stale = new Date(Date.now() - 50 * 60 * 1000).toISOString();
+  fs.writeFileSync(p.installJob, JSON.stringify({state: 'running', action: 'start', startedAt: stale, workerPid: process.pid, log: p.installLog, exit: p.installExit}));
+  const timedOut = readInstallJobState(p);
+  assert.equal(timedOut.state, 'failed');
+  assert.match(timedOut.error, /初始化超时/);
+});
+
+test('manual engine import verifies a gzip asset and starts setup', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-import-'));
+  const previousHome = process.env.CURSOR_BRIDGE_HOME;
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  const previousData = process.env.XDG_DATA_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  process.env.XDG_CONFIG_HOME = path.join(home, 'xdg-config');
+  process.env.XDG_DATA_HOME = path.join(home, 'xdg-data');
+  t.after(() => {
+    for (const [key, value] of [['CURSOR_BRIDGE_HOME', previousHome], ['XDG_CONFIG_HOME', previousXdg], ['XDG_DATA_HOME', previousData]]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(home, {recursive: true, force: true});
+  });
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-import-repo-'));
+  t.after(() => fs.rmSync(repo, {recursive: true, force: true}));
+  const key = platformModule.integrityKeyFor();
+  const suffix = key.startsWith('win32-') ? '.exe' : '';
+  const binaryName = `cursor-magpie-bridge-0.2.99-${key}${suffix}`;
+  const assetName = `${binaryName}.gz`;
+  const content = Buffer.from(`fake-engine-${key}`);
+  const digest = createHash('sha256').update(content).digest('hex');
+  const integrity = {
+    version: '9.9.9', engineVersion: '0.2.99', platforms: {[key]: digest},
+    engineAssets: {baseUrl: 'https://example.test/releases/download', files: {[key]: {release: 'v9.9.9', name: assetName}}}
+  };
+  fs.writeFileSync(path.join(repo, 'integrity.json'), JSON.stringify(integrity, null, 2));
+  fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({name: 'magpie-agent-cursor-bridge', version: '9.9.9', repository: {url: 'https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced'}}));
+  fs.writeFileSync(path.join(repo, 'setup.command'), '#!/bin/sh\nexit 0\n', {mode: 0o755});
+  fs.writeFileSync(path.join(repo, 'install.js'), 'process.exit(0);\n');
+  const {server, port} = await createControlServer({repoRoot: repo, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+
+  const rejected = await request(port, {
+    method: 'POST', path: '/api/engine/import', headers: {...headers, 'content-type': 'application/octet-stream'},
+    body: 'not-an-engine'
+  });
+  assert.equal(rejected.status, 400, rejected.body);
+  assert.match(JSON.parse(rejected.body).error, /原生引擎校验失败/);
+
+  const accepted = await request(port, {
+    method: 'POST', path: '/api/engine/import', headers: {...headers, 'content-type': 'application/octet-stream'},
+    body: zlib.gzipSync(content)
+  });
+  assert.equal(accepted.status, 200, accepted.body);
+  const acceptedBody = JSON.parse(accepted.body);
+  assert.equal(acceptedBody.pending, true);
+  assert.equal(acceptedBody.engine.digest, digest);
+  assert.equal(acceptedBody.job.action, 'import');
+
+  let job = null;
+  const until = Date.now() + 8000;
+  while (Date.now() < until) {
+    const data = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+    if (data.job && data.job.state !== 'running') { job = data.job; break; }
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+  assert.equal(job?.state, 'done', JSON.stringify(job));
+  const p = paths(repo);
+  const cache = path.join(p.share, 'engine-cache', key, binaryName);
+  assert.ok(fs.existsSync(cache), 'the verified engine is stored in the cache');
+  assert.deepEqual(fs.readFileSync(cache), content);
+});
+
+test('console overview reports plugin, installed backend and target engine versions', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+  const status = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.equal(status.overview.version, '9.9.9');
+  assert.equal(status.overview.packageVersion, version);
+  assert.equal(status.overview.upgradePending, true);
+  const integrity = JSON.parse(fs.readFileSync(path.join(repoRoot, 'integrity.json'), 'utf8'));
+  assert.equal(status.overview.targetEngineVersion, integrity.engineVersion);
+  assert.equal(status.overview.engine.targetVersion, integrity.engineVersion);
+  assert.equal(status.overview.lastModel, 'group/opus');
+  assert.equal(status.overview.connection.blank, false);
+
+  // Magpie may reset connection.json to {} when a plugin update reloads the agent.
+  const p = paths(repoRoot);
+  fs.mkdirSync(path.dirname(p.connections[0]), {recursive: true});
+  fs.writeFileSync(p.connections[0], '{}\n');
+  const {server: second, port: secondPort} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => second.close(resolve)));
+  const secondPage = await request(secondPort, {path: '/'});
+  const secondToken = secondPage.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const blank = JSON.parse((await request(secondPort, {path: '/api/status', headers: {'x-magpiebridge-token': secondToken}})).body);
+  assert.equal(blank.overview.connection.blank, true);
+  assert.equal(blank.overview.connection.enabled, false);
+  assert.equal(blank.overview.lastModel, 'group/opus');
+});
+
+test('console exposes manual engine import and last-model reconnect controls', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  for (const id of ['engineImport', 'engineFile', 'agentReconnect', 'agentReconnectModel', 'installLog', 'installLogText']) {
+    assert.match(html, new RegExp(`id="${id}"`), `console control: ${id}`);
+  }
+  assert.match(ui, /\/api\/engine\/import/);
+  assert.match(ui, /\$\('engineImport'\)\.addEventListener\('click'/);
+  assert.match(ui, /\$\('agentReconnect'\)\.addEventListener\('click'/);
+  assert.match(ui, /后台初始化失败（升级未完成/);
+  assert.match(ui, /手动导入引擎/);
 });
 
 // The stop guard only signals pids whose command line carries the marker, so a

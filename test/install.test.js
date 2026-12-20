@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import zlib from 'node:zlib';
-import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot,repositorySlug,pluginRegistration} from '../lib/install.js';
-import {ensureEngine,pruneEngineCache,engineAssetName,engineAssetCompression,engineBinaryName,engineAssetUrl,engineCachePath} from '../lib/engine-assets.js';
+import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot,repositorySlug,pluginRegistration,writeActivationJournal,clearActivationJournal,recoverInterruptedActivation} from '../lib/install.js';
+import {ensureEngine,pruneEngineCache,defaultDownload,engineAssetName,engineAssetCompression,engineBinaryName,engineAssetUrl,engineCachePath} from '../lib/engine-assets.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
 const source=fileURLToPath(new URL('..',import.meta.url));
@@ -760,6 +761,257 @@ test('engine cache pruning keeps the engine that was just staged',t=>{
  assert.equal(pruneEngineCache(p,keep),2);
  assert.deepEqual(fs.readdirSync(path.dirname(keep)),['current']);
  assert.equal(fs.existsSync(path.join(p.target,'engine-cache','other-key')),false);
+});
+
+async function localAssetServer(t,handler) {
+ const server=http.createServer(handler);
+ await new Promise((resolve)=>server.listen(0,'127.0.0.1',resolve));
+ t.after(()=>new Promise((resolve)=>{try{server.closeAllConnections?.();}catch{ /* already closed */} server.close(resolve);}));
+ return `http://127.0.0.1:${server.address().port}/asset`;
+}
+
+test('ensureEngine resumes a partial download after a transient failure',async t=>{
+ const p=fakePaths(t),fixture=packageFixture(t);
+ const key=platformModule.integrityKeyFor();
+ const binary=engineBinaryName(fixture.integrity,key);
+ const cache=engineCachePath(p,fixture.integrity,key);
+ const content=fs.readFileSync(fixture.engine);
+ fs.rmSync(fixture.engine);
+ const sizes=[];
+ let downloads=0;
+ const download=async(seen,target,options)=>{
+  downloads+=1;
+  assert.equal(seen,engineAssetUrl(fixture.integrity,key,{}));
+  assert.equal(target,`${cache}.part`);
+  const existing=fs.existsSync(target)?fs.readFileSync(target):Buffer.alloc(0);
+  sizes.push(existing.length);
+  if(downloads===1) {
+   const half=Math.floor(content.length/2);
+   fs.writeFileSync(target,content.subarray(0,half));
+   options?.onProgress?.({bytes:half,percent:50});
+   throw new Error('curl 退出码 28：Operation timed out');
+  }
+  fs.writeFileSync(target,Buffer.concat([existing,content.subarray(existing.length)]));
+  options?.onProgress?.({bytes:content.length,percent:100});
+ };
+ let sleeps=0;
+ const result=await ensureEngine({source:fixture.dir,p,integrity:fixture.integrity,download,environment:{},sleep:async()=>{sleeps+=1;}});
+ assert.equal(downloads,2);
+ assert.equal(sleeps,1,'the retry waits between attempts');
+ assert.deepEqual(sizes,[0,Math.floor(content.length/2)],'the second attempt resumes the partial file');
+ assert.equal(result.origin,'download');
+ assert.equal(hash(result.path),fixture.digest);
+ assert.deepEqual(fs.readdirSync(path.dirname(result.path)),[binary]);
+ assert.equal(fs.existsSync(path.join(p.root,'engine-download.json')),false,'progress is cleared after success');
+});
+
+test('ensureEngine reports the final download error after all attempts',async t=>{
+ const p=fakePaths(t),fixture=packageFixture(t);
+ fs.rmSync(fixture.engine);
+ let attempts=0;
+ const download=async()=>{attempts+=1;throw new Error('fetch 下载失败：ECONNRESET');};
+ await assert.rejects(
+  ensureEngine({source:fixture.dir,p,integrity:fixture.integrity,download,environment:{},sleep:async()=>{}}),
+  /原生引擎下载失败：fetch 下载失败：ECONNRESET（已尝试 3 次）/
+ );
+ assert.equal(attempts,3);
+ const state=JSON.parse(fs.readFileSync(path.join(p.root,'engine-download.json'),'utf8'));
+ assert.equal(state.state,'failed');
+ assert.equal(state.failed,true);
+ assert.match(state.error,/原生引擎下载失败/);
+});
+
+test('ensureEngine accepts a gzip release asset directly from the offline directory',async t=>{
+ const p=fakePaths(t),fixture=packageFixture(t);
+ const key=platformModule.integrityKeyFor();
+ const suffix=key.startsWith('win32-')?'.exe':'';
+ const plain=`cursor-magpie-bridge-${fakeVersion}-${key}${suffix}`;
+ const integrity={...fixture.integrity,engineAssets:{...fixture.integrity.engineAssets,files:{[key]:{release:`v${version}`,name:`${plain}.gz`}}}};
+ const archive=zlib.gzipSync(fs.readFileSync(fixture.engine));
+ fs.rmSync(fixture.engine);
+ const directory=temp(t);
+ const asset=path.join(directory,`${plain}.gz`);
+ fs.writeFileSync(asset,archive);
+ const result=await ensureEngine({source:fixture.dir,p,integrity,environment:{CURSOR_BRIDGE_ENGINE_ASSET_DIR:directory}});
+ assert.equal(result.origin,'local');
+ assert.equal(result.path,engineCachePath(p,integrity,key));
+ assert.equal(hash(result.path),fixture.digest);
+ assert.ok(fs.existsSync(asset),'the downloaded archive stays untouched');
+ assert.deepEqual(fs.readdirSync(path.dirname(result.path)),[plain]);
+});
+
+test('ensureEngine cleans stale download temp files from aborted attempts',async t=>{
+ const p=fakePaths(t),fixture=packageFixture(t);
+ const key=platformModule.integrityKeyFor();
+ const target=engineCachePath(p,fixture.integrity,key);
+ const dir=path.dirname(target);
+ fs.mkdirSync(dir,{recursive:true});
+ const base=path.basename(target);
+ fs.writeFileSync(path.join(dir,`${base}.download-4242-old1`),'half');
+ fs.writeFileSync(path.join(dir,`${base}.unpacked`),'half');
+ fs.writeFileSync(path.join(dir,`${base}.old.part`),'old');
+ const content=fs.readFileSync(fixture.engine);
+ fs.rmSync(fixture.engine);
+ const result=await ensureEngine({source:fixture.dir,p,integrity:fixture.integrity,download:async(seen,file)=>fs.writeFileSync(file,content),environment:{}});
+ assert.equal(result.origin,'download');
+ assert.deepEqual(fs.readdirSync(dir),[base]);
+});
+
+test('defaultDownload resumes through the fetch fallback with Range',async t=>{
+ const content=Buffer.from('0123456789abcdefghijklmnopqrstuvwxyz'.repeat(200));
+ const ranges=[];
+ const url=await localAssetServer(t,(req,res)=>{
+  const match=/bytes=(\d+)-/.exec(req.headers.range||'');
+  ranges.push(req.headers.range||'');
+  if(match) {
+   const offset=Number(match[1]);
+   res.writeHead(206,{'content-length':content.length-offset,'content-range':`bytes ${offset}-${content.length-1}/${content.length}`});
+   res.end(content.subarray(offset));
+  } else {
+   res.writeHead(200,{'content-length':content.length});
+   res.end(content);
+  }
+ });
+ const target=path.join(temp(t),'asset.part');
+ fs.writeFileSync(target,content.subarray(0,500));
+ const progress=[];
+ await defaultDownload(url,target,{curl:null,idleMs:2000,totalMs:5000,onProgress:(info)=>progress.push(info)});
+ assert.equal(ranges[0],'bytes=500-');
+ assert.deepEqual(fs.readFileSync(target),content);
+ assert.ok(progress.some((info)=>info.percent===100),'progress reaches 100%');
+});
+
+test('defaultDownload restarts from zero when the range request is rejected',async t=>{
+ const content=Buffer.from('abcdefghij'.repeat(100));
+ const ranges=[];
+ const url=await localAssetServer(t,(req,res)=>{
+  ranges.push(req.headers.range||'');
+  if(req.headers.range) {res.writeHead(416,{'content-range':`bytes */${content.length}`});res.end();return;}
+  res.writeHead(200,{'content-length':content.length});
+  res.end(content);
+ });
+ const target=path.join(temp(t),'asset.part');
+ fs.writeFileSync(target,Buffer.from('garbage'));
+ await defaultDownload(url,target,{curl:null,idleMs:2000,totalMs:5000});
+ assert.equal(ranges.length,2);
+ assert.equal(ranges[0],'bytes=7-');
+ assert.equal(ranges[1],'');
+ assert.deepEqual(fs.readFileSync(target),content);
+});
+
+test('defaultDownload aborts a stalled fetch after the idle timeout',async t=>{
+ const url=await localAssetServer(t,(req,res)=>{
+  res.writeHead(200,{'content-length':1000000});
+  res.write(Buffer.from('partial'));
+ });
+ const target=path.join(temp(t),'asset.part');
+ const started=Date.now();
+ await assert.rejects(defaultDownload(url,target,{curl:null,idleMs:120,totalMs:5000}),/下载空闲超过/);
+ assert.ok(Date.now()-started<3000);
+});
+
+test('defaultDownload resumes with curl when a partial file exists',{skip:!platformModule.findExecutable(['curl'])},async t=>{
+ const content=Buffer.from('curl-resume-'.repeat(2000));
+ const ranges=[];
+ const url=await localAssetServer(t,(req,res)=>{
+  ranges.push(req.headers.range||'');
+  const match=/bytes=(\d+)-/.exec(req.headers.range||'');
+  if(match) {
+   const offset=Number(match[1]);
+   res.writeHead(206,{'content-length':content.length-offset,'content-range':`bytes ${offset}-${content.length-1}/${content.length}`});
+   res.end(content.subarray(offset));
+  } else {
+   res.writeHead(200,{'content-length':content.length});
+   res.end(content);
+  }
+ });
+ const previous={NO_PROXY:process.env.NO_PROXY,no_proxy:process.env.no_proxy};
+ process.env.NO_PROXY='127.0.0.1,localhost';
+ process.env.no_proxy='127.0.0.1,localhost';
+ t.after(()=>{
+  for(const key of ['NO_PROXY','no_proxy']) {
+   if(previous[key]===undefined) delete process.env[key];
+   else process.env[key]=previous[key];
+  }
+ });
+ const target=path.join(temp(t),'asset.part');
+ fs.writeFileSync(target,content.subarray(0,100));
+ await defaultDownload(url,target,{idleMs:3000,totalMs:10000});
+ assert.equal(ranges[0],'bytes=100-');
+ assert.deepEqual(fs.readFileSync(target),content);
+});
+
+test('activation recovery ignores a live owner or an already installed version',async t=>{
+ const p=fakePaths(t);
+ fs.mkdirSync(p.root,{recursive:true});
+ const journalFile=path.join(p.root,'activation.json');
+ fs.writeFileSync(journalFile,JSON.stringify({version:'9.9.9',pid:process.ppid,startedAt:new Date().toISOString(),previous:{version:'9.9.8',release:null}}));
+ const busy=await recoverInterruptedActivation(p,{log:()=>{},exec:()=>({status:1,stdout:'',stderr:''})});
+ assert.equal(busy.busy,true);
+ assert.ok(fs.existsSync(journalFile),'a live installer keeps its journal');
+ fs.writeFileSync(path.join(p.root,'installation.json'),JSON.stringify({version:'9.9.9',release:'/missing'}));
+ const dead=JSON.parse(fs.readFileSync(journalFile,'utf8'));
+ dead.pid=99999999;
+ fs.writeFileSync(journalFile,JSON.stringify(dead));
+ const installed=await recoverInterruptedActivation(p,{log:()=>{},exec:()=>({status:1,stdout:'',stderr:''})});
+ assert.equal(installed.recovered,false);
+ assert.equal(fs.existsSync(journalFile),false,'a journal for the installed version is stale');
+});
+
+test('activation journal restores the previous plist after an interrupted upgrade',{skip:!IS_DARWIN},async t=>{
+ const p=fakePaths(t);
+ fs.mkdirSync(path.dirname(p.plist),{recursive:true});
+ fs.mkdirSync(p.root,{recursive:true});
+ const oldRelease=path.join(p.target,'releases','0.2.94-old');
+ fs.mkdirSync(path.join(oldRelease,'bin'),{recursive:true});
+ fs.writeFileSync(path.join(oldRelease,'bridge.js'),'// old\n');
+ fs.writeFileSync(path.join(oldRelease,'bin',runtimeName),'runtime');
+ fs.writeFileSync(p.plist,'<plist>old</plist>');
+ const journal=writeActivationJournal(p,{version:'9.9.9',previous:{version:'9.9.8',release:oldRelease}});
+ assert.equal(journal.previous.plist,'<plist>old</plist>');
+ // Simulate the mid-activation kill: plist replaced, owner dead, old installation remains.
+ fs.writeFileSync(p.plist,'<plist>new</plist>');
+ fs.writeFileSync(path.join(p.root,'installation.json'),JSON.stringify({version:'9.9.8',release:oldRelease}));
+ fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});
+ fs.writeFileSync(path.join(p.root,'supervisor.lock/pid'),String(process.pid));
+ const saved=JSON.parse(fs.readFileSync(path.join(p.root,'activation.json'),'utf8'));
+ saved.pid=99999999;
+ fs.writeFileSync(path.join(p.root,'activation.json'),JSON.stringify(saved));
+ const calls=[];
+ const exec=(cmd,args)=>{calls.push({cmd,args});return {status:0,stdout:'',stderr:''};};
+ const result=await recoverInterruptedActivation(p,{log:()=>{},exec});
+ assert.equal(result.recovered,true);
+ assert.equal(fs.readFileSync(p.plist,'utf8'),'<plist>old</plist>');
+ assert.ok(calls.some(({args})=>args[0]==='bootout'));
+ assert.ok(calls.some(({args})=>args[0]==='bootstrap'&&args[2]===p.plist));
+ assert.equal(fs.existsSync(path.join(p.root,'activation.json')),false);
+});
+
+test('activation journal restores the previous systemd unit after an interrupted upgrade',{skip:!IS_LINUX},async t=>{
+ const p=fakePaths(t);
+ fs.mkdirSync(p.root,{recursive:true});
+ const oldRelease=path.join(p.target,'releases','0.2.94-old');
+ fs.mkdirSync(path.join(oldRelease,'bin'),{recursive:true});
+ fs.writeFileSync(path.join(oldRelease,'bridge.js'),'// old\n');
+ fs.writeFileSync(path.join(oldRelease,'bin',runtimeName),'runtime');
+ const unitPath=p.systemdUnit||platformModule.systemdUnitFor(p.home);
+ fs.mkdirSync(path.dirname(unitPath),{recursive:true});
+ fs.writeFileSync(unitPath,'[Unit]\nold=1\n');
+ fs.writeFileSync(path.join(p.root,'installation.json'),JSON.stringify({version:'9.9.8',release:oldRelease}));
+ const journal=writeActivationJournal(p,{version:'9.9.9',previous:{version:'9.9.8',release:oldRelease}});
+ assert.equal(journal.previous.unit,'[Unit]\nold=1\n');
+ fs.writeFileSync(unitPath,'[Unit]\nnew=1\n');
+ const saved=JSON.parse(fs.readFileSync(path.join(p.root,'activation.json'),'utf8'));
+ saved.pid=99999999;
+ fs.writeFileSync(path.join(p.root,'activation.json'),JSON.stringify(saved));
+ const calls=[];
+ const exec=(cmd,args)=>{calls.push({cmd,args});return {status:0,stdout:'',stderr:''};};
+ const result=await recoverInterruptedActivation(p,{log:()=>{},exec});
+ assert.equal(result.recovered,true);
+ assert.equal(fs.readFileSync(unitPath,'utf8'),'[Unit]\nold=1\n');
+ assert.ok(calls.some(({args})=>args.includes('daemon-reload')));
+ assert.ok(calls.some(({args})=>args.includes('enable')&&args.includes('--now')));
+ assert.equal(fs.existsSync(path.join(p.root,'activation.json')),false);
 });
 
 test('plugin registration recognises GitHub and npm specs as the same package',()=>{

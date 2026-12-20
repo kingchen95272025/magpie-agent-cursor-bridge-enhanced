@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.2.95（修复升级时引擎下载被 180 秒超时截断、临时文件残留与版本展示缺口；issue #43）
+
+- **修复（issue #43：macOS arm64 升级到 0.2.94 时引擎下载失败，后台停留在 0.2.92、残留两份 0.2.42 临时文件）**：
+  - **根因**：
+    - 控制台把 `setup` 子进程限制在固定 180 秒（`ACTION_TIMEOUT`，`capture()` 到点直接 `SIGTERM`），而引擎下载器自身允许 curl `--max-time 900`（15 分钟）；慢速下载到 13.8% 就被截断，被杀的进程不进入 `ensureEngine` 的清理分支，`.download-<pid>-<ts>` 临时文件永久残留（0.2.93 的 `darwin-arm64.gz` 资产 11,643,750 字节，13.8% ≈ 1.6 MB，与残留量级吻合）。`auto-setup` 与控制台「启动/重启」共用同一条路径。
+    - 下载器没有断点续传：每次尝试都是新临时文件名并从零开始；curl 失败后删除文件转 `fetch` 从头下载，而 `fetch` 没有超时/中断，网络挂起时会一直占满 180 秒再被杀。curl 的退出码与错误行（`stdio: inherit`）不进入异常文本，`fetch` 的 `error.cause` 丢失，最终只剩「请检查网络或代理」。
+    - 临时文件清理只在 `catch` 分支执行，`pruneEngineCache` 只在安装成功后执行，超时/失败/孤儿 curl 留下的文件不会清理。
+    - `install.js` 在 `ensureEngine → verifyEngine → initializeCertificate → stage → activate(stopJob)` 之前不触碰旧服务（下载校验期间旧服务本应继续运行）；但 `activate` 窗口被外部信号或 Magpie 宿主重载打断时只在抛错路径回滚， abrupt kill 会留下「旧服务已停、新服务未起、`installation.json` 仍是旧版本」的状态（与 issue 观察到的「后台未加载、原生引擎未运行、仍显示 0.2.92」吻合）。
+    - 控制台「版本」只显示 `installation.json`（已安装后台），不显示插件包版本（0.2.94）与目标引擎版本（0.2.42），也没有「升级未完成」标注与恢复步骤；`auto-setup.json` 已保存的日志未展示。
+    - `connection.json` 由 Magpie 写入（本仓库没有写它的路径，`setup` 也不碰它与 `bridge-settings.json`）；空对象 `{}` 在 `lib/config.js` `validate()` 判定为无效连接，`supervisor` 因此进入 `disconnected`。何时被清空需结合 Magpie 侧日志确认，控制台本次增加提示与一键重连。
+  - **下载器（`lib/engine-assets.js`）**：
+    - 固定 `.part` 断点文件：curl 使用 `-C -`，fetch 回退发送 `Range` 续传（206 追加、200 重写、416 重新从零下载一次）；解压/校验失败（SHA-256 不匹配、gzip 损坏）丢弃断点并从零重试；镜像拒绝 Range（curl 33 或 HTTP 416）自动去 `-C -` 重下一次。
+    - 外层最多 3 次尝试（网络类失败退避 1s/2s 后续传重试），curl `--max-time 600`、fetch 空闲超时 60s/总时长 10 分钟。
+    - 失败原因细化：捕获 curl 退出码与 stderr 错误行、展开 fetch `cause`，错误文本包含失败原因、已尝试次数、下载地址、跳过候选与手动导入提示。
+    - 残留清理：每次下载前清理旧版 `.download-*`、遗留 `.unpacked` 与不属于当前引擎的 `.part`；成功/失败路径清理当前临时文件；设置 `localOnly` 供手动导入校验使用，校验失败不会落到网络下载。
+    - 离线目录支持直接放 Release 的 `.gz` 资产：解压后在内存中校验 SHA-256 并写入 cache，不再要求手动解压。
+    - 下载进度写入 `engine-download.json`（状态、尝试次数、百分比、已下载/总字节，300ms 节流），成功后删除、失败保留。
+  - **分离式安装任务（`control/server.js`、`control/update-worker.js`）**：
+    - `auto-setup`、控制台「启动」「重启」、手动导入改为复用一键升级的分离 worker（`control/update-worker.js`）执行 `setup.command`；请求立即返回 `pending`，控制台轮询 `/api/status` 的 `job`（`install-job.json/log/exit`），不再持有 180 秒子进程超时，也不受 Magpie 插件宿主重载影响；`stop/status` 保持直连，连接模型/强制重置仍等待同一任务完成。
+    - worker 支持 `BRIDGE_WORKER_TIMEOUT_MS` 总时限（安装任务 40 分钟）：子进程独立进程组，超时先 `SIGTERM` 再 5 秒后 `SIGKILL` 整组（Windows 用 `taskkill /T /F`），退出码 124，不再留下孤儿 curl 写临时文件。
+    - `readInstallJobState` 与 `readUpdateState` 同构：worker 写结束标记，缺失标记且 pid 死亡判失败，超过 45 分钟判超时；输出尾部脱敏后供控制台显示；`busy` 状态来自任务文件，接口返回 `{busy, job, overview}`，并带下载进度。
+    - `maybeAutoSetup` 在瞬时下载失败（curl/fetch/超时/网络/5xx，且非 SHA-256、404、证书等确定性错误）时自动退避 15 秒重试 1 次（`attempt` 记录在 `auto-setup.json`），失败原因改为优先取真正的错误行而非最后一行「请检查网络或代理」提示。
+  - **激活崩溃安全（`install.js`、`lib/install.js`）**：
+    - `activate` 前写 `activation.json`（旧版本、release、plist/systemd unit/Windows 启动项快照）；`installation.json` 改为在 `activate` 成功后、`pruneReleases` 之前写入并及时清理 journal。
+    - 下一次 setup 获取安装锁后、下载前执行 `recoverInterruptedActivation`：若 journal 持有者已死且安装版本尚未到达目标版本，恢复旧 plist/unit/启动项并拉起旧 release（macOS `launchctl bootout + bootstrap`、Linux systemd `daemon-reload + enable --now`、Windows 重启旧 release 并恢复登录自启），再继续本次初始化；已安装目标版本或持有者仍存活时仅清理陈旧 journal。
+  - **控制台（`control/server.js`、`control/ui.js`、`control/ui.html`、`control/ui.css`）**：
+    - 总览「版本与环境」拆分为「插件包 / 已安装后台 / 引擎版本（已安装 → 目标）」；`overview` 新增 `packageVersion`、`upgradePending`、`targetEngineVersion`、`installJob`、`engineDownload`、`lastModel` 与 `connection.blank`。
+    - 「升级未完成」横幅给出三方版本与恢复步骤（启动重试 / 手动导入 / `CURSOR_BRIDGE_ENGINE_ASSET_DIR`），新增可折叠「安装日志」展示 `auto-setup.json` 的日志尾部；自动初始化/执行任务时在忙碌文字与输出区显示「引擎下载 xx%（已下载 / 总大小）」。
+    - 新增「手动导入引擎」：`POST /api/engine/import` 流式接收（上限 64 MB）`.gz` 或可执行文件 → 本机按包内 `integrity.json` 校验 SHA-256 → 写入引擎缓存 → 启动安装任务；校验失败立即返回具体原因。
+    - `connection.json` 为空对象时「连接模型」卡片提示「Magpie 连接配置为空」，记录上次成功连接的模型（`last-model.json`）并提供「重连上次模型」按钮；下拉自动选中该模型。
+  - **兼容性**：`install.js` 仍按原有顺序先下载校验再停旧服务；`bridge-settings.json`、`connection.json` 不被 setup 修改；不重建引擎。
+- **测试**：
+  - 新增下载器用例（断点续传、瞬时失败重试、最终失败原因与进度文件、离线目录 `.gz`、陈旧临时文件清理、fetch Range/416/空闲超时、curl 续传）、激活日志与恢复用例（存活/已安装跳过、macOS plist、Linux systemd unit）、auto-setup 重试与失败分类用例、控制台任务状态/死 worker/超时/worker 40 分钟时限、手动导入校验成功/失败、版本字段与 `connection.blank`/`lastModel`、UI 控件存在性断言。
+  - 插件全量 445 项（419 通过、26 项按平台跳过、0 失败）。
+- **实测**：
+  - 隔离环境夹具（模拟安装器分阶段写入 `engine-download.json` 10% → 50% → 85% 后完成）：`/api/status` 依次返回 `busy.label=启动` 与进度 10/50/85，任务完成 `exit=0`；`overview` 从 `installed 0.2.94 / upgradePending=true` 变为 `installed 0.2.95 / upgradePending=false`。
+  - 真实浏览器（ego lite）打开隔离夹具的升级未完成页面：版本区显示「插件包 0.2.95 / 已安装后台 0.2.94 · 升级未完成 / 引擎版本 0.2.42」，错误横幅包含三方版本与恢复步骤，「手动导入引擎」与「安装日志」卡片可见，连接空提示与「重连上次模型：group/opus」按钮出现并自动选中上次模型。
+- **引擎**：保持 0.2.42 不变（`engineAssets` 继续指向 `v0.2.93` 的 `.gz` 资产）。
+- 版本号升至 0.2.95。
+
 ## 0.2.94（修复 Magpie 切换深浅色后已打开的内嵌控制台不跟随；issue #42）
 
 - **修复（issue #42：macOS 上 Magpie 从深色切到浅色后，已打开的桥接控制台仍整页显示深色）**：
