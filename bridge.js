@@ -289,7 +289,14 @@ if(command==='status') {
     // the gateway and hot-loads models as soon as Magpie connects them.
     fetchCatalogue:async(connection,config)=>{
       const agentReview={mode:config.agentReview?.mode||'official',model:config.agentReview?.model||'',budget:config.agentReview?.budget||'standard',instructions:config.agentReview?.instructions||''};
-      const autoReview={mode:config.autoReview?.mode||'official',model:config.autoReview?.model||''};
+      const autoReview={
+        mode:config.autoReview?.mode||'official',
+        model:config.autoReview?.model||'',
+        officialTimeoutSeconds:config.autoReview?.officialTimeoutSeconds??15,
+        magpieTimeoutSeconds:config.autoReview?.magpieTimeoutSeconds??15,
+        retryOnce:config.autoReview?.retryOnce??true,
+        backup:{enabled:Boolean(config.autoReview?.backup?.enabled),model:config.autoReview?.backup?.model||''}
+      };
       if(!connection.models.length) return {...connection,agentReview,autoReview};
       const catalogue=await gatewayModels(connection);
       return {...catalogue,agentReview,autoReview,models:applyModelPreferences(catalogue.models,{modelNames:config.modelNames,modelOrder:config.modelOrder,modelHidden:config.modelHidden,modelEndpoints:config.modelEndpoints,keep:connection.model})};

@@ -352,7 +352,41 @@
           </select></label>
         </div>
       </div>
-      <span class="hint">Auto-Review 只决定动作是否需要手动审批；允许列表（allowlist）仍会生效。官方模式调用失败时动作会转为手动审批；没有 Cursor 订阅时请选择 Magpie 模型。保存后引擎自动重启生效。</span>
+      <div class="settings-row">
+        <div class="setting">
+          <span class="label">官方分类超时<span class="tip" role="button" tabindex="0" aria-label="Auto-Review 官方分类超时说明" data-tip="等待 Cursor 官方分类器返回结论的最长时间（5–120 秒，默认 15 秒，可填 30 秒或更大）。超时后按「瞬时失败重试一次」与「备用审核」设置处理，仍无结论则转手动审批，并在审批卡片写明超时来源与耗时。">?</span></span>
+          <label class="field" for="autoReviewOfficialTimeout"><input id="autoReviewOfficialTimeout" type="number" min="5" max="120" step="1" inputmode="numeric" aria-label="Auto-Review 官方分类超时（秒）"><span class="unit">秒</span></label>
+        </div>
+        <div class="setting">
+          <span class="label">Magpie 分类超时<span class="tip" role="button" tabindex="0" aria-label="Auto-Review Magpie 分类超时说明" data-tip="等待 Magpie 分类模型返回结论的最长时间（5–120 秒，默认 15 秒）；启用备用审核时也用于备用模型的复核。">?</span></span>
+          <label class="field" for="autoReviewMagpieTimeout"><input id="autoReviewMagpieTimeout" type="number" min="5" max="120" step="1" inputmode="numeric" aria-label="Auto-Review Magpie 分类超时（秒）"><span class="unit">秒</span></label>
+        </div>
+      </div>
+      <div class="settings-row">
+        <div class="setting">
+          <span class="label">瞬时失败重试一次<span class="tip" role="button" tabindex="0" aria-label="Auto-Review 瞬时失败重试说明" data-tip="开启后（默认开启），分类器超时、网络错误、HTTP 5xx/429、空响应或无效响应时只重发一次同样的分类请求（不重放会话、不重复执行工具）；鉴权失败（401/403）与明确放行/拒绝结论不会重试。">?</span></span>
+          <label class="field select" for="autoReviewRetry"><select id="autoReviewRetry" aria-label="Auto-Review 瞬时失败重试一次">
+            <option value="on">开启（默认）</option>
+            <option value="off">关闭</option>
+          </select></label>
+        </div>
+        <div class="setting">
+          <span class="label">备用审核<span class="tip" role="button" tabindex="0" aria-label="Auto-Review 备用审核说明" data-tip="默认关闭。开启后，仅当 Cursor 官方分类器超时、网络错误、HTTP 5xx/429、空响应或无效响应而未给出结论时，改用下方选择的 Magpie 模型复核；官方明确的放行或拒绝结论不会被覆盖；备用复核仍失败则转手动审批。启用后会把本次分类所需的工具调用参数、工作区路径与最近对话上下文发送给该 Magpie 模型及其供应商。">?</span></span>
+          <label class="field select" for="autoReviewBackupEnabled"><select id="autoReviewBackupEnabled" aria-label="Auto-Review 备用审核">
+            <option value="off">关闭（默认，失败转手动审批）</option>
+            <option value="on">开启（官方失败时 Magpie 复核）</option>
+          </select></label>
+        </div>
+      </div>
+      <div class="settings-row" id="autoReviewBackupRow" hidden>
+        <div class="setting">
+          <span class="label">备用复核模型<span class="tip" role="button" tabindex="0" aria-label="Auto-Review 备用审核模型说明" data-tip="备用审核开启且官方分类器未给出结论时使用的 Magpie 模型（全局生效）。">?</span></span>
+          <label class="field select" for="autoReviewBackupModel"><select id="autoReviewBackupModel" aria-label="Auto-Review 备用审核模型">
+            <option value="">（选择模型）</option>
+          </select></label>
+        </div>
+      </div>
+      <span class="hint">Auto-Review 只决定动作是否需要手动审批；允许列表（allowlist）仍会生效。失败转手动审批时，审批卡片会写明分类来源、失败类型（超时/鉴权失败/空响应等）与耗时；没有 Cursor 订阅时请选择 Magpie 模型。保存后引擎自动重启生效。</span>
       <div class="model-names-actions">
         <span id="autoReviewHint" class="hint"></span>
         <span class="actions-right">

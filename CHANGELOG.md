@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.96（Auto-Review 分类器容错：超时可配置、瞬时失败重试一次、可选备用 Magpie 审核与失败原因细化；引擎 0.2.43；issue #44）
+
+- **改进（issue #44：Official Auto-Review 分类器偶发超时后直接转人工，失败原因不可区分）**：
+  - **引擎 0.2.43（`cursor-byok-enhanced` commit `b01ae47`，标签 `engine-0.2.43`）**：
+    - 分类器超时可配置：`autoReview.officialTimeoutSeconds` / `magpieTimeoutSeconds` 默认 15 秒（范围 5–120 秒）；官方分类器由「发送 / 读取响应体各 10 秒」改为单次总 deadline，超时记录阶段（`request` / `response`）与耗时。
+    - 失败类型细分：`ClassifyFailure` 区分超时、网络错误、鉴权失败（HTTP 401/403）、上游状态（5xx/429/其他）、空响应、无效响应、分类器返回错误结果与本地配置错误；手动审批 reason 写明分类来源、失败类型与耗时（例如「Auto-Review Cursor 官方分类器超时（上限 15 秒，已等待 15.0s），请手动审批。」），鉴权失败附带切换 Magpie 模型的提示；官方明确拒绝仍保留原 `block_reason`。
+    - 瞬时失败重试一次（`autoReview.retryOnce`，默认开启）：仅对超时、网络错误、5xx/429、空响应与无效响应重发一次同样的只读分类 RPC（`attempt_index=1`），不重放会话、不重复执行工具；鉴权失败、配置错误与明确结论不重试。
+    - 备用审核（`autoReview.backup {enabled, model}`，默认关闭，需显式启用并指定模型）：仅当官方分类器无结论失败（超时 / 网络 / 5xx / 空响应 / 无效响应 / Error 结果）时，用所选 Magpie 模型复核同一分类载荷；官方明确的 ALLOW/BLOCK 保留原判；备用失败仍转手动审批并在 reason 里写明主 / 备失败摘要；备用给出的 BLOCK 前缀「备用审核（Magpie 模型复核）」。
+    - `review_call` 失败日志新增 `source` / `error_kind` / `stage` / `elapsed_ms` / `attempts` / `fallback_used` / `backup_error_kind`，成功日志补 `source` / `attempts` / `fallback_used` / `fallback_from`。
+  - **插件控制台（「Auto-Review」卡片）**：
+    - 新增「官方分类超时」「Magpie 分类超时」（5–120 秒数字输入，默认 15 秒，可设 30 秒）、「瞬时失败重试一次」开关（默认开启）、「备用审核」开关与「备用复核模型」下拉；提示说明备用审核会把工具调用参数、工作区路径与最近对话上下文发送给所选 Magpie 模型及其供应商。
+    - 配置随 `bridge-settings.json` 的 `autoReview` 保存（`officialTimeoutSeconds` / `magpieTimeoutSeconds` / `retryOnce` / `backup`），supervisor 签名纳入新字段，修改后自动重启引擎生效；旧配置缺省时按默认值补齐。
+  - **测试**：引擎新增超时阈值与可配置生效、明确拒绝不触发备用、超时重试后转备用、备用超时、401 不重试不备用、瞬时 5xx 单次重试与 `attempt_index=1`、配置默认 / 校验 / 序列化、失败分类与 reason 文本等用例；插件新增超时 / 备用归一化与严格校验、控制台 `/api/settings` 保存与拒绝、supervisor 因超时 / 重试 / 备用变化重启等断言。引擎全部单元测试与集成测试通过；插件全量 446 项（420 通过、26 项按平台跳过、0 失败）。
+- **引擎**：升级至 0.2.43（五平台重建，`engineAssets` 指向 `v0.2.96` 的 `.gz` 资产）。
+
 ## 0.2.95（修复升级时引擎下载被 180 秒超时截断、临时文件残留与版本展示缺口；issue #43）
 
 - **修复（issue #43：macOS arm64 升级到 0.2.94 时引擎下载失败，后台停留在 0.2.92、残留两份 0.2.42 临时文件）**：

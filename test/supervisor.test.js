@@ -227,6 +227,19 @@ test('an Auto-Review classifier change restarts the engine once',async()=>{
   assert.equal(h.state.children[0].kills.length,1,'the old engine stops before the new one starts');
 });
 
+test('an Auto-Review timeout, retry or backup change restarts the engine once',async()=>{
+  let calls=0;
+  const h=harness({
+    isEnding:(state)=>state.spawns.length>=2,
+    configure:()=>({...BASE_SETTINGS,autoReview:calls++===0
+      ?{mode:'official',model:'',officialTimeoutSeconds:15,magpieTimeoutSeconds:15,retryOnce:true,backup:{enabled:false,model:''}}
+      :{mode:'official',model:'',officialTimeoutSeconds:30,magpieTimeoutSeconds:20,retryOnce:false,backup:{enabled:true,model:'group/backup'}}})
+  });
+  await h.supervisor.run();
+  assert.equal(h.state.spawns.length,2,'classifier timeout and backup changes restart the engine once');
+  assert.equal(h.state.children[0].kills.length,1,'the old engine stops before the new one starts');
+});
+
 test('a request protocol change needs no engine restart',async()=>{
   let calls=0;
   const h=harness({

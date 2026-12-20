@@ -511,7 +511,7 @@ test('control settings validate and are written to the bridge root', async (t) =
   assert.equal(badAutoReview.status, 400);
   assert.match(badAutoReview.body, /必须指定模型/);
 
-  const expected = {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'off', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 20, gatewayGraceSeconds: 90, logLimitMB: 6, tracesRetentionDays: 14, sessionsRetentionDays: 30, modelNames: {'group/opus': 'Opus 4.5'}, modelOrder: ['group/sonnet', 'group/opus'], modelHidden: ['group/sonnet'], modelEndpoints: {'group/opus': 'chat'}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: ''}, remoteSsh: {hosts: [], port: 18672}};
+  const expected = {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'off', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 20, gatewayGraceSeconds: 90, logLimitMB: 6, tracesRetentionDays: 14, sessionsRetentionDays: 30, modelNames: {'group/opus': 'Opus 4.5'}, modelOrder: ['group/sonnet', 'group/opus'], modelHidden: ['group/sonnet'], modelEndpoints: {'group/opus': 'chat'}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}}, remoteSsh: {hosts: [], port: 18672}};
   const good = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify(expected)});
   assert.equal(good.status, 200);
   assert.deepEqual(JSON.parse(good.body).settings, expected);
@@ -539,8 +539,32 @@ test('control settings validate and are written to the bridge root', async (t) =
 
   const autoReview = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({autoReview: {mode: 'magpie', model: 'group/opus'}})});
   assert.equal(autoReview.status, 200);
-  assert.deepEqual(JSON.parse(autoReview.body).settings.autoReview, {mode: 'magpie', model: 'group/opus'});
+  assert.deepEqual(JSON.parse(autoReview.body).settings.autoReview, {mode: 'magpie', model: 'group/opus', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}});
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).refreshSeconds, 25, 'unrelated settings survive an Auto-Review-only save');
+
+  const badAutoReviewTimeout = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({autoReview: {officialTimeoutSeconds: 1}})});
+  assert.equal(badAutoReviewTimeout.status, 400);
+  assert.match(badAutoReviewTimeout.body, /官方分类超时需为 5–120/);
+  const badAutoReviewBackup = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({autoReview: {backup: {enabled: true, model: ''}}})});
+  assert.equal(badAutoReviewBackup.status, 400);
+  assert.match(badAutoReviewBackup.body, /必须指定备用模型/);
+
+  const tuned = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({autoReview: {
+    mode: 'official',
+    officialTimeoutSeconds: 30,
+    magpieTimeoutSeconds: 20,
+    retryOnce: false,
+    backup: {enabled: true, model: 'group/backup'}
+  }})});
+  assert.equal(tuned.status, 200);
+  assert.deepEqual(JSON.parse(tuned.body).settings.autoReview, {
+    mode: 'official',
+    model: '',
+    officialTimeoutSeconds: 30,
+    magpieTimeoutSeconds: 20,
+    retryOnce: false,
+    backup: {enabled: true, model: 'group/backup'}
+  });
 });
 
 test('remote ssh endpoints list hosts, save intent and request resync', async (t) => {

@@ -40,6 +40,9 @@
     standard: '标准（约 100K）',
     deep: '深入（约 200K）'
   });
+  // Keep in sync with lib/bridge-settings.js (AUTO_REVIEW_TIMEOUT_*).
+  const AUTO_REVIEW_TIMEOUT_MIN = 5;
+  const AUTO_REVIEW_TIMEOUT_MAX = 120;
   // Keep verbatim in sync with REVIEW_INSTRUCTIONS in the engine
   // (server/src/api/cursor/bugbot.rs); it is only used to seed the editor and
   // to recognise "unchanged default".
@@ -905,32 +908,84 @@ Rules:
     const mode = value?.mode === 'magpie' ? 'magpie' : 'official';
     $('autoReviewMode').value = mode;
     fillAutoReviewModels(value?.model || '');
+    $('autoReviewOfficialTimeout').value = clampAutoReviewTimeout(value?.officialTimeoutSeconds, 15);
+    $('autoReviewMagpieTimeout').value = clampAutoReviewTimeout(value?.magpieTimeoutSeconds, 15);
+    $('autoReviewRetry').value = value?.retryOnce === false ? 'off' : 'on';
+    const backup = value?.backup || {};
+    $('autoReviewBackupEnabled').value = backup.enabled ? 'on' : 'off';
+    fillAutoReviewBackupModels(backup.model || '');
     syncAutoReviewControls();
+  }
+
+  function clampAutoReviewTimeout(value, fallback) {
+    const seconds = Number(value);
+    if (!Number.isInteger(seconds) || seconds < AUTO_REVIEW_TIMEOUT_MIN || seconds > AUTO_REVIEW_TIMEOUT_MAX) return fallback;
+    return seconds;
   }
 
   function fillAutoReviewModels(selected) {
     return fillModelSelect('autoReviewModel', selected);
   }
 
+  function fillAutoReviewBackupModels(selected) {
+    return fillModelSelect('autoReviewBackupModel', selected);
+  }
+
   function syncAutoReviewControls() {
     const mode = $('autoReviewMode');
     const model = $('autoReviewModel');
     if (!mode || !model) return;
-    model.disabled = mode.value !== 'magpie';
+    const local = mode.value === 'magpie';
+    model.disabled = !local;
+    const backupEnabled = $('autoReviewBackupEnabled')?.value === 'on';
+    const backupModel = $('autoReviewBackupModel');
+    const backupRow = $('autoReviewBackupRow');
+    // Backup review only applies when the official classifier is primary.
+    if (backupRow) backupRow.hidden = local || !backupEnabled;
+    if (backupModel) backupModel.disabled = local || !backupEnabled;
     const state = $('autoReviewState');
-    if (state) state.textContent = `${mode.value === 'magpie' ? 'Magpie' : '官方'} · 展开后编辑`;
+    if (state) {
+      state.textContent = `${local ? 'Magpie' : '官方'}${!local && backupEnabled ? ' · 备用审核' : ''} · 展开后编辑`;
+    }
   }
 
   async function saveAutoReviewSettings() {
     const hint = $('autoReviewHint');
     const mode = $('autoReviewMode')?.value === 'magpie' ? 'magpie' : 'official';
     const model = $('autoReviewModel')?.value.trim() || '';
+    const officialTimeoutSeconds = Number($('autoReviewOfficialTimeout')?.value);
+    const magpieTimeoutSeconds = Number($('autoReviewMagpieTimeout')?.value);
+    const retryOnce = $('autoReviewRetry')?.value !== 'off';
+    const backupEnabled = $('autoReviewBackupEnabled')?.value === 'on';
+    const backupModel = $('autoReviewBackupModel')?.value.trim() || '';
     if (mode === 'magpie' && !model) {
       if (hint) hint.textContent = '选择 Magpie 模型作为分类器时必须指定模型';
       return;
     }
+    for (const [label, seconds] of [['官方分类超时', officialTimeoutSeconds], ['Magpie 分类超时', magpieTimeoutSeconds]]) {
+      if (!Number.isInteger(seconds) || seconds < AUTO_REVIEW_TIMEOUT_MIN || seconds > AUTO_REVIEW_TIMEOUT_MAX) {
+        if (hint) hint.textContent = `${label}需为 ${AUTO_REVIEW_TIMEOUT_MIN}–${AUTO_REVIEW_TIMEOUT_MAX} 的整数秒`;
+        return;
+      }
+    }
+    if (backupEnabled && !backupModel) {
+      if (hint) hint.textContent = '开启备用审核时必须指定备用复核模型';
+      return;
+    }
     try {
-      await api('/api/settings', {method: 'POST', body: {autoReview: {mode, model}}});
+      await api('/api/settings', {
+        method: 'POST',
+        body: {
+          autoReview: {
+            mode,
+            model,
+            officialTimeoutSeconds,
+            magpieTimeoutSeconds,
+            retryOnce,
+            backup: {enabled: backupEnabled, model: backupModel}
+          }
+        }
+      });
       if (hint) hint.textContent = '已保存，引擎将在数秒内重启';
       loadStatus({quiet: true});
     } catch (error) {
@@ -3771,6 +3826,7 @@ Rules:
     $('agentReviewInstructions')?.addEventListener('input', updateAgentReviewInstructionsHint);
     $('saveAgentReview')?.addEventListener('click', saveAgentReviewSettings);
     $('autoReviewMode')?.addEventListener('change', syncAutoReviewControls);
+    $('autoReviewBackupEnabled')?.addEventListener('change', syncAutoReviewControls);
     $('saveAutoReview')?.addEventListener('click', saveAutoReviewSettings);
     initSettingTips();
     $('saveModelNames').addEventListener('click', saveModelNames);
