@@ -134,6 +134,35 @@ test('console boot and API paths support the proxied magpie.service address', ()
   assert.match(ui, /fetch\(apiPath\(pathname\)/);
 });
 
+// Magpie keeps the plugin page's frame when it navigates to the loopback
+// console and posts {magpie:1, event:"theme"} to that frame on every appearance
+// change; it also answers {magpie:1, id, method:"theme"}. The console must
+// re-theme in place from those messages so expanded panels and unsaved edits
+// survive, and re-query on load/pageshow so 刷新页面 never keeps stale URL
+// parameters (issue #42).
+test('console follows Magpie host theme changes without reloading', () => {
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  const boot = fs.readFileSync(path.join(repoRoot, 'ui/console-page.js'), 'utf8');
+  assert.match(boot, /params\.set\('theme'/);
+  assert.match(boot, /params\.set\('tokens'/);
+  assert.match(ui, /addEventListener\('message', \(event\) => \{/);
+  assert.match(ui, /event\.source !== hostThemeSource/);
+  assert.match(ui, /message\.magpie !== 1/);
+  assert.match(ui, /message\.event === 'theme'/);
+  assert.match(ui, /postMessage\(\{magpie: 1, id, method: 'theme'\}, '\*'\)/);
+  assert.match(ui, /window\.parent !== window/);
+  assert.match(ui, /root\.dataset\.theme = dark \? 'dark' : 'light'/);
+  assert.match(ui, /root\.style\.setProperty\(`--magpie-\$\{key\}`, text\)/);
+  assert.match(ui, /root\.style\.removeProperty\(`--magpie-\$\{key\}`\)/);
+  assert.match(ui, /history\.replaceState\(history\.state, '', url\.href\)/);
+  assert.match(ui, /addEventListener\('pageshow', requestHostTheme\)/);
+  assert.match(ui, /media\.addEventListener\?\.\('change'/);
+  // The live theme path must never reload the page.
+  const themeSection = ui.slice(ui.indexOf('const urlTheme ='), ui.indexOf('// The token is minted'));
+  assert.ok(themeSection.length > 0);
+  assert.doesNotMatch(themeSection, /location\.reload\(/);
+});
+
 test('console overview groups its fields and shows the engine version', () => {
   const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
   const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');

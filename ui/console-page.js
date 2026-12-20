@@ -32,6 +32,8 @@
 
   function consoleUrl() {
     const params = new URLSearchParams();
+    // First paint only: once the frame is navigated here, Magpie keeps posting
+    // theme changes to the same frame, and control/ui.js applies them live.
     params.set('theme', theme.dark ? 'dark' : 'light');
     const tokens = encodeTokens(theme.tokens);
     if (tokens) params.set('tokens', tokens);

@@ -115,21 +115,132 @@ Rules:
   let remoteSsh = {at: 0, data: null, loading: false};
   let grokCli = {at: 0, data: null, loading: false};
 
+  // The console runs in the same sandboxed frame Magpie opened for the plugin
+  // page: console-page.js navigates that frame here, and Magpie keeps posting
+  // {magpie:1, event:"theme"} to the frame on every appearance change (the
+  // frame's window is the same across navigations). Those pushes and the
+  // host's "theme" query apply live, without a reload, so expanded panels and
+  // unsaved edits survive a switch; asking the host on load also keeps 刷新页面
+  // from depending on query parameters written at the first navigation.
+  const urlTheme = (() => {
+    const value = new URLSearchParams(location.search).get('theme');
+    return value === 'dark' || value === 'light' ? value : null;
+  })();
+  let appliedTokens = new Set();
+  let hostThemeSource = null;
+  let hostConnected = false;
+  let themeRequestSeq = 0;
+  const themeRequests = new Set();
+
+  function applyTokens(tokens) {
+    const root = document.documentElement;
+    const next = tokens && typeof tokens === 'object' && !Array.isArray(tokens) ? tokens : {};
+    for (const key of appliedTokens) {
+      if (!(key in next)) root.style.removeProperty(`--magpie-${key}`);
+    }
+    const kept = new Set();
+    for (const [key, value] of Object.entries(next)) {
+      const text = String(value ?? '').trim();
+      if (!text) {
+        root.style.removeProperty(`--magpie-${key}`);
+        continue;
+      }
+      root.style.setProperty(`--magpie-${key}`, text);
+      kept.add(key);
+    }
+    appliedTokens = kept;
+  }
+
+  function paintTheme(dark, tokens) {
+    const root = document.documentElement;
+    root.dataset.theme = dark ? 'dark' : 'light';
+    // Match Magpie's own bridge: native controls and the frame's canvas follow
+    // the window's appearance instead of a white sheet in dark.
+    root.style.colorScheme = dark ? 'dark' : 'light only';
+    applyTokens(tokens);
+  }
+
+  function encodeTokens(tokens) {
+    try { return btoa(unescape(encodeURIComponent(JSON.stringify(tokens)))); }
+    catch { return ''; }
+  }
+
+  function rememberThemeInUrl(dark, tokens) {
+    try {
+      const url = new URL(location.href);
+      url.searchParams.set('theme', dark ? 'dark' : 'light');
+      const raw = encodeTokens(tokens);
+      if (raw) url.searchParams.set('tokens', raw);
+      else url.searchParams.delete('tokens');
+      history.replaceState(history.state, '', url.href);
+    } catch { /* history is optional in the sandboxed frame */ }
+  }
+
+  function applyHostTheme(theme) {
+    if (!theme || typeof theme !== 'object') return;
+    const dark = typeof theme.dark === 'boolean'
+      ? theme.dark
+      : document.documentElement.dataset.theme === 'dark';
+    const tokens = theme.tokens && typeof theme.tokens === 'object' && !Array.isArray(theme.tokens)
+      ? theme.tokens
+      : {};
+    hostConnected = true;
+    paintTheme(dark, tokens);
+    rememberThemeInUrl(dark, tokens);
+  }
+
+  function requestHostTheme() {
+    if (!hostThemeSource) return;
+    const id = ++themeRequestSeq;
+    themeRequests.add(id);
+    try { hostThemeSource.postMessage({magpie: 1, id, method: 'theme'}, '*'); }
+    catch { themeRequests.delete(id); }
+  }
+
   function applyTheme() {
     const params = new URLSearchParams(location.search);
-    const theme = params.get('theme');
-    document.documentElement.dataset.theme = theme === 'dark' || theme === 'light'
-      ? theme
-      : (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    let tokens = null;
     const raw = params.get('tokens');
-    if (!raw) return;
+    if (raw) {
+      try {
+        const bytes = Uint8Array.from(atob(raw), (c) => c.charCodeAt(0));
+        tokens = JSON.parse(new TextDecoder().decode(bytes));
+      } catch { /* keep the built-in palette */ }
+    }
+    const dark = urlTheme ? urlTheme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+    paintTheme(dark, tokens);
+
     try {
-      const bytes = Uint8Array.from(atob(raw), (c) => c.charCodeAt(0));
-      const tokens = JSON.parse(new TextDecoder().decode(bytes));
-      for (const [key, value] of Object.entries(tokens)) {
-        if (value) document.documentElement.style.setProperty(`--magpie-${key}`, String(value));
-      }
-    } catch { /* keep the built-in palette */ }
+      if (window.parent !== window) hostThemeSource = window.parent;
+    } catch { /* no parent channel */ }
+    if (hostThemeSource) {
+      addEventListener('message', (event) => {
+        if (event.source !== hostThemeSource) return;
+        const message = event.data;
+        if (!message || typeof message !== 'object' || message.magpie !== 1) return;
+        if (message.event === 'theme') {
+          // A later push is fresher than any query reply still in flight.
+          themeRequests.clear();
+          applyHostTheme(message.data);
+          return;
+        }
+        if (message.id === undefined || !themeRequests.has(message.id)) return;
+        themeRequests.delete(message.id);
+        if (!message.error) applyHostTheme(message.result);
+      });
+      requestHostTheme();
+      addEventListener('pageshow', requestHostTheme);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') requestHostTheme();
+      });
+    }
+    const media = matchMedia('(prefers-color-scheme: dark)');
+    media.addEventListener?.('change', (event) => {
+      // Only when neither the URL nor the host has told us a theme: a
+      // standalone browser open (no query parameters) follows the OS.
+      if (hostConnected || urlTheme) return;
+      paintTheme(event.matches, null);
+    });
   }
 
   // The token is minted once per control-service process (see

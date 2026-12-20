@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.94（修复 Magpie 切换深浅色后已打开的内嵌控制台不跟随；issue #42）
+
+- **修复（issue #42：macOS 上 Magpie 从深色切到浅色后，已打开的桥接控制台仍整页显示深色）**：
+  - **根因**：`ui/console-page.js` 在插件页里读取一次 `magpie.ready` 的当前主题，把 `theme` / `tokens` 写进控制台 URL 后让 sandbox iframe 跳到 `127.0.0.1`（或 `magpie web` 的服务代理）；`control/ui.js` 的 `applyTheme()` 只在加载时读 URL 参数，之后没有任何同步逻辑。刷新页面时仍沿用首次跳转时的旧参数，只有重新进入插件页才会重新取主题。
+  - **宿主机制**：Magpie 插件页的 sandbox iframe 跳到本地控制台后仍是同一个 frame（WindowProxy 不变），宿主在主题/语言变化时会继续向该 frame 发送 `postMessage({magpie:1, event:"theme", data:{dark, lang, tokens}})`，并响应 `{magpie:1, id, method:"theme"}` 查询；此前只有插件页自带的 `_magpie/bridge.js` 监听这些消息，控制台页面没有监听。
+  - **修复（`control/ui.js`）**：
+    - 监听来自 `window.parent` 的宿主 `theme` 推送，实时更新 `html[data-theme]`、`color-scheme` 与全部 `--magpie-*` 令牌（移除新主题中不存在的旧令牌），双向切换即时生效且不刷新页面，保留已展开的面板与未保存的编辑；
+    - 加载、`pageshow` 与页面重新可见时主动发送 `method:"theme"` 查询当前主题，获取后同步更新 URL 中的 `theme`/`tokens` 参数，因此「刷新页面」与重新进入插件页都会得到最新主题，不再依赖首次跳转的旧参数；
+    - 独立浏览器直接打开控制台（无 URL `theme` 参数、无宿主消息）时，监听 `prefers-color-scheme` 变化跟随系统外观；
+    - `ui/console-page.js` 保留首次跳转的 `theme`/`tokens` 参数用于首屏绘制（避免闪烁），并补充说明。
+  - **测试**：新增控制台用例断言宿主 `theme` 推送、`method:"theme"` 查询、`pageshow`/可见性重查、令牌增删、URL 同步、系统外观监听与主题路径无 `location.reload()`；全量 425 项（371 通过、54 项按平台跳过、0 失败）。本机用 Chrome headless 复刻 Magpie 的 sandbox iframe（跨源 OOPIF）+ 宿主主题推送/查询：旧 URL 参数被宿主当前主题覆盖；深色→浅色→深色推送均即时更新主题与 `--magpie-*` 且 `<details>` 展开状态、未保存输入值保留；刷新页面在宿主主题已变化时经查询纠正为新主题；独立浏览器跟随 `prefers-color-scheme` 切换。
+- **引擎**：保持 0.2.42 不变（`engineAssets` 继续指向 `v0.2.93` 的 `.gz` 资产）。
+- 版本号升至 0.2.94。
+
 ## 0.2.93（修复官方模型共存时目录回退清空模型偏好与选中项回到 Auto；控制台提示避免显示名与官方同名；issue #40）
 
 - **修复（issue #40：开启「显示 Grok Build 官方模型」后，启动桥接时选中的模型回到 Auto、手动关闭的官方模型（如 GPT-5.6 Sol）又出现）**：
