@@ -99,7 +99,10 @@ export function redact(text) {
 // copied; request bodies and message contents are never included.
 const ASSOCIATION_FIELDS = new Set([
   'request_id', 'run_id', 'conversation_id', 'model_id', 'action', 'outcome',
-  'completion_tool_call_id', 'tool_call_id', 'call_id', 'exec_id', 'agent_id', 'timeout_ms'
+  'completion_tool_call_id', 'tool_call_id', 'call_id', 'exec_id', 'agent_id', 'timeout_ms',
+  'active_request_id', 'user_message_id', 'injection_id', 'expected_run_id', 'event_id',
+  'pending_tool_calls', 'resume_with_pending_tools', 'trailing_user_message', 'continue_tail',
+  'provider_call_index'
 ]);
 
 function parseFields(line) {
@@ -134,7 +137,13 @@ export function extractAssociations(text, {limit = 40} = {}) {
     const modelId = fields.model_id || null;
     const isRoute = /routing .* to (BYOK provider|Cursor upstream)/.test(line);
     const isTimeout = /no append registered a route before the wait timeout/.test(line);
-    const isAppend = /bidi append received/.test(line);
+    const isAppend = /bidi append received|agent run stream message received/.test(line);
+    const isClassified = /classified Cursor RunRequest action/.test(line);
+    const isCancelReceived = /cancel action received|RunRequest carries runtime action/.test(line);
+    const isCancelForwarded = /forwarding conversation action to active run transport/.test(line);
+    const isCancelApplied = /cancelling active run on cancel action/.test(line);
+    const isCancelDropped = /cancel action dropped: no conversation binding/.test(line);
+    const isModelContext = /model context prepared/.test(line);
     const isEnded = /Run ended /.test(line);
     const toolCallId = fields.tool_call_id || fields.call_id || fields.exec_id || fields.completion_tool_call_id || null;
     let request = null;
@@ -150,6 +159,16 @@ export function extractAssociations(text, {limit = 40} = {}) {
           toolCallIds: [],
           outcome: null,
           routeTimeouts: 0,
+          pendingToolCalls: null,
+          resumedPendingTools: false,
+          injectionIds: [],
+          cancelReceived: 0,
+          cancelForwardedTo: null,
+          cancelApplied: false,
+          cancelDropped: false,
+          modelContexts: 0,
+          trailingUserMessage: null,
+          continueTail: null,
           firstSeen: stamp,
           lastSeen: stamp
         };
@@ -157,7 +176,21 @@ export function extractAssociations(text, {limit = 40} = {}) {
       if (conversationId) request.conversationId = conversationId;
       if (modelId) request.modelId = modelId;
       if (isRoute) request.route = /BYOK provider/.test(line) ? 'local_byok' : 'cursor_official';
-      if (isAppend && fields.action && fields.action !== 'none') pushUnique(request.actions, fields.action, 8);
+      if ((isAppend || isClassified) && fields.action && fields.action !== 'none') pushUnique(request.actions, fields.action, 8);
+      if (fields.pending_tool_calls !== undefined && /^\d+$/.test(fields.pending_tool_calls)) {
+        request.pendingToolCalls = Number(fields.pending_tool_calls);
+      }
+      if (fields.resume_with_pending_tools === 'true') request.resumedPendingTools = true;
+      if (fields.injection_id) pushUnique(request.injectionIds, fields.injection_id, 8);
+      if (isCancelReceived) request.cancelReceived += 1;
+      if (isCancelForwarded && fields.active_request_id) request.cancelForwardedTo = fields.active_request_id;
+      if (isCancelApplied) request.cancelApplied = true;
+      if (isCancelDropped) request.cancelDropped = true;
+      if (isModelContext) {
+        request.modelContexts += 1;
+        if (fields.trailing_user_message) request.trailingUserMessage = fields.trailing_user_message === 'true';
+        if (fields.continue_tail) request.continueTail = fields.continue_tail === 'true';
+      }
       if (isEnded && fields.outcome) request.outcome = fields.outcome;
       if (isTimeout) request.routeTimeouts += 1;
       if (toolCallId) pushUnique(request.toolCallIds, toolCallId, 16);
@@ -230,6 +263,18 @@ const HINTS = [
     pattern: /no append registered a route before the wait timeout/i,
     label: '路由等待超时',
     hint: '旧窗口或旧会话续接的请求在引擎重启后已不存在，引擎等待 20 秒后返回结束帧（not_found）。客户端会结束该轮，重新发送即可；若反复出现，查看时间线中桥接/引擎是否频繁重启。'
+  },
+  {
+    id: 'cancel-unbound',
+    pattern: /cancel action dropped: no conversation binding/i,
+    label: '取消未归属',
+    hint: '收到 Stop/取消动作但所在流没有会话绑定（新流且 request id 无历史别名），引擎没有猜测目标并已丢弃。请把该时间线日志附到 issue #47，以确认客户端 Stop 的目标 request id。'
+  },
+  {
+    id: 'unsupported-action',
+    pattern: /unsupported Cursor RunRequest action/i,
+    label: '未支持的 RunRequest 动作',
+    hint: '客户端在 RunRequest 中携带了桥接不支持的 ConversationAction 变体；引擎已返回明确错误且不会重放旧工具轮。请升级桥接并把日志中的动作名反馈到 issue。'
   },
   {
     id: 'timeout',

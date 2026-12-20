@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.99（RunRequest 动作显式分类、取消别名路由与无正文诊断日志；引擎 0.2.46；issue #45/#46/#47）
+
+- **修复（issue #45/#46：旧 Run 取消后带旧 run_id 的恢复请求恢复 pending tool round，前台追问被忽略、无回复）**：
+  - **根因**：引擎 `compile::action` 只识别 `UserMessageAction` / `BackgroundTaskCompletionAction` / `ExecutePlanAction` / `SummarizeAction`；RunRequest 携带 `InjectContextAction` / `StartPlanAction` / `SubscriptionNotificationAction`（含追问文本）等动作时全部落入默认分支，按 `RunAction::Resume { conversation_state.pending_tool_calls }` 重放旧 pending 工具轮并丢弃追问内容；`messages` 表无新 user 记录、模型上下文无追问，日志因 `bidi::trace_metadata` 未映射这些动作只显示 `action="other"` 且 `user_message_id=""`。
+  - **引擎 0.2.46（`cursor-byok-enhanced` commit `e50ac60`，标签 `engine-0.2.46`）**：
+    - `compile::action` 穷尽分类 15 种动作：`InjectContextAction`（UserContext / SystemContext，事件 `inject-context:<id>`）、`StartPlanAction`、`SubscriptionNotificationAction` 作为新 turn 编译；仅 `ResumeAction` / 无 action / `GoalContinuationAction` 允许 `RunAction::Resume` 重放 pending 工具轮；`CancelAction` / `CancelSubagentAction` 交由 runtime 直接按取消处理（覆盖以 RunRequest 携带取消的情况）；`ShellCommandAction` / `BackgroundShellAction` / `BackgroundSubagentAction` / `AsyncAskQuestionCompletionAction` 返回显式 `unsupported Cursor RunRequest action: ...` Protocol 错误，绝不静默重放旧工具；非 Resume 动作携带 `pending_tool_calls` 时记录忽略日志。
+    - 取消归属增加 request id / run id 别名兜底（旧 request_id 新流可定位会话并转发到活跃 transport）；完全无法归属的取消记录 `cancel action dropped: no conversation binding` 并 warn 丢弃，不误取消其它会话；取消全链路日志与取消原因（同 transport 新 generation 取代、跨 transport 接管、transport 断开、命令通道关闭、引擎关闭）；运行结束后的迟到 `ExecClientMessage` 忽略并记录日志，迟到工具结果不会重启模型调用。
+    - 无正文诊断日志：接收（精确 action 变体、`request_run_id`、`injection_id`、`expected_run_id`、`user_message_id`、`pending_tool_calls`、`turns`、`root_messages`）；排队/投递（`queueing runtime message ...`、`message delivery result`、`runtime message delivery finished`、`taking queued messages ...`、`runtime message delivered ...`、`breaking ... for newer message`）；模型上下文（`model context prepared`：消息/角色计数、最近 6 条消息 ID、`trailing_user_message`、`continue_tail`；`initial runtime messages committed`）；工具轮派发（`dispatching tool round to client transport`：`request_id` / `round_id` / `tool_call_ids`）。
+    - 插件诊断包（`control/diagnostics.js`）：`extractAssociations` 新增 HTTP/2 接收行（`agent run stream message received`）与 `classified Cursor RunRequest action` 动作、`pendingToolCalls` / `resumedPendingTools`、`injectionIds`、`modelContexts` / `trailingUserMessage` / `continueTail`、取消状态（`cancelReceived` / `cancelForwardedTo` / `cancelApplied` / `cancelDropped`）；`classify` 新增 `cancel-unbound`（取消无会话绑定）与 `unsupported-action`（未支持 RunRequest 动作）提示。
+  - **测试**：引擎新增 `server/tests/resume_and_cancel.rs` 7 项集成测试（InjectContext/StartPlan RunRequest 新 turn、未支持动作拒绝、RunRequest Cancel、别名取消恢复中的工具轮并忽略迟到结果、无绑定取消不误取消、跨 transport 追问打断恢复工具轮）；引擎全量 `cargo test -p cursor-server` 401 项通过；插件全量测试与 CI 通过；本机 macOS（Apple Silicon）真实 HTTP/2 链路实测通过。
+- **引擎**：升级至 0.2.46（五平台重建，`engineAssets` 指向 `v0.2.99` 的 `.gz` 资产）。
+- 版本号升至 0.2.99。
+
 ## 0.2.98（后台完成与前台续聊并发加固：HTTP/2 多流、跨 transport 排队与 InjectContext 重定向、日志补齐；引擎 0.2.45；issue #45）
 
 - **修复（issue #45：0.2.97 后台完成通知触发独立运行后，前台续聊长时间无输出，工具仍在执行）**：

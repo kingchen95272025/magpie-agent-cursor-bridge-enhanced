@@ -177,3 +177,35 @@ test('extractAssociations summarises engine request, conversation and tool-call 
   // The summary only carries identifiers and outcomes, never message content.
   assert.doesNotMatch(JSON.stringify(result), /Usage|input_tokens/);
 });
+
+test('extractAssociations tracks HTTP/2 RunRequest actions, model contexts and cancel routing', () => {
+  const log = [
+    '2026-12-20T12:00:00.000000Z  INFO cursor_server::local_app::agent_stream: agent run stream message received request_id=req-b message_type="run_request" action="inject_context" conversation_id="conv-1" injection_id="inj-1" expected_run_id="old-run" user_message_id="msg-1" request_run_id="old-run" pending_tool_calls=1 turns=2 root_messages=6',
+    '2026-12-20T12:00:00.010000Z  INFO cursor_server::cursor::compile::run: classified Cursor RunRequest action conversation_id=conv-1 request_id=req-b action="inject_context" starts_turn=true compacting=false background_completion=false pending_tool_calls=1 resume_with_pending_tools=false',
+    '2026-12-20T12:00:00.020000Z  INFO run{run_id=req-b:12345678 conversation_id=conv-1}: cursor_server::run::engine: model context prepared provider_call_index=1 checkpoint_id=2 messages=4 user_messages=2 assistant_messages=1 tool_messages=1 tail_message_ids=["runtime:inject-context:inj-1", "request-context:inject-context:inj-1"] trailing_user_message=true continue_tail=false',
+    '2026-12-20T12:00:00.030000Z  INFO cursor_server::cursor::conversation::runtime: cancel action received request_id="req-b" origin_request_id="" conversation_id="conv-1" conversation_source="request_alias"',
+    '2026-12-20T12:00:00.031000Z  INFO cursor_server::cursor::conversation::runtime: forwarding conversation action to active run transport request_id="req-b" active_request_id="req-a" conversation_id=conv-1',
+    '2026-12-20T12:00:00.032000Z  INFO cursor_server::cursor::conversation::runtime: cancel action received request_id="req-a" origin_request_id="req-b" conversation_id="conv-1" conversation_source="transport"',
+    '2026-12-20T12:00:00.033000Z  INFO cursor_server::cursor::conversation::runtime: cancelling active run on cancel action request_id="req-a" origin_request_id="req-b" conversation_id="conv-1" run_id=req-a:abcdef01',
+    '2026-12-20T12:00:00.034000Z  INFO run{run_id=req-a:abcdef01 conversation_id=conv-1}: cursor_server::run::engine: Run ended outcome=Cancelled usage=None',
+    '2026-12-20T12:00:00.040000Z  WARN cursor_server::cursor::conversation::runtime: cancel action dropped: no conversation binding request_id="mystery" origin_request_id=""'
+  ].join('\n');
+  const result = extractAssociations(log);
+  const b = result.requests.find((r) => r.requestId === 'req-b');
+  assert.deepEqual(b.actions, ['inject_context']);
+  assert.equal(b.pendingToolCalls, 1);
+  assert.equal(b.resumedPendingTools, false);
+  assert.deepEqual(b.injectionIds, ['inj-1']);
+  assert.equal(b.modelContexts, 1);
+  assert.equal(b.trailingUserMessage, true);
+  assert.equal(b.continueTail, false);
+  assert.equal(b.cancelReceived, 1);
+  assert.equal(b.cancelForwardedTo, 'req-a');
+  const a = result.requests.find((r) => r.requestId === 'req-a');
+  assert.equal(a.cancelApplied, true);
+  assert.equal(a.outcome, 'Cancelled');
+  const mystery = result.requests.find((r) => r.requestId === 'mystery');
+  assert.equal(mystery.cancelDropped, true);
+  const hints = classify('WARN cancel action dropped: no conversation binding request_id="mystery"\nunsupported Cursor RunRequest action: ShellCommandAction');
+  assert.deepEqual(hints.map((hint) => hint.id), ['cancel-unbound', 'unsupported-action']);
+});
