@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.5（修复提交信息 525 与 Fork 后历史图片 prepare 失败；引擎 0.2.50；issue #48/#50）
+
+- **修复（issue #50：经桥接「AI 生成提交信息」稳定 `HTTP 525`）**：
+  - **根因**：提交设置为空 `model_id`（直连；插件控制台未暴露提交模型设置时始终如此）时，引擎 `commit_message::forward_direct` 错误复用 Tab 设置 `tab_settings().service_url()`；默认 `TabMode::Public` 指向公共 Tab 服务 `https://tab.leokun.cn`，`WriteGitCommitMessage` 被转发到该主机并收到 Cloudflare 525（实测 `tab.leokun.cn` 的 `/` 与 `WriteGitCommitMessage` 均返回 525），而 Cursor 官方直连 `api2.cursor.sh` 正常。
+  - **引擎修复**：直连提交信息直接走 `proxy::forward`，遵循代理写入的 `x-server-upstream-url` 回到原始 Cursor 主机（无头模式回退 `CursorProxy` 上游）；Tab 设置只作用于 Tab/CPP 路由。转发日志新增 `upstream_host`（不含 query/凭据）便于识别转发目标。
+- **修复（issue #48：Fork 含历史图片的会话后纯文本追问失败，`Cursor message is missing image`，8 次重试均未调用模型）**：
+  - **根因**：Cursor 客户端在 checkpoint root 消息中把历史图片序列化为 `{"type":"image","image":{"__type":"Uint8Array","hex":"..."},"mimeType":"image/jpeg"}`（AI-SDK Uint8Array JSON 形态）；引擎 `messages::decode` 只接受 `image` 为 base64 字符串，`required_string(part,"image")` 对对象返回 `None` 并报 `Cursor message is missing image`。图片本体内联在十六进制中，客户端已传、并非 blob 缺失；引擎此前只读写自己写入的 base64 形态，Fork 后分支首次以 Magpie 模型水合客户端原始 root 消息时触发。首次等待约 20 秒来自 243 条 root 的串行 KV GET，之后命中本地 `bridge.db` 缓存约 8 ms 在同一消息再次失败。
+  - **解码兼容**：支持 `Uint8Array` hex（含 `__type`/裸 `hex`）、data URL、旧 base64 字符串、`data` 字段（base64/Uint8Array/字节数组）及 `mimeType`/`mediaType` 回退；无法解码返回带 part 序号与编码类型的 `Error::Attachment`，不静默丢图、不记录图片正文。编码端保持 base64 字符串输出，避免破坏已发布 checkpoint 前缀。
+  - **工具结果图片**：`decode_tool_result` 解析 `experimental_content` 中的图片到 `provider_parts`；`provider_parts` 非空时随消息持久化，`encode.rs` 将图片按 `{"type":"image","data":base64,"mimeType":...}` 写回 `experimental_content`；旧版已持久化、缺少 `provider_parts` 的同一工具结果消息导入时一次性补全（其余字段一致，真实内容冲突仍拒绝）。
+  - **prepare 诊断与容错**：`hydrate_messages` / `compile/images.rs` 输出脱敏结构化字段（`root_message_index`、`blob_id`、`part_index`、`image_encoding`、`message_id`、`image_index`、`image_reference`、`lookup_result`、`timeout_ms`，不含图片字节或正文；故障日志用 `error` 级以保留在轻量模式）；缺失 Blob 时 250ms 后重试一次；`GET_TIMEOUT` 超时单列 `Error::BlobTimeout`（`unavailable`）；历史 root 消息缺失或历史图片不可解码返回 `failed_precondition`（非重试，避免对同一不可恢复错误反复自动重试），当前轮 `SelectedImage` 缺 blob/缺 payload 保留 `invalid_argument` 并附 message id / image index / Blob 提示。
+- **引擎**：升级至 0.2.50（`engine-0.2.50`，commit `07a6ce6`；五平台重建，`engineAssets` 指向 `v0.3.5` 的 `.gz` 资产）。
+- **测试**：引擎 `messages` 单测 6 项、`commit_message` 直连转发 1 项、新增 `image_history` 8 项；`cargo fmt --check`、strict clippy、全量 `cargo test -p cursor-server` 通过（273 lib + 全部集成测试）；插件全量 450 项（424 通过、26 平台跳过、0 失败）通过；本机 macOS（Apple Silicon）隔离真实引擎验证通过（#48 Cursor `Uint8Array` 历史图片进入模型请求、malformed 历史图片返回 `failed_precondition` 且日志字段齐全、#50 `WriteGitCommitMessage` 转发到 `api2.cursor.sh` 不再 525），本机升级 0.3.5 / 引擎 0.2.50 后后台状态 `connected`。
+- 版本号升至 0.3.5。
+
 ## 0.3.4（本机 cursor-agent 注入面同步导出小写代理变量与 no_proxy；引擎 0.2.49 不变）
 
 - **修复（本机 shell 设了小写代理变量时 cursor-agent / Agents Window 绕过桥接）**：
