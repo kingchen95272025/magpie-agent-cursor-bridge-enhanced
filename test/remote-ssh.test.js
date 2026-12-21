@@ -111,7 +111,8 @@ test('remote env block and tunnel arguments are guarded and bounded', () => {
   assert.match(block, /export http_proxy="\$HTTP_PROXY"/);
   assert.match(block, /export NODE_EXTRA_CA_CERTS="\$HOME\/\.magpie-cursor-bridge\/ca\.crt"/);
   assert.match(block, /NODE_USE_ENV_PROXY=1/);
-  assert.match(block, /NO_PROXY="127\.0\.0\.1,localhost,::1\$\{NO_PROXY:\+,\$NO_PROXY\}"/);
+  assert.match(block, /export NO_PROXY="127\.0\.0\.1,localhost,::1\$\{NO_PROXY:\+,\$NO_PROXY\}\$\{no_proxy:\+,\$no_proxy\}"/);
+  assert.match(block, /export no_proxy="\$NO_PROXY"/);
   assert.throws(() => remoteEnvBlock({port: 80}), /invalid remote port/);
   assert.deepEqual(tunnelArgs({host: 'gpu', localPort: 18671, remotePort: 18672}), [
     '-N', '-T',

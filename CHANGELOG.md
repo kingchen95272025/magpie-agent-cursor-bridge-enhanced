@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3（Remote-SSH 远端 profile 同时导出小写代理变量与 no_proxy 对称补齐；合并 PR #51）
+
+- **修复（Remote-SSH 独立 Agents Window 请求绕过桥接，报 `Unknown model ID`）**：
+  - **根因**：远端主机 `.bashrc` 的 `proxy_on` 会把小写 `https_proxy` / `http_proxy` 指向局域网 Clash；Node/undici（`NODE_USE_ENV_PROXY=1`）优先读取小写变量（`process.env.https_proxy ?? process.env.HTTPS_PROXY`），而 profile 块此前只覆盖大写 `HTTPS_PROXY` / `HTTP_PROXY`，远端 agent host 仍走局域网代理、绕过本机桥接。
+  - **修复（PR #51）**：在带 `/dev/tcp` 端口探测的守卫块内同时导出 `https_proxy="$HTTPS_PROXY"`、`http_proxy="$HTTP_PROXY"`；桥接关闭时块不执行，不覆盖主机原有代理。
+  - **no_proxy 对称补齐**：`NO_PROXY` 先合并主机原有大小写 `no_proxy` 条目（`${NO_PROXY:+,$NO_PROXY}${no_proxy:+,$no_proxy}`）再导出小写 `no_proxy="$NO_PROXY"`（undici 对 `no_proxy` 同样小写优先），保证 `127.0.0.1` / `localhost` 回环直连豁免不被主机小写 `no_proxy` 覆盖。
+- **引擎**：无变化，仍为 0.2.49（纯插件 JS 升级，`engineAssets` 继续引用 `v0.3.2` 的 `.gz` 资产）。
+- **测试**：`test/remote-ssh.test.js` 补充小写代理变量与 `no_proxy` 断言；CI 三平台（macOS / Ubuntu / Windows）通过。
+- 版本号升至 0.3.3。
+
 ## 0.3.2（0.3.1 真机复现根治：取消结清、Resume 守卫、用户消息不丢、轻量库连接重建；引擎 0.2.49；issue #45/#46/#47）
 
 - **修复（issue #45/#46/#47：0.3.1 复现的场景 A/B）**：
