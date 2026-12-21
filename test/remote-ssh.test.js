@@ -106,6 +106,9 @@ test('remote env block and tunnel arguments are guarded and bounded', () => {
   assert.doesNotMatch(block, /exec 3>&-/);
   assert.match(block, /\(exec 9<>\/dev\/tcp/);
   assert.match(block, /export HTTPS_PROXY="http:\/\/127\.0\.0\.1:18672"/);
+  // Node prefers the lowercase names; a host LAN proxy must not win.
+  assert.match(block, /export https_proxy="\$HTTPS_PROXY"/);
+  assert.match(block, /export http_proxy="\$HTTP_PROXY"/);
   assert.match(block, /export NODE_EXTRA_CA_CERTS="\$HOME\/\.magpie-cursor-bridge\/ca\.crt"/);
   assert.match(block, /NODE_USE_ENV_PROXY=1/);
   assert.match(block, /NO_PROXY="127\.0\.0\.1,localhost,::1\$\{NO_PROXY:\+,\$NO_PROXY\}"/);
