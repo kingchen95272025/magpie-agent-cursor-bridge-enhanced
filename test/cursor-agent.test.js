@@ -58,8 +58,21 @@ function workspace(t) {
 test('envText exports the proxy and CA for POSIX shells', () => {
   const text = envText({proxy: 'http://127.0.0.1:58160', caPath: "/tmp/it's/ca.crt"}, 'darwin');
   assert.match(text, /export HTTPS_PROXY='http:\/\/127\.0\.0\.1:58160'/);
+  assert.match(text, /export https_proxy="\$HTTPS_PROXY"/);
   assert.match(text, /export NODE_EXTRA_CA_CERTS='\/tmp\/it'\\''s\/ca\.crt'/);
   assert.match(text, /export NODE_USE_ENV_PROXY=1/);
+});
+
+test('one-shot shell command exports the lowercase proxy as well', (t) => {
+  const {home, root} = workspace(t);
+  const status = agentStatus({
+    root, home, plat: 'darwin', environment: {PATH: ''},
+    proxy: 'http://127.0.0.1:58160', caPath: '/tmp/ca.crt'
+  });
+  assert.equal(
+    status.oneShot,
+    "HTTPS_PROXY='http://127.0.0.1:58160' https_proxy='http://127.0.0.1:58160' NODE_EXTRA_CA_CERTS='/tmp/ca.crt' cursor-agent"
+  );
 });
 
 test('envText uses set for cmd.exe', () => {
@@ -605,7 +618,8 @@ test('env hook only injects while Cursor resolves its shell environment', () => 
   assert.match(text, /VSCODE_RESOLVING_ENVIRONMENT:-/);
   assert.match(text, /\. '\/tmp\/root\/agent-env'/);
   assert.match(text, /export NODE_USE_ENV_PROXY=1/);
-  assert.match(text, /export NO_PROXY=/);
+  assert.match(text, /export NO_PROXY="\$\{NO_PROXY:\+\$NO_PROXY,\}127\.0\.0\.1,localhost,::1\$\{no_proxy:\+,\$no_proxy\}"/);
+  assert.match(text, /export no_proxy="\$NO_PROXY"/);
   assert.match(text, /# <<< cursor-bridge agents-window <<</);
   assert.equal(envHookText({root: '/tmp/root', plat: 'win32'}), '');
 });

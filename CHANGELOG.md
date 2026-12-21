@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.4（本机 cursor-agent 注入面同步导出小写代理变量与 no_proxy；引擎 0.2.49 不变）
+
+- **修复（本机 shell 设了小写代理变量时 cursor-agent / Agents Window 绕过桥接）**：
+  - **`agent-env`（`envText`）**：POSIX 分支在导出大写 `HTTPS_PROXY` 后镜像导出 `https_proxy="$HTTPS_PROXY"`（Node/undici 小写优先）；Windows 环境变量大小写不敏感，保持 `set "HTTPS_PROXY=..."` 不变。
+  - **Agents Window 环境钩子（`envHookText`）**：`NO_PROXY` 先并入主机原有小写 `no_proxy` 条目（`${no_proxy:+,$no_proxy}`）再导出小写 `no_proxy="$NO_PROXY"`，保证 `127.0.0.1` / `localhost` 回环直连豁免不被主机小写 `no_proxy` 覆盖。
+  - **一次性命令（`shellCommand`）**：POSIX 命令前缀同时带 `HTTPS_PROXY` 与 `https_proxy`，与控制台展示、手动试用一致。
+- **引擎**：无变化，仍为 0.2.49（纯插件 JS 升级，`engineAssets` 继续引用 `v0.3.2` 的 `.gz` 资产）。
+- **测试**：`test/cursor-agent.test.js` 补充小写变量断言与一次性命令断言；全量 450 项通过（424 通过、26 平台跳过、0 失败）。
+- 版本号升至 0.3.4。
+
 ## 0.3.3（Remote-SSH 远端 profile 同时导出小写代理变量与 no_proxy 对称补齐；合并 PR #51）
 
 - **修复（Remote-SSH 独立 Agents Window 请求绕过桥接，报 `Unknown model ID`）**：
