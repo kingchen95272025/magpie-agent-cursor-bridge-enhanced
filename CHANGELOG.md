@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.2（0.3.1 真机复现根治：取消结清、Resume 守卫、用户消息不丢、轻量库连接重建；引擎 0.2.49；issue #45/#46/#47）
+
+- **修复（issue #45/#46/#47：0.3.1 复现的场景 A/B）**：
+  - **取消结清 pending 工具轮**：引擎 `run/tool_round.rs` 在取消时把未完成调用提交为 interrupted 结果（`pending tool call settled as interrupted`），不再把 `pending_tool_calls` 留给客户端；支持 Cursor `CancelAction.interrupted_pending_tool_call_resolutions`（`ShellResult`/`TaskResult`；`UserMessageAction` 携带的 resolutions 同样生效）；取消路径不等待 checkpoint Blob 确认，慢/不读的客户端不会阻塞 canceled 结束帧。
+  - **Resume 不重复派发**：`compile::prepare` 不再无条件重放 `conversation_state.pending_tool_calls`：纯只读调用（Read/Grep/Glob/ReadLints/WebSearch/WebFetch）允许重放；含副作用工具（Shell/Write/Edit/Delete/Task/MCP）或 store 已有派发记录时不重放，优先使用客户端 resolutions 与 store 已结清结果、缺失记 interrupted，并优先以包含全部结果的 store checkpoint head 为 base；新 turn（UserMessage/InjectContext/StartPlan/BackgroundTaskCompletion）携带旧 pending 时把旧 assistant + tool 结果作为 interrupted 写入历史（与 base 已有内容去重）。
+  - **Resume 工具轮看门狗**：重放的 pending 工具轮默认 120 秒（`CURSOR_BRIDGE_RESUME_TOOL_TIMEOUT_MS`）无客户端结果时结清为 interrupted、向客户端发 abort 并继续模型循环（`resumed tool round timed out waiting for client results`），迟到结果丢弃；所有工具轮每 30 秒记录 `tool round still waiting for client tool results`。
+  - **用户文本不丢**：投递不再以 `RunPhase::Running` 为前提（prepare 缓冲、finalizing 入队）；投递失败回放当前请求或使用 registry 记住的会话请求模板启动新 generation；`ForwardAction` 的 Start 真正启动 generation；prepare 阶段取消生效；`InjectContextAction` 将同会话别名的 `expected_run_id` 重定向到活跃 request id（额外记录执行 `run_id` 别名）；指向其它会话仍拒绝且被拒绝的 `injection_id` 不占用去重名额；TurnCompleted 时自动消费 closing 期间入队的 pending 消息。
+  - **轻量模式内存库不再丢 schema/数据**：`connect_lite()` 使用命名共享内存库 + 进程级锚点连接，连接池因被中止查询丢弃并重建连接后仍打开同一库，不再出现 `no such table: runs / conversation_checkpoints`（0.3.1 轻量模式下取消后的注入因此直接失败）。
+  - **诊断**：`bidi append received` / `agent run stream message received` 新增 `interrupted_resolutions`、`resolution_tool_call_ids`（仅 id）；新增结清/跳过重放/重放/看门狗超时/新 generation 等日志；轻量模式可用 `CURSOR_BRIDGE_LOG_FILTER`（如 `cursor_server=info`）临时输出 INFO 日志（不切换存储模式）。
+  - **插件诊断包**（`control/diagnostics.js`）：`extractAssociations` 新增 `interruptedResolutions` / `resolutionToolCallIds` / `pendingSettled` / `clientResolvedTools` / `replaySkipped` / `replayAllowed` / `resumeTimedOut` / `toolWaitLogs` / `injectionRejected` / `injectionsRetargeted` / `userMessagesDropped` / `newGenerations` / `queuedGenerations` / `usingStoreHead`；`classify` 新增 `injection-rejected`、`user-message-dropped`、`resume-settled`、`tool-wait` 提示。
+- **引擎**：升级至 0.2.49（五平台重建，`engineAssets` 指向 `v0.3.2` 的 `.gz` 资产）。
+- **测试**：引擎 267 lib + 全部集成测试通过；插件全量 449 项（423 通过、26 平台跳过、0 失败）通过；本机 macOS（Apple Silicon）真机链路验证通过。
+- 版本号升至 0.3.2。
+
 ## 0.3.1（修复多工具调用工具轮竞态导致子代理中断；轻量模式保留 error 级日志；引擎 0.2.48）
 
 - **修复（多子代理并发仍报 `Stopped with error` / `settled tool round has no completion barrier`）**：

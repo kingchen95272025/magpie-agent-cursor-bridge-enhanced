@@ -209,3 +209,41 @@ test('extractAssociations tracks HTTP/2 RunRequest actions, model contexts and c
   const hints = classify('WARN cancel action dropped: no conversation binding request_id="mystery"\nunsupported Cursor RunRequest action: ShellCommandAction');
   assert.deepEqual(hints.map((hint) => hint.id), ['cancel-unbound', 'unsupported-action']);
 });
+
+test('extractAssociations tracks interrupted tool resolutions and pending-round settlement', () => {
+  const log = [
+    '2026-12-21T01:00:00.000000Z  INFO cursor_server::local_app::agent_stream: agent run stream message received request_id="req-stop" message_type="run_request" action="cancel" conversation_id="conv-1" injection_id="" expected_run_id="" user_message_id="" interrupted_resolutions=1 resolution_tool_call_ids="call-1" pending_tool_calls=1 turns=3 root_messages=8',
+    '2026-12-21T01:00:00.010000Z  INFO cursor_server::cursor::conversation::runtime: cancel action received request_id="req-stop" origin_request_id="" conversation_id="conv-1" conversation_source="request_alias" interrupted_resolutions=1 resolution_tool_call_ids="call-1"',
+    '2026-12-21T01:00:00.020000Z  INFO run{run_id=req-stop:11111111 conversation_id=conv-1}: cursor_server::run::tool_round: pending tool call settled as interrupted round_id="req-stop:11111111:round:0" call_id="call-1" resolved_by_client=true settled=true',
+    '2026-12-21T01:00:00.030000Z  INFO cursor_server::cursor::compile::run: skipping replay of pending tool round; settling as interrupted conversation_id=conv-1 request_id=req-resume calls=1 tool_call_ids="call-1" stored_records=1 unsafe_tools="Shell" using_store_head=true',
+    '2026-12-21T01:00:00.040000Z  INFO run{run_id=req-resume:22222222 conversation_id=conv-1}: cursor_server::run::tool_round: tool round still waiting for client tool results round_id="req-resume:22222222:round:resume" elapsed_ms=30000 remaining=1 completed=0 pending_call_ids="call-1"',
+    '2026-12-21T01:00:00.050000Z  WARN run{run_id=req-resume:22222222 conversation_id=conv-1}: cursor_server::run::tool_round: resumed tool round timed out waiting for client results; settling as interrupted round_id="req-resume:22222222:round:resume" timeout_ms=120000 remaining=1 completed=0 tool_call_ids="call-1"',
+    '2026-12-21T01:00:00.060000Z  INFO cursor_server::cursor::conversation::runtime: retargeting context injection to active conversation run request_id="req-follow" injection_id="inj-9" from_expected_run_id="old-run" to_active_run_id="req-active"',
+    '2026-12-21T01:00:00.070000Z  WARN cursor_server::cursor::conversation::runtime: user message action dropped: no active run or conversation template can consume it request_id="req-orphan" origin_request_id="" conversation_id="" user_message_id="msg-x" allow_start=true',
+    '2026-12-21T01:00:00.080000Z  INFO cursor_server::cursor::conversation::runtime: starting new generation for queued context injection request_id="req-follow" origin_request_id="" conversation_id="conv-1" injection_id="inj-9"'
+  ].join('\n');
+  const result = extractAssociations(log);
+  const stop = result.requests.find((r) => r.requestId === 'req-stop');
+  assert.equal(stop.interruptedResolutions, 1);
+  assert.deepEqual(stop.resolutionToolCallIds, ['call-1']);
+  assert.equal(stop.pendingSettled, 1);
+  assert.equal(stop.clientResolvedTools, 1);
+  const resume = result.requests.find((r) => r.requestId === 'req-resume');
+  assert.equal(resume.replaySkipped, true);
+  assert.equal(resume.usingStoreHead, true);
+  assert.equal(resume.toolWaitLogs, 1);
+  assert.equal(resume.resumeTimedOut, true);
+  const follow = result.requests.find((r) => r.requestId === 'req-follow');
+  assert.equal(follow.injectionsRetargeted, 1);
+  assert.equal(follow.newGenerations, 1);
+  assert.deepEqual(follow.injectionIds, ['inj-9']);
+  const orphan = result.requests.find((r) => r.requestId === 'req-orphan');
+  assert.equal(orphan.userMessagesDropped, 1);
+  const hints = classify([
+    'WARN context injection rejected request_id="req-x" injection_id="inj-1"',
+    'WARN user message action dropped: no active run or conversation template can consume it',
+    'INFO skipping replay of pending tool round; settling as interrupted',
+    'INFO tool round still waiting for client tool results elapsed_ms=30000'
+  ].join('\n'));
+  assert.deepEqual(hints.map((hint) => hint.id), ['injection-rejected', 'user-message-dropped', 'resume-settled', 'tool-wait']);
+});

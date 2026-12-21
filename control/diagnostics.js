@@ -102,7 +102,8 @@ const ASSOCIATION_FIELDS = new Set([
   'completion_tool_call_id', 'tool_call_id', 'call_id', 'exec_id', 'agent_id', 'timeout_ms',
   'active_request_id', 'user_message_id', 'injection_id', 'expected_run_id', 'event_id',
   'pending_tool_calls', 'resume_with_pending_tools', 'trailing_user_message', 'continue_tail',
-  'provider_call_index'
+  'provider_call_index', 'interrupted_resolutions', 'resolution_tool_call_ids',
+  'resolved_by_client', 'using_store_head', 'resolved', 'stored_records'
 ]);
 
 function parseFields(line) {
@@ -145,6 +146,16 @@ export function extractAssociations(text, {limit = 40} = {}) {
     const isCancelDropped = /cancel action dropped: no conversation binding/.test(line);
     const isModelContext = /model context prepared/.test(line);
     const isEnded = /Run ended /.test(line);
+    const isPendingSettled = /pending tool call settled as interrupted/.test(line);
+    const isReplaySkipped = /skipping replay of pending tool round/.test(line);
+    const isReplayAllowed = /replaying pending tool round from conversation state/.test(line);
+    const isResumeTimedOut = /resumed tool round timed out/.test(line);
+    const isToolWait = /tool round still waiting for client tool results/.test(line);
+    const isInjectionRejected = /context injection rejected/.test(line);
+    const isInjectionRetargeted = /retargeting context injection/.test(line);
+    const isUserMessageDropped = /user message action dropped/.test(line);
+    const isNewGeneration = /starting new generation for (queued|forwarded|background)/.test(line);
+    const isQueuedGeneration = /starting next generation for queued runtime messages/.test(line);
     const toolCallId = fields.tool_call_id || fields.call_id || fields.exec_id || fields.completion_tool_call_id || null;
     let request = null;
     if (requestId) {
@@ -169,6 +180,20 @@ export function extractAssociations(text, {limit = 40} = {}) {
           modelContexts: 0,
           trailingUserMessage: null,
           continueTail: null,
+          interruptedResolutions: 0,
+          resolutionToolCallIds: [],
+          pendingSettled: 0,
+          clientResolvedTools: 0,
+          replaySkipped: false,
+          replayAllowed: false,
+          resumeTimedOut: false,
+          toolWaitLogs: 0,
+          injectionRejected: 0,
+          injectionsRetargeted: 0,
+          userMessagesDropped: 0,
+          newGenerations: 0,
+          queuedGenerations: 0,
+          usingStoreHead: false,
           firstSeen: stamp,
           lastSeen: stamp
         };
@@ -181,6 +206,12 @@ export function extractAssociations(text, {limit = 40} = {}) {
         request.pendingToolCalls = Number(fields.pending_tool_calls);
       }
       if (fields.resume_with_pending_tools === 'true') request.resumedPendingTools = true;
+      if (fields.interrupted_resolutions !== undefined && /^\d+$/.test(fields.interrupted_resolutions)) {
+        request.interruptedResolutions = Math.max(request.interruptedResolutions, Number(fields.interrupted_resolutions));
+      }
+      if (fields.resolution_tool_call_ids) {
+        for (const id of fields.resolution_tool_call_ids.split(',')) pushUnique(request.resolutionToolCallIds, id, 16);
+      }
       if (fields.injection_id) pushUnique(request.injectionIds, fields.injection_id, 8);
       if (isCancelReceived) request.cancelReceived += 1;
       if (isCancelForwarded && fields.active_request_id) request.cancelForwardedTo = fields.active_request_id;
@@ -191,6 +222,22 @@ export function extractAssociations(text, {limit = 40} = {}) {
         if (fields.trailing_user_message) request.trailingUserMessage = fields.trailing_user_message === 'true';
         if (fields.continue_tail) request.continueTail = fields.continue_tail === 'true';
       }
+      if (isPendingSettled) {
+        request.pendingSettled += 1;
+        if (fields.resolved_by_client === 'true') request.clientResolvedTools += 1;
+      }
+      if (isReplaySkipped) {
+        request.replaySkipped = true;
+        if (fields.using_store_head === 'true') request.usingStoreHead = true;
+      }
+      if (isReplayAllowed) request.replayAllowed = true;
+      if (isResumeTimedOut) request.resumeTimedOut = true;
+      if (isToolWait) request.toolWaitLogs += 1;
+      if (isInjectionRejected) request.injectionRejected += 1;
+      if (isInjectionRetargeted) request.injectionsRetargeted += 1;
+      if (isUserMessageDropped) request.userMessagesDropped += 1;
+      if (isNewGeneration) request.newGenerations += 1;
+      if (isQueuedGeneration) request.queuedGenerations += 1;
       if (isEnded && fields.outcome) request.outcome = fields.outcome;
       if (isTimeout) request.routeTimeouts += 1;
       if (toolCallId) pushUnique(request.toolCallIds, toolCallId, 16);
@@ -275,6 +322,30 @@ const HINTS = [
     pattern: /unsupported Cursor RunRequest action/i,
     label: '未支持的 RunRequest 动作',
     hint: '客户端在 RunRequest 中携带了桥接不支持的 ConversationAction 变体；引擎已返回明确错误且不会重放旧工具轮。请升级桥接并把日志中的动作名反馈到 issue。'
+  },
+  {
+    id: 'injection-rejected',
+    pattern: /context injection rejected/i,
+    label: '追问注入被拒绝',
+    hint: '引擎收到流内追问（InjectContextAction），但其 expected_run_id 与当前会话的活跃 run 不匹配（或该会话没有活跃 run）。被拒绝的 injection_id 不会占用去重名额，客户端可用同一 id 重试；请把该行与同 request 的 agent run stream message received、retargeting context injection 日志反馈到 issue。'
+  },
+  {
+    id: 'user-message-dropped',
+    pattern: /user message action dropped/i,
+    label: '用户消息被丢弃',
+    hint: '引擎收到独立的 UserMessageAction，但所在流没有活跃 run、也没有可重放的会话请求模板。请把同一时段的 agent run stream message received、forwarding conversation action、starting new generation 日志反馈到 issue。'
+  },
+  {
+    id: 'resume-settled',
+    pattern: /skipping replay of pending tool round|pending tool call settled as interrupted|resumed tool round timed out/i,
+    label: '旧工具轮已按中断结清',
+    hint: '引擎跳过了对已派发过的有副作用工具调用的重放，把未完成调用结清为 interrupted 结果并继续模型循环；恢复的工具轮在等待上限（默认 120 秒）后会自动结清。若前台仍无输出，请附同 request 的 model context prepared 与 Run ended 日志。'
+  },
+  {
+    id: 'tool-wait',
+    pattern: /tool round still waiting for client tool results/i,
+    label: '工具轮等待客户端',
+    hint: '工具轮仍在等待客户端返回结果（可能卡在审批或客户端未执行）。查看同 request 的 dispatching tool round、auto review manual approval request dispatched 与客户端日志；恢复的工具轮超时后会自动结清。'
   },
   {
     id: 'timeout',
