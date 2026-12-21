@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.6（修复取消后旧代后台完成仍启动新模型循环；引擎 0.2.51；issue #45）
+
+- **修复（issue #45：已取消/被新 generation 取代的旧代后台任务完成通知仍会启动新的模型循环，按旧要求继续写文件/派发工具）**：
+  - **根因**：客户端以无 parent headers 的独立 transport 派发 `background_task_completion`；引擎将其编译为 `starts_turn=true` 的独立 root Run，在无 active run 时经 `deliver` 入 pending 并立即 `take_pending` 折叠回 `initial_messages` 启动全新模型循环（`RunAction::Start`）。取消（`CancelAction`/prepare 取消）与替换路径没有登记「发起代已失效」，首次送达的旧任务通知可跨过取消边界继续执行；0.2.49 的取消结清、Resume 守卫与 120s 看门狗均不覆盖该新轮。
+  - **引擎修复（0.2.51）**：
+    - **失效代登记与回查**：`CancelAction`、同 transport 新 generation 替换、`activate` 抢占前代时登记失效 run（内存 + `invalidated_generations` 迁移表，跨重启生效；transport 断开/引擎退出不登记）；新增 `tool_call_origins` 按 `tool_call_id` 回查发起代（`tool_round_calls → tool_rounds → runs`）。
+    - **逐项判定与消费/执行分离**：`evaluate_background_completion` 判定 `valid/stale/progress_only/duplicate/unknown_origin` 并过滤；stale/进度/重复只记入去重表，不触发模型或工具；整批不可执行时以空 `TurnEndedUpdate` + 正常结束流 ack（不启动 generation）。覆盖无/有 parent headers、活跃流 `ConversationAction`、内部 `WakeBackgroundCompletion`、`pending` 队列（`take_pending_eligible`/`restore_pending`）与 `forward_background_completion` 兜底；并发重复完成由 Claim 去重，`prepare` 后与 `activate` 前在 `generation_gate` 下二次校验。
+    - **诊断**：HTTP/2 `agent run stream opened/closed` 与其他帧记录；`background completion item verdict`（request_id/tool_call_id/verdict/origin_run_id/status）、`background completion evaluated`、`background completion consumed without execution`、`generation invalidated for background completions`；`model context prepared` 增加 `simulated_messages`、`user_message_ids`；pending 日志增加 `pending_depth`。
+    - **插件诊断**：`control/diagnostics.js` associations 汇总新字段/计数（completionVerdicts/completionsEvaluated/staleCompletionsConsumed/generationsInvalidated/streamsOpened/streamsClosed），`classify` 新增 `stale-completion` 提示。
+  - **测试与验证**：引擎新增集成测试 3 项（stale 消费无模型/无工具 + 重发去重 + 新用户 turn 正常、progress-only ack、completed origin 正常唤醒对照），`cargo fmt --check`/strict clippy/全量 `cargo test -p cursor-server` 通过；插件全量 451 项（425 通过/26 平台跳过/0 失败）；隔离协议 harness 既有 7 场景 + 新增 D1–D6 在新引擎 default/lite 均 13/13（旧 0.2.49 对照 8/13）；Grok Build / Cursor 3.35.12 真机复测：正常未取消后台完成 `verdict=valid` 正常唤醒且无 `turnStarted mismatch`；取消 + 新指令后旧代后台完成延迟到达时 `verdict=stale`、`consumed without execution`、空回合正常关流，客户端 23ms 收到 `Request successful` 且无重试，无 `host turnStarted event mismatched turnId`，界面与后续 Steer（`inject_context`）正常。
+- **引擎**：升级至 0.2.51（`engine-0.2.51`，commit `1ed3fea`；五平台重建，`engineAssets` 指向 `v0.3.6` 的 `.gz` 资产）。
+- 版本号升至 0.3.6。
+
 ## 0.3.5（修复提交信息 525 与 Fork 后历史图片 prepare 失败；引擎 0.2.50；issue #48/#50）
 
 - **修复（issue #50：经桥接「AI 生成提交信息」稳定 `HTTP 525`）**：

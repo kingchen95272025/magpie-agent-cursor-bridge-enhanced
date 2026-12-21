@@ -247,3 +247,25 @@ test('extractAssociations tracks interrupted tool resolutions and pending-round 
   ].join('\n'));
   assert.deepEqual(hints.map((hint) => hint.id), ['injection-rejected', 'user-message-dropped', 'resume-settled', 'tool-wait']);
 });
+
+test('extractAssociations tracks generation invalidation and consumed stale completions', () => {
+  const log = [
+    '2026-12-21T10:00:00.000000Z  INFO cursor_server::local_app::agent_stream: agent run stream opened request_id=gate-b conversation_hint="" has_parent_request_id=false has_parent_tool_call_id=false has_root_parent_request_id=false',
+    '2026-12-21T10:00:00.001000Z  INFO cursor_server::cursor::conversation::registry: generation invalidated for background completions run_id=req-a:abcdef01 reason=cancel_action conversation_id=gate-conv request_id=req-a',
+    '2026-12-21T10:00:00.002000Z  INFO cursor_server::cursor::conversation::registry: background completion item verdict request_id=gate-b conversation_id=gate-conv tool_call_id=call-1 reason=1 verdict=stale origin_conversation_id=gate-conv origin_run_id=req-a:abcdef01 origin_run_status=cancelled origin_cursor_request_id=req-a origin_created_at_ms=100',
+    '2026-12-21T10:00:00.003000Z  INFO cursor_server::cursor::conversation::registry: background completion evaluated request_id=gate-b conversation_id=gate-conv batch_size=1 valid=0 stale=1 duplicate=0 unknown_origin=0 progress_only=0 executable=false',
+    '2026-12-21T10:00:00.004000Z  INFO cursor_server::cursor::conversation::runtime: background completion consumed without execution request_id=gate-b conversation_id=gate-conv stale=1 duplicate=0 progress_only=0 unknown_origin=0',
+    '2026-12-21T10:00:00.005000Z  INFO cursor_server::local_app::agent_stream: agent run stream closed request_id=gate-b reason=end_stream frames=1'
+  ].join('\n');
+  const result = extractAssociations(log);
+  const stale = result.requests.find((entry) => entry.requestId === 'gate-b');
+  assert.equal(stale.completionVerdicts, 1);
+  assert.equal(stale.completionsEvaluated, 1);
+  assert.equal(stale.staleCompletionsConsumed, 1);
+  assert.equal(stale.streamsOpened, 1);
+  assert.equal(stale.streamsClosed, 1);
+  const origin = result.requests.find((entry) => entry.requestId === 'req-a');
+  assert.equal(origin.generationsInvalidated, 1);
+  const hints = classify('INFO background completion consumed without execution request_id=gate-b');
+  assert.deepEqual(hints.map((hint) => hint.id), ['stale-completion']);
+});

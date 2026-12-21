@@ -103,7 +103,12 @@ const ASSOCIATION_FIELDS = new Set([
   'active_request_id', 'user_message_id', 'injection_id', 'expected_run_id', 'event_id',
   'pending_tool_calls', 'resume_with_pending_tools', 'trailing_user_message', 'continue_tail',
   'provider_call_index', 'interrupted_resolutions', 'resolution_tool_call_ids',
-  'resolved_by_client', 'using_store_head', 'resolved', 'stored_records'
+  'resolved_by_client', 'using_store_head', 'resolved', 'stored_records',
+  'origin_run_id', 'origin_conversation_id', 'origin_run_status', 'origin_cursor_request_id',
+  'origin_created_at_ms', 'verdict', 'reason', 'stale', 'duplicate', 'valid',
+  'progress_only', 'unknown_origin', 'executable', 'only_duplicate', 'batch_size',
+  'frames', 'has_parent_request_id', 'has_parent_tool_call_id', 'has_root_parent_request_id',
+  'simulated_messages', 'pending_depth', 'active_request_id', 'elapsed_ms'
 ]);
 
 function parseFields(line) {
@@ -156,6 +161,13 @@ export function extractAssociations(text, {limit = 40} = {}) {
     const isUserMessageDropped = /user message action dropped/.test(line);
     const isNewGeneration = /starting new generation for (queued|forwarded|background)/.test(line);
     const isQueuedGeneration = /starting next generation for queued runtime messages/.test(line);
+    const isCompletionVerdict = /background completion item verdict/.test(line);
+    const isCompletionEvaluated = /background completion evaluated/.test(line);
+    const isStaleCompletionConsumed =
+      /background completion consumed without execution|background completion run consumed without execution|stale background completion skipped without execution|background completion wake skipped without execution|background completion consumed; finishing stream without execution/.test(line);
+    const isGenerationInvalidated = /generation invalidated for background completions/.test(line);
+    const isStreamOpened = /agent run stream opened/.test(line);
+    const isStreamClosed = /agent run stream closed/.test(line);
     const toolCallId = fields.tool_call_id || fields.call_id || fields.exec_id || fields.completion_tool_call_id || null;
     let request = null;
     if (requestId) {
@@ -193,6 +205,12 @@ export function extractAssociations(text, {limit = 40} = {}) {
           userMessagesDropped: 0,
           newGenerations: 0,
           queuedGenerations: 0,
+          completionsEvaluated: 0,
+          completionVerdicts: 0,
+          staleCompletionsConsumed: 0,
+          generationsInvalidated: 0,
+          streamsOpened: 0,
+          streamsClosed: 0,
           usingStoreHead: false,
           firstSeen: stamp,
           lastSeen: stamp
@@ -238,6 +256,12 @@ export function extractAssociations(text, {limit = 40} = {}) {
       if (isUserMessageDropped) request.userMessagesDropped += 1;
       if (isNewGeneration) request.newGenerations += 1;
       if (isQueuedGeneration) request.queuedGenerations += 1;
+      if (isCompletionVerdict) request.completionVerdicts += 1;
+      if (isCompletionEvaluated) request.completionsEvaluated += 1;
+      if (isStaleCompletionConsumed) request.staleCompletionsConsumed += 1;
+      if (isGenerationInvalidated) request.generationsInvalidated += 1;
+      if (isStreamOpened) request.streamsOpened += 1;
+      if (isStreamClosed) request.streamsClosed += 1;
       if (isEnded && fields.outcome) request.outcome = fields.outcome;
       if (isTimeout) request.routeTimeouts += 1;
       if (toolCallId) pushUnique(request.toolCallIds, toolCallId, 16);
@@ -346,6 +370,12 @@ const HINTS = [
     pattern: /tool round still waiting for client tool results/i,
     label: '工具轮等待客户端',
     hint: '工具轮仍在等待客户端返回结果（可能卡在审批或客户端未执行）。查看同 request 的 dispatching tool round、auto review manual approval request dispatched 与客户端日志；恢复的工具轮超时后会自动结清。'
+  },
+  {
+    id: 'stale-completion',
+    pattern: /background completion consumed without execution|background completion run consumed without execution|stale background completion skipped without execution|background completion wake skipped without execution|background completion consumed; finishing stream without execution/i,
+    label: '失效代后台完成已消费',
+    hint: '来自已取消或被新 generation 取代的旧代后台任务完成通知已被消费并让客户端出队，未触发模型或工具调用，流以空回合正常结束。若前台仍未继续，请附同 request 的 background completion item verdict、generation invalidated 与 agent run stream opened/closed 日志。'
   },
   {
     id: 'timeout',
