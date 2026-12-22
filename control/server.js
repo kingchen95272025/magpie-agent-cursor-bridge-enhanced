@@ -22,7 +22,7 @@ import {readTimeline} from '../lib/timeline.js';
 import {runSelfTest} from './selftest.js';
 import platform from '../lib/platform.js';
 import {ensureEngine, engineAssetName, engineBinaryName, engineAssetCompression, engineCachePath} from '../lib/engine-assets.js';
-import {certificateThumbprint, machineRootTrusted, powershellExecutable, windowsCertutilExecutable, windowsMachineRootScript, windowsTrustElevationScript} from '../lib/install.js';
+import {certificateThumbprint, machineRootTrusted, powershellExecutable, windowsCertutilExecutable, windowsMachineRootKey, windowsRegExecutable, windowsTrustElevationScript} from '../lib/install.js';
 import {discoverSshHosts, readRemoteState, normalizeRemoteSsh, validRemoteHost, validRemotePort, DEFAULT_REMOTE_PORT} from '../lib/remote-ssh.js';
 
 // The control console is served from the Magpie plugin host. It runs the
@@ -128,12 +128,12 @@ function installJobFiles(p) {
 // `\r` and thousands of redraws, and the final line of a download failure is
 // only the generic "check network" hint. Prefer the line naming the actual
 // cause (SHA-256 mismatch, curl exit code, HTTP status, timeout …).
-function lastLogLine(text) {
+export function lastLogLine(text) {
   const lines = String(text || '').replace(/\r/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean)
     .filter((line) => !/^[#\s]*\d+(?:\.\d+)?%?$/.test(line)
       && !/^#+$/.test(line)
       && !/^#{2,}\s/.test(line));
-  const failure = lines.slice().reverse().find((line) => /(失败|错误|不匹配|未受信任|未完成|无法|缺少|找不到|不存在|超时|timed out|ECONN|ENOTFOUND|EAI_AGAIN|curl 退出码|HTTP\s+\d{3}|校验|异常|error)/i.test(line));
+  const failure = lines.slice().reverse().find((line) => /(失败|错误|不匹配|未受信任|未加入|未完成|无法|缺少|找不到|不存在|超时|timed out|ECONN|ENOTFOUND|EAI_AGAIN|curl 退出码|HTTP\s+\d{3}|校验|异常|error|executable not found|not found|ENOENT|spawn)/i.test(line));
   return (failure || lines.slice(-1)[0] || '').slice(0, 300);
 }
 
@@ -352,9 +352,21 @@ export async function installBridgeCertificate(repoRoot, {
   if (authority.created) say('已用原生引擎生成桥接证书');
   result.thumbprint = certificateThumbprint(authority.cert);
   result.manualCommand = `certutil -addstore -f Root "${authority.cert}"`;
-  const powershell = powershellExecutable();
-  const probe = () => exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', windowsMachineRootScript(result.thumbprint)], {timeout: 30000});
-  const trusted = async () => String((await probe())?.stdout || '').trim().toUpperCase() === result.thumbprint;
+  const powershell = powershellExecutable(environment);
+  // Read the machine Root store through its registry key: reg.exe needs
+  // neither elevation nor PowerShell, while the plugin host's PATH may not
+  // contain WindowsPowerShell (issue #53). Only an actual install needs
+  // PowerShell afterwards, and that resolves by absolute path.
+  const reg = windowsRegExecutable(environment);
+  const machineRootKey = windowsMachineRootKey(result.thumbprint);
+  const probe = () => exec(reg, ['query', machineRootKey], {timeout: 30000});
+  const trusted = async () => {
+    const probeResult = await probe();
+    const exit = Number.isInteger(probeResult?.status)
+      ? probeResult.status
+      : (Number.isInteger(probeResult?.code) ? probeResult.code : (probeResult?.ok === true ? 0 : null));
+    return exit === 0 && String(probeResult?.stdout || '').toUpperCase().includes(result.thumbprint);
+  };
   if (await trusted()) {
     result.ok = true;
     result.trusted = true;

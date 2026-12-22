@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge, installBridgeCertificate} from '../control/server.js';
+import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge, installBridgeCertificate, lastLogLine} from '../control/server.js';
 import {certificateThumbprint} from '../lib/install.js';
 import {version} from '../version.js';
 import {HOOK_BEGIN, envFileFor} from '../lib/cursor-agent.js';
@@ -1726,6 +1726,8 @@ test('installBridgeCertificate reports trust state, direct/elevated installs and
   assert.equal(existing.method, 'existing');
   assert.equal(existing.thumbprint, thumbprint);
   assert.equal(existingCalls.length, 1, 'an already trusted CA needs only the probe');
+  assert.equal(existingCalls[0].args[0], 'query');
+  assert.ok(!String(existingCalls[0].cmd).toLowerCase().includes('powershell'), 'the trust probe does not need PowerShell');
 
   let trusted = false;
   const directCalls = [];
@@ -1734,9 +1736,8 @@ test('installBridgeCertificate reports trust state, direct/elevated installs and
     exec: async (cmd, args) => {
       directCalls.push({cmd, args});
       if (args[0] === '-addstore') { trusted = true; return {ok: true, code: 0, stdout: '', stderr: ''}; }
-      const script = String(args.at(-1) || '');
-      const thumb = (script.match(/eq '([0-9A-F]+)'/) || [])[1] || '';
-      return {ok: true, code: 0, stdout: trusted ? thumb : '', stderr: ''};
+      if (args[0] === 'query') return {ok: trusted, code: trusted ? 0 : 1, stdout: trusted ? String(args.at(-1) || '') : '', stderr: ''};
+      return {ok: true, code: 0, stdout: '', stderr: ''};
     }
   });
   assert.equal(direct.ok, true);
@@ -1752,11 +1753,11 @@ test('installBridgeCertificate reports trust state, direct/elevated installs and
     p, plat: {IS_WIN: true}, log: () => {},
     exec: async (cmd, args) => {
       elevatedCalls.push({cmd, args});
+      if (args[0] === 'query') return {ok: trusted, code: trusted ? 0 : 1, stdout: trusted ? String(args.at(-1) || '') : '', stderr: ''};
       if (args[0] === '-addstore') return {ok: false, code: 1, stdout: '', stderr: 'Access is denied.'};
       const script = String(args.at(-1) || '');
       if (script.includes('Start-Process')) { elevated = true; trusted = true; return {ok: true, code: 0, stdout: '', stderr: ''}; }
-      const thumb = (script.match(/eq '([0-9A-F]+)'/) || [])[1] || '';
-      return {ok: true, code: 0, stdout: trusted ? thumb : '', stderr: ''};
+      return {ok: true, code: 0, stdout: '', stderr: ''};
     }
   });
   assert.equal(viaUac.ok, true);
@@ -1769,6 +1770,7 @@ test('installBridgeCertificate reports trust state, direct/elevated installs and
   const failed = await installBridgeCertificate(repoRoot, {
     p, plat: {IS_WIN: true}, log: () => {},
     exec: async (cmd, args) => {
+      if (args[0] === 'query') return {ok: false, code: 1, stdout: '', stderr: 'ERROR: The system was unable to find the specified registry key.'};
       const script = String(args.at(-1) || '');
       if (script.includes('Start-Process')) return {ok: false, code: 1, stdout: '', stderr: 'Start-Process : 操作已被用户取消。'};
       if (args[0] === '-addstore') return {ok: false, code: 1, stdout: '', stderr: 'Access is denied.'};
@@ -1781,6 +1783,44 @@ test('installBridgeCertificate reports trust state, direct/elevated installs and
   assert.match(failed.error, /取消/);
   assert.ok(failed.error.includes(failed.manualCommand));
   assert.ok(failed.manualCommand.includes(certFile));
+});
+
+test('installBridgeCertificate resolves PowerShell by absolute path without PATH', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-cert-path-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const p = {root: path.join(dir, 'cfg'), data: path.join(dir, 'cfg', 'data'), share: path.join(dir, 'share'), installation: path.join(dir, 'cfg', 'installation.json')};
+  fs.mkdirSync(path.join(p.data, 'ca'), {recursive: true});
+  const certFile = path.join(p.data, 'ca', 'ca.crt');
+  fs.writeFileSync(certFile, `-----BEGIN CERTIFICATE-----\n${Buffer.from('missing-path-certificate').toString('base64')}\n-----END CERTIFICATE-----\n`);
+  let trusted = false;
+  const calls = [];
+  const environment = {SystemRoot: 'C:\\Windows', windir: 'C:\\Windows', PATH: '', Path: '', ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)'};
+  const result = await installBridgeCertificate(repoRoot, {
+    p, plat: {IS_WIN: true}, environment, log: () => {},
+    exec: async (cmd, args) => {
+      calls.push({cmd, args});
+      if (args[0] === 'query') return {ok: trusted, code: trusted ? 0 : 1, stdout: trusted ? String(args.at(-1) || '') : '', stderr: ''};
+      if (args[0] === '-addstore') return {ok: false, code: 1, stdout: '', stderr: 'Access is denied.'};
+      if (String(args.at(-1) || '').includes('Start-Process')) { trusted = true; return {ok: true, code: 0, stdout: '', stderr: ''}; }
+      return {ok: true, code: 0, stdout: '', stderr: ''};
+    }
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.method, 'elevated');
+  const elevation = calls.find((call) => String(call.args.at(-1) || '').includes('Start-Process'));
+  assert.ok(elevation, 'the UAC elevation script ran');
+  assert.match(String(elevation.cmd), /WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/i, 'PowerShell is resolved without PATH');
+  assert.ok(!/^powershell$/i.test(String(elevation.cmd)), 'the bare powershell name is never used when the absolute file is known');
+});
+
+test('lastLogLine surfaces PowerShell lookup failures instead of the download validation line', () => {
+  const tail = [
+    '正在下载原生引擎（win32-x64，cursor-magpie-bridge-0.2.52-win32-x64.exe.gz）…',
+    '原生引擎已下载并通过校验（win32-x64）',
+    '正在将桥接证书加入本机「受信任的根证书颁发机构」；Windows 会弹出一次管理员确认窗口。私钥只保存在本机。',
+    '证书未加入本机受信任的根证书：Executable not found in $PATH: "powershell"；请在管理员确认窗口选择「是」后重试，或在控制台点「安装证书」'
+  ].join('\n');
+  assert.match(lastLogLine(tail), /证书未加入本机受信任的根证书/);
 });
 
 test('console 安装证书 endpoint runs the installer under the shared busy lock', async (t) => {

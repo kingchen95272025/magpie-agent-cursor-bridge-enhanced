@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.10（修复 issue #53 复测：插件宿主 PATH 缺 WindowsPowerShell 导致「安装证书」报 Executable not found；引擎 0.2.53 不变）
+
+- **修复（issue #53 复测：升级 0.3.8 后点击「安装证书」仍失败，报 `Executable not found in $PATH: "powershell"`；用户以管理员运行 Magpie、把 `System32` 加入系统 PATH 并重启仍无效）**：
+  - **根因**：`powershellExecutable()` 只用 `platform.findExecutable(['powershell','pwsh'])` 查 PATH，找不到时退回裸名 `powershell`；PowerShell 实际位于 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（不在 `System32` 根下）。Magpie 插件宿主（`magpie-bun.exe`）的 PATH 未包含该目录时，Bun 的 `spawnSync` 直接报 `Executable not found in $PATH: "powershell"`（本机用 Magpie 自带 Bun + 精简 PATH 精确复现，绝对路径可正常执行）；同时 `machineRootTrusted()` 也依赖 PowerShell 回读本机 Root，导致已提权直连 `certutil` 成功也无法识别、UAC 提权路径无法执行。另 `lastLogLine` 未匹配「证书未加入…」行，自动初始化提示误取「原生引擎已下载并通过校验」作为失败详情。
+  - **修复（`lib/install.js`、`control/server.js`）**：`powershellExecutable(environment)` 改为优先解析 `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`（含 `Sysnative`、`ProgramFiles\PowerShell\7\pwsh.exe` 候选），最终回退标准绝对路径而不再返回裸名；`windowsCertutilExecutable` 与 `windowsRegExecutable` 同样从 `SystemRoot`/`SYSTEMROOT`/`windir` 绝对定位（含 `Sysnative` 兜底）。本机 Root 信任回读改为注册表探针 `reg query HKLM\SOFTWARE\Microsoft\SystemCertificates\Root\Certificates\<SHA1>`（绝对路径 `reg.exe`，非提权可读，不依赖 PowerShell；本机在 Bun + 精简 PATH 下实测可用），安装器 `trustWindowsCertificateDetailed()`、控制台 `/api/certificate` 与 `/api/selftest` 的系统根证书检查共用。`lastLogLine` 失败行正则补充 `未加入|Executable not found|not found|ENOENT|spawn`，自动初始化提示显示真正的证书错误。
+- **测试与验证**：`test/install.test.js` 新增 PowerShell 绝对路径候选（空 PATH 命中 `WindowsPowerShell\v1.0\powershell.exe`）、注册表探针（存在/不存在、不调用 PowerShell）用例；`test/control.test.js` 新增精简 PATH 下提权脚本使用绝对 PowerShell 路径、信任探针走 `reg query`、`lastLogLine` 优先证书错误用例；全量 468 项（412 通过、56 平台跳过、0 失败）；本机用 Magpie 自带 `magpie-bun.exe` + 精简 PATH 实测：注册表探针识别真实已信任 CA、`installBridgeCertificate` 返回已受信任（无需 PowerShell）、控制台接口/按钮流程通过；UAC 弹窗确认仍无法自动点击，已由单元测试覆盖。
+- **引擎**：无变化，仍为 0.2.53（`engineAssets` 继续引用 `v0.3.9` 的 `.gz` 资产）。
+- 版本号升至 0.3.10。
+
 ## 0.3.9（issue #52：Windows 残留注入清理与自检诊断加固；引擎 0.2.53 官方目录超时与 HTTP/2 官方模型转发）
 
 - **修复（issue #52：Windows 使用插件后断开/移除仍显示 Magpie 模型列表、内置模型不可用、需要重装 Cursor）**：

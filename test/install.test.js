@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import zlib from 'node:zlib';
-import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,trustWindowsCertificateDetailed,windowsTrustElevationScript,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot,repositorySlug,pluginRegistration,writeActivationJournal,clearActivationJournal,recoverInterruptedActivation} from '../lib/install.js';
+import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,trustWindowsCertificateDetailed,windowsTrustElevationScript,powershellCandidates,powershellExecutable,machineRootTrusted,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot,repositorySlug,pluginRegistration,writeActivationJournal,clearActivationJournal,recoverInterruptedActivation} from '../lib/install.js';
 import {ensureEngine,pruneEngineCache,defaultDownload,engineAssetName,engineAssetCompression,engineBinaryName,engineAssetUrl,engineCachePath} from '../lib/engine-assets.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
@@ -114,13 +114,17 @@ test('windows certificate trust elevates once and verifies the machine Root stor
  const exec=(cmd,args)=>{
   calls.push({cmd,args});
   if(args[0]==='--init-ca')return {status:0,stdout:'{"ca":"untrusted"}'};
+  if(args[0]==='query')return elevated?{status:0,stdout:String(args.at(-1)||'')}:{status:1,stdout:''};
   const script=String(args.at(-1)||'');
   if(script.includes('Start-Process')){elevated=true;elevations+=1;return {status:0,stdout:''};}
-  const thumb=(script.match(/eq '([0-9A-F]+)'/)||[])[1]||'';
-  return {status:0,stdout:elevated?thumb:''};
+  return {status:0,stdout:''};
  };
  initializeCertificate(engine,p,exec);
  assert.equal(elevations,1,'one UAC elevation');
+ const probe=calls.find(c=>c.args[0]==='query');
+ assert.ok(probe,'the machine Root check reads the registry instead of PowerShell');
+ assert.match(String(probe.args.at(-1)),/SystemCertificates\\Root\\Certificates\\[0-9A-F]{40}$/);
+ assert.ok(!String(probe.cmd).toLowerCase().includes('powershell'));
  const direct=calls.find(c=>c.args[0]==='-addstore');
  assert.ok(direct,'certutil -addstore is tried directly first (elevated hosts need no PowerShell)');
  assert.deepEqual(direct.args.slice(0,4),['-addstore','-f','Root',certFile]);
@@ -139,6 +143,32 @@ test('windows certificate elevation quotes paths with spaces and apostrophes as 
  const quoted=windowsTrustElevationScript('C:\\Windows\\System32\\certutil.exe',"C:\\Users\\O'Brien\\ca.crt");
  assert.ok(quoted.includes(`-addstore -f Root "C:\\Users\\O''Brien\\ca.crt"`),quoted);
 });
+test('windows PowerShell resolves by absolute path when PATH omits WindowsPowerShell',()=>{
+ const environment={SystemRoot:'C:\\Windows',windir:'C:\\Windows',PATH:'',Path:'',ProgramFiles:'C:\\Program Files','ProgramFiles(x86)':'C:\\Program Files (x86)'};
+ const candidates=powershellCandidates(environment);
+ assert.equal(candidates[0],path.join('C:\\Windows','System32','WindowsPowerShell','v1.0','powershell.exe'));
+ assert.ok(!candidates.includes('powershell')||candidates.indexOf('powershell')>0);
+ const resolved=powershellExecutable(environment);
+ assert.match(resolved,/WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/i);
+ if(IS_WIN) assert.ok(fs.existsSync(resolved),`the standard PowerShell path exists: ${resolved}`);
+});
+test('windows machine Root trust is read from the registry without PowerShell',t=>{
+ const p=fakePaths(t);
+ fs.mkdirSync(path.join(p.root,'data/ca'),{recursive:true});
+ const certFile=path.join(p.root,'data/ca/ca.crt');
+ fs.writeFileSync(certFile,`-----BEGIN CERTIFICATE-----\n${Buffer.from('registry-probe').toString('base64')}\n-----END CERTIFICATE-----\n`);
+ const calls=[];
+ const trusted=machineRootTrusted(certFile,(cmd,args)=>{
+  calls.push({cmd,args});
+  return {status:0,stdout:`HKLM\\SOFTWARE\\Microsoft\\SystemCertificates\\Root\\Certificates\\${String(args.at(-1)||'').split('\\').pop()}`};
+ });
+ assert.equal(trusted.trusted,true);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].args[0],'query');
+ assert.ok(!String(calls[0].cmd).toLowerCase().includes('powershell'),'no PowerShell for the trust probe');
+ assert.match(calls[0].args.at(-1),/SystemCertificates\\Root\\Certificates\\[0-9A-F]{40}$/);
+ assert.equal(machineRootTrusted(certFile,()=>({status:1,stdout:''})).trusted,false);
+});
 test('windows certificate trust writes directly when already elevated and surfaces failures',{skip:!IS_WIN},t=>{
  const p=fakePaths(t);
  fs.mkdirSync(path.join(p.root,'data/ca'),{recursive:true});
@@ -149,11 +179,11 @@ test('windows certificate trust writes directly when already elevated and surfac
  const exec=(cmd,args)=>{
   calls.push({cmd,args});
   if(args[0]==='--init-ca')return {status:0,stdout:'{"ca":"untrusted"}'};
+  if(args[0]==='query')return trustStore?{status:0,stdout:String(args.at(-1)||'')}:{status:1,stdout:''};
   if(args[0]==='-addstore'){trustStore=true;return {status:0,stdout:'Added'};}
   const script=String(args.at(-1)||'');
   if(script.includes('Start-Process'))throw new Error('no UAC elevation expected');
-  const thumb=(script.match(/eq '([0-9A-F]+)'/)||[])[1]||'';
-  return {status:0,stdout:trustStore?thumb:''};
+  return {status:0,stdout:''};
  };
  const ok=trustWindowsCertificateDetailed(certFile,exec,{log:()=>{}});
  assert.equal(ok.trusted,true);
@@ -163,6 +193,7 @@ test('windows certificate trust writes directly when already elevated and surfac
  trustStore=false;
  const failing=(cmd,args)=>{
   const script=String(args.at(-1)||'');
+  if(args[0]==='query')return {status:1,stdout:''};
   if(script.includes('Start-Process'))return {status:1,stdout:'',stderr:'Start-Process : 操作已被用户取消。'};
   if(args[0]==='-addstore')return {status:1,stdout:'',stderr:'Access is denied.'};
   return {status:0,stdout:''};
