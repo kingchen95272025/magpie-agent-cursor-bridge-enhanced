@@ -298,7 +298,58 @@ export function extractAssociations(text, {limit = 40} = {}) {
   };
 }
 
+// Leftovers that keep Cursor broken after the bridge stops or the Magpie
+// plugin is removed (issue #52): a Cursor http.proxy still pointing at a dead
+// local proxy, a stale agent-env file, Windows shortcuts left on the bridge
+// launcher, or a settings journal that was never restored.
+export function diagnoseInjection({
+  connected = false,
+  cursorProxy = null,
+  journalExists = false,
+  agentEnvExists = false,
+  launchEntryInstalled = false
+} = {}) {
+  const hints = [];
+  const proxy = typeof cursorProxy === 'string' ? cursorProxy : '';
+  const loopbackProxy = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+(?:\/|$)/i.test(proxy);
+  if (!connected && loopbackProxy) {
+    hints.push({
+      id: 'stale-cursor-proxy',
+      label: 'Cursor 代理设置残留',
+      hint: `Cursor 的 settings.json 仍指向本地代理 ${proxy}，但桥接未连接。请完全退出 Cursor，在控制台点「停止」或「强制重置」还原代理设置，再重新打开 Cursor。`
+    });
+  }
+  if (!connected && agentEnvExists) {
+    hints.push({
+      id: 'stale-agent-env',
+      label: '代理环境文件残留',
+      hint: '桥接未连接，但 agent-env / agent-env.cmd 仍存在，Cursor / grok-agents 启动时可能注入已失效的 HTTPS_PROXY。请在控制台点「停止」或「强制重置」，或删除该文件后完全退出并重新打开 Cursor。'
+    });
+  }
+  if (!connected && launchEntryInstalled) {
+    hints.push({
+      id: 'stale-windows-launch',
+      label: 'Windows 启动入口未恢复',
+      hint: '桥接未连接，但 Windows 开始菜单快捷方式仍指向桥接启动器（grok-build-launch.vbs）。在控制台「Cursor CLI 接管」点「恢复 Windows 官方入口」或运行 setup.command uninstall；若快捷方式被占用，请完全退出 Cursor 后重试。'
+    });
+  }
+  if (!connected && journalExists) {
+    hints.push({
+      id: 'pending-proxy-journal',
+      label: '存在未还原的代理记录',
+      hint: '检测到 settings-journal.json，说明上次连接写入的 Cursor 代理设置尚未还原（后台未运行或被强杀）。请在控制台点「强制重置」以还原 Cursor 代理并重新启动后台。'
+    });
+  }
+  return hints;
+}
+
 const HINTS = [
+  {
+    id: 'catalog-upstream',
+    pattern: /Cursor catalog upstream (timed out|unavailable)|Cursor catalog merge failed/i,
+    label: '官方模型目录上游不可达',
+    hint: '开启「显示 Grok Build 官方模型」时需要先请求 Cursor 官方目录；上游慢或不可达（网络/系统代理未覆盖 api2.cursor.sh）会先卡住模型目录。升级到含目录请求超时的版本后会自动使用缓存/本地目录兜底；若持续出现，请检查本机网络或系统代理。'
+  },
   {
     id: 'certificate',
     pattern: /requires an already trusted CA|unknown certificate|certificate verify failed|certutil/i,

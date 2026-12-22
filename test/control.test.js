@@ -92,6 +92,15 @@ test('connection lookup skips missing and malformed candidates', (t) => {
   fs.writeFileSync(valid, JSON.stringify({enabled: true, model: 'group/opus'}));
   assert.deepEqual(readConnection([missing, broken, valid]), {enabled: true, model: 'group/opus'});
   assert.equal(readConnection([missing, broken]), null);
+  // Two valid candidates: the newest file wins so a fresh disconnect ({})
+  // overrides a stale older enabled connection.
+  const stale = path.join(dir, 'stale.json');
+  const fresh = path.join(dir, 'fresh.json');
+  fs.writeFileSync(stale, JSON.stringify({enabled: true, model: 'old'}));
+  fs.writeFileSync(fresh, '{}');
+  fs.utimesSync(stale, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
+  fs.utimesSync(fresh, new Date('2026-01-02T00:00:00Z'), new Date('2026-01-02T00:00:00Z'));
+  assert.deepEqual(readConnection([stale, fresh]), {});
 });
 
 // Magpie opens plugin pages in a sandbox="allow-scripts" frame. Without
@@ -1821,4 +1830,30 @@ test('console 安装证书 endpoint runs the installer under the shared busy loc
   assert.equal(body.method, 'elevated');
   const after = JSON.parse((await request(port, {path: '/api/status', headers})).body);
   assert.equal(after.busy, null, 'the lock is released after the action finishes');
+});
+
+test('stop action reports Cursor settings skipped because they changed externally', async (t) => {
+  const {home, p} = resetHome(t);
+  fs.writeFileSync(p.status, JSON.stringify({version: '9.9.9', state: 'connected'}));
+  const settings = path.join(home, 'cursor-settings.json');
+  const applied = '{\n  "http.proxy": "http://127.0.0.1:58160"\n}\n';
+  fs.writeFileSync(settings, '{\n  "http.proxy": "http://127.0.0.1:19999"\n}\n');
+  fs.writeFileSync(path.join(p.root, 'settings-journal.json'), JSON.stringify({
+    settings,
+    entries: {'http.proxy': {before: {exists: false}, applied: {exists: true, value: 'http://127.0.0.1:58160'}}},
+    originalText: '{}\n',
+    appliedText: applied
+  }));
+
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const response = await request(port, {method: 'POST', path: '/api/action', headers, body: JSON.stringify({action: 'stop'})});
+  const body = JSON.parse(response.body);
+  assert.equal(body.ok, true, response.body);
+  assert.match(body.stdout, /未完全还原/);
+  assert.match(body.stdout, /http\.proxy/);
+  assert.equal(fs.existsSync(path.join(p.root, 'settings-journal.json')), false);
 });

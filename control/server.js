@@ -6,23 +6,23 @@ import {execFile, spawn} from 'node:child_process';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {read as readBridgeSettings, write as writeBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile} from '../lib/bridge-settings.js';
-import {gatewayModels, magpieGatewayBase} from '../lib/config.js';
-import {atomic, restoreProxy} from '../lib/settings.js';
+import {gatewayModels, magpieGatewayBase, chooseConnection} from '../lib/config.js';
+import {atomic, document, restoreProxy} from '../lib/settings.js';
 import {cursorCompatibility, compareVersions} from '../lib/compatibility.js';
 import {cursorNetworkFor} from '../lib/cursor-network.js';
 import {agentStatus, installWrapper, removeWrapper, installShellHook, removeShellHook, installEnvHook, installEntry, removeEntry, agentsWindowStatus, fixAgentsWindowLocalLoop, removeAgentEnv} from '../lib/cursor-agent.js';
 import {grokCliStatus, installGrokConfig, removeGrokConfig} from '../lib/grok-cli.js';
-import {installWindowsLaunchEntry, removeWindowsLaunchEntry, grokBuildVersionFor} from '../lib/windows-launch.js';
+import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryStatus, grokBuildVersionFor} from '../lib/windows-launch.js';
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls} from './database.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
-import {tailFile, redact, classify, extractAssociations} from './diagnostics.js';
+import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
 import {readTimeline} from '../lib/timeline.js';
 import {runSelfTest} from './selftest.js';
 import platform from '../lib/platform.js';
 import {ensureEngine, engineAssetName, engineBinaryName, engineAssetCompression, engineCachePath} from '../lib/engine-assets.js';
-import {certificateThumbprint, powershellExecutable, windowsCertutilExecutable, windowsMachineRootScript, windowsTrustElevationScript} from '../lib/install.js';
+import {certificateThumbprint, machineRootTrusted, powershellExecutable, windowsCertutilExecutable, windowsMachineRootScript, windowsTrustElevationScript} from '../lib/install.js';
 import {discoverSshHosts, readRemoteState, normalizeRemoteSsh, validRemoteHost, validRemotePort, DEFAULT_REMOTE_PORT} from '../lib/remote-ssh.js';
 
 // The control console is served from the Magpie plugin host. It runs the
@@ -469,11 +469,9 @@ async function launchAgentState(repoRoot) {
 // location); the next one can still hold the live connection. Never stop at
 // the first path that merely exists.
 export function readConnection(candidates) {
-  for (const candidate of candidates) {
-    const data = readJson(candidate);
-    if (data && typeof data === 'object' && !Array.isArray(data)) return data;
-  }
-  return null;
+  // Skip missing/malformed files, and prefer the newest valid candidate when
+  // Windows/Linux have more than one connection.json location (issue #52).
+  return chooseConnection(candidates)?.data ?? null;
 }
 
 function repositoryUrl(root) {
@@ -1675,6 +1673,23 @@ export function createControlServer({
     for (const entry of Object.values(logs)) {
       for (const hint of classify(entry.text)) hints.set(hint.id, hint);
     }
+    const runtime = readJson(p.status) || {};
+    const connected = ['connected', 'standby'].includes(runtime.state);
+    let cursorProxy = null;
+    try {
+      const cursorSettings = document(platform.current.cursorSettings(p.home)).data;
+      if (typeof cursorSettings?.['http.proxy'] === 'string') cursorProxy = cursorSettings['http.proxy'];
+    } catch { /* unreadable settings are reported elsewhere */ }
+    const injection = {
+      connected,
+      cursorProxy,
+      journalExists: fs.existsSync(path.join(p.root, 'settings-journal.json')),
+      agentEnvExists: fs.existsSync(path.join(p.root, 'agent-env')) || fs.existsSync(path.join(p.root, 'agent-env.cmd')),
+      launchEntryInstalled: platform.IS_WIN
+        ? Boolean(windowsLaunchEntryStatus({root: p.root, home: p.home}).installed)
+        : false
+    };
+    for (const hint of diagnoseInjection(injection)) hints.set(hint.id, hint);
     const integrity = readJson(path.join(p.repo, 'integrity.json'));
     // Engine log lines from analytics can be tens of kilobytes each, so the
     // 300-line display tail may cover only a few seconds. Scan a wider tail
@@ -1688,6 +1703,7 @@ export function createControlServer({
       overview: snapshot,
       settings: readBridgeSettings(p.root),
       logs,
+      injection,
       hints: [...hints.values()],
       retention: readJson(p.retention),
       timeline: readTimeline(p.root).events,
@@ -2173,7 +2189,16 @@ export function createControlServer({
             dataDir: p.data,
             gatewayBase: gatewayBase(p.home),
             includeModel: body.model !== false,
-            alive
+            alive,
+            systemTrust: platform.IS_WIN ? () => {
+              const caFile = path.join(p.data, 'ca', 'ca.crt');
+              if (!fs.existsSync(caFile)) throw new Error(`找不到本机 CA：${caFile}`);
+              const result = machineRootTrusted(caFile);
+              if (!result.trusted) {
+                throw new Error('本机受信任的根证书颁发机构中没有桥接 CA；请点「安装证书」或按提示用 certutil 导入');
+              }
+              return `已受信任（${result.thumbprint.slice(0, 12)}…）`;
+            } : undefined
           });
           const failed = result.checks.filter((check) => !check.ok && !check.skipped).map((check) => check.id);
           log(`self-test: ${result.ok ? 'ok' : `failed (${failed.join(',') || 'unknown'})`}`);
@@ -2288,8 +2313,14 @@ export function createControlServer({
             // failure report: the processes are gone, so record the state and
             // surface the restore problem as text.
             let restoreError = '';
-            try { restoreProxy(path.join(p.root, 'settings-journal.json')); }
-            catch (error) {
+            let restoreSkipped = [];
+            try {
+              const skipped = restoreProxy(path.join(p.root, 'settings-journal.json'));
+              if (Array.isArray(skipped) && skipped.length) {
+                restoreSkipped = skipped;
+                log(`stop: proxy restore skipped externally changed keys: ${skipped.join(', ')}`);
+              }
+            } catch (error) {
               restoreError = String(error?.message || error);
               log(`stop: proxy restore failed: ${restoreError}`);
             }
@@ -2306,11 +2337,14 @@ export function createControlServer({
               delete stoppedStatus.pid;
               delete stoppedStatus.backend;
               atomic(p.status, JSON.stringify(stoppedStatus, null, 2));
+              const proxyNote = restoreError
+                ? `后台已停止；Cursor 代理设置未能还原（${restoreError}），请检查 settings.json 语法。`
+                : restoreSkipped.length
+                  ? `后台已停止；Cursor 代理设置未完全还原（连接期间被外部修改：${restoreSkipped.join('、')}）。`
+                  : '后台已停止，Grok Build 代理已还原。';
               result = {
                 ok: true, code: 0, stderr: '', error: '',
-                stdout: `${restoreError
-                  ? `后台已停止；Cursor 代理设置未能还原（${restoreError}），请检查 settings.json 语法。`
-                  : '后台已停止，Grok Build 代理已还原。'}已打开的 Grok Build 窗口需完全退出后重新打开，才能解除已注入的代理环境。`
+                stdout: `${proxyNote}已打开的 Grok Build 窗口需完全退出后重新打开，才能解除已注入的代理环境。`
               };
             }
           } else if (action === 'restart') {

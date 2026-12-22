@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.9（issue #52：Windows 残留注入清理与自检诊断加固；引擎 0.2.53 官方目录超时与 HTTP/2 官方模型转发）
+
+- **修复（issue #52：Windows 使用插件后断开/移除仍显示 Magpie 模型列表、内置模型不可用、需要重装 Cursor）**：
+  - **根因**：Magpie 插件页移除只恢复 `connection.json`，不会执行本插件 `setup.command uninstall`；Windows 停止使用硬终止，`agent-env.cmd` / 被接管的开始菜单快捷方式可能残留，Cursor 从桥接 launcher 启动时继续注入失效的 `HTTPS_PROXY` / `NODE_EXTRA_CA_CERTS`；Cursor 会把模型目录持久化在 `state.vscdb`（`availableDefaultModels2` / `aiSettings`），代理未恢复时无法刷新官方目录；`connectionText()` 只取第一个可读候选，旧/坏文件可能遮蔽断开；自检 TLS 显式使用 `ca.crt`，不能证明 Windows 系统根已信任。
+  - **Windows 生命周期清理（`bridge.js`、`lib/windows-launch.js`、`lib/install.js`、`install.js`）**：supervisor 每次状态发布把开始菜单接管与连接状态对齐（connected/standby 安装，disconnected/error/stopped 还原快捷方式并移除 launcher），`createWindowsLaunchSync` 对重复状态去重；`stopJob`（Windows/Linux/macOS）与 `uninstall` 显式调用 `removeAgentEnv`，卸载时 `restoreProxy` 失败/跳过不再中止并输出具体键名；控制台「停止」与 supervisor 日志输出 restore 跳过的键。
+  - **连接文件读取（`lib/config.js`、`bridge.js`、`control/server.js`）**：新增 `chooseConnection` / `chooseConnectionText`，在多候选路径中选择最新且可解析的 JSON 对象；supervisor 与控制台共用，避免过期 `%APPDATA%` 或半写文件遮蔽有效连接/断开。
+  - **自检与诊断（`control/selftest.js`、`control/diagnostics.js`、`control/server.js`）**：Windows `/api/selftest` 新增「Windows 系统根证书」检查（读取 LocalMachine Root 实际信任）；诊断包新增 `injection` 快照与残留提示（`stale-cursor-proxy` / `stale-agent-env` / `stale-windows-launch` / `pending-proxy-journal`），并归类 `Cursor catalog upstream timed out/unavailable`；README FAQ 补充手动清理与模型列表缓存说明。
+  - **引擎 0.2.53**：官方目录上游请求 4 秒超时并回退缓存/本地目录；出站 reqwest 客户端 10 秒 `connect_timeout`；HTTP/2 官方模型 `AgentService/Run` 改用 native-tls + 系统代理的 reqwest 流式转发（启用 `http2`）；vendored hudsucker 优先使用系统根证书（`rustls-native-certs`），空库回退 webpki roots（详见引擎 CHANGELOG）。
+- **测试与验证**：插件全量 464 项（408 通过、56 平台跳过、0 失败）；引擎 `cargo fmt --all -- --check`、strict clippy、`cargo test --locked -p cursor-server --lib` 279 通过（全量仅既有 Windows CRLF 模板断言失败，与本次无关）；Windows 真机隔离生命周期 5 项 PASS（断开清理陈旧 `agent-env.cmd`、连接写入代理/env/接管快捷方式、断开精确还原设置+移除 env+恢复快捷方式、重连、最终清理）；Windows 新引擎在挂起假代理下 `AvailableModels` 4.04 秒返回 200 并回退本地目录（日志 `Cursor catalog upstream timed out timeout_ms=4000`）。
+- **引擎**：升级至 0.2.53（`engine-0.2.53`，commit `f6992e65f8daa847f262537e30844851ce10df77`；五平台重建，`engineAssets` 指向 `v0.3.9` 的 `.gz` 资产）。
+- 版本号升至 0.3.9。
+
 ## 0.3.8（修复 Windows 证书安装路径拆分与诊断缺失，控制台新增「安装证书」兜底；引擎 0.2.52 不变；issue #53）
 
 - **修复（issue #53：Windows 上证书加入本机受信任根失败、退出码 1 且未出现 UAC 窗口，两处根证书库均无证书）**：

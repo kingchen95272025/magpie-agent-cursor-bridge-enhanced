@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {atomic,restoreProxy} from './lib/settings.js';
 import {paths,run,verifyPackageFiles,verifyEngine,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock,repositorySlug,pluginRegistration,writeActivationJournal,clearActivationJournal,recoverInterruptedActivation} from './lib/install.js';
 import {ensureEngine,pruneEngineCache} from './lib/engine-assets.js';
-import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix} from './lib/cursor-agent.js';
+import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix,removeAgentEnv} from './lib/cursor-agent.js';
 import {installWindowsLaunchEntry,removeWindowsLaunchEntry} from './lib/windows-launch.js';
 import {syncGrokConfig,removeGrokConfig} from './lib/grok-cli.js';
 import {removeOrca,reconcileOrca} from './lib/orca.js';
@@ -41,7 +41,17 @@ try {
     try {
       if(command==='uninstall') {
         if(magpieReady) run(magpie,['cursor-bridge','default'],{optional:true});
-        await stopJob(p,domain);restoreProxy(path.join(p.root,'settings-journal.json'));
+        await stopJob(p,domain);
+        try {
+          const skipped=restoreProxy(path.join(p.root,'settings-journal.json'));
+          if(Array.isArray(skipped)&&skipped.length) console.warn(`警告：以下 Cursor 设置键在连接期间被外部修改，未能还原：${skipped.join('、')}`);
+        } catch(error) {
+          console.warn(`警告：Cursor 代理设置未能还原（${error.message}），请检查 settings.json 语法`);
+        }
+        // Never leave the injected proxy environment behind for the Windows
+        // launcher (or a POSIX shell hook) to keep pointing Cursor at a dead
+        // port after uninstall (issue #52).
+        removeAgentEnv(p.root);
         // Remote-SSH profiles live on the user's servers; remove the bridge's
         // guarded block and CA from each enabled host best-effort. Missing
         // network/auth is reported but never blocks the local uninstall.

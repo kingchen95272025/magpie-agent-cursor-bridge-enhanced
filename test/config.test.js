@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {validate,gatewayModels,standbyConnection,resolveConnection,magpieGatewayBase,MAGPIE_AGENT_KEY} from '../lib/config.js';
+import {validate,gatewayModels,standbyConnection,resolveConnection,magpieGatewayBase,chooseConnection,chooseConnectionText,MAGPIE_AGENT_KEY} from '../lib/config.js';
 import {connect,agent} from '../agent.js';
 import {version} from '../version.js';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -83,4 +83,30 @@ test('manifest exposes the control host and the agent-row console page',()=>{
   assert.deepEqual(manifest.magpie.actions.map(action=>[action.id,action.menu]),[['console','agent']]);
   assert.equal(manifest.magpie.panels,undefined);
   for(const file of ['control/host.js','control/server.js','control/ui.html','ui/console.html','ui/console-page.js']) assert.ok(fs.existsSync(path.join(root,file)),file);
+});
+
+test('chooseConnection picks the newest valid candidate and skips broken files', t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cursor-bridge-connection-candidates-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const stale=path.join(dir,'roaming.json');
+  const fresh=path.join(dir,'legacy.json');
+  const broken=path.join(dir,'broken.json');
+  fs.writeFileSync(stale,JSON.stringify({...c,model:'stale'}));
+  fs.writeFileSync(fresh,'{}');
+  fs.writeFileSync(broken,'{');
+  const old=new Date('2026-01-01T00:00:00Z');
+  const recent=new Date('2026-01-02T00:00:00Z');
+  const newest=new Date('2026-01-03T00:00:00Z');
+  fs.utimesSync(stale,old,old);
+  fs.utimesSync(fresh,recent,recent);
+  fs.utimesSync(broken,newest,newest);
+  // The newest file is broken: skip it rather than letting it shadow a live
+  // connection. Between two valid files the newer one wins (a fresh disconnect
+  // writes {} while a stale %APPDATA% copy may still say enabled).
+  assert.equal(chooseConnectionText([broken,stale,fresh]),'{}');
+  assert.deepEqual(chooseConnection([broken,stale,fresh])?.data,{});
+  fs.rmSync(fresh);
+  assert.equal(JSON.parse(chooseConnectionText([broken,stale])).model,'stale');
+  assert.equal(chooseConnectionText([path.join(dir,'missing.json'),broken]),'{}');
+  assert.equal(chooseConnection([path.join(dir,'missing.json'),broken]),null);
 });

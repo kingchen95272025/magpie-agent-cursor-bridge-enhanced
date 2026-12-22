@@ -22,6 +22,7 @@ import {
   GROK_BUILD_VERSION_CACHE_MS,
   installWindowsLaunchEntry,
   removeWindowsLaunchEntry,
+  createWindowsLaunchSync,
   windowsLaunchEntryStatus
 } from '../lib/windows-launch.js';
 
@@ -646,4 +647,45 @@ test('Windows version lookup finds a non-default shortcut through real Start Men
     plat: 'win32',
     cache: false
   }), '3.34.21');
+});
+
+test('windows launch sync installs while connected, restores on disconnect and skips repeats', () => {
+  const calls = [];
+  const logs = [];
+  const sync = createWindowsLaunchSync({
+    root: 'C:\\root', home: 'C:\\home',
+    install: ({root, home}) => { calls.push(['install', root, home]); return {changed: true, launcher: 'C:\\root\\grok-build-launch.vbs'}; },
+    remove: () => { calls.push(['remove']); return {removed: true, restored: ['C:\\shortcut.lnk']}; },
+    log: (line) => logs.push(line),
+    warn: (line) => logs.push(line)
+  });
+  assert.equal(sync(true)?.changed, true);
+  assert.equal(sync(true), null, 'a repeated connected status does not rerun PowerShell');
+  assert.equal(sync(false)?.removed, true);
+  assert.equal(sync(false), null);
+  assert.deepEqual(calls, [['install', 'C:\\root', 'C:\\home'], ['remove']]);
+  assert.ok(logs.some((line) => /launch entry installed/.test(line)));
+  assert.ok(logs.some((line) => /launch entry restored/.test(line)));
+});
+
+test('windows launch sync reports skip reasons and retries after a thrown error', () => {
+  const warnings = [];
+  let attempts = 0;
+  const sync = createWindowsLaunchSync({
+    root: 'C:\\root', home: 'C:\\home',
+    install: () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('PowerShell blocked');
+      return {installed: false, reason: 'exe-missing'};
+    },
+    remove: () => ({removed: false, reason: 'enumeration-failed'}),
+    warn: (line) => warnings.push(line)
+  });
+  assert.equal(sync(true), null);
+  assert.equal(sync(true)?.reason, 'exe-missing', 'a thrown failure is retried on the next sync');
+  assert.equal(attempts, 2);
+  assert.equal(sync(false)?.reason, 'enumeration-failed');
+  assert.ok(warnings.some((line) => /PowerShell blocked/.test(line)));
+  assert.ok(warnings.some((line) => /skipped: exe-missing/.test(line)));
+  assert.ok(warnings.some((line) => /restore skipped: enumeration-failed/.test(line)));
 });

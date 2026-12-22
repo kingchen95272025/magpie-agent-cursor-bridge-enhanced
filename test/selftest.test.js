@@ -55,12 +55,44 @@ test('a healthy stack passes every layered check', async (t) => {
     alive: () => true,
     tcp: async () => true,
     proxyTls: async () => ({subject: 'Cursor BYOK Local CA'}),
+    systemTrust: async ({caFile}) => {
+      assert.equal(caFile, path.join(dataDir, 'ca', 'ca.crt'));
+      return '已受信任（TEST1234）';
+    },
     fetchImpl,
     now: () => (clock += 10)
   });
   assert.equal(result.ok, true);
-  assert.deepEqual(result.checks.map((check) => check.id), ['installation', 'connection', 'runtime', 'proxy', 'tls', 'gateway', 'model']);
+  assert.deepEqual(result.checks.map((check) => check.id), ['installation', 'connection', 'runtime', 'proxy', 'tls', 'system-trust', 'gateway', 'model']);
   assert.ok(result.checks.every((check) => check.ok && !check.skipped));
+  assert.equal(result.checks.find((check) => check.id === 'system-trust').detail, '已受信任（TEST1234）');
+});
+
+test('an untrusted Windows system store fails its own self-test check', async (t) => {
+  const dataDir = temp(t);
+  fs.mkdirSync(path.join(dataDir, 'ca'), {recursive: true});
+  fs.writeFileSync(path.join(dataDir, 'ca', 'ca.crt'), 'test');
+  const result = await runSelfTest({
+    installation: {version: '0.2.27'},
+    connection: {enabled: true, gateway: 'http://127.0.0.1:3425/v1', key: 'test', model: 'group/opus'},
+    runtime: {state: 'connected', pid: 42, proxy: 'http://127.0.0.1:58160'},
+    dataDir,
+    gatewayBase: 'http://127.0.0.1:3425',
+    includeModel: false,
+    alive: () => true,
+    tcp: async () => true,
+    proxyTls: async () => ({subject: 'Cursor BYOK Local CA'}),
+    systemTrust: async () => { throw new Error('本机受信任的根证书颁发机构中没有桥接 CA'); },
+    fetchImpl: async (url) => {
+      if (url.endsWith('/models')) return {ok: true, json: async () => ({data: [{id: 'group/opus'}]})};
+      throw new Error(`unexpected ${url}`);
+    },
+    now: () => 1000
+  });
+  const trust = result.checks.find((check) => check.id === 'system-trust');
+  assert.equal(trust.ok, false);
+  assert.match(trust.detail, /没有桥接 CA/);
+  assert.equal(result.ok, false);
 });
 
 test('a standby stack passes with no connection and skips the model request', async (t) => {

@@ -5,7 +5,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn,execFileSync} from 'node:child_process';
 import {atomic,applyProxy,adoptExternalProtocol,restoreProxy} from './lib/settings.js';
-import {gatewayModels,resolveConnection,magpieGatewayBase} from './lib/config.js';
+import {gatewayModels,resolveConnection,magpieGatewayBase,chooseConnectionText} from './lib/config.js';
 import {read as readBridgeSettings,write as writeBridgeSettings,applyModelPreferences} from './lib/bridge-settings.js';
 import platform from './lib/platform.js';
 import {createSupervisor} from './lib/supervisor.js';
@@ -15,7 +15,7 @@ import {runRetentionWorker} from './lib/retention.js';
 import {writeAgentEnv,removeAgentEnv,installEnvHook,reconcileDaemonProtocol} from './lib/cursor-agent.js';
 import {withLoopbackNoProxy} from './lib/engine-env.js';
 import {syncGrokConfig} from './lib/grok-cli.js';
-import {installWindowsLaunchEntry} from './lib/windows-launch.js';
+import {createWindowsLaunchSync} from './lib/windows-launch.js';
 import {reconcileOrca} from './lib/orca.js';
 import {createRemoteSshManager} from './lib/remote-ssh.js';
 import {recordTimelineForMode} from './lib/timeline.js';
@@ -44,11 +44,29 @@ let lastProxy='';
 // sourced environment file. Keeping it in lockstep with status.json means the
 // port is always current and a stopped/error bridge never leaves the CLI
 // pointing at a dead proxy.
+let windowsLaunchSync=null;
 function syncAgentEnv(extra) {
   const proxy=typeof extra.proxy==='string'&&extra.proxy?extra.proxy:null;
-  if(stopping||!proxy) { removeAgentEnv(root); return; }
-  const caPath=file('data/ca/ca.crt');
-  writeAgentEnv(root,{proxy,caPath:fs.existsSync(caPath)?caPath:null});
+  const active=!stopping&&!!proxy;
+  if(!active) {
+    removeAgentEnv(root);
+  } else {
+    const caPath=file('data/ca/ca.crt');
+    writeAgentEnv(root,{proxy,caPath:fs.existsSync(caPath)?caPath:null});
+  }
+  if(platform.IS_WIN) {
+    // Take over the Start Menu shortcuts only while a bridge proxy is live;
+    // restore the official shortcuts on disconnect/stop so removing the plugin
+    // from Magpie or a dead agent-env.cmd cannot leave Cursor launching through
+    // the bridge launcher (issue #52).
+    windowsLaunchSync??=createWindowsLaunchSync({
+      root,
+      home:homeDir(),
+      log:(...values)=>console.log(...values),
+      warn:(...values)=>console.error(...values)
+    });
+    windowsLaunchSync(active);
+  }
 }
 // `magpie plugin update` replaces the plugin without running setup, so an
 // upgraded install can reach the new supervisor with the 0.2.46 Agents Window
@@ -57,15 +75,10 @@ function syncAgentEnv(extra) {
 // untouched, so this is safe to run unconditionally.
 function ensureAgentsWindowHook() {
   try {
-    if(platform.IS_WIN) {
-      // Windows has no shell rc hook: install/repair the process-level Start
-      // Menu launcher so a later Grok Build launch inherits the proxy and CA.
-      const home=process.env.CURSOR_BRIDGE_HOME||os.homedir();
-      const result=installWindowsLaunchEntry({root,home});
-      if(result.changed) console.log(`agents-window windows launch entry installed: ${result.launcher}`);
-      else if(!result.installed) console.log(`agents-window windows launch entry skipped: ${result.reason||'unknown'}`);
-      return;
-    }
+    // Windows has no shell rc hook: its Start Menu launcher is reconciled with
+    // the live connection by syncAgentEnv() instead of unconditionally at
+    // startup, so a disconnected supervisor restores the official shortcuts.
+    if(platform.IS_WIN) return;
     const result=installEnvHook({root});
     if(result.changed) console.log(`agents-window environment hook installed: ${result.path}`);
     else if(result.reason==='corrupt') console.error(`agents-window environment hook skipped: ${result.path} has a corrupt bridge marker block`);
@@ -114,10 +127,12 @@ const connectionFiles=process.env.CURSOR_BRIDGE_ROOT
   ?[file('connection.json'),...platform.current.connectionFiles()]
   :platform.current.connectionFiles();
 function connectionText() {
-  for(const candidate of connectionFiles) {
-    try {return fs.readFileSync(candidate,'utf8');} catch { /* try the next candidate */ }
-  }
-  return '{}';
+  // Both Windows candidates can exist at once (the Magpie sandbox writes the
+  // ~/.config fallback while older installs used %APPDATA%). Pick the newest
+  // file that still parses instead of the first readable one, so a stale or
+  // half-written connection never keeps the bridge alive after a disconnect
+  // (issue #52).
+  return chooseConnectionText(connectionFiles);
 }
 const MAGPIE_FALLBACK_GATEWAY='http://127.0.0.1:3425';
 const homeDir=()=>process.env.CURSOR_BRIDGE_HOME||os.homedir();
@@ -360,7 +375,11 @@ if(command==='status') {
       }
       return result;
     },
-    restoreProxy:()=>restoreProxy(file('settings-journal.json')),
+    restoreProxy:()=>{
+      const skipped=restoreProxy(file('settings-journal.json'));
+      if(Array.isArray(skipped)&&skipped.length) console.warn(`[bridge] Cursor proxy restore skipped externally changed keys: ${skipped.join(', ')}`);
+      return skipped;
+    },
     // Automatic retention runs online: it batches deletes and never stops the
     // engine or vacuums. It runs in a worker process because Bun's SQLite is
     // synchronous and blocking this loop also stops draining the engine's log

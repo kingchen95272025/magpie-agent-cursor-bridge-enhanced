@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {tailFile, redact, classify, extractAssociations} from '../control/diagnostics.js';
+import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from '../control/diagnostics.js';
 
 const temp = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-diagnostics-'));
@@ -268,4 +268,32 @@ test('extractAssociations tracks generation invalidation and consumed stale comp
   assert.equal(origin.generationsInvalidated, 1);
   const hints = classify('INFO background completion consumed without execution request_id=gate-b');
   assert.deepEqual(hints.map((hint) => hint.id), ['stale-completion']);
+});
+
+test('classify recognises a slow or unavailable official model catalogue', () => {
+  for (const line of [
+    'WARN Cursor catalog upstream timed out',
+    'WARN Cursor catalog upstream unavailable',
+    'WARN Cursor catalog merge failed'
+  ]) {
+    assert.ok(classify(line).some((hint) => hint.id === 'catalog-upstream'), line);
+  }
+});
+
+test('diagnoseInjection reports stale proxy, env, launcher and journal leftovers only when disconnected', () => {
+  const none = diagnoseInjection({connected: true, cursorProxy: 'http://127.0.0.1:58160', journalExists: true, agentEnvExists: true, launchEntryInstalled: true});
+  assert.deepEqual(none, []);
+  const stale = diagnoseInjection({
+    connected: false,
+    cursorProxy: 'http://127.0.0.1:58160',
+    journalExists: true,
+    agentEnvExists: true,
+    launchEntryInstalled: true
+  });
+  assert.deepEqual(stale.map((hint) => hint.id), [
+    'stale-cursor-proxy', 'stale-agent-env', 'stale-windows-launch', 'pending-proxy-journal'
+  ]);
+  // A remote proxy address or an empty settings value is not a bridge leftover.
+  assert.deepEqual(diagnoseInjection({connected: false, cursorProxy: 'http://10.0.0.2:8080'}), []);
+  assert.deepEqual(diagnoseInjection({connected: false, cursorProxy: null}), []);
 });

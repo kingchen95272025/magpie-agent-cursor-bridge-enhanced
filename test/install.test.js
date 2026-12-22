@@ -78,7 +78,7 @@ test('fresh machines generate distinct CAs without a BYOK install, database or t
 test('package metadata pins the engine version and asset plan',()=>{
  const integrity=JSON.parse(fs.readFileSync(path.join(source,'integrity.json'),'utf8'));
  assert.equal(integrity.version,version);
- assert.equal(integrity.engineVersion,'0.2.52');
+ assert.equal(integrity.engineVersion,'0.2.53');
  // Every platform was rebuilt for this release, so no per-platform pin remains.
  assert.equal(integrity.platformEngineVersions,undefined);
  for(const key of ['darwin-arm64','darwin-x64','win32-x64','linux-x64','linux-arm64']) {
@@ -1078,4 +1078,15 @@ test('plugin registration recognises GitHub and npm specs as the same package',(
  assert.equal(pluginRegistration('/src/pkg',base).source,true);
  assert.equal(pluginRegistration('/share/pkg',base).target,true);
  assert.equal(pluginRegistration('github:kingchen95272025/magpie-agent-cursor-bridge-enhanced',base).path,false);
+});
+
+test('windows stopJob removes the injected agent-env.cmd left by an abrupt stop',{skip:!IS_WIN},async t=>{
+ const p=fakePaths(t);
+ fs.mkdirSync(p.root,{recursive:true});
+ const envFile=path.join(p.root,'agent-env.cmd');
+ fs.writeFileSync(envFile,'set "HTTPS_PROXY=http://127.0.0.1:58160"\r\n');
+ fs.mkdirSync(path.join(p.root,'supervisor.lock'),{recursive:true});
+ const exec=()=>({status:0,stdout:'',stderr:''});
+ await stopJob(p,'',exec);
+ assert.equal(fs.existsSync(envFile),false,'agent-env.cmd must not survive a stopped bridge');
 });

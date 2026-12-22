@@ -102,6 +102,7 @@ export async function runSelfTest({
   fetchImpl = fetch,
   tcp = tcpReachable,
   proxyTls = checkProxyTls,
+  systemTrust = null,
   now = () => Date.now()
 } = {}) {
   const checks = [];
@@ -154,6 +155,17 @@ export async function runSelfTest({
     const info = await proxyTls({proxy: runtime.proxy, caFile});
     return `TLS 通过${info?.subject ? `（${info.subject}）` : ''}`;
   });
+
+  // The TLS check above trusts ca.crt explicitly; it cannot prove Windows (or
+  // Cursor) trusts the CA in its system store. The caller on Windows supplies
+  // a real LocalMachine Root check so a green self-test never hides a missing
+  // certificate (issue #52/#53).
+  if (systemTrust) {
+    await add('system-trust', 'Windows 系统根证书', async () => {
+      const detail = await systemTrust({caFile: path.join(dataDir, 'ca', 'ca.crt')});
+      return String(detail || '已受信任');
+    });
+  }
 
   await add('gateway', 'Magpie 网关', async () => {
     if (!gateway) throw new Error('找不到 Magpie 网关地址');
