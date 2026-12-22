@@ -272,7 +272,7 @@ Bridge 控制台的入口有三个位置，打开的是同一个本机页面 `ht
 - 卡片会列出 `~/.ssh/config`（含 `Include`）和 Agents Window 历史中用过的 SSH 主机；默认全部关闭，逐个点「启用」。
 - 启用后后台为该主机启动 `ssh -N -R` 反向隧道（默认远端 `127.0.0.1:18672` → 本机桥接代理端口，可修改远端端口），并同步远端 `~/.magpie-cursor-bridge/ca.crt` 与 bash 登录 profile 的带标记代理环境；状态行会显示隧道 PID 与远端同步结果。
 - **首次启用或修改后，请完全退出并重开 Agents Window（或断开重连远程主机）**，再在 SSH 会话中选择带 `MAGPIE` 角标的模型使用。
-- 需要本机可无交互 SSH 登录远端（密钥/agent）；密码或 2FA 主机请按 [README 3.13 节](../README.md#313-独立-agents-window-的-remote-ssh-本机路由) 的手动方案配置。
+- 需要本机可无交互 SSH 登录远端（密钥/agent）；密码或 2FA 主机请按 [独立 Agents Window 的 Remote-SSH 本机路由](integrations.md#独立-agents-window-的-remote-ssh-本机路由) 的手动方案配置。
 - 停用主机或卸载桥接时会尝试移除远端标记块与 CA；若远端暂时不可达，控制台/卸载输出会提示手工清理方法。
 
 ---

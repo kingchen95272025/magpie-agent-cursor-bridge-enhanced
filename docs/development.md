@@ -1,0 +1,206 @@
+# 开发指南
+
+> 本文对应 [README](../README.md#四如何开发) 第四章，包含目录结构、构建流程、引擎资产发布、引擎修改、测试与调试。
+>
+> 返回 [README](../README.md) · 文档中心 [docs/README.md](README.md)
+
+## 目录
+
+1. [目录结构](#目录结构)
+2. [构建流程](#构建流程)
+3. [发布引擎资产](#发布引擎资产)
+4. [修改引擎的正确姿势](#修改引擎的正确姿势)
+5. [测试](#测试)
+6. [调试](#调试)
+
+## 目录结构
+
+```text
+.
+├── agent.js                 # Magpie Agent 插件入口（id: cursor-bridge）
+├── version.js               # 运行时版本单一来源（agent / supervisor / UA）
+├── bridge.js                # 后台监视器：目录同步、启停桥接、代理接管
+├── install.js               # 安装器：校验、证书、stage、注册、激活；macOS/Linux 经 setup.command 调用，Windows 的「启动」直接调用它
+├── setup.command            # macOS/Linux 初始化入口（转调 install.js：setup/status/uninstall/--version）
+├── control/                 # Agent 行菜单控制台：插件宿主服务 + 本机 HTTP 控制台
+│   ├── host.js              # 由 Magpie 插件宿主加载，守护控制服务与端口切换
+│   ├── server.js            # 127.0.0.1 控制 API：启动/状态/重启/参数/日志/诊断/自检
+│   ├── diagnostics.js       # 日志尾部、脱敏与错误归类
+│   ├── selftest.js          # 分层自检：代理端口、MITM 证书、网关目录、模型请求
+│   ├── ui.html / ui.css / ui.js
+├── ui/                      # Magpie 插件页与 Agent 行菜单入口（沙箱页）
+│   ├── console.html
+│   ├── console-page.js
+│   └── cursor.svg           # Grok Build（Cursor）官方图标（Agent 行 / 侧栏页）
+├── lib/
+│   ├── config.js            # connection.json 校验与 Magpie 模型目录拉取
+│   ├── compatibility.js     # Grok Build（Cursor）/ Cursor CLI 已实测范围与版本比较
+│   ├── cursor-agent.js      # Cursor CLI 探测、agent-env 与 cursor-agent-bridge 包装器
+│   ├── remote-ssh.js        # 独立 Agents Window Remote-SSH 反向隧道与远端环境同步
+│   ├── timeline.js          # 有界重连/状态时间线（诊断包 timeline）
+│   ├── grok-cli.js          # Grok CLI 自定义模型端点注入与撤销
+│   ├── windows-launch.js    # Windows 启动入口：开始菜单快捷方式接管、VBS 启动器与环境注入
+│   ├── bridge-settings.js   # 可编辑参数（运行模式、保留策略、模型显示名/顺序/隐藏）
+│   ├── supervisor.js        # 引擎启停/重启/断线容错状态机（依赖注入，可测试）
+│   ├── install.js           # 版本配对、证书、release stage、LaunchAgent / systemd 单元
+│   ├── engine-assets.js     # 按平台解析/下载/校验原生引擎（Release 资产或本地目录）
+│   └── settings.js          # Grok Build settings.json 的原子写与代理恢复
+├── bin/                     # 本地构建产物（gitignored；发布时上传为 Release 资产）
+├── scripts/build-native.sh  # macOS arm64：克隆 cursor-byok-enhanced → cargo build → 写摘要
+├── scripts/build-native-macos-x64.sh # Apple Silicon 上交叉编译 Intel x64
+├── scripts/build-native-windows.sh        # macOS 上交叉编译 Windows x64
+├── scripts/build-native-linux.sh          # Linux 原生构建（Linux 主机或容器内）
+├── scripts/build-native-linux-docker.sh   # macOS/Linux 上用 Docker 构建 x64 + arm64
+├── scripts/upload-engine-assets.sh        # 把五平台引擎上传到对应 GitHub Release
+├── .github/workflows/test.yml # 三平台 CI：语法检查、测试、固定引擎标签校验
+├── docs/                    # 文档中心与详细文档（入口见 docs/README.md）
+├── test/                    # Node 测试
+├── integrity.json           # 插件/引擎版本、SHA-256 与 Release 资产计划
+└── CHANGELOG.md
+```
+
+## 构建流程
+
+`scripts/build-native.sh`：
+
+```text
+1. git clone --branch engine-0.2.56 --depth 1 kingchen95272025/cursor-byok-enhanced
+2. 校验 HEAD == 22b484c63422efe9b14a701b1fea59e38200afce
+3. cargo build --release --locked -p cursor-server --bin cursor-magpie-bridge
+4. 复制到 bin/，校验 --version 与 integrity.json 的 engineVersion 一致
+5. 重写 integrity.json（version + engine + platforms.darwin-arm64 + engineAssets.darwin-arm64）
+```
+
+`engineAssets` 记录该平台资产所在的 Release 与文件名（`cursor-magpie-bridge-<engineVersion>-<平台>.gz`，上传前 gzip 压缩，安装器下载后解压并按 `integrity.json` 的二进制 SHA-256 校验）；某平台本次未重建时保留原 Release 指向，不会重复上传。
+
+**Windows x64**（在 macOS 上交叉编译）：
+
+```sh
+brew install mingw-w64
+rustup target add x86_64-pc-windows-gnu
+CARGO_BUILD_JOBS=2 bash scripts/build-native-windows.sh
+```
+
+产出 `bin/win32-x64/cursor-magpie-bridge.exe`，并写入 `integrity.json` 的 `platforms.win32-x64` 摘要。
+
+**macOS Intel x64**（在 Apple Silicon 上交叉编译；arm64 仍由 `build-native.sh` 产出到历史路径 `bin/cursor-magpie-bridge`）：
+
+```sh
+CARGO_BUILD_JOBS=2 bash scripts/build-native-macos-x64.sh
+```
+
+脚本安装 `x86_64-apple-darwin` target，产出 `bin/darwin-x64/cursor-magpie-bridge`，并写入 `integrity.json` 的 `platforms.darwin-x64` 摘要。Rosetta 可用时直接执行 `--version` 自检，否则回退 `strings` 校验版本常量。
+
+**Linux x64 / arm64**：可用 Docker 从 macOS 或 Linux 构建。两个架构都在已缓存的 `linux/amd64` 容器内完成：x64 原生编译，arm64 用 Debian 的 `aarch64-linux-gnu` 工具链交叉编译（只需 Debian 源与 `static.rust-lang.org` 可达，不依赖 Docker Hub 的 arm64 镜像）：
+
+```sh
+bash scripts/build-native-linux-docker.sh                 # 默认构建 x64 + arm64
+CURSOR_BRIDGE_LINUX_ARCHES=arm64 bash scripts/build-native-linux-docker.sh
+```
+
+也可直接在 Linux 主机上构建（在目标发行版上构建即可获得一致的 glibc 基线）：
+
+```sh
+bash scripts/build-native-linux.sh
+```
+
+两者都克隆 `cursor-byok-enhanced` 的固定标签；Linux target 使用 vendored OpenSSL（`Cargo.lock` 已在引擎仓库锁定），产出 `bin/linux-<arch>/cursor-magpie-bridge` 并写入 `integrity.json` 的 `platforms.linux-<arch>` 摘要。Docker 方式默认使用 `rust:1-bookworm`（glibc 2.34），可用 `CURSOR_BRIDGE_LINUX_IMAGE` 覆盖镜像；交叉编译的 arm64 产物用 `strings` 校验版本常量，x64 原生产物直接执行 `--version`。Docker 使用命名卷缓存 Cargo registry 与 target；切换镜像或干净重建时删除 `cursor-bridge-cargo-registry-{x64,arm64}` 与 `cursor-bridge-target-{x64,arm64}` 四个卷。在 Apple Silicon 上构建 `linux/amd64` 建议在 Docker Desktop / OrbStack 中启用 Rosetta，否则走 QEMU 模拟，耗时显著增加。
+
+依赖：Git、Rust/Cargo、Python 3（Windows 交叉编译另需 mingw-w64；macOS x64 交叉编译需 Xcode Command Line Tools；Linux Docker 构建需 Docker）。默认 `CARGO_BUILD_JOBS=2`，可覆盖：
+
+```sh
+CARGO_BUILD_JOBS=4 bash scripts/build-native.sh
+```
+
+## 发布引擎资产
+
+二进制不再提交到仓库。创建 Release 后上传本次重建的平台引擎：
+
+```sh
+GITHUB_TOKEN_kingchen95272025=... bash scripts/upload-engine-assets.sh vX.Y.Z
+```
+
+脚本只上传 `integrity.json.engineAssets.files[key].release == vX.Y.Z` 的平台，逐个校验 SHA-256，同名资产存在时先删除。上传完成后用户运行 `setup.command` 才能自动下载新引擎；引擎未重建的版本可不执行。
+
+推荐先建**草稿** Release（draft）再上传、最后发布：
+
+```sh
+RELEASE_ID=<草稿 Release id> bash scripts/upload-engine-assets.sh vX.Y.Z
+```
+
+这样 `vX.Y.Z` tag 只在资产就绪后创建，用户不会拿到缺资产的版本。
+
+## 修改引擎的正确姿势
+
+**不要直接改编译产物，也不要在本仓库给上游打补丁**。原生引擎的源码、构建与发布都在 `cursor-byok-enhanced`：
+
+```sh
+# 1. 在引擎仓库修改并验证
+cd cursor-byok-enhanced
+cargo fmt --all && cargo clippy -p cursor-server --all-targets -- -D warnings
+cargo test -p cursor-server
+
+# 2. 提交、提升引擎版本并打标签
+git tag -a engine-0.2.56 -m "cursor-byok-enhanced engine 0.2.56"
+git push origin main engine-0.2.56
+
+# 3. 回到本仓库更新四个构建脚本与 CI 的固定标签/commit
+#    scripts/build-native*.sh、.github/workflows/test.yml
+# 4. 重建五平台引擎，更新 integrity.json 的 engineVersion 与摘要
+# 5. 创建 Release 后上传本次重建的平台资产：scripts/upload-engine-assets.sh vX.Y.Z
+```
+
+插件版本号变更时，三处必须同步：`version.js` 的 `version`（运行时实际读取）、`package.json` 的 `version`、`integrity.json` 的 `version`。
+
+原生引擎版本由引擎仓库标签与 `server/src/bin/cursor-magpie-bridge.rs` 的三处字符串（`--version`、Usage、User-Agent）决定；本仓库通过 `integrity.json` 的 `engineVersion` 与各平台摘要匹配随包二进制。`verifyPackageFiles` 与 `verifyEngine` 同时校验 `version.js`、`package.json`、`integrity.json` 与原生引擎版本，任一不一致都会拒绝安装；测试中的版本断言直接从 `version.js` 读取，无需手改。
+
+## 测试
+
+```sh
+node --test test/*.test.js
+```
+
+覆盖范围：
+
+- **通用**：独立 CA 生成、版本配对与摘要、证书信任流程、release 复用与剪枝、release stage 不覆盖运行中版本、激活失败回退、代理设置恢复、配置校验、连接候选兜底、supervisor 状态机（首次连接、网关断线恢复、模式切换、目录热更新、外部改动暂停、引擎崩溃不触碰代理、目录持续故障保留引擎、连接文件半写入、在线保留策略）、自动清理子进程（参数、结果解析、失败与超时）、数据库清理备份与 `quick_check`、在线保留策略、日志尾部/脱敏/错误归类、Grok Build 版本兼容矩阵、分层自检、模型隐藏与单模型测试、最近调用字段与错误脱敏、版本比较。
+- **Windows**：启动文件夹、Run 注册表兜底、全部自启动方式被拦截仍继续安装、双形式卸载、按需计划任务优先启动与不可用时回退、隐藏启动器与任务注册/卸载清理、Agents Window 启动入口文本/编码/参数透传、快捷方式接管与恢复、兜底入口与修复状态、真实 cscript 环境注入、Program Files 安装目录发现、Windows 非默认安装目录 Grok Build 版本发现与缓存、应用内 agent host 的桥接连接判定。
+- **Linux**：systemd 单元、argv.json 注释保留、NSS 导入与信任标记、无 systemd 回退。
+
+GitHub Actions 在 macOS、Ubuntu、Windows 三平台运行同一套语法检查与测试；Linux 额外安装 `sqlite3` 并校验固定引擎标签指向预期 commit。
+
+Linux 平台分支可在 Debian 12 容器内完整验证（构建产物已在 `bin/linux-x64` 与 `bin/linux-arm64`）：
+
+```sh
+docker run --rm --platform linux/amd64 -v "$PWD:/work" -w /work rust:1-bookworm bash -c '
+  sed -i "s|http://deb.debian.org|https://deb.debian.org|g" /etc/apt/sources.list.d/debian.sources
+  apt-get update -qq && apt-get install -y -qq --no-install-recommends nodejs sqlite3 libnss3-tools ca-certificates
+  node --test test/*.test.js'
+```
+
+已有正常连接时，可手动验证生命周期（不会生成模型请求）：
+
+```sh
+node test/manual-lifecycle.mjs
+```
+
+## 调试
+
+| 目标 | 方法 |
+|---|---|
+| 看后台状态 | `bash setup.command status`（Windows：`node install.js status`），或 Magpie → Grok Build（Cursor）· Magpie Bridge 行菜单「桥接控制台」 |
+| 看桥接诊断 | macOS/Linux：`~/.config/magpie-cursor-bridge/engine.log`；Windows：`%APPDATA%\magpie-cursor-bridge\engine.log`；控制台「日志与诊断」可直接读取尾部、查看错误归类，并把脱敏诊断包写入 `data/diagnostics/` |
+| 运行分层自检 | 控制台「日志与诊断」→「运行自检」；覆盖插件版本、Magpie 连接、引擎、代理端口、MITM 证书、网关目录与可选模型请求 |
+| 看最近调用 | `GET /api/calls?limit=25&errors=1`；来自 `llm_calls` 的模型、耗时、token 与脱敏错误摘要 |
+| 检查更新 | 控制台顶部「检查更新」（强制刷新，结果显示在弹窗）；源码安装可直接「立即升级并重启」，失败原因显示在弹窗内 |
+| 看 Linux 服务日志 | `journalctl --user -u local.magpie.cursor-bridge -f`，或 `~/.local/share/magpie-cursor-bridge/releases/<version>/supervisor.log` |
+| 看最近模型调用 | `sqlite3 data/bridge.db "SELECT ... FROM llm_calls ORDER BY created_at_ms DESC LIMIT 10"` |
+| 看 Agent 运行 | `data/bridge.db` 的 `runs`、`cursor_run_traces` |
+| 协议解码失败 | 桥接会把原始报文写到 `$TMPDIR/bidi-dump-<seqno>.bin` |
+| 验证 `data_binary` | 通过代理发送带 `data_binary` 字段的 `BidiAppend`，应返回业务错误而非 `not part of the captured protocol` |
+
+**注意**：
+
+- 默认模式下 `bridge.db` 会持续增长（本机已超过 2 GB），排查时请用 `LIMIT` 限制查询范围；切换到轻量模式后不再写入，但旧文件会保留。
+- 调用日志默认保留 7 天、历史会话默认不自动清理；supervisor 启动独立子进程在线分批删除过期数据（不阻塞引擎与对话），但不执行 VACUUM。需要立即回收磁盘空间请使用控制台的手动清理。
+- 手动清理在独立后台进程中执行（控制台只展示进度），刷新页面或重启 Magpie 不会中断任务；弹窗显示备份 / 删除 / 压缩 / 重启阶段与已耗时，重新打开控制台会继续显示进度或结果。
+- 控制台清理前可对非 `vacuum` 范围勾选备份：`sessions` / `all` 默认勾选，`traces` 默认不勾选；备份使用 `VACUUM INTO` 快照写入 `data/backups` 并保留最近 3 份；清理后执行 `PRAGMA quick_check` 并显示结果。

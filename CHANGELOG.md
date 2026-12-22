@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.16（文档：README 精简与多文档拆分；引擎 0.2.56 不变）
+
+- **文档结构**：README 由 957 行 / 约 122 KB 精简为 320 行 / 约 21.4 KB，保留介绍、工作原理、快速上手、开发摘要、致谢与文档导航；按主题拆分与整理：
+  - 新增 `docs/README.md` 文档中心，按读者目标索引全部文档；
+  - 新增 `docs/install.md`：前置条件、安装初始化与 Windows / Linux 平台差异；
+  - 新增 `docs/integrations.md`：Cursor CLI / Grok CLI、Agents Window、Remote-SSH 与独立 Agents Window Remote-SSH 接管；
+  - 新增 `docs/architecture.md`：协议细节、模型目录与显示名、数据与安全；
+  - 新增 `docs/development.md`：目录结构、构建流程、发布引擎资产、修改引擎、测试与调试；
+  - 扩充 `docs/upgrade-from-upstream.md`：完整差异总览、历史版本原理详解、沿用上游原理与差异边界；
+  - 整理 `docs/console.md`（按控制台卡片分节）、`docs/faq.md`（按类别分组 61 条）与 `docs/capabilities.md`（按模块分组 81 条能力）。
+- **链接与校验**：README 顶部文档入口与文末文档导航覆盖全部文档；`docs/faq.md`、`docs/plugin-usage.md`、`docs/install.md` 中 Remote-SSH 等交叉链接同步指向新文档；全部文档内部链接与锚点校验 0 失效，版本号、路径、命令、默认值、issue 编号与代码块均保留。
+- **引擎**：无变化，仍为 0.2.56（`engineAssets` 继续引用 `v0.3.14` 的五平台 `.gz` 资产）。
+- 版本号升至 0.3.16。
+
 ## 0.3.15（文档与 FAQ：官方 MCP / 插件市场 / 云端技能依赖真实账号登录；引擎 0.2.56 不变；issue #56）
 
 - **排查结论（issue #56：桥接后官方 MCP / 工具不显示，市场报 `[unauthenticated] Error`）**：

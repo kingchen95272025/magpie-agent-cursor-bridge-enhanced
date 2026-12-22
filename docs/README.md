@@ -1,0 +1,20 @@
+# 文档中心
+
+> [README](../README.md) 是主入口，包含介绍、工作原理、快速上手、开发摘要与文档导航；本目录收录详细文档与历史记录。
+
+## 按目标查找
+
+| 我想… | 文档 |
+|---|---|
+| 第一次安装与使用（含截图） | [插件使用教程](plugin-usage.md)、[README 快速上手](../README.md#三快速上手) |
+| 安装、初始化与 Windows / Linux 平台差异 | [安装与平台差异](install.md) |
+| 了解控制台各项功能 | [控制台说明](console.md) |
+| 接管 Cursor CLI / Grok CLI、Agents Window、Remote-SSH | [客户端与平台接入](integrations.md) |
+| 理解协议细节、模型目录与数据安全 | [工作原理详解](architecture.md) |
+| 排查问题 | [常见问题与排障](faq.md) |
+| 查某个版本有哪些能力 | [当前能力清单](capabilities.md) |
+| 理解协议原理与上游差异 | [与原版的升级点](upgrade-from-upstream.md) |
+| 参与开发、构建、发布与调试 | [开发指南](development.md) |
+| 查看调研与历史报告 | [cursor-agent 接管调研](cursor-agent-takeover.md)、[复核报告（2026-12-03）](review-2026-12-03.md) |
+| 查看版本变更 | [CHANGELOG](../CHANGELOG.md) |
+| 查阅推广短文 | [推广文章](promo-article.md) |
