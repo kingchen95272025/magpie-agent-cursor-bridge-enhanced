@@ -64,6 +64,8 @@ Grok Build 的 Agent / Composer 默认只认自家订阅与官方后端。通过
 
 ### 2.1 总体架构
 
+![总体架构](docs/images/architecture.svg)
+
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │ Magpie                                                      │
@@ -108,6 +110,8 @@ Grok Build 的 Agent / Composer 默认只认自家订阅与官方后端。通过
 ### 2.3 Agent 循环：为什么是两个请求
 
 Grok Build 的经典 Agent 循环不是一条长连接，而是**一上一下两条流**：
+
+![Agent 循环：一上一下两条流](docs/images/agent-loop.svg)
 
 ```text
 Grok Build ──POST /aiserver.v1.BidiService/BidiAppend──▶ 桥接

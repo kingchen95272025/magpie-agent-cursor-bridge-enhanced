@@ -1,0 +1,211 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 940" width="1280" height="940" role="img" aria-labelledby="archTitle archDesc">
+  <title id="archTitle">Grok Build（Cursor）· Magpie Bridge 总体架构</title>
+  <desc id="archDesc">Grok Build 通过 settings.json 的 http.proxy 将 HTTPS 流量交给本机原生桥接 127.0.0.1:58160。桥接终止 TLS 后按路径分流：模型目录、Statsig 与 Composer RPC 本地生成；BidiAppend / RunSSE 交给 Agent 引擎，编译为 OpenAI Chat Completions 发往 Magpie 网关；非 AI 请求与未命中目录的官方模型原样转发官方后端。后台监视器负责模型目录同步、桥接生命周期与代理恢复，并维护本机持久化状态文件。</desc>
+  <defs>
+    <marker id="arrowInk" viewBox="0 0 12 12" refX="9.5" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 2 L10 6 L2 10 Z" fill="#1C1917"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 12 12" refX="9.5" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 2 L10 6 L2 10 Z" fill="#0F5E57"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 12 12" refX="9.5" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 2 L10 6 L2 10 Z" fill="#A14A0B"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 12 12" refX="9.5" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+      <path d="M2 2 L10 6 L2 10 Z" fill="#A8A29E"/>
+    </marker>
+  </defs>
+
+  <style>
+    text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Helvetica Neue", Arial, sans-serif; }
+    .mono { font-family: "JetBrains Mono", "SFMono-Regular", "Consolas", "Liberation Mono", Menlo, monospace; }
+    .eyebrow { font-family: "JetBrains Mono", "SFMono-Regular", "Consolas", "Liberation Mono", Menlo, monospace; font-size: 10.5px; letter-spacing: 1.4px; fill: #78716C; }
+  </style>
+
+  <rect width="1280" height="940" fill="#FAF9F7"/>
+  <rect x="24" y="24" width="1232" height="892" rx="14" fill="none" stroke="#EAE6E0"/>
+
+  <!-- Header -->
+  <text x="64" y="50" class="eyebrow">LOCAL PROTOCOL BRIDGE / SYSTEM MAP</text>
+  <text x="64" y="86" font-size="30" font-weight="700" fill="#1C1917">总体架构</text>
+  <text x="64" y="112" font-size="13.5" fill="#57534E">Grok Build 以为在直连官方后端；请求在 127.0.0.1 内被接管、转译或原样转发。</text>
+
+  <line x1="944" y1="76" x2="984" y2="76" stroke="#1C1917" stroke-width="1.5"/>
+  <text x="992" y="80" font-size="11" fill="#57534E">请求 / 数据流</text>
+  <line x1="1080" y1="76" x2="1120" y2="76" stroke="#0F5E57" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <text x="1128" y="80" font-size="11" fill="#57534E">配置 / 控制</text>
+
+  <line x1="64" y1="128" x2="1216" y2="128" stroke="#E5E1DC"/>
+
+  <!-- Left: Grok Build client -->
+  <rect x="64" y="196" width="224" height="300" rx="8" fill="#FFFFFF" stroke="#E5E1DC"/>
+  <text x="84" y="222" class="eyebrow">CLIENT</text>
+  <text x="84" y="248" font-size="18.5" font-weight="700" fill="#1C1917">Grok Build</text>
+  <text x="248" y="248" font-size="10" fill="#78716C" text-anchor="end" class="mono">Electron</text>
+  <line x1="84" y1="262" x2="248" y2="262" stroke="#EFEBE5"/>
+
+  <text x="84" y="284" font-size="10.5" fill="#78716C" class="mono">settings.json</text>
+  <text x="84" y="304" font-size="11.5" fill="#1C1917" class="mono">http.proxy =</text>
+  <text x="84" y="321" font-size="11.5" fill="#1C1917" class="mono">http://127.0.0.1:58160</text>
+  <line x1="84" y1="336" x2="248" y2="336" stroke="#EFEBE5"/>
+
+  <text x="84" y="356" font-size="9.5" fill="#78716C" class="mono" letter-spacing="1">OFFICIAL PROTOCOL</text>
+  <text x="84" y="376" font-size="11.5" fill="#44403C" class="mono">BidiAppend · RunSSE</text>
+
+  <rect x="84" y="394" width="4" height="4" fill="#0F5E57"/>
+  <text x="98" y="400" font-size="11.5" fill="#44403C">不修改安装包 / 不注入代码</text>
+  <rect x="84" y="418" width="4" height="4" fill="#0F5E57"/>
+  <text x="98" y="424" font-size="11.5" fill="#44403C">保留登录与 Tab 补全</text>
+  <rect x="84" y="442" width="4" height="4" fill="#0F5E57"/>
+  <text x="98" y="448" font-size="11.5" fill="#44403C">仅接管 http.proxy</text>
+
+  <!-- Main data arrow: Grok Build -> Bridge -->
+  <line x1="292" y1="340" x2="334" y2="340" stroke="#1C1917" stroke-width="1.6" marker-end="url(#arrowInk)"/>
+  <text x="314" y="328" font-size="9.5" fill="#57534E" text-anchor="middle" class="mono">HTTPS</text>
+  <text x="314" y="356" font-size="10.5" fill="#78716C" text-anchor="middle">经代理</text>
+
+  <!-- Center: native bridge -->
+  <rect x="340" y="136" width="500" height="410" rx="8" fill="#FFFFFF" stroke="#E5E1DC"/>
+  <text x="360" y="162" class="eyebrow">NATIVE BRIDGE / MITM</text>
+  <text x="360" y="190" font-size="20" font-weight="700" fill="#1C1917">原生桥接</text>
+  <text x="820" y="188" font-size="11" fill="#78716C" text-anchor="end" class="mono">Rust · hudsucker</text>
+  <text x="360" y="213" font-size="12.5" font-weight="600" fill="#1C1917" class="mono">127.0.0.1:58160</text>
+  <text x="486" y="213" font-size="11.5" fill="#78716C">TLS MITM · 独立 CA</text>
+  <line x1="360" y1="228" x2="820" y2="228" stroke="#EFEBE5"/>
+
+  <!-- Route 01 -->
+  <rect x="360" y="238" width="460" height="66" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
+  <rect x="360" y="238" width="3" height="66" fill="#0F5E57"/>
+  <text x="378" y="259" font-size="9.5" fill="#0F5E57" class="mono" letter-spacing="1">ROUTE 01 · LOCAL</text>
+  <text x="804" y="259" font-size="10.5" fill="#78716C" text-anchor="end">不触达上游</text>
+  <text x="378" y="280" font-size="13.5" font-weight="600" fill="#1C1917">本地生成</text>
+  <text x="378" y="296" font-size="11" fill="#57534E">AvailableModels · BootstrapStatsig · Composer RPC → 本地合成</text>
+
+  <!-- Route 02 -->
+  <rect x="360" y="314" width="460" height="128" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
+  <rect x="360" y="314" width="3" height="128" fill="#0F5E57"/>
+  <text x="378" y="335" font-size="9.5" fill="#0F5E57" class="mono" letter-spacing="1">ROUTE 02 · AGENT</text>
+  <text x="804" y="335" font-size="10.5" fill="#78716C" text-anchor="end">核心转译</text>
+  <text x="378" y="356" font-size="13.5" font-weight="600" fill="#1C1917">Agent 引擎</text>
+
+  <text x="378" y="378" font-size="9" fill="#0F5E57" class="mono" letter-spacing="0.8">DECODE</text>
+  <text x="432" y="378" font-size="11" fill="#57534E">data / data_binary · append_seqno 保序</text>
+  <text x="378" y="398" font-size="9" fill="#0F5E57" class="mono" letter-spacing="0.8">COMPILE</text>
+  <text x="432" y="398" font-size="11" fill="#57534E">AgentRunRequest → OpenAI Chat Completions</text>
+  <text x="378" y="418" font-size="9" fill="#0F5E57" class="mono" letter-spacing="0.8">STATE</text>
+  <text x="432" y="418" font-size="11" fill="#57534E">会话 · 检查点 · 工具结果 → data/bridge.db</text>
+
+  <!-- Route 03 -->
+  <rect x="360" y="452" width="460" height="72" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
+  <rect x="360" y="452" width="3" height="72" fill="#A8A29E"/>
+  <text x="378" y="474" font-size="9.5" fill="#78716C" class="mono" letter-spacing="1">ROUTE 03 · PASSTHROUGH</text>
+  <text x="804" y="474" font-size="10.5" fill="#78716C" text-anchor="end">不转译</text>
+  <text x="378" y="495" font-size="13.5" font-weight="600" fill="#1C1917">原样转发</text>
+  <text x="378" y="514" font-size="11" fill="#57534E">用量 / 插件市场等非 AI 请求 → 官方后端</text>
+
+  <!-- Right: Magpie -->
+  <rect x="920" y="136" width="296" height="244" rx="8" fill="#FFFFFF" stroke="#E5E1DC"/>
+  <rect x="920" y="136" width="3" height="244" fill="#A14A0B"/>
+  <text x="940" y="162" font-size="10.5" fill="#A14A0B" class="mono" letter-spacing="1.2">MODEL GATEWAY</text>
+  <text x="940" y="190" font-size="20" font-weight="700" fill="#1C1917">Magpie</text>
+  <text x="1196" y="188" font-size="10.5" fill="#78716C" text-anchor="end" class="mono">:3425</text>
+  <text x="940" y="211" font-size="11.5" fill="#57534E">本地模型网关 · OpenAI 兼容</text>
+  <line x1="940" y1="226" x2="1196" y2="226" stroke="#EFEBE5"/>
+
+  <text x="940" y="248" font-size="9" fill="#A14A0B" class="mono" letter-spacing="1">GATEWAY</text>
+  <text x="940" y="268" font-size="12.5" fill="#1C1917" class="mono">127.0.0.1:3425/v1</text>
+  <text x="940" y="286" font-size="11" fill="#57534E">chat/completions · 流式响应</text>
+  <line x1="940" y1="300" x2="1196" y2="300" stroke="#EFEBE5"/>
+
+  <text x="940" y="320" font-size="9" fill="#A14A0B" class="mono" letter-spacing="1">CONFIG / CATALOG</text>
+  <text x="940" y="340" font-size="11.5" fill="#1C1917" class="mono">connection.json</text>
+  <text x="1196" y="340" font-size="10.5" fill="#78716C" text-anchor="end">Agents 页面写入</text>
+  <text x="940" y="362" font-size="11.5" fill="#1C1917" class="mono">/v1/models</text>
+  <text x="1196" y="362" font-size="10.5" fill="#78716C" text-anchor="end">supervisor 每 15s 拉取</text>
+
+  <!-- Official backend stub -->
+  <rect x="920" y="430" width="220" height="94" rx="6" fill="none" stroke="#CFC9C0" stroke-dasharray="5 4"/>
+  <text x="936" y="452" font-size="9" fill="#A8A29E" class="mono" letter-spacing="1">UPSTREAM / OFFICIAL</text>
+  <text x="936" y="474" font-size="13" font-weight="600" fill="#57534E">官方后端</text>
+  <text x="936" y="493" font-size="11" fill="#78716C">非 AI 请求与未命中目录的官方模型</text>
+  <text x="936" y="511" font-size="11" fill="#78716C">原样透传 · 走 Grok Build 订阅</text>
+
+  <!-- Data arrows: bridge -> Magpie / official -->
+  <line x1="844" y1="340" x2="914" y2="340" stroke="#1C1917" stroke-width="1.6" marker-start="url(#arrowInk)" marker-end="url(#arrowInk)"/>
+  <text x="879" y="331" font-size="9.5" fill="#57534E" text-anchor="middle" class="mono">OpenAI</text>
+  <text x="879" y="356" font-size="9.5" fill="#57534E" text-anchor="middle" class="mono">Completions</text>
+
+  <line x1="844" y1="478" x2="914" y2="478" stroke="#A8A29E" stroke-width="1.5" marker-end="url(#arrowMuted)"/>
+
+  <!-- Supervisor -->
+  <rect x="64" y="580" width="1152" height="130" rx="8" fill="#FFFFFF" stroke="#E5E1DC"/>
+  <text x="88" y="606" class="eyebrow">SUPERVISOR · 随登录启动</text>
+  <text x="88" y="632" font-size="16.5" font-weight="700" fill="#1C1917">后台监视器</text>
+  <text x="88" y="656" font-size="12" fill="#44403C" class="mono">bridge.js supervise</text>
+  <text x="88" y="678" font-size="10" fill="#A8A29E">LaunchAgent · systemd user · Startup VBS</text>
+
+  <line x1="340" y1="602" x2="340" y2="696" stroke="#EFEBE5"/>
+  <text x="364" y="620" font-size="12.5" font-weight="600" fill="#1C1917">模型目录同步</text>
+  <text x="364" y="646" font-size="11.5" fill="#44403C" class="mono">GET /v1/models · 每 15 秒</text>
+  <text x="364" y="670" font-size="11.5" fill="#78716C">原子写入 effective.json，变化才重写</text>
+
+  <line x1="616" y1="602" x2="616" y2="696" stroke="#EFEBE5"/>
+  <text x="640" y="620" font-size="12.5" font-weight="600" fill="#1C1917">桥接生命周期</text>
+  <text x="640" y="646" font-size="11.5" fill="#44403C" class="mono">spawn / stop 原生桥接</text>
+  <text x="640" y="670" font-size="11.5" fill="#78716C">断线容错 · 模式切换 · 启动退避</text>
+
+  <line x1="892" y1="602" x2="892" y2="696" stroke="#EFEBE5"/>
+  <text x="916" y="620" font-size="12.5" font-weight="600" fill="#1C1917">代理接管与恢复</text>
+  <text x="916" y="646" font-size="11.5" fill="#44403C" class="mono">http.proxy ↔ settings-journal.json</text>
+  <text x="916" y="670" font-size="11.5" fill="#78716C">断开 / 退出还原，保留用户改动</text>
+
+  <!-- Control lines (dashed) -->
+  <line x1="176" y1="580" x2="176" y2="502" stroke="#0F5E57" stroke-width="1.3" stroke-dasharray="4 4" marker-end="url(#arrowTeal)"/>
+  <text x="188" y="548" font-size="10" fill="#57534E" class="mono">http.proxy · journal</text>
+
+  <line x1="470" y1="580" x2="470" y2="552" stroke="#0F5E57" stroke-width="1.3" stroke-dasharray="4 4" marker-end="url(#arrowTeal)"/>
+  <text x="482" y="568" font-size="10" fill="#57534E" class="mono">effective.json</text>
+
+  <line x1="1196" y1="380" x2="1196" y2="574" stroke="#A14A0B" stroke-width="1.3" stroke-dasharray="4 4" marker-end="url(#arrowAmber)"/>
+
+  <!-- State rail -->
+  <rect x="64" y="732" width="1152" height="112" rx="8" fill="#FFFFFF" stroke="#E5E1DC"/>
+  <text x="88" y="758" class="eyebrow">STATE / 持久化文件</text>
+  <text x="1192" y="758" font-size="9.5" fill="#A8A29E" text-anchor="end" class="mono">~/.config/magpie-cursor-bridge/</text>
+
+  <!-- state chip 1 -->
+  <rect x="88" y="770" width="211" height="58" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
+  <text x="102" y="793" font-size="11.5" fill="#1C1917" class="mono">connection.json</text>
+  <text x="285" y="793" font-size="8.5" fill="#A8A29E" text-anchor="end" class="mono">JSON</text>
+  <text x="102" y="812" font-size="10.5" fill="#78716C">Magpie 写入 · 地址与密钥</text>
+
+  <!-- state chip 2 -->
+  <rect x="311" y="770" width="211" height="58" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
+  <text x="325" y="793" font-size="11.5" fill="#1C1917" class="mono">effective.json</text>
+  <text x="508" y="793" font-size="8.5" fill="#A8A29E" text-anchor="end" class="mono">JSON</text>
+  <text x="325" y="812" font-size="10.5" fill="#78716C">模型目录快照 · 引擎热读</text>
+
+  <!-- state chip 3 -->
+  <rect x="534" y="770" width="211" height="58" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
+  <text x="548" y="793" font-size="11.5" fill="#1C1917" class="mono">settings-journal.json</text>
+  <text x="731" y="793" font-size="8.5" fill="#A8A29E" text-anchor="end" class="mono">JSON</text>
+  <text x="548" y="812" font-size="10.5" fill="#78716C">代理原值 · 断开时还原</text>
+
+  <!-- state chip 4 -->
+  <rect x="757" y="770" width="211" height="58" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
+  <text x="771" y="793" font-size="11.5" fill="#1C1917" class="mono">data/bridge.db</text>
+  <text x="954" y="793" font-size="8.5" fill="#A8A29E" text-anchor="end" class="mono">SQLite</text>
+  <text x="771" y="812" font-size="10.5" fill="#78716C">会话 / 调用 / 检查点</text>
+
+  <!-- state chip 5 -->
+  <rect x="980" y="770" width="211" height="58" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
+  <text x="994" y="793" font-size="11.5" fill="#1C1917" class="mono">data/ca/</text>
+  <text x="1177" y="793" font-size="8.5" fill="#A8A29E" text-anchor="end" class="mono">CA</text>
+  <text x="994" y="812" font-size="10.5" fill="#78716C">本机 CA 证书与私钥</text>
+
+  <!-- Footer -->
+  <text x="64" y="876" class="eyebrow">REQUEST LIFECYCLE</text>
+  <text x="214" y="876" font-size="11" fill="#57534E">① 接管 http.proxy · ② MITM 终止 TLS · ③ 按路径分流 · ④ 编译为 OpenAI Chat Completions · ⑤ 回流 AgentServerMessage · ⑥ 按 journal 还原</text>
+  <text x="64" y="900" class="eyebrow">TRUST BOUNDARY</text>
+  <text x="214" y="900" font-size="11" fill="#78716C">仅本机回环 · 独立 CA · 不修改 Grok Build 安装包 · 代理设置可还原</text>
+</svg>
