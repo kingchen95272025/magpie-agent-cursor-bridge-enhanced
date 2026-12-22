@@ -76,6 +76,28 @@ test('live gateway names win over the recorded connection copy',async t=>{
     {id:'provider/other',name:'Other old',context:null}
   ]);
 });
+test('live gateway magpie_label (model · provider) wins over a plain name',async t=>{
+  const server=http.createServer((req,res)=>{
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({data:[
+      {id:'deepseek/deepseek-v4-pro',name:'DeepSeek V4 Pro',display_name:'DeepSeek V4 Pro',magpie_label:'DeepSeek V4 Pro · 供应商A',context_window:200000},
+      {id:'imported/deepseek-v4-pro',display_name:'DeepSeek V4 Pro',magpie_label:'DeepSeek V4 Pro · 供应商B'},
+      {id:'provider/plain',name:'Plain'}
+    ]}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const config={...c,model:'deepseek/deepseek-v4-pro',gateway:`http://127.0.0.1:${server.address().port}/v1`,models:[
+    {id:'deepseek/deepseek-v4-pro',name:'Old label'},
+    {id:'imported/deepseek-v4-pro',name:'Old label'}
+  ]};
+  const out=await gatewayModels(config);
+  assert.deepEqual(out.models,[
+    {id:'deepseek/deepseek-v4-pro',name:'DeepSeek V4 Pro · 供应商A',context:200000},
+    {id:'imported/deepseek-v4-pro',name:'DeepSeek V4 Pro · 供应商B',context:null},
+    {id:'provider/plain',name:'Plain',context:null}
+  ]);
+});
 test('manifest exposes the control host and the agent-row console page',()=>{
   assert.equal(manifest.main,'./control/host.js');
   assert.equal(manifest.magpie.page.file,'ui/console.html');

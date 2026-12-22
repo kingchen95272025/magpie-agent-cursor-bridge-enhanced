@@ -14,8 +14,8 @@ if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
   exit 1
 fi
 rustup target list --installed | grep -qx x86_64-pc-windows-gnu || rustup target add x86_64-pc-windows-gnu
-git clone --branch engine-0.2.53 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
-[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = f6992e65f8daa847f262537e30844851ce10df77 ]
+git clone --branch engine-0.2.54 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
+[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = 5b5191bdfa689681c3875c9e6089472e1c579aa7 ]
 CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
 AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar \
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \

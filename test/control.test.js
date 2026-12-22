@@ -1685,6 +1685,9 @@ test('console model display-name card warns against official model name collisio
   assert.match(html, /显示名请避免与官方模型同名/);
   assert.match(html, /data-tip="[^"]*避免与 Grok Build 官方模型显示名同名/);
   assert.match(ui, /显示名请避免与官方模型同名/);
+  // Issue #54: default labels keep "model · provider"; custom aliases are verbatim.
+  assert.match(html, /data-tip="[^"]*按「模型名 · 供应商」完整显示/);
+  assert.match(html, /data-tip="[^"]*自定义显示名（别名）原样显示，不自动追加供应商/);
 });
 
 test('console exposes a Windows certificate install fallback button', () => {

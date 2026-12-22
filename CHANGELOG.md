@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.11（模型显示名保留供应商，控制台别名原样显示；引擎 0.2.54；issue #54）
+
+- **增强（issue #54：多个供应商共用同名模型时，Grok Build（Cursor）新增模型列表 / 模型选择器无法区分供应商）**：
+  - **根因**：Magpie `/v1/models` 的 `magpie_label` 为「模型名 · 供应商」（如 `GPT-6.1 Sol · 供应商`、`DeepSeek V4 Pro · 供应商B`），`connection.json` 的模型 `name` 保存该标签；引擎 `short_name()` 按 ` · ` 切段只取第一段，把供应商后缀丢弃（原始动机是规避上游 `${name} · ${id}` 拼出的三段长名）。
+  - **引擎 0.2.54（`bin/cursor-magpie-bridge.rs`）**：默认 `display_name` 保留完整「模型名 · 供应商」标签，仅剥离末尾与模型 ID 相同的段（`Opus · routing group · group/opus` → `Opus · routing group`），空名回退 `id`；`BridgeModel` 新增 `alias` 字段，`alias: true`（控制台自定义显示名）原样显示、不追加供应商、不剥离任何段，别名留空回退 `id`。
+  - **插件（0.3.11）**：`lib/config.js` `gatewayModels()` 名称优先取 live 目录的 `magpie_label`（带供应商），其次 `name` / 连接记录 name / `id`；`lib/bridge-settings.js` `applyModelNames()` 自定义显示名时附加 `alias: true`；控制台「模型显示名」`?` 说明更新（默认「模型名 · 供应商」完整显示、别名原样显示）；README 2.5 / 5.4 同步。
+  - **测试**：插件新增 `gatewayModels` magpie_label 优先、`applyModelNames` alias 标记与控制台文案断言；引擎新增默认标签保留供应商 / 三段剥 ID / 同名不同供应商区分 / 别名原样用例；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server --bin cursor-magpie-bridge`（13 项）通过。
+  - **本机实测（macOS Apple Silicon，0.3.11 + 引擎 0.2.54）**：默认模型在 Grok Build（Cursor）Settings → Models 显示完整「模型名 · 供应商」（如 `Sonnet · routing group`、`MiniMax-M4 · Qoder CN`、`DeepSeek V4.1 Flash · DeepSeek`、`GPT-6.2 Sol · 供应商`），控制台自定义显示名的模型（`Opus`、`Fable`）原样显示、不追加供应商；`model_configs` 各模型 `model_hash` 与升级前一致；隔离环境假网关实测同名双供应商显示为 `DeepSeek V4 Pro · 供应商A` / `DeepSeek V4 Pro · 供应商B`，别名显示为 `我的别名 · 任意`；`cursor-agent-bridge -p --trust "Say OK only."` 返回 `OK`，引擎日志路由到原模型哈希 `e19b4cad1d926986`。
+- **引擎**：升级至 0.2.54（`engine-0.2.54`），五平台重建，`engineAssets` 指向 `v0.3.11` 的 `.gz` 资产。
+- 版本号升至 0.3.11。
+
 ## 0.3.10（修复 issue #53 复测：插件宿主 PATH 缺 WindowsPowerShell 导致「安装证书」报 Executable not found；引擎 0.2.53 不变）
 
 - **修复（issue #53 复测：升级 0.3.8 后点击「安装证书」仍失败，报 `Executable not found in $PATH: "powershell"`；用户以管理员运行 Magpie、把 `System32` 加入系统 PATH 并重启仍无效）**：

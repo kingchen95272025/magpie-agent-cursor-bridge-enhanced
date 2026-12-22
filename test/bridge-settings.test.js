@@ -220,8 +220,10 @@ test('model display names override only the catalogue name, never the id', () =>
     {id: 'group/opus', name: 'Opus · group/opus', context: 200000},
     {id: 'group/gpt', name: 'GPT'}
   ];
+  // A custom display name is an alias: it rides along marked with `alias: true`
+  // so the engine shows it verbatim instead of deriving a provider label.
   assert.deepEqual(applyModelNames(models, {'group/opus': 'Opus 4.5'}), [
-    {id: 'group/opus', name: 'Opus 4.5', context: 200000},
+    {id: 'group/opus', name: 'Opus 4.5', context: 200000, alias: true},
     {id: 'group/gpt', name: 'GPT'}
   ]);
   assert.equal(applyModelNames(models, {})[0], models[0]);
