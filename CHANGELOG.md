@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.7（模型哈希与显示名解耦，保留旧哈希兼容别名；引擎 0.2.52；issue #11）
+
+- **修复（issue #11：控制台修改模型显示名导致 Cursor 旧会话丢失原选模型）**：
+  - **根因**：引擎 `model_hash()` 的哈希输入包含 `display_name`；控制台热改显示名会改写 `effective.json` 的 `name`，目录热更新后 `model_hash` 变化，而 Cursor 以 `AvailableModel.name`（即 `model_hash`）持久化选模标识，旧会话因此报 `unknown model` 或回落到其他模型。
+  - **引擎修复（0.2.52）**：`model_hash()` 仅按路由身份 `request_url + model_id + api_key (+ openai_endpoint for OpenAI)` 计算，`display_name` / `tooltip_data` / `group_name` 成为纯展示字段；不同供应商或路由的同名模型仍按路由与凭据区分。
+  - **旧哈希兼容别名**：新增迁移 `0012_model_aliases.sql` 的 `model_aliases(alias_hash, model_hash)` 表；`replace_bridge_models` 将旧公式哈希（旧库行标识与 `legacy_model_hash`）及历史别名延续到新主标识；`Store::model()` 支持按别名解析；`AvailableModels` 通过 `id_aliases` 暴露本地模型别名；`update_model` 同路由旧行保留原标识；删除模型同步清理别名。显示名热更新后主标识稳定、历史别名持续保留。
+  - **测试与验证**：引擎新增 `model::configuration`、`store::models`、`services::model_catalog`、`bin/cursor-magpie-bridge` 用例并通过 `cargo fmt --check`、strict clippy 与全量 `cargo test -p cursor-server`；本机真实引擎目录改名后 `model_hash` 保持稳定，0.2.51 旧库升级后旧哈希仍可解析为别名；插件全量测试通过；Grok Build 真机实测：改显示名后旧会话直接续聊无需重选模型。
+- **引擎**：升级至 0.2.52（`engine-0.2.52`，commit `9208880`；五平台重建，`engineAssets` 指向 `v0.3.7` 的 `.gz` 资产）。
+- 版本号升至 0.3.7。
+
 ## 0.3.6（修复取消后旧代后台完成仍启动新模型循环；引擎 0.2.51；issue #45）
 
 - **修复（issue #45：已取消/被新 generation 取代的旧代后台任务完成通知仍会启动新的模型循环，按旧要求继续写文件/派发工具）**：

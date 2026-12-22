@@ -7,8 +7,8 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   echo 'This release supports Apple Silicon macOS only.' >&2
   exit 1
 fi
-git clone --branch engine-0.2.51 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
-[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = 1ed3fead7bd1ac2fbc6d1fe5f9c6e9e18e74655a ]
+git clone --branch engine-0.2.52 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
+[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = 9208880ef83fb09e81c60e524cd849f90ac4c12f ]
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --manifest-path "$bridge_build/source/Cargo.toml" --release --locked -p cursor-server --bin cursor-magpie-bridge
 mkdir -p "$bridge_package/bin"
 cp "$bridge_build/source/target/release/cursor-magpie-bridge" "$bridge_package/bin/cursor-magpie-bridge.new"
