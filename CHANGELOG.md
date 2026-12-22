@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.12（根会话 MCP 目录精简、默认 Context 跟随模型声明窗口与规则去重；引擎 0.2.55；issue #55）
+
+- **修复（issue #55：根会话全量内联 MCP `input_schema` 导致 `request-context` 不可压缩爆炸，叠加 1M 模型默认 Context=200K 触发 `context overflow after compaction`）**：
+  - **根因一**：引擎 `compile/context.rs` 的 `mcp_catalog_mode()` 对根运行无条件返回 Full，`compile_mcp_descriptor()` 把 481 个 MCP 工具的完整 `input_schema` / `definition_path` 内联进 `<mcp_meta_tools>`（issue 实测约 1.7MB、47.5 万 tokens）；压缩阶段 `compaction.rs::partition()` 保留最新 `request-context:*` 消息，`validate_compacted()` 发现 `prompt + 保留消息 + 摘要` 仍超过预算即报错，固定底噪大于预算时压缩永远无法收敛。
+  - **根因二**：引擎 `services/model_catalog.rs` 的 `DEFAULT_CONTEXT = "200k"` 对所有模型固定，模型目录默认变体始终是 200K；客户端默认变体发送 `context=200k`，`compile/model.rs` 解析为 200,000 后 `configuration.rs::configure()` 以请求参数优先，覆盖了模型在 `effective.json` / `model_configs` 声明的 `context = 1,000,000`，压缩预算只有 180,000。
+  - **引擎 0.2.55（`cursor-byok-enhanced`）**：`mcp_catalog_mode(context)` 不再区分根运行与子代理，完整目录估算超过 8,000 tokens 即 Compact（只输出 server + 工具名 + 120 字符用途，引导 `GetMcpTools` → `CallMcpTool`）；`compile/run.rs` 在 Compact 运行的 prompt 工具集缺少 `GetMcpTools` 时（Ask / Plan / Debug / Multitask 静态清单未声明）从内置工具目录补入其定义，普通运行的工具集与前缀摘要不变；`request-context` 的 `rules` / `non_file_rules` / `cloud_rule` 按 `trim()` 内容去重并保持顺序；`default_context_value()` 让目录默认变体跟随声明窗口（1M → `1m`、500K → `500k`、自定义窗口用数值、未声明保持 `200k`），`is_default_*` 与显示名后缀基于该默认档位，用户手动选档仍以请求参数为准。
+  - **测试**：引擎新增 `context.rs` 根/子代理大目录 Compact、481 工具场景、规则去重，`model_catalog.rs` 1M / 500K / 自定义 / 未声明默认变体，`compile/model.rs` `context=1m` 解析、`prompting/compiler.rs` 内置工具解析，以及集成测试 `server/tests/mcp_catalog_compaction.rs`（Agent/Plan 大目录精简且 `GetMcpTools` 可调用、Plan 小目录保持 Full 且不注入）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 285 项 + 集成测试全部通过）；插件 `node --test test/*.test.js` 469 项（441 通过、28 平台跳过、0 失败）。
+  - **本机实测（macOS Apple Silicon，0.3.12 + 引擎 0.2.55，Grok Build 3.35.19）**：同一会话升级前（0.2.54）最新 `request-context` 为 471,887 字符、`<mcp_meta_tools>` 106,824 字符 / 101 个工具含 101 份 `<input_schema>`；升级后内嵌 Agent 面板与 Agents Window 新回合的 `request-context` 均为 383,191 / 382,447 字符，`<mcp_meta_tools>` 降至 17,388 字符、0 份 `<input_schema>`（101 个工具名与短描述，引导 `GetMcpTools`）；默认变体 Sonnet High（未手动选 Context）升级前日志为 `effort="high" fast=false context=200000`，升级后同模型同变体为 `context=1000000`；Agents Window 通过 MCP 调用 `user-datetime.get_current_datetime` 成功返回当前时间并完成回合；切到 Plan 模式后大目录同样精简并正常完成回合；`cursor-agent-official -p` 经隔离 0.2.55 引擎返回 `OK`。
+- **引擎**：升级至 0.2.55（`engine-0.2.55`，commit `e30b3fae3a131f80c6c8a4eec11a03dc849d8ce7`；包含 0.3.11 未单独发布的 issue #54 显示名修复）；五平台重建，`engineAssets` 指向 `v0.3.12` 的 `.gz` 资产。
+- 版本号升至 0.3.12。
+
 ## 0.3.11（模型显示名保留供应商，控制台别名原样显示；引擎 0.2.54；issue #54）
 
 - **增强（issue #54：多个供应商共用同名模型时，Grok Build（Cursor）新增模型列表 / 模型选择器无法区分供应商）**：
