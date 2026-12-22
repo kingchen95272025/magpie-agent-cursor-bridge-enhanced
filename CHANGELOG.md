@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.15（文档与 FAQ：官方 MCP / 插件市场 / 云端技能依赖真实账号登录；引擎 0.2.56 不变；issue #56）
+
+- **排查结论（issue #56：桥接后官方 MCP / 工具不显示，市场报 `[unauthenticated] Error`）**：
+  - 引擎在桥接启动时调用 `local_app/account.rs::inject_if_missing()`：当 Cursor/Grok Build 的 `state.vscdb` 没有真实 `cursorAuth/accessToken` 时注入本地体验账号（`cursor@ai.com`、Ultra，仅用于免登录使用 Magpie 模型与官方模型共存）；已有真实令牌时不会覆盖。
+  - 使用本地体验账号时，官方插件市场 / 云端技能请求带本地令牌转发上游返回 401（`[unauthenticated]`），`GetEffectiveUserPlugins` 由引擎本地返回空，`BootstrapStatsig` 上游 401 后回退本地配置（只有桥接必需的 6 个 gate），因此 Computer Use / App Control / Subscriptions / Origin 等依赖官方账号的云端插件与工具不加载；浏览器控制等本地工具仍正常连接。已登录真实账号时 `engine.log` 为 `serving Cursor Statsig bootstrap source="upstream"`，官方云端能力走上游。
+  - 本机验证（0.3.14 / 引擎 0.2.56）：真实账号 `state.vscdb` 下 Statsig `source="upstream"`；用本地体验令牌经桥接代理调用 `GetEmail`/`GetMe` 返回 `cursor@ai.com`、`GetEffectiveUserPlugins` 返回 200 空、`BootstrapStatsig` 日志 `Cursor Statsig bootstrap was rejected ... status=401` → `source="local"`（仅 6 个 gate）。
+- **文档**：README「3.9 常见问题」新增该现象的原因与处理（登录真实账号、确认 `engine.log` 无 `injected local Cursor account` 且 Statsig 为 `source="upstream"`），能力表同步记录。
+- **引擎**：无变化，仍为 0.2.56（`engineAssets` 继续引用 `v0.3.14` 的五平台 `.gz` 资产）。
+- 版本号升至 0.3.15。
+
 ## 0.3.14（官方模型 HTTP/2 转发启用 native-tls ALPN；引擎 0.2.56；issue #57）
 
 - **修复（issue #57：开启官方模型共存后，官方模型 `grok-4.6`、`gemini-4-neon` 等转发到 `agentn.global.api5.cursor.sh` 全部失败；`engine.log` 记录 `forwarding HTTP/2 Cursor Run` 后 `Cursor upstream HTTP/2 Run failed ... error sending request`，`UpdateConversationMetadata` 等请求同样 502）**：
