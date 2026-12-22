@@ -369,7 +369,7 @@ Rules:
 
   function setBusy(value) {
     const locked = !!(value || isBusy());
-    for (const id of ['start', 'stop', 'status', 'restart', 'forceReset', 'agentConnect', 'agentReconnect', 'engineImport', 'saveModelNames', 'updateRun']) {
+    for (const id of ['start', 'stop', 'status', 'restart', 'forceReset', 'agentConnect', 'agentReconnect', 'engineImport', 'certInstall', 'saveModelNames', 'updateRun']) {
       if ($(id)) $(id).disabled = locked;
     }
     for (const button of document.querySelectorAll('.row-save')) button.disabled = locked;
@@ -614,10 +614,13 @@ Rules:
       ? `${engineVersion}${targetEngineVersion && targetEngineVersion !== engineVersion ? ` → ${targetEngineVersion}` : ''}`
       : (targetEngineVersion ? `— → ${targetEngineVersion}` : '—');
     const upgradeSummary = `插件包 v${packageVersion || '未知'}，已安装后台 v${installedVersion || '未安装'}，引擎 ${engineVersion || '—'}${targetEngineVersion && targetEngineVersion !== engineVersion ? ` → ${targetEngineVersion}` : ''}`;
+    const certFailureHint = /证书|信任|certutil/i.test(String(autoSetup?.error || ''))
+      ? '；若提示证书未受信任，可点「安装证书」单独重试，或按提示手动导入证书'
+      : '';
     const autoText = autoSetup?.state === 'running'
       ? `正在自动初始化桥接后台（v${packageVersion || autoSetup.version || '…'}）${progress ? ` · ${progress}` : ''}…`
       : (autoSetup?.state === 'failed'
-        ? `后台初始化失败（升级未完成：${upgradeSummary}）：${autoSetup.error || '未知错误'}。恢复步骤：检查网络或代理后点「启动」重试；或点「手动导入引擎」选择已下载的 Release 资产；也可把引擎文件放到 CURSOR_BRIDGE_ENGINE_ASSET_DIR 目录后重试。`
+        ? `后台初始化失败（升级未完成：${upgradeSummary}）：${autoSetup.error || '未知错误'}。恢复步骤：检查网络或代理后点「启动」重试；或点「手动导入引擎」选择已下载的 Release 资产；也可把引擎文件放到 CURSOR_BRIDGE_ENGINE_ASSET_DIR 目录后重试${certFailureHint}。`
         : '');
     const connectionBlank = overview.connection?.blank === true;
     const jobRunning = overview.installJob?.state === 'running';
@@ -634,6 +637,11 @@ Rules:
 
     const importButton = $('engineImport');
     if (importButton) importButton.hidden = !(upgradePending || autoSetup?.state === 'failed' || overview.engineDownload?.failed === true);
+    const certButton = $('certInstall');
+    if (certButton) {
+      certButton.hidden = (overview.platform || '') !== 'win32';
+      certButton.disabled = isBusy();
+    }
     const installLog = $('installLog');
     if (installLog) {
       const logText = autoSetup?.state === 'failed' && autoSetup.logTail ? autoSetup.logTail : '';
@@ -1338,6 +1346,51 @@ Rules:
     } catch (error) {
       output(`[失败] 导入引擎失败：${error.message}`, 'error');
       notice(`导入引擎失败：${error.message}`, 'error');
+    } finally {
+      busy = null;
+      setBusy(false);
+      loadStatus({quiet: true});
+    }
+  }
+
+  // Fallback for a certificate trust failure: retry only the trust step from
+  // the console instead of rerunning the whole setup (issue #53).
+  async function installCertificate() {
+    if (isBusy()) return;
+    busy = '安装证书';
+    setBusy(true);
+    notice('');
+    output('$ 安装桥接证书到本机「受信任的根证书颁发机构」\n执行中…若弹出管理员确认窗口请选择「是」…');
+    try {
+      const response = await fetch(apiPath('/api/certificate'), {
+        method: 'POST',
+        headers: {'content-type': 'application/json', [tokenHeader]: TOKEN},
+        body: '{}',
+        cache: 'no-store'
+      });
+      let data = null;
+      try { data = await response.json(); } catch { /* non-JSON error body */ }
+      if (response.status === 403 && data?.error === '控制口令无效') {
+        if (reloadForStaleToken()) return;
+      }
+      const lines = Array.isArray(data?.log) ? data.log.join('\n') : '';
+      if (!response.ok || !data || data.ok === false) {
+        const error = data?.error || `HTTP ${response.status}`;
+        const manual = data?.manualCommand
+          ? `\n手动兜底：在管理员终端运行以下命令，或双击证书选择「本地计算机 → 受信任的根证书颁发机构」手动导入：\n${data.manualCommand}\n证书路径：${data.cert || '未知'}`
+          : '';
+        output(`[失败] 安装证书失败：${error}${manual}${lines ? `\n${lines}` : ''}`.trim(), 'error');
+        notice(`安装证书失败：${error}`, 'error');
+        return;
+      }
+      const message = data.already
+        ? '桥接证书已在本机「受信任的根证书颁发机构」中，无需重复安装'
+        : '已将桥接证书加入本机「受信任的根证书颁发机构」';
+      output(`[成功] ${message}${lines ? `\n${lines}` : ''}`.trim());
+      notice(data.already ? '桥接证书已受信任；请点「启动」继续初始化' : `${message}；请点「启动」继续初始化`, 'ok');
+    } catch (error) {
+      output(`[失败] 安装证书失败：${error.message}`, 'error');
+      notice(`安装证书失败：${error.message}`, 'error');
     } finally {
       busy = null;
       setBusy(false);
@@ -3631,6 +3684,7 @@ Rules:
       const file = $('engineFile').files?.[0];
       if (file) uploadEngineFile(file);
     });
+    $('certInstall').addEventListener('click', installCertificate);
     const repo = window.__BRIDGE_REPO__ || '';
     if (repo) {
       $('github').href = repo;

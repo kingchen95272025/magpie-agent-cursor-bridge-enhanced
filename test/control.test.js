@@ -8,7 +8,8 @@ import zlib from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge} from '../control/server.js';
+import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge, installBridgeCertificate} from '../control/server.js';
+import {certificateThumbprint} from '../lib/install.js';
 import {version} from '../version.js';
 import {HOOK_BEGIN, envFileFor} from '../lib/cursor-agent.js';
 import {BLOCK_BEGIN, BLOCK_END} from '../lib/grok-cli.js';
@@ -1448,11 +1449,23 @@ test('manual engine import verifies a gzip asset and starts setup', async (t) =>
   const previousHome = process.env.CURSOR_BRIDGE_HOME;
   const previousXdg = process.env.XDG_CONFIG_HOME;
   const previousData = process.env.XDG_DATA_HOME;
+  const previousAppData = process.env.APPDATA;
+  const previousLocalAppData = process.env.LOCALAPPDATA;
   process.env.CURSOR_BRIDGE_HOME = home;
   process.env.XDG_CONFIG_HOME = path.join(home, 'xdg-config');
   process.env.XDG_DATA_HOME = path.join(home, 'xdg-data');
+  // paths() resolves Windows layouts from %APPDATA%/%LOCALAPPDATA%, not from
+  // home: without pointing those at the temporary home the test writes its
+  // fake engine cache into the real installation and a second run sees it.
+  if (process.platform === 'win32') {
+    process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+    process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+  }
   t.after(() => {
-    for (const [key, value] of [['CURSOR_BRIDGE_HOME', previousHome], ['XDG_CONFIG_HOME', previousXdg], ['XDG_DATA_HOME', previousData]]) {
+    for (const [key, value] of [
+      ['CURSOR_BRIDGE_HOME', previousHome], ['XDG_CONFIG_HOME', previousXdg], ['XDG_DATA_HOME', previousData],
+      ['APPDATA', previousAppData], ['LOCALAPPDATA', previousLocalAppData]
+    ]) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
@@ -1663,4 +1676,149 @@ test('console model display-name card warns against official model name collisio
   assert.match(html, /显示名请避免与官方模型同名/);
   assert.match(html, /data-tip="[^"]*避免与 Grok Build 官方模型显示名同名/);
   assert.match(ui, /显示名请避免与官方模型同名/);
+});
+
+test('console exposes a Windows certificate install fallback button', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  assert.match(html, /<button id="certInstall"[^>]*>安装证书<\/button>/);
+  assert.match(ui, /\$\('certInstall'\)\.addEventListener\('click', installCertificate\)/);
+  assert.match(ui, /\/api\/certificate/);
+  assert.match(ui, /certButton\.hidden = \(overview\.platform \|\| ''\) !== 'win32'/);
+});
+
+test('installBridgeCertificate reports trust state, direct/elevated installs and failures', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-cert-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const p = {root: path.join(dir, 'cfg'), data: path.join(dir, 'cfg', 'data'), share: path.join(dir, 'share'), installation: path.join(dir, 'cfg', 'installation.json')};
+  fs.mkdirSync(path.join(p.data, 'ca'), {recursive: true});
+  const certFile = path.join(p.data, 'ca', 'ca.crt');
+  fs.writeFileSync(certFile, `-----BEGIN CERTIFICATE-----\n${Buffer.from('console-certificate').toString('base64')}\n-----END CERTIFICATE-----\n`);
+  const thumbprint = certificateThumbprint(certFile);
+
+  const unsupported = await installBridgeCertificate(repoRoot, {p: {}, plat: {IS_WIN: false}, exec: async () => { throw new Error('no exec'); }});
+  assert.equal(unsupported.ok, false);
+  assert.match(unsupported.error, /无需在控制台安装证书/);
+
+  const missing = await installBridgeCertificate(dir, {p: {root: path.join(dir, 'empty'), data: path.join(dir, 'empty', 'data'), share: path.join(dir, 'empty-share')}, plat: {IS_WIN: true}, exec: async () => { throw new Error('no exec'); }});
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /尚未生成桥接证书/);
+
+  const existingCalls = [];
+  const existing = await installBridgeCertificate(repoRoot, {
+    p, plat: {IS_WIN: true}, log: () => {},
+    exec: async (cmd, args) => {
+      existingCalls.push({cmd, args});
+      return {ok: true, code: 0, stdout: String(args.at(-1) || '').includes(thumbprint) ? thumbprint : '', stderr: ''};
+    }
+  });
+  assert.equal(existing.ok, true);
+  assert.equal(existing.already, true);
+  assert.equal(existing.method, 'existing');
+  assert.equal(existing.thumbprint, thumbprint);
+  assert.equal(existingCalls.length, 1, 'an already trusted CA needs only the probe');
+
+  let trusted = false;
+  const directCalls = [];
+  const direct = await installBridgeCertificate(repoRoot, {
+    p, plat: {IS_WIN: true}, log: () => {},
+    exec: async (cmd, args) => {
+      directCalls.push({cmd, args});
+      if (args[0] === '-addstore') { trusted = true; return {ok: true, code: 0, stdout: '', stderr: ''}; }
+      const script = String(args.at(-1) || '');
+      const thumb = (script.match(/eq '([0-9A-F]+)'/) || [])[1] || '';
+      return {ok: true, code: 0, stdout: trusted ? thumb : '', stderr: ''};
+    }
+  });
+  assert.equal(direct.ok, true);
+  assert.equal(direct.method, 'direct');
+  assert.equal(direct.already, false);
+  assert.ok(direct.manualCommand.startsWith('certutil -addstore -f Root "'));
+  assert.ok(directCalls.some((call) => call.args[0] === '-addstore' && call.args[3] === certFile));
+
+  trusted = false;
+  let elevated = false;
+  const elevatedCalls = [];
+  const viaUac = await installBridgeCertificate(repoRoot, {
+    p, plat: {IS_WIN: true}, log: () => {},
+    exec: async (cmd, args) => {
+      elevatedCalls.push({cmd, args});
+      if (args[0] === '-addstore') return {ok: false, code: 1, stdout: '', stderr: 'Access is denied.'};
+      const script = String(args.at(-1) || '');
+      if (script.includes('Start-Process')) { elevated = true; trusted = true; return {ok: true, code: 0, stdout: '', stderr: ''}; }
+      const thumb = (script.match(/eq '([0-9A-F]+)'/) || [])[1] || '';
+      return {ok: true, code: 0, stdout: trusted ? thumb : '', stderr: ''};
+    }
+  });
+  assert.equal(viaUac.ok, true);
+  assert.equal(viaUac.method, 'elevated');
+  assert.ok(elevated);
+  const scriptCall = elevatedCalls.find((call) => String(call.args.at(-1) || '').includes('Start-Process'));
+  assert.ok(scriptCall, 'the UAC elevation script ran');
+  assert.ok(String(scriptCall.args.at(-1)).includes(`-ArgumentList '-addstore -f Root "${certFile}"'`));
+
+  const failed = await installBridgeCertificate(repoRoot, {
+    p, plat: {IS_WIN: true}, log: () => {},
+    exec: async (cmd, args) => {
+      const script = String(args.at(-1) || '');
+      if (script.includes('Start-Process')) return {ok: false, code: 1, stdout: '', stderr: 'Start-Process : 操作已被用户取消。'};
+      if (args[0] === '-addstore') return {ok: false, code: 1, stdout: '', stderr: 'Access is denied.'};
+      return {ok: true, code: 0, stdout: '', stderr: ''};
+    }
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.trusted, false);
+  assert.equal(failed.code, 1);
+  assert.match(failed.error, /取消/);
+  assert.ok(failed.error.includes(failed.manualCommand));
+  assert.ok(failed.manualCommand.includes(certFile));
+});
+
+test('console 安装证书 endpoint runs the installer under the shared busy lock', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let started = false;
+  const certificateInstaller = async (_root, {log}) => {
+    started = true;
+    log('waiting for certificate trust');
+    await gate;
+    return {ok: true, trusted: true, already: false, method: 'elevated', cert: 'C:/fake/ca.crt', thumbprint: 'ABC', manualCommand: '', error: '', log: ['done']};
+  };
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}, certificateInstaller});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const first = request(port, {method: 'POST', path: '/api/certificate', headers, body: '{}'});
+  let busy = null;
+  const until = Date.now() + 3000;
+  while (Date.now() < until) {
+    const status = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+    if (status.busy) { busy = status.busy; break; }
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  assert.ok(started, 'the injected installer started');
+  assert.ok(busy, 'the certificate action is visible on /api/status');
+  assert.equal(busy.label, '安装证书');
+
+  const blocked = await request(port, {method: 'POST', path: '/api/certificate', headers, body: '{}'});
+  assert.equal(blocked.status, 409, blocked.body);
+  assert.equal(JSON.parse(blocked.body).code, 'busy');
+
+  release();
+  const done = await first;
+  assert.equal(done.status, 200, done.body);
+  const body = JSON.parse(done.body);
+  assert.equal(body.ok, true);
+  assert.equal(body.method, 'elevated');
+  const after = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.equal(after.busy, null, 'the lock is released after the action finishes');
 });

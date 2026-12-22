@@ -22,6 +22,7 @@ import {readTimeline} from '../lib/timeline.js';
 import {runSelfTest} from './selftest.js';
 import platform from '../lib/platform.js';
 import {ensureEngine, engineAssetName, engineBinaryName, engineAssetCompression, engineCachePath} from '../lib/engine-assets.js';
+import {certificateThumbprint, powershellExecutable, windowsCertutilExecutable, windowsMachineRootScript, windowsTrustElevationScript} from '../lib/install.js';
 import {discoverSshHosts, readRemoteState, normalizeRemoteSsh, validRemoteHost, validRemotePort, DEFAULT_REMOTE_PORT} from '../lib/remote-ssh.js';
 
 // The control console is served from the Magpie plugin host. It runs the
@@ -275,11 +276,11 @@ async function waitForInstallJob(p, {pollMs = 600} = {}) {
   }
 }
 
-function run(command, args, {timeout = 15000} = {}) {
+function run(command, args, {timeout = 15000, env} = {}) {
   return new Promise((resolve) => {
     // windowsHide is a no-op off Windows; there it keeps the PowerShell pid
     // probe from flashing a console window on every status poll.
-    execFile(command, args, {encoding: 'utf8', timeout, maxBuffer: 2 * 1024 * 1024, windowsHide: true}, (error, stdout, stderr) => {
+    execFile(command, args, {encoding: 'utf8', timeout, maxBuffer: 2 * 1024 * 1024, windowsHide: true, ...(env ? {env} : {})}, (error, stdout, stderr) => {
       resolve({
         ok: !error,
         code: typeof error?.code === 'number' ? error.code : (error ? null : 0),
@@ -289,6 +290,105 @@ function run(command, args, {timeout = 15000} = {}) {
       });
     });
   });
+}
+
+function lastOutputLine(result) {
+  const lines = String(result?.stderr || result?.stdout || result?.error || '')
+    .replace(/\r/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean)
+    .filter((line) => !/^[+~]/.test(line) && !/^(CategoryInfo|FullyQualifiedErrorId)/i.test(line));
+  const meaningful = lines.find((line) => /error|错误|失败|denied|拒绝|cancel|取消|CertUtil|0x[0-9a-f]+/i.test(line));
+  return (meaningful || lines.slice(-1)[0] || '').slice(0, 240);
+}
+
+// Find an engine binary that can create the CA files when 安装证书 is clicked
+// before any complete installation exists.
+function certificateEngineCandidates(repoRoot, p) {
+  const candidates = [];
+  const installation = readJson(p.installation);
+  const integrity = readJson(path.join(repoRoot, 'integrity.json'));
+  if (installation?.release) candidates.push(platform.enginePathFor(installation.release));
+  candidates.push(platform.enginePathFor(repoRoot));
+  if (integrity) {
+    try { candidates.push(engineCachePath({root: p.root, target: p.share}, integrity)); } catch { /* no cache */ }
+  }
+  return [...new Set(candidates)];
+}
+
+async function ensureBridgeAuthority(repoRoot, p, {exec, environment, log}) {
+  const cert = path.join(p.data, 'ca/ca.crt');
+  if (fs.existsSync(cert)) return {cert, created: false, error: ''};
+  const engine = certificateEngineCandidates(repoRoot, p).find((candidate) => fs.existsSync(candidate));
+  if (!engine) return {cert, created: false, error: '尚未生成桥接证书：请先点「启动」完成初始化（需要先下载原生引擎）'};
+  log(`正在初始化桥接证书（${engine}）…`);
+  const init = await exec(engine, ['--init-ca'], {timeout: 30000, env: {...environment, CURSOR_BYOK_DATA_DIR: p.data}});
+  if (!fs.existsSync(cert)) {
+    const detail = lastOutputLine(init);
+    return {cert, created: false, error: `生成桥接证书失败${detail ? `：${detail}` : ''}；请先点「启动」完成初始化`};
+  }
+  return {cert, created: true, error: ''};
+}
+
+// Console fallback for issue #53: initializeCertificate() only runs inside
+// setup and its failure aborts the whole install. Retrying the trust step
+// alone from the console works even while setup is blocked on it. Async so a
+// UAC prompt waiting for the user never blocks the control server.
+export async function installBridgeCertificate(repoRoot, {
+  p = paths(repoRoot),
+  exec = run,
+  environment = process.env,
+  plat = platform,
+  log = () => {}
+} = {}) {
+  const lines = [];
+  const say = (line) => { lines.push(line); log(line); };
+  const result = {ok: false, trusted: false, already: false, method: '', cert: '', thumbprint: '', code: null, error: '', manualCommand: '', log: lines};
+  if (!plat.IS_WIN) {
+    result.error = '当前平台无需在控制台安装证书：请点「启动」完成初始化';
+    return result;
+  }
+  const authority = await ensureBridgeAuthority(repoRoot, p, {exec, environment, log: say});
+  result.cert = authority.cert;
+  if (authority.error) { result.error = authority.error; say(authority.error); return result; }
+  if (authority.created) say('已用原生引擎生成桥接证书');
+  result.thumbprint = certificateThumbprint(authority.cert);
+  result.manualCommand = `certutil -addstore -f Root "${authority.cert}"`;
+  const powershell = powershellExecutable();
+  const probe = () => exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', windowsMachineRootScript(result.thumbprint)], {timeout: 30000});
+  const trusted = async () => String((await probe())?.stdout || '').trim().toUpperCase() === result.thumbprint;
+  if (await trusted()) {
+    result.ok = true;
+    result.trusted = true;
+    result.already = true;
+    result.method = 'existing';
+    say('桥接证书已在本机「受信任的根证书颁发机构」中，无需重复安装');
+    return result;
+  }
+  // 1) Direct certutil succeeds when the plugin host already has administrator
+  // rights (Magpie started as administrator) and avoids PowerShell entirely.
+  const certutil = windowsCertutilExecutable(environment);
+  await exec(certutil, ['-addstore', '-f', 'Root', authority.cert], {timeout: 60000});
+  if (await trusted()) {
+    result.ok = true;
+    result.trusted = true;
+    result.method = 'direct';
+    say('已将桥接证书加入本机「受信任的根证书颁发机构」（当前进程已有管理员权限，无需管理员确认窗口）');
+    return result;
+  }
+  // 2) One UAC elevation fallback, then re-read the machine Root store.
+  say('正在将桥接证书加入本机「受信任的根证书颁发机构」；Windows 会弹出一次管理员确认窗口。私钥只保存在本机。');
+  const elevated = await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', windowsTrustElevationScript(certutil, authority.cert)], {timeout: 150000});
+  if (await trusted()) {
+    result.ok = true;
+    result.trusted = true;
+    result.method = 'elevated';
+    say('已将桥接证书加入本机「受信任的根证书颁发机构」');
+    return result;
+  }
+  const detail = lastOutputLine(elevated);
+  result.code = Number.isInteger(elevated?.code) ? elevated.code : null;
+  result.error = `证书未加入本机受信任的根证书${detail ? `：${detail}` : ''}；可在管理员终端运行 ${result.manualCommand}，或双击证书选择「本地计算机 → 受信任的根证书颁发机构」手动导入`;
+  say(result.error);
+  return result;
 }
 
 async function commandOf(pid) {
@@ -1328,6 +1428,7 @@ export function createControlServer({
   port,
   log = console.log,
   connectAgent = runMagpieConnect,
+  certificateInstaller = installBridgeCertificate,
   now = Date.now,
   // Tests replace the blocking readers to observe cache behaviour; production
   // always uses the real status functions.
@@ -1451,10 +1552,13 @@ export function createControlServer({
     if (busy === entry) busy = null;
   }
 
-  function busyInfo() {
-    const job = runningInstallJob();
-    const jobProgress = job?.progress ? {...job.progress} : null;
-    const jobExtra = job ? {action: job.action, ...(jobProgress ? {progress: jobProgress} : {})} : {};
+  // The status response samples the install job once and passes that snapshot
+  // here: re-reading it while the overview awaits could report no busy lock
+  // alongside a job that still says "running" in the same payload.
+  function busyInfo(job = runningInstallJob()) {
+    const active = job?.state === 'running' ? job : null;
+    const jobProgress = active?.progress ? {...active.progress} : null;
+    const jobExtra = active ? {action: active.action, ...(jobProgress ? {progress: jobProgress} : {})} : {};
     if (busy) {
       return {
         label: busy.label,
@@ -1474,11 +1578,11 @@ export function createControlServer({
         ...jobExtra
       };
     }
-    if (job) {
-      const started = Date.parse(job.startedAt);
+    if (active) {
+      const started = Date.parse(active.startedAt);
       return {
-        label: INSTALL_JOB_ACTIONS[job.action] || '后台初始化',
-        startedAt: job.startedAt || new Date(now()).toISOString(),
+        label: INSTALL_JOB_ACTIONS[active.action] || '后台初始化',
+        startedAt: active.startedAt || new Date(now()).toISOString(),
         elapsedMs: Math.max(0, now() - (Number.isFinite(started) ? started : now())),
         ...jobExtra
       };
@@ -1753,7 +1857,7 @@ export function createControlServer({
         return sendJson(res, 200, {
           ok: true,
           overview: await cachedOverview(),
-          busy: busyInfo(),
+          busy: busyInfo(job),
           cleanup: cleanupSnapshot(),
           job
         });
@@ -2318,6 +2422,20 @@ export function createControlServer({
           return sendJson(res, error.statusCode || 400, {ok: false, error: String(error.message || error)});
         } finally {
           try { fs.rmSync(tempDir, {recursive: true, force: true}); } catch { /* best effort */ }
+          endBusy(busyEntry);
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/certificate') {
+        if (busyActive()) return busyReply(res);
+        const busyEntry = beginBusy('安装证书');
+        log('control action: install-certificate');
+        try {
+          const result = await certificateInstaller(repoRoot, {log: (line) => log(`certificate: ${line}`)});
+          return sendJson(res, 200, result);
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, trusted: false, error: String(error?.message || error)});
+        } finally {
           endBusy(busyEntry);
         }
       }

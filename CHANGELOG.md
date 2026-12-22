@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.8（修复 Windows 证书安装路径拆分与诊断缺失，控制台新增「安装证书」兜底；引擎 0.2.52 不变；issue #53）
+
+- **修复（issue #53：Windows 上证书加入本机受信任根失败、退出码 1 且未出现 UAC 窗口，两处根证书库均无证书）**：
+  - **根因**：`trustWindowsCertificate()` 用 PowerShell `Start-Process -FilePath certutil.exe -ArgumentList @('-addstore','Root','<cert>') -Verb RunAs -WindowStyle Hidden -Wait` 提权安装。Windows PowerShell 5.1 会把 `-ArgumentList` 数组用空格拼接且不加引号（本机实测含空格路径被拆成多个参数），证书路径含空格（Windows 用户名或配置目录带空格）时 certutil 收到残缺路径必然失败；Magpie 已以管理员身份运行时 `-Verb RunAs` 不弹 UAC，与 issue「无 UAC 窗口、两处根证书库均无证书」的现象吻合。另外 `exec(..., {optional:true})` 的退出码与 stderr 被完全丢弃，PowerShell 被策略拦截、Start-Process 抛错、用户取消 UAC 或 certutil 失败都只显示同一句「请在管理员确认窗口选择『是』后重试」。随包引擎只读 `CERT_SYSTEM_STORE_LOCAL_MACHINE` Root，Windows 上暂不支持免系统根的连接方式。
+  - **安装器（`lib/install.js`）**：新增 `trustWindowsCertificateDetailed()`：先回读本机 Root；若当前进程已有管理员权限（Magpie 以管理员身份启动）直接执行 `certutil -addstore -f Root <cert>`（不经 PowerShell/Start-Process，Node 参数转义可正确处理空格/中文/单引号路径）；否则再走一次 UAC 提权并回读校验。提权脚本改用单个已加引号的 `-ArgumentList` 字符串（`-addstore -f Root "<cert>"`），修复含空格路径拆分；保留 PowerShell/certutil 的退出码与 stderr 关键行写入安装日志；`initializeCertificate()` 失败信息附带具体原因与「或在控制台点『安装证书』」提示。
+  - **控制台兜底（`control/server.js`、`control/ui.*`）**：新增 `POST /api/certificate` 与 Windows 专用「安装证书」按钮（异步执行、占用共享 busy 锁）。CA 缺失时用已安装 release / 仓库 / 缓存引擎执行 `--init-ca`；依次检查本机 Root → 已信任直接返回 → 直连 certutil → UAC 提权回读校验；失败时返回具体错误、证书路径与手动命令 `certutil -addstore -f Root "<路径>"`，并提示可在管理员终端运行或双击 `ca.crt` 导入「本地计算机 → 受信任的根证书颁发机构」。自动初始化失败且错误与证书相关时，控制台恢复步骤追加「安装证书」提示。
+- **测试与验证**：`test/install.test.js` 新增含空格/单引号路径引用断言、已提权直连 certutil 成功路径、失败详情进入错误信息；`test/control.test.js` 新增 `installBridgeCertificate` 分支（已信任/直连/提权/失败/缺证书/非 Windows）、`/api/certificate` 端点与 busy 锁用例、按钮静态断言；顺带修复 Windows 上 manual engine import 测试未隔离 `%APPDATA%/%LOCALAPPDATA%` 导致的真实引擎缓存污染。全量测试 456 项（400 通过、56 平台跳过、0 失败）；本机 Windows 10 真机验证：控制台页面（Chrome 无头真实渲染）显示「安装证书」按钮并点击成功，真实 PowerShell 回读本机 Root 命中已信任证书，正常/失败（注入）两条界面路径均正确输出提示与手动命令。
+- **引擎**：无变化，仍为 0.2.52（`engineAssets` 继续引用 `v0.3.7` 的 `.gz` 资产）。
+- 版本号升至 0.3.8。
+
 ## 0.3.7（模型哈希与显示名解耦，保留旧哈希兼容别名；引擎 0.2.52；issue #11）
 
 - **修复（issue #11：控制台修改模型显示名导致 Cursor 旧会话丢失原选模型）**：

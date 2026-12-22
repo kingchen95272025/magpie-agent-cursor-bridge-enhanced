@@ -32,6 +32,7 @@
     <button id="restart" class="danger" type="button">重启</button>
     <button id="forceReset" class="danger" type="button" title="停止所有桥接进程，备份并重置运行态后全新启动">强制重置</button>
     <button id="engineImport" type="button" hidden title="选择已下载的原生引擎 Release 资产（.gz）或解压后的可执行文件，校验后写入缓存并继续初始化">手动导入引擎</button>
+    <button id="certInstall" type="button" hidden title="把桥接证书加入本机「受信任的根证书颁发机构」（可能弹出一次管理员确认窗口）；证书未受信任导致初始化失败时可单独重试">安装证书</button>
     <input id="engineFile" type="file" hidden accept=".gz,application/gzip,application/octet-stream">
     <span id="busy" class="busy" hidden>执行中，请稍候…</span>
     <button id="back" class="ghost right" type="button" title="回到 Magpie 面板修改控制端口">端口设置</button>
