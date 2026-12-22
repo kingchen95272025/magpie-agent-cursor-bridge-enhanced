@@ -47,5 +47,5 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          git clone --branch engine-0.2.55 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$RUNNER_TEMP/cursor-byok-enhanced"
-          test "$(git -C "$RUNNER_TEMP/cursor-byok-enhanced" rev-parse HEAD)" = e30b3fae3a131f80c6c8a4eec11a03dc849d8ce7
+          git clone --branch engine-0.2.56 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$RUNNER_TEMP/cursor-byok-enhanced"
+          test "$(git -C "$RUNNER_TEMP/cursor-byok-enhanced" rev-parse HEAD)" = 22b484c63422efe9b14a701b1fea59e38200afce
