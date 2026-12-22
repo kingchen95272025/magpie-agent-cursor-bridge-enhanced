@@ -98,6 +98,44 @@ export function paths(repoRoot) {
 const readJson = (file) => {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
 };
+// Magpie keeps its own cached copy of the plugin under node_modules and can
+// keep the old host process alive while a marketplace update waits for a
+// Magpie restart. A user may also have installed the backend from a source
+// checkout. Both paths are valid package sources, so actions that run setup
+// must pick the newest one: running the stale console copy's installer would
+// silently downgrade the backend, and an older engine cannot open a database
+// that a newer engine already migrated.
+export function packageSourceVersion(dir) {
+  if (typeof dir !== 'string' || !dir) return null;
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const value = typeof manifest?.version === 'string' ? manifest.version.trim() : '';
+    return /^\d+\.\d+\.\d+$/.test(value) ? value : null;
+  } catch { return null; }
+}
+export function isPackageSource(dir) {
+  if (!packageSourceVersion(dir)) return false;
+  try {
+    return fs.existsSync(path.join(dir, 'install.js')) || fs.existsSync(path.join(dir, 'setup.command'));
+  } catch { return false; }
+}
+export function choosePackageSource(candidates, {fallback = null} = {}) {
+  let best = null;
+  let bestVersion = null;
+  for (const candidate of candidates || []) {
+    if (!isPackageSource(candidate)) continue;
+    const value = packageSourceVersion(candidate);
+    if (!best || compareVersions(value, bestVersion) > 0) {
+      best = candidate;
+      bestVersion = value;
+    }
+  }
+  return best || fallback || (candidates || []).find(Boolean) || null;
+}
+export function resolveSetupSource(repoRoot, p = paths(repoRoot)) {
+  const installed = readJson(p.installation)?.source;
+  return choosePackageSource([installed, repoRoot], {fallback: repoRoot});
+}
 const readPid = (file) => {
   try {
     const value = Number(fs.readFileSync(file, 'utf8').trim());
@@ -227,7 +265,12 @@ export function readInstallJobState(p, {now = Date.now} = {}) {
 // follows install-job.json instead of holding a 180-second child timeout.
 export function startInstallJob({repoRoot, p = paths(repoRoot), action = 'setup', attempt = 1, log = console.log, environment = process.env} = {}) {
   const files = installJobFiles(p);
-  const {command, args} = installerCommand(repoRoot, 'setup');
+  // Prefer the source the backend was installed from when it is newer than
+  // this console's cached plugin copy (see resolveSetupSource). Otherwise a
+  // restart from an old Magpie plugin host downgrades the service.
+  const source = resolveSetupSource(repoRoot, p);
+  if (source !== repoRoot) log(`install job uses installed source ${source} (console copy ${repoRoot})`);
+  const {command, args} = installerCommand(source, 'setup');
   if (!fs.existsSync(args[0])) throw new Error(`找不到 ${args[0]}`);
   const worker = path.join(here, 'update-worker.js');
   if (!fs.existsSync(worker)) throw new Error('缺少 update-worker.js，无法在后台初始化；请重新安装插件');
@@ -235,9 +278,9 @@ export function startInstallJob({repoRoot, p = paths(repoRoot), action = 'setup'
   fs.rmSync(files.exit, {force: true});
   fs.writeFileSync(files.log, '', {mode: 0o600});
   const installed = readJson(p.installation)?.version || null;
-  const manifest = readJson(path.join(repoRoot, 'package.json'))?.version || null;
+  const manifest = readJson(path.join(source, 'package.json'))?.version || null;
   const child = spawn(process.execPath, [worker, command, JSON.stringify(args), files.log, files.exit], {
-    cwd: repoRoot,
+    cwd: source,
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
@@ -681,6 +724,12 @@ async function overview(repoRoot, port) {
   const targetEngineVersion = typeof packageIntegrity?.engineVersion === 'string' && packageIntegrity.engineVersion
     ? packageIntegrity.engineVersion : null;
   const installedVersion = typeof installation?.version === 'string' ? installation.version : null;
+  // A stale Magpie plugin-host copy can serve the console while the backend is
+  // already on a newer version installed from another source. Report that
+  // separately from an unfinished upgrade so the panel does not claim the
+  // newer backend is "升级未完成".
+  const consoleStale = !!installedVersion && compareVersions(installedVersion, version) > 0;
+  const upgradePending = installedVersion ? compareVersions(version, installedVersion) > 0 : true;
   const connection = safeConnection(repoRoot);
   const lastModel = readJson(p.lastModel)?.model || null;
   const installJobState = readInstallJobState(p);
@@ -691,7 +740,8 @@ async function overview(repoRoot, port) {
     // upgrade is visible instead of showing only the old 0.2.x number.
     version: installedVersion,
     packageVersion: version,
-    upgradePending: version !== installedVersion,
+    upgradePending,
+    consoleStale,
     targetEngineVersion,
     installation: installation ? {
       version: installation.version || null,
@@ -833,6 +883,11 @@ export function maybeAutoSetup(repoRoot, {log = console.log, setup = runSetup, a
   const installation = readJson(p.installation);
   const releaseReady = !!installation?.release && fs.existsSync(path.join(installation.release, 'bridge.js'));
   if (installation?.version === version && releaseReady) return Promise.resolve({state: 'skipped', reason: 'installed'});
+  // Never let an older cached console copy auto-reinstall over a newer backend
+  // (it would downgrade the engine and can break a migrated database).
+  if (releaseReady && typeof installation?.version === 'string' && compareVersions(installation.version, version) > 0) {
+    return Promise.resolve({state: 'skipped', reason: 'installed-newer'});
+  }
   const saved = readJson(p.autoSetup);
   if (saved?.version === version) {
     if (saved.state === 'running' && Number.isInteger(saved.pid) && (saved.pid === process.pid || isAlive(saved.pid))) return Promise.resolve(saved);
@@ -2414,7 +2469,8 @@ export function createControlServer({
       if (req.method === 'POST' && url.pathname === '/api/engine/import') {
         if (busyActive()) return busyReply(res);
         const p = paths(repoRoot);
-        const integrity = readJson(path.join(repoRoot, 'integrity.json'));
+        const source = resolveSetupSource(repoRoot, p);
+        const integrity = readJson(path.join(source, 'integrity.json'));
         if (!integrity?.platforms) return sendJson(res, 400, {ok: false, error: '缺少 integrity.json，无法校验引擎文件'});
         const key = platform.integrityKeyFor();
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-engine-import-'));
@@ -2439,7 +2495,7 @@ export function createControlServer({
           // localOnly: a rejected file must fail immediately instead of
           // falling back to a download that hides the import mistake.
           const verified = await ensureEngine({
-            source: repoRoot, p: enginePaths, integrity, localOnly: true,
+            source, p: enginePaths, integrity, localOnly: true,
             environment: {...process.env, CURSOR_BRIDGE_ENGINE_ASSET_DIR: tempDir},
             log: (line) => log(`engine import: ${line}`)
           });

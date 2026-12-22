@@ -429,6 +429,12 @@ const HINTS = [
     hint: '来自已取消或被新 generation 取代的旧代后台任务完成通知已被消费并让客户端出队，未触发模型或工具调用，流以空回合正常结束。若前台仍未继续，请附同 request 的 background completion item verdict、generation invalidated 与 agent run stream opened/closed 日志。'
   },
   {
+    id: 'engine-schema-newer',
+    pattern: /Migration\(VersionMissing\(\d+\)\)|previously applied but is missing in the resolved migrations/i,
+    label: '数据库已被更新版本引擎迁移',
+    hint: 'bridge.db 已由更新版本的引擎迁移，当前旧引擎拒绝启动（数据库无法降级）。请升级到最新版插件后点「重启」；仍失败时在控制台「强制重置」（会先备份数据），或恢复 data/bridge.db 的备份。'
+  },
+  {
     id: 'timeout',
     pattern: /startup timed out|timed out/i,
     label: '启动超时',

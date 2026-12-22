@@ -91,6 +91,23 @@ test('a plugin upgrade runs setup again when the installed version differs', asy
   assert.equal(result.state, 'ok');
 });
 
+test('an older console copy does not auto-setup over a newer installed backend', async (t) => {
+  const p = fakeHome(t);
+  const newerRelease = fakeRelease(path.join(p.share, 'releases', 'newer-release'));
+  fs.writeFileSync(p.installation, JSON.stringify({version: '9.9.9', release: newerRelease, source: repoRoot}));
+  let calls = 0;
+  const result = await maybeAutoSetup(repoRoot, {
+    log: () => {},
+    setup: async () => {
+      calls += 1;
+      return {ok: true};
+    }
+  });
+  assert.equal(result.state, 'skipped');
+  assert.equal(result.reason, 'installed-newer');
+  assert.equal(calls, 0, 'a stale plugin-host copy must not downgrade the backend');
+});
+
 test('a failed attempt is recorded and not retried automatically for the same version', async (t) => {
   const p = fakeHome(t);
   let calls = 0;

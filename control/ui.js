@@ -608,6 +608,7 @@ Rules:
     const upgradePending = typeof overview.upgradePending === 'boolean'
       ? overview.upgradePending
       : (!!packageVersion && packageVersion !== installedVersion);
+    const consoleStale = overview.consoleStale === true;
     const engineVersion = overview.engine?.version || null;
     const targetEngineVersion = overview.targetEngineVersion || overview.engine?.targetVersion || null;
     const engineText = engineVersion
@@ -629,6 +630,8 @@ Rules:
     else if (autoText) {
       notice(autoText, autoSetup.state === 'failed' ? 'error' : 'info');
       $('notice').dataset.auto = autoSetup.state;
+    } else if (consoleStale && !jobRunning) {
+      notice(`控制台来自较旧的插件副本（v${packageVersion || '未知'}），后台已安装 v${installedVersion || '未知'}；重启 Magpie 可刷新控制台，控制台操作会优先使用已安装的较新源码。`, 'warning');
     } else if (upgradePending && !jobRunning) {
       notice(`升级未完成：${upgradeSummary}。请点「启动」重试，或点「手动导入引擎」选择已下载的 Release 资产。`, 'warning');
     } else if (connectionBlank) {

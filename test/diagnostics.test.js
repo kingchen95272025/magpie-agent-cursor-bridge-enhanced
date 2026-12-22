@@ -137,6 +137,12 @@ test('classify maps known failures to actionable hints', () => {
   assert.deepEqual(classify('all good'), []);
 });
 
+test('classify recognises a database migrated by a newer engine', () => {
+  const hints = classify('ERROR database migration stage failed error=migration 12 was previously applied but is missing in the resolved migrations\nError: Migration(VersionMissing(12))');
+  assert.ok(hints.some((hint) => hint.id === 'engine-schema-newer'));
+  assert.match(hints.find((hint) => hint.id === 'engine-schema-newer').hint, /升级到最新版插件/);
+});
+
 test('classify recognises a route wait timeout from the engine log', () => {
   const hints = classify('WARN no append registered a route before the wait timeout; ending RunSSE with not_found request_id="req-1" timeout_ms=20000');
   assert.deepEqual(hints.map((hint) => hint.id), ['route-timeout']);

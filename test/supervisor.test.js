@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
-import {createSupervisor} from '../lib/supervisor.js';
+import {createSupervisor, engineStartFailureMessage} from '../lib/supervisor.js';
 
 const CONNECTION=JSON.stringify({enabled:true,gateway:'http://127.0.0.1:3425/v1',key:'test-only',model:'m',models:[{id:'m'}]});
 const BASE_SETTINGS={runMode:'default',subagentMode:'async',refreshSeconds:15,gatewayGraceSeconds:60,modelNames:{},modelOrder:[]};
@@ -10,7 +10,7 @@ const BASE_SETTINGS={runMode:'default',subagentMode:'async',refreshSeconds:15,ga
 // A ChildProcess-shaped fake: the supervisor only needs stdout/stderr, once(),
 // kill(), pid and the exitCode/signalCode contract. Ready is emitted on the
 // next tick so the readline interface is attached first.
-function fakeEngine({ready=true,exitEarly=false,onKill}={}) {
+function fakeEngine({ready=true,exitEarly=false,onKill,stderr=''}) {
   const child=new EventEmitter();
   child.stdout=new PassThrough();
   child.stderr=new PassThrough();
@@ -29,7 +29,13 @@ function fakeEngine({ready=true,exitEarly=false,onKill}={}) {
     return true;
   };
   process.nextTick(()=>{
-    if(exitEarly) {child.exitCode=1;end();child.emit('exit',1,null);return;}
+    if(exitEarly) {
+      if(stderr) child.stderr.write(stderr);
+      child.exitCode=1;
+      end();
+      child.emit('exit',1,null);
+      return;
+    }
     if(ready) child.stdout.write(JSON.stringify({event:'ready',proxy:'http://127.0.0.1:58160',backend:'http://127.0.0.1:53902'})+'\n');
   });
   return child;
@@ -47,6 +53,7 @@ function harness(options={}) {
       const child=fakeEngine({
         ready:options.ready??true,
         exitEarly:options.exitEarly??false,
+        stderr:options.stderr??'',
         onKill:(signal)=>{events.push(['kill',signal]);state.kills.push(signal);}
       });
       state.children.push(child);
@@ -530,4 +537,40 @@ test('an engine that exits before ready reports an error',async()=>{
   assert.match(error.reason,/bridge engine stopped/);
   assert.equal(h.state.spawns.length,1);
   assert.equal(h.state.children[0].kills.length,0);
+});
+
+test('a database migrated by a newer engine is reported as a downgrade failure',async()=>{
+  const stderr=[
+    '2026-12-22T08:11:44Z ERROR cursor_server::store::migrations: database migration stage failed stage="migration history validation" error=migration 12 was previously applied but is missing in the resolved migrations',
+    'Error: Migration(VersionMissing(12))',
+    ''
+  ].join('\n');
+  const message=engineStartFailureMessage(stderr,1,null);
+  assert.match(message,/bridge engine stopped \(1\)/);
+  assert.match(message,/缺少迁移 12/);
+  assert.match(message,/升级到最新版插件/);
+  assert.doesNotMatch(message,/certificate trust/i);
+  assert.match(engineStartFailureMessage('Error: bridge requires an already trusted CA\n',1,null),/already trusted CA.*check certificate trust/);
+  const h=harness({
+    exitEarly:true,
+    stderr,
+    isEnding:(state)=>state.publishes.some(entry=>entry.state==='error')
+  });
+  await h.supervisor.run();
+  const error=h.state.publishes.find(entry=>entry.state==='error');
+  assert.ok(error);
+  assert.match(error.reason,/缺少迁移 12/);
+  assert.equal(h.state.spawns.length,1);
+});
+
+test('repeated engine startup failures back off instead of respawning every loop',async()=>{
+  const delays=[];
+  const h=harness({
+    exitEarly:true,
+    wait:async(ms,state,{advance})=>{delays.push(ms);advance(ms);},
+    isEnding:(state)=>state.publishes.filter(entry=>entry.state==='error').length>=3
+  });
+  await h.supervisor.run();
+  assert.equal(h.state.spawns.length,3);
+  assert.deepEqual(delays,[1,2],'the retry delay grows between consecutive startup failures');
 });

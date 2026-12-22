@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.13（控制台重启不降级、Supervisor 引擎迁移诊断与启动退避；引擎 0.2.55 不变）
+
+- **修复（真机复现：升级/重启桥接插件时旧 Magpie 插件宿主把后台重新装回旧版本，0.3.6/引擎 0.2.51 面对已迁移到 0012_model_aliases 的 bridge.db 启动失败 `Migration(VersionMissing(12))`，监管进程每 ~2 秒重试并刷日志，状态误报 `check certificate trust`）**：
+  - **根因一（控制台降级）**：`startInstallJob`/`runSetup` 始终用控制台所在插件副本（Magpie 缓存目录）的 `install.js`，忽略 `installation.json` 记录的已安装源码；当插件宿主副本旧于已安装后台（源码安装后、Magpie 插件更新尚未应用宿主重启、降级等）时，「启动/重启/自动初始化」会静默降级后台。`control/server.js` 新增 `resolveSetupSource`/`choosePackageSource`/`isPackageSource`/`packageSourceVersion`，`startInstallJob` 与手动引擎导入优先使用较新的有效安装源；`control/host.js` 的 `repoRoot` 在 `control-location.json`、`installation.source`、当前副本中选最新版本；`maybeAutoSetup` 在已安装后台版本高于当前控制台版本时返回 `skipped / installed-newer`，旧宿主不再自动重装旧版；`overview` 新增 `consoleStale` 并修正 `upgradePending`（仅当控制台包版本高于后台时为真），控制台提示旧副本与后台版本不一致。
+  - **根因二（错误诊断与重试）**：引擎启动失败时 supervisor 固定报「check certificate trust」，且未采集 stderr、没有退避。`lib/supervisor.js` 采集引擎 stderr 尾部，新增 `engineStartFailureMessage()`：识别 `Migration(VersionMissing(N))` 并明确提示数据库已被更新版本引擎迁移、旧引擎无法降级启动，给出升级插件/强制重置恢复路径；其他错误携带最后关键行（证书相关保留提示）；连续启动失败指数退避 2s→4s→8s→16s→30s。`control/diagnostics.js` 新增 `engine-schema-newer` 诊断规则。
+  - **测试**：新增 supervisor（迁移错误文案、stderr 捕获、退避）、auto-setup（旧控制台不降级）、control（源码选择优先级、detached install job 使用较新安装源、consoleStale/upgradePending）、diagnostics 用例；全量 `node --test test/*.test.js` 475 项（419 通过、56 平台跳过、0 失败）。
+  - **Windows 真机验证**：本机 Magpie 缓存宿主为 0.3.6、bridge.db 已由引擎 0.2.52+ 迁移到 0012 的真实现场；修复后旧宿主副本触发重启/自动初始化均安装 0.3.12 + 引擎 0.2.55 并 connected；重载插件宿主后控制台 0.3.13（package/installed 一致、consoleStale=false）；`/api/selftest` 全层通过（安装/连接/后台引擎/代理/TLS/Windows 系统根证书/Magpie 网关/模型请求 668ms BRIDGE_OK）；控制台「重启」实际执行 install-job done、监管 PID/引擎 PID 正常更新且 connected；Chrome 无头渲染控制台显示已连接、已安装后台与引擎版本正确。
+- **引擎**：无变化，仍为 0.2.55（`engineAssets` 继续引用 `v0.3.12` 的 `.gz` 资产）。
+- 版本号升至 0.3.13。
+
 ## 0.3.12（根会话 MCP 目录精简、默认 Context 跟随模型声明窗口与规则去重；引擎 0.2.55；issue #55）
 
 - **修复（issue #55：根会话全量内联 MCP `input_schema` 导致 `request-context` 不可压缩爆炸，叠加 1M 模型默认 Context=200K 触发 `context overflow after compaction`）**：

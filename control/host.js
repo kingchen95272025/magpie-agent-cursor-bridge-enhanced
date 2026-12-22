@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, maybeAutoSetup} from './server.js';
+import {createControlServer, maybeAutoSetup, choosePackageSource, isPackageSource, paths} from './server.js';
 import platform from '../lib/platform.js';
 
 // Magpie loads this Bun module as the plugin's server side and keeps it for
@@ -13,17 +13,26 @@ const DEFAULT_PORT = 3580;
 const manifest = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'package.json'), 'utf8'));
 // The descriptor a plain ZIP install registers only carries the plugin parts;
 // setup.command stays in the package it was installed from.
+// Magpie can also keep an older cached copy of this plugin running while the
+// backend was installed from a newer source checkout (or a marketplace update
+// waits for a Magpie restart). Use the newest package source available so the
+// console's start/restart actions never downgrade the installed backend.
 function sourceRoot() {
+  const candidates = [];
+  const add = (candidate) => {
+    if (!isPackageSource(candidate)) return;
+    const resolved = path.resolve(candidate);
+    if (!candidates.includes(resolved)) candidates.push(resolved);
+  };
   try {
     const location = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'control-location.json'), 'utf8'));
-    const candidate = location?.source;
-    // macOS and Linux run setup.command; Windows runs install.js through the
-    // host runtime, so either entry points at the package this came from.
-    if (candidate && (fs.existsSync(path.join(candidate, 'setup.command')) || fs.existsSync(path.join(candidate, 'install.js')))) {
-      return candidate;
-    }
+    add(location?.source);
   } catch { /* registered from the package itself */ }
-  return pluginRoot;
+  try {
+    add(JSON.parse(fs.readFileSync(paths(pluginRoot).installation, 'utf8'))?.source);
+  } catch { /* first install */ }
+  add(pluginRoot);
+  return choosePackageSource(candidates, {fallback: pluginRoot}) || pluginRoot;
 }
 const repoRoot = sourceRoot();
 

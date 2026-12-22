@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge, installBridgeCertificate, lastLogLine} from '../control/server.js';
+import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge, installBridgeCertificate, lastLogLine, startInstallJob, resolveSetupSource, choosePackageSource, isPackageSource} from '../control/server.js';
 import {certificateThumbprint} from '../lib/install.js';
 import {version} from '../version.js';
 import {HOOK_BEGIN, envFileFor} from '../lib/cursor-agent.js';
@@ -1131,6 +1131,56 @@ test('a cleanup worker that died without a result unlocks the console as stale',
   assert.match(status.cleanup.error, /清理进程已退出/);
 });
 
+test('source selection prefers the newest valid package over a stale console copy', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-sources-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const makePackage = (name, version, files) => {
+    const root = path.join(dir, name);
+    fs.mkdirSync(root, {recursive: true});
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({name: 'magpie-agent-cursor-bridge', version}));
+    for (const file of files) fs.writeFileSync(path.join(root, file), '// fixture\n');
+    return root;
+  };
+  const oldCopy = makePackage('old-copy', '0.3.6', ['install.js', 'setup.command']);
+  const installedSource = makePackage('installed-source', '0.3.12', ['install.js', 'setup.command']);
+  const targetCopy = makePackage('target-copy', '0.3.12', []);
+  assert.equal(isPackageSource(targetCopy), false, 'a runtime-only copy is not a package source');
+  assert.equal(choosePackageSource([targetCopy, oldCopy, installedSource]), installedSource);
+  const installation = path.join(dir, 'installation.json');
+  fs.writeFileSync(installation, JSON.stringify({version: '0.3.12', source: installedSource}));
+  assert.equal(resolveSetupSource(oldCopy, {installation}), installedSource);
+  fs.writeFileSync(installation, JSON.stringify({version: '0.3.6', source: oldCopy}));
+  assert.equal(resolveSetupSource(installedSource, {installation}), installedSource, 'a newer console copy is never downgraded to an old installation source');
+});
+
+test('detached install jobs run from the installed newer source, not the console copy', async (t) => {
+  const {p} = resetHome(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-source-fixture-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const make = (name, version, marker) => {
+    const root = path.join(dir, name);
+    fs.mkdirSync(root, {recursive: true});
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({name: 'magpie-agent-cursor-bridge', version}));
+    fs.writeFileSync(path.join(root, 'install.js'), `const fs=require('fs'),p=require('path');fs.writeFileSync(p.join(__dirname,${JSON.stringify(marker)}),'ran');process.exit(0);\n`);
+    fs.writeFileSync(path.join(root, 'setup.command'), `#!/bin/sh\ntouch "$(dirname "$0")/${marker}"\nexit 0\n`, {mode: 0o755});
+    return root;
+  };
+  const staleConsole = make('console-copy', '0.3.6', 'console-ran');
+  const installedSource = make('installed-source', '9.9.9', 'installed-ran');
+  fs.mkdirSync(p.root, {recursive: true});
+  fs.writeFileSync(p.installation, JSON.stringify({version: '9.9.9', source: installedSource}));
+  const state = startInstallJob({repoRoot: staleConsole, p, action: 'restart', log: () => {}});
+  assert.equal(state.version, '9.9.9', 'the job records the resolved source version');
+  assert.equal(state.to, '9.9.9');
+  assert.equal(state.from, '9.9.9');
+  const until = Date.now() + 8000;
+  while (Date.now() < until && (!fs.existsSync(path.join(installedSource, 'installed-ran')) || !fs.existsSync(p.installExit))) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(fs.existsSync(path.join(installedSource, 'installed-ran')), true, 'the newer installed source ran setup');
+  assert.equal(fs.existsSync(path.join(staleConsole, 'console-ran')), false, 'the stale console copy did not run setup');
+});
+
 test('busy state is visible on /api/status and later actions get a structured 409', async (t) => {
   const home = fakeHome(t);
   const previous = process.env.CURSOR_BRIDGE_HOME;
@@ -1549,7 +1599,8 @@ test('console overview reports plugin, installed backend and target engine versi
   const status = JSON.parse((await request(port, {path: '/api/status', headers})).body);
   assert.equal(status.overview.version, '9.9.9');
   assert.equal(status.overview.packageVersion, version);
-  assert.equal(status.overview.upgradePending, true);
+  assert.equal(status.overview.upgradePending, false, 'a newer backend is not a pending plugin upgrade');
+  assert.equal(status.overview.consoleStale, true, 'the cached console copy is older than the backend');
   const integrity = JSON.parse(fs.readFileSync(path.join(repoRoot, 'integrity.json'), 'utf8'));
   assert.equal(status.overview.targetEngineVersion, integrity.engineVersion);
   assert.equal(status.overview.engine.targetVersion, integrity.engineVersion);
