@@ -1,113 +1,188 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 750" width="1280" height="750" role="img" aria-labelledby="flowTitle flowDesc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1100" width="1200" height="1100" role="img" aria-labelledby="flowTitle flowDesc">
   <title id="flowTitle">Agent 循环：一上一下两条流</title>
-  <desc id="flowDesc">时序图：Grok Build 通过 BidiAppend 上行发送 AgentClientMessage；桥接 Agent 引擎编译为 OpenAI Chat Completions 发往 Magpie，并通过 RunSSE 下行流返回 AgentServerMessage；工具由 Grok Build 执行，结果经下一条 BidiAppend 回传。</desc>
+  <desc id="flowDesc">时序图：Grok Build 通过 BidiAppend 无状态上行发送 AgentClientMessage，并发起 RunSSE 建立长期打开的服务端流。桥接 Agent 引擎把 AgentRunRequest 编译为 OpenAI Chat Completions 发往 Magpie，将流式分片回译为 AgentServerMessage 沿 RunSSE 推给 Grok Build；工具由 Grok Build 执行，结果经下一条 BidiAppend 回传，直到 turn_ended。</desc>
   <defs>
-    <marker id="fInk" viewBox="0 0 12 12" refX="9.5" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
-      <path d="M2 2 L10 6 L2 10 Z" fill="#1C1917"/>
+    <marker id="arrowInk" viewBox="0 0 11 11" refX="9.6" refY="5.5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M1 1.2 L10 5.5 L1 9.8 Z" fill="#1C1917"/>
     </marker>
-    <marker id="fTeal" viewBox="0 0 12 12" refX="9.5" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
-      <path d="M2 2 L10 6 L2 10 Z" fill="#0F5E57"/>
+    <marker id="arrowTeal" viewBox="0 0 11 11" refX="9.6" refY="5.5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M1 1.2 L10 5.5 L1 9.8 Z" fill="#0F5E57"/>
     </marker>
-    <marker id="fAmber" viewBox="0 0 12 12" refX="9.5" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
-      <path d="M2 2 L10 6 L2 10 Z" fill="#A14A0B"/>
+    <marker id="arrowAmber" viewBox="0 0 11 11" refX="9.6" refY="5.5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M1 1.2 L10 5.5 L1 9.8 Z" fill="#A14A0B"/>
     </marker>
   </defs>
 
   <style>
     text { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Helvetica Neue", Arial, sans-serif; }
-    .mono { font-family: "JetBrains Mono", "SFMono-Regular", "Consolas", "Liberation Mono", Menlo, monospace; }
-    .eyebrow { font-family: "JetBrains Mono", "SFMono-Regular", "Consolas", "Liberation Mono", Menlo, monospace; font-size: 10.5px; letter-spacing: 1.4px; fill: #78716C; }
+    .mono { font-family: "JetBrains Mono", "SFMono-Regular", "Consolas", "Liberation Mono", Menlo, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
   </style>
 
-  <rect width="1280" height="750" fill="#FAF9F7"/>
-  <rect x="24" y="24" width="1232" height="702" rx="14" fill="none" stroke="#EAE6E0"/>
+  <!-- Paper & frame -->
+  <rect width="1200" height="1100" fill="#F7F5F0"/>
+  <rect x="16" y="16" width="1168" height="1068" rx="12" fill="none" stroke="#E3DED5"/>
+  <path d="M28 38 V28 H38 M1162 28 H1172 V38 M28 1062 V1072 H38 M1162 1072 H1172 V1062" fill="none" stroke="#D5CFC4" stroke-width="1.2"/>
 
   <!-- Header -->
-  <text x="64" y="52" class="eyebrow">AGENT LOOP / SEQUENCE DIAGRAM</text>
-  <text x="64" y="86" font-size="30" font-weight="700" fill="#1C1917">Agent 循环：一上一下两条流</text>
-  <text x="64" y="112" font-size="13.5" fill="#57534E">不是一条长连接：上行 BidiAppend 无状态追加，下行 RunSSE 是长期打开的服务端流。</text>
-  <line x1="64" y1="128" x2="1216" y2="128" stroke="#E5E1DC"/>
+  <rect x="48" y="44" width="8" height="8" fill="#0F5E57"/>
+  <text x="64" y="52" class="mono" font-size="11" letter-spacing="1.8" fill="#57534E">PLATE 02 · AGENT SEQUENCE</text>
+
+  <line x1="900" y1="48" x2="932" y2="48" stroke="#0F5E57" stroke-width="2"/>
+  <text x="940" y="52" font-size="11" fill="#57534E">上行 BidiAppend</text>
+  <line x1="1040" y1="48" x2="1072" y2="48" stroke="#A14A0B" stroke-width="2"/>
+  <text x="1080" y="52" font-size="11" fill="#57534E">下行 RunSSE</text>
+
+  <text x="48" y="96" font-size="32" font-weight="700" letter-spacing="0.5" fill="#1C1917">Agent 循环：一上一下两条流</text>
+  <text x="494" y="94" class="mono" font-size="12" letter-spacing="1.5" fill="#A8A29E">BIDIAPPEND  ×  RUNSSE</text>
+  <text x="48" y="123" font-size="13.5" fill="#57534E">不是一条长连接：BidiAppend 是无状态 HTTP 追加；RunSSE 是客户端发起、服务端持续推送的长流。</text>
+
+  <line x1="48" y1="138" x2="1152" y2="138" stroke="#DED9D0"/>
+  <line x1="48" y1="138" x2="164" y2="138" stroke="#1C1917" stroke-width="2.5"/>
 
   <!-- Participants -->
-  <rect x="180" y="142" width="320" height="62" rx="8" fill="#FFFFFF" stroke="#E5E1DC"/>
-  <text x="196" y="166" font-size="10" fill="#0F5E57" class="mono" letter-spacing="1.2">CLIENT</text>
-  <text x="484" y="166" font-size="10.5" fill="#78716C" text-anchor="end">Electron · Agent 面板</text>
-  <text x="196" y="190" font-size="18" font-weight="700" fill="#1C1917">Grok Build</text>
+  <rect x="116" y="154" width="248" height="64" rx="10" fill="#FFFFFF" stroke="#E2DED6"/>
+  <line x1="126" y1="154" x2="354" y2="154" stroke="#0F5E57" stroke-width="3" stroke-linecap="round"/>
+  <text x="132" y="178" class="mono" font-size="10" letter-spacing="1.2" fill="#0F5E57">CLIENT</text>
+  <text x="348" y="178" text-anchor="end" font-size="10.5" fill="#78716C">Electron · Agent 面板</text>
+  <text x="132" y="202" font-size="18" font-weight="700" fill="#1C1917">Grok Build</text>
 
-  <rect x="780" y="142" width="320" height="62" rx="8" fill="#FFFFFF" stroke="#E5E1DC"/>
-  <text x="796" y="166" font-size="10" fill="#0F5E57" class="mono" letter-spacing="1.2">ENGINE</text>
-  <text x="1084" y="166" font-size="10.5" fill="#78716C" text-anchor="end" class="mono">Rust · cursor-magpie-bridge</text>
-  <text x="796" y="190" font-size="18" font-weight="700" fill="#1C1917">桥接 · Agent 引擎</text>
+  <rect x="476" y="154" width="248" height="64" rx="10" fill="#FFFFFF" stroke="#E2DED6"/>
+  <line x1="486" y1="154" x2="714" y2="154" stroke="#1C1917" stroke-width="3" stroke-linecap="round"/>
+  <text x="492" y="178" class="mono" font-size="10" letter-spacing="1.2" fill="#1C1917">AGENT ENGINE</text>
+  <text x="708" y="178" text-anchor="end" class="mono" font-size="10.5" fill="#78716C">Rust</text>
+  <text x="492" y="202" font-size="18" font-weight="700" fill="#1C1917">桥接 · Agent 引擎</text>
+
+  <rect x="836" y="154" width="248" height="64" rx="10" fill="#FFFFFF" stroke="#E2DED6"/>
+  <line x1="846" y1="154" x2="1074" y2="154" stroke="#A14A0B" stroke-width="3" stroke-linecap="round"/>
+  <text x="852" y="178" class="mono" font-size="10" letter-spacing="1.2" fill="#A14A0B">MODEL GATEWAY</text>
+  <text x="1068" y="178" text-anchor="end" class="mono" font-size="10" fill="#78716C">:3425/v1</text>
+  <text x="852" y="202" font-size="18" font-weight="700" fill="#1C1917">Magpie</text>
 
   <!-- Lifelines -->
-  <line x1="340" y1="204" x2="340" y2="690" stroke="#CFC9C0" stroke-width="1.2" stroke-dasharray="4 5"/>
-  <line x1="900" y1="204" x2="900" y2="690" stroke="#CFC9C0" stroke-width="1.2" stroke-dasharray="4 5"/>
+  <line x1="240" y1="218" x2="240" y2="988" stroke="#CFC9C0" stroke-width="1.2" stroke-dasharray="4 5"/>
+  <line x1="600" y1="218" x2="600" y2="988" stroke="#CFC9C0" stroke-width="1.2" stroke-dasharray="4 5"/>
+  <line x1="960" y1="218" x2="960" y2="988" stroke="#CFC9C0" stroke-width="1.2" stroke-dasharray="4 5"/>
 
-  <!-- Engine activation bar -->
-  <rect x="892" y="284" width="16" height="352" rx="2" fill="#EFEAE2" stroke="#D8D2C8"/>
+  <!-- Activation bars -->
+  <rect x="592" y="304" width="16" height="656" rx="3" fill="#F5EFE6" stroke="#DED3C2"/>
+  <rect x="952" y="512" width="16" height="116" rx="3" fill="#FDF1E6" stroke="#EBD2B5"/>
+  <rect x="952" y="874" width="16" height="48" rx="3" fill="#FDF1E6" stroke="#EBD2B5"/>
+  <rect x="232" y="696" width="16" height="152" rx="3" fill="#EAF3F1" stroke="#C6DFDA"/>
 
-  <!-- Margin note: upstream -->
-  <line x1="64" y1="228" x2="64" y2="340" stroke="#0F5E57" stroke-width="2"/>
-  <text x="78" y="238" font-size="10" fill="#0F5E57" class="mono" letter-spacing="1.2">UPSTREAM / 上行</text>
-  <text x="78" y="260" font-size="14" font-weight="600" fill="#1C1917">无状态追加</text>
-  <text x="78" y="282" font-size="11.5" fill="#57534E">BidiAppend 只追加消息，</text>
-  <text x="78" y="300" font-size="11.5" fill="#57534E">append_seqno 保证顺序；</text>
-  <text x="78" y="318" font-size="11.5" fill="#57534E">会话状态由引擎维护，</text>
-  <text x="78" y="336" font-size="11.5" fill="#57534E">消息本身不依赖长连接。</text>
+  <!-- RunSSE open-stream span indicator (left of Grok lifeline) -->
+  <rect x="220" y="418" width="7" height="530" rx="3.5" fill="#F7E7D3" stroke="#DFAE78"/>
+  <line x1="227" y1="418" x2="238" y2="418" stroke="#D99A55" stroke-width="1.5"/>
+  <line x1="227" y1="948" x2="238" y2="948" stroke="#D99A55" stroke-width="1.5"/>
+  <text transform="rotate(-90 207 683)" x="207" y="683" text-anchor="middle" class="mono" font-size="10" letter-spacing="1.5" fill="#A14A0B">RUNSSE STREAM OPEN</text>
 
-  <!-- Step 01: BidiAppend -->
-  <text x="620" y="226" font-size="10" fill="#0F5E57" text-anchor="middle" class="mono" letter-spacing="1.2">01 / UPSTREAM</text>
-  <text x="620" y="247" font-size="12.5" font-weight="600" fill="#1C1917" text-anchor="middle" class="mono">POST /aiserver.v1.BidiService/BidiAppend</text>
-  <text x="620" y="266" font-size="11.5" fill="#57534E" text-anchor="middle">AgentClientMessage · 用户消息 / 上下文 / 工具结果</text>
-  <line x1="346" y1="282" x2="886" y2="282" stroke="#0F5E57" stroke-width="1.6" marker-end="url(#fTeal)"/>
+  <!-- Margin note: UPSTREAM -->
+  <rect x="48" y="240" width="3" height="120" fill="#0F5E57"/>
+  <text x="62" y="254" class="mono" font-size="10" font-weight="600" letter-spacing="1" fill="#0F5E57">UPSTREAM</text>
+  <text x="62" y="276" font-size="13.5" font-weight="700" fill="#1C1917">无状态追加</text>
+  <text x="62" y="298" class="mono" font-size="11" fill="#57534E">append_seqno</text>
+  <text x="62" y="316" font-size="11" fill="#57534E">保证消息顺序，</text>
+  <text x="62" y="334" font-size="11" fill="#57534E">不依赖长连接。</text>
+  <text x="62" y="355" class="mono" font-size="10" fill="#78716C">data / data_binary</text>
 
-  <!-- Margin note: engine internals -->
-  <rect x="968" y="296" width="252" height="96" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
-  <text x="984" y="318" font-size="10" fill="#A14A0B" class="mono" letter-spacing="1.2">ENGINE / 引擎内部</text>
-  <text x="984" y="340" font-size="11.5" fill="#57534E">编译 AgentRunRequest</text>
-  <text x="984" y="358" font-size="11.5" fill="#57534E">→ OpenAI Chat Completions</text>
-  <text x="984" y="376" font-size="11.5" fill="#57534E">→ Magpie 网关 · 响应回译</text>
+  <!-- Step 01: first BidiAppend -->
+  <text x="420" y="250" text-anchor="middle" font-size="10" font-weight="600" fill="#0F5E57"><tspan class="mono" letter-spacing="1">01 / UPSTREAM</tspan> · 上行追加</text>
+  <text x="420" y="272" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#1C1917">POST /aiserver.v1.BidiService/BidiAppend</text>
+  <text x="420" y="292" text-anchor="middle" font-size="11.5" fill="#57534E">AgentClientMessage · 用户消息 / 上下文</text>
+  <line x1="246" y1="306" x2="586" y2="306" stroke="#0F5E57" stroke-width="2" marker-end="url(#arrowTeal)"/>
+  <text x="420" y="328" text-anchor="middle" font-size="10.5" fill="#78716C"><tspan class="mono">200 OK</tspan> · 已追加</text>
+  <line x1="586" y1="338" x2="244" y2="338" stroke="#0F5E57" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#arrowTeal)"/>
 
-  <!-- Margin note: downstream -->
-  <line x1="64" y1="430" x2="64" y2="558" stroke="#A14A0B" stroke-width="2"/>
-  <text x="78" y="440" font-size="10" fill="#A14A0B" class="mono" letter-spacing="1.2">DOWNSTREAM / 下行</text>
-  <text x="78" y="462" font-size="14" font-weight="600" fill="#1C1917">服务端流式</text>
-  <text x="78" y="484" font-size="11.5" fill="#57534E">RunSSE 由客户端持续读取；</text>
-  <text x="78" y="502" font-size="11.5" fill="#57534E">文本 / 思考 / 工具调用逐帧</text>
-  <text x="78" y="520" font-size="11.5" fill="#57534E">到达，直到 turn_ended</text>
-  <text x="78" y="538" font-size="11.5" fill="#57534E">结束。</text>
+  <!-- Step 02: RunSSE open (waits for engine events) -->
+  <text x="420" y="380" text-anchor="middle" font-size="10" font-weight="600" fill="#A14A0B"><tspan class="mono" letter-spacing="1">02 / DOWNSTREAM</tspan> · 建立下行流</text>
+  <text x="420" y="402" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#1C1917">POST /agent.v1.AgentService/RunSSE</text>
+  <line x1="246" y1="418" x2="586" y2="418" stroke="#A14A0B" stroke-width="1.6" marker-end="url(#arrowAmber)"/>
+  <text x="420" y="444" text-anchor="middle" font-size="11" fill="#78716C">流保持打开，持续读取服务端推送</text>
 
-  <!-- Step 02: RunSSE -->
-  <text x="620" y="372" font-size="10" fill="#A14A0B" text-anchor="middle" class="mono" letter-spacing="1.2">02 / DOWNSTREAM · SERVER STREAM</text>
-  <text x="620" y="393" font-size="12.5" font-weight="600" fill="#1C1917" text-anchor="middle" class="mono">POST /agent.v1.AgentService/RunSSE</text>
-  <text x="620" y="412" font-size="11.5" fill="#57534E" text-anchor="middle">AgentServerMessage 流 · 文本 / 思考 / 工具调用</text>
-  <line x1="908" y1="428" x2="346" y2="428" stroke="#A14A0B" stroke-width="1.6" marker-end="url(#fAmber)"/>
+  <!-- Engine &lt;-&gt; Magpie call 1 + pipelined RunSSE forwarding -->
+  <text x="780" y="476" text-anchor="middle" font-size="11" fill="#57534E">编译 AgentRunRequest → OpenAI 请求</text>
+  <text x="780" y="498" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#1C1917">POST /v1/chat/completions</text>
+  <line x1="614" y1="512" x2="946" y2="512" stroke="#1C1917" stroke-width="1.8" marker-end="url(#arrowInk)"/>
 
-  <!-- ExecServerMessage inside RunSSE stream -->
-  <text x="620" y="466" font-size="11.5" fill="#57534E" text-anchor="middle" class="mono">RunSSE ▸ ExecServerMessage（工具调用）</text>
-  <line x1="908" y1="482" x2="346" y2="482" stroke="#A14A0B" stroke-width="1.4" marker-end="url(#fAmber)"/>
+  <text x="780" y="534" text-anchor="middle" font-size="11" fill="#57534E">SSE 分片流式返回</text>
+  <line x1="946" y1="548" x2="614" y2="548" stroke="#A14A0B" stroke-width="1.6" marker-end="url(#arrowAmber)"/>
 
-  <!-- Step 03: BidiAppend tool result -->
-  <text x="620" y="518" font-size="10" fill="#0F5E57" text-anchor="middle" class="mono" letter-spacing="1.2">03 / UPSTREAM · NEXT APPEND</text>
-  <text x="620" y="539" font-size="12.5" font-weight="600" fill="#1C1917" text-anchor="middle" class="mono">POST BidiAppend · append_seqno + 1</text>
-  <text x="620" y="557" font-size="11.5" fill="#57534E" text-anchor="middle">工具执行结果回传 · 下行流保持打开</text>
-  <line x1="346" y1="572" x2="886" y2="572" stroke="#0F5E57" stroke-width="1.6" marker-end="url(#fTeal)"/>
+  <text x="420" y="560" text-anchor="middle" font-size="11.5" fill="#57534E">文本 / 思考增量（<tspan class="mono">AgentServerMessage</tspan>）</text>
+  <line x1="586" y1="576" x2="244" y2="576" stroke="#A14A0B" stroke-width="2" marker-end="url(#arrowAmber)"/>
 
-  <!-- Margin note: tool execution -->
-  <rect x="968" y="468" width="252" height="112" rx="6" fill="#FCFBF9" stroke="#E9E4DD"/>
-  <text x="984" y="490" font-size="10" fill="#57534E" class="mono" letter-spacing="1.2">TOOL EXECUTION</text>
-  <text x="984" y="512" font-size="13" font-weight="600" fill="#1C1917">执行方：Grok Build</text>
-  <text x="984" y="534" font-size="11.5" fill="#57534E">桥接只发出 ExecServerMessage，</text>
-  <text x="984" y="552" font-size="11.5" fill="#57534E">结果由客户端经下一条</text>
-  <text x="984" y="570" font-size="11.5" fill="#57534E">BidiAppend 回传。</text>
+  <text x="780" y="606" text-anchor="middle" font-size="14" fill="#A14A0B">⋮</text>
+  <text x="420" y="610" text-anchor="middle" font-size="14" fill="#A14A0B">⋮</text>
 
-  <!-- Step 04: RunSSE continues -->
-  <text x="620" y="604" font-size="10" fill="#A14A0B" text-anchor="middle" class="mono" letter-spacing="1.2">04 / DOWNSTREAM · SAME STREAM</text>
-  <text x="620" y="625" font-size="12.5" font-weight="600" fill="#1C1917" text-anchor="middle" class="mono">RunSSE 继续输出</text>
-  <text x="620" y="643" font-size="11.5" fill="#57534E" text-anchor="middle">下一轮文本 / 思考 / 工具调用 → turn_ended 结束</text>
-  <line x1="908" y1="658" x2="346" y2="658" stroke="#A14A0B" stroke-width="1.6" marker-end="url(#fAmber)"/>
+  <line x1="946" y1="622" x2="614" y2="622" stroke="#A14A0B" stroke-width="1.6" marker-end="url(#arrowAmber)"/>
+  <line x1="586" y1="644" x2="244" y2="644" stroke="#A14A0B" stroke-width="2" marker-end="url(#arrowAmber)"/>
+
+  <!-- Margin note: ENGINE -->
+  <rect x="996" y="462" width="3" height="144" fill="#A14A0B"/>
+  <text x="1010" y="478" class="mono" font-size="10" font-weight="600" letter-spacing="1.2" fill="#A14A0B">ENGINE</text>
+  <text x="1010" y="500" font-size="13" font-weight="700" fill="#1C1917">协议转译与回译</text>
+  <text x="1010" y="524" class="mono" font-size="10.5" fill="#57534E">AgentRunRequest</text>
+  <text x="1010" y="542" font-size="11" fill="#57534E">编译为 OpenAI</text>
+  <text x="1010" y="560" class="mono" font-size="10.5" fill="#57534E">Chat Completions</text>
+  <text x="1010" y="580" font-size="11" fill="#57534E">响应回译为</text>
+  <text x="1010" y="598" class="mono" font-size="10" fill="#57534E">AgentServerMessage</text>
+
+  <!-- Tool call on RunSSE -->
+  <text x="420" y="684" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#A14A0B">RunSSE ▸ ExecServerMessage</text>
+  <line x1="586" y1="700" x2="254" y2="700" stroke="#A14A0B" stroke-width="2" marker-end="url(#arrowAmber)"/>
+
+  <!-- Tool self-loop on Grok Build -->
+  <path d="M248 724 H292 V752 H252" fill="none" stroke="#0F5E57" stroke-width="1.6" marker-end="url(#arrowTeal)"/>
+  <text x="306" y="733" font-size="12" font-weight="600" fill="#1C1917">本地执行工具</text>
+  <text x="306" y="751" font-size="11" fill="#57534E">执行方：Grok Build</text>
+
+  <!-- Margin note: TOOL EXECUTION -->
+  <rect x="48" y="664" width="3" height="120" fill="#0F5E57"/>
+  <text x="62" y="678" class="mono" font-size="10" font-weight="600" letter-spacing="0.8" fill="#0F5E57">TOOL EXECUTION</text>
+  <text x="62" y="700" font-size="13" font-weight="700" fill="#1C1917">Grok Build 执行</text>
+  <text x="62" y="722" font-size="11" fill="#57534E">桥接只发出工具调用，</text>
+  <text x="62" y="740" font-size="11" fill="#57534E">客户端执行后通过</text>
+  <text x="62" y="758" font-size="11" fill="#57534E"><tspan class="mono">BidiAppend</tspan> 回传结果。</text>
+
+  <!-- Step 03: tool result BidiAppend -->
+  <text x="420" y="778" text-anchor="middle" font-size="10" font-weight="600" fill="#0F5E57"><tspan class="mono" letter-spacing="1">03 / UPSTREAM</tspan> · 下一次追加</text>
+  <text x="420" y="800" text-anchor="middle" class="mono" font-size="12" font-weight="600" fill="#1C1917">POST BidiAppend · append_seqno + 1</text>
+  <text x="420" y="820" text-anchor="middle" font-size="11.5" fill="#57534E">工具执行结果回传 · 下行流保持打开</text>
+  <line x1="254" y1="838" x2="586" y2="838" stroke="#0F5E57" stroke-width="2" marker-end="url(#arrowTeal)"/>
+
+  <!-- Margin note: SESSION STATE -->
+  <rect x="996" y="740" width="3" height="124" fill="#78716C"/>
+  <text x="1010" y="756" class="mono" font-size="10" letter-spacing="0.8" fill="#78716C">SESSION STATE</text>
+  <text x="1010" y="778" font-size="13" font-weight="700" fill="#1C1917">状态在引擎侧</text>
+  <text x="1010" y="802" font-size="11" fill="#57534E">会话 · 检查点 ·</text>
+  <text x="1010" y="820" font-size="11" fill="#57534E">工具编排由引擎</text>
+  <text x="1010" y="838" font-size="11" fill="#57534E">维护，写入</text>
+  <text x="1010" y="856" class="mono" font-size="10.5" fill="#57534E">data/bridge.db</text>
+
+  <!-- Engine &lt;-&gt; Magpie call 2 (after tool result) -->
+  <text x="780" y="856" text-anchor="middle" font-size="11" fill="#57534E">追加工具结果，继续请求模型</text>
+  <line x1="614" y1="874" x2="946" y2="874" stroke="#1C1917" stroke-width="1.6" marker-end="url(#arrowInk)"/>
+  <text x="780" y="899" text-anchor="middle" font-size="10.5" fill="#78716C">SSE 分片</text>
+  <line x1="946" y1="910" x2="614" y2="910" stroke="#A14A0B" stroke-width="1.6" marker-end="url(#arrowAmber)"/>
+
+  <!-- Margin note: DOWNSTREAM -->
+  <rect x="48" y="844" width="3" height="124" fill="#A14A0B"/>
+  <text x="62" y="860" class="mono" font-size="10" font-weight="600" letter-spacing="1" fill="#A14A0B">DOWNSTREAM</text>
+  <text x="62" y="882" font-size="13.5" font-weight="700" fill="#1C1917">服务端流式</text>
+  <text x="62" y="904" font-size="11" fill="#57534E"><tspan class="mono">RunSSE</tspan> 全程</text>
+  <text x="62" y="922" font-size="11" fill="#57534E">保持打开，逐帧</text>
+  <text x="62" y="940" font-size="11" fill="#57534E">到达，直到</text>
+  <text x="62" y="958" class="mono" font-size="10.5" font-weight="600" fill="#A14A0B">turn_ended</text>
+
+  <!-- Step 04: RunSSE continues to turn_ended -->
+  <text x="420" y="886" text-anchor="middle" font-size="10" font-weight="600" fill="#A14A0B"><tspan class="mono" letter-spacing="1">04 / DOWNSTREAM</tspan> · 同一条流继续输出</text>
+  <text x="420" y="908" text-anchor="middle" font-size="12" font-weight="600" fill="#1C1917"><tspan class="mono">RunSSE</tspan> 继续推送 → <tspan class="mono">turn_ended</tspan></text>
+  <text x="420" y="928" text-anchor="middle" font-size="11" fill="#57534E">下一轮文本 / 思考 / 工具调用</text>
+  <line x1="586" y1="948" x2="244" y2="948" stroke="#A14A0B" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+  <rect x="236" y="944" width="8" height="8" fill="#A14A0B"/>
 
   <!-- Footer -->
-  <text x="64" y="700" class="eyebrow">SEQUENCE NOTE</text>
-  <text x="196" y="700" font-size="11.5" fill="#78716C">两条流相互独立：上行失败不会关闭下行流；工具轮可重复多轮，RunSSE 在整轮期间保持打开。</text>
+  <line x1="48" y1="1010" x2="1152" y2="1010" stroke="#E3DED5"/>
+  <text x="48" y="1034" class="mono" font-size="10.5" letter-spacing="1" fill="#78716C">SEQUENCE NOTE</text>
+  <text x="182" y="1034" font-size="12" fill="#44403C">两条流相互独立：上行失败不会关闭下行流；工具轮可重复多轮，RunSSE 在整轮期间保持打开。</text>
+  <text x="48" y="1060" class="mono" font-size="10.5" letter-spacing="1" fill="#78716C">BIDI ENCODING</text>
+  <text x="182" y="1060" font-size="12" fill="#78716C">上行载荷：data（hex 编码，3.28 及以前）/ data_binary（原始 protobuf，3.29+ 默认）· append_seqno 保证顺序</text>
 </svg>
