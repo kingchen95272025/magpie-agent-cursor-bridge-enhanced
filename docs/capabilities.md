@@ -102,6 +102,7 @@
 | Windows 证书安装 PATH 兼容：PowerShell / certutil / reg 按绝对路径解析，本机 Root 信任改读注册表（不依赖 PowerShell），修复插件宿主 PATH 缺 `WindowsPowerShell\v1.0` 时「安装证书」报 `Executable not found`（issue #53） | ✅ 0.3.10（引擎 0.2.53） |
 | 补充常见问题：官方 MCP / 插件市场 / 云端技能依赖真实 Cursor 账号登录，说明本地体验账号（`cursor@ai.com`）与真实账号的区别及排查方法（issue #56） | ✅ 0.3.15（引擎 0.2.56） |
 | 控制台「账号」卡片：虚拟账号（`cursor@ai.com`）免登录一键切换、真实账号自动备份与一键切回；确认弹窗后自动退出并重启 Grok Build（Cursor）；虚拟账号下支持本地 Computer Use（`local_computer_use` gate + sidecar manifest 下发）（issue #56） | ✅ 0.3.20（引擎 0.2.60） |
+| 历史会话续聊容错：本地缺失历史 Blob 时跳过对应引用边并告警，恢复长会话发送新消息不再报 SQLite 787 外键失败（issue #61） | ✅ 0.3.21（引擎 0.2.61） |
 | 代理切换后自愈（残留安装锁 / launchd 半加载 / 启动结果可见） | ✅ 0.2.49 |
 | Windows 系统代理切换后桥接不再退出（按需计划任务启动） | ✅ 0.2.50 |
 | Windows Agents Window 代理注入（启动入口接管 + 专用兜底） | ✅ 0.2.51 |

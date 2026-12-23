@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.21（继续历史会话 checkpoint 发布报 SQLite 787 外键失败修复；issue #61；引擎 0.2.61）
+
+- **修复（issue #61：v0.3.19 起，继续已有长会话发送新消息时 Agent 中断并显示 Server error，日志 `failed to build or publish Cursor checkpoint` / `(code: 787) FOREIGN KEY constraint failed`，重试与 resume 仍失败）**：
+  - **根因**：0.3.19（引擎 0.2.59）的编辑锚点把请求 `conversation_state`（`base`）中全部历史 `turns` 与 `root_prompt_messages_json` 的 Blob ID 作为 `blob_edges` 子引用写入；恢复历史会话时这些 Blob 只存在于客户端 `agentKv:blob:*`，桥接本地 `blobs` 表没有对应记录，`blob_edges.child_blob_id` 外键（SQLite 787）失败，checkpoint 发布中止，Run 失败；复用 turn 的 wrapper edges 与 Read 图片 `step_blob_edges` 对本地缺失 Blob 有同类暴露。
+  - **引擎 0.2.61（`cursor-byok-enhanced`，commit `9b2a5b3`）**：`store/cas.rs` 的 `Store::put_blob` 写入前按 child 是否存在于本地 `blobs` 分组，只为存在的 child 写 `blob_edges`；缺失 child 的边跳过并输出聚合 `warn`（`parent_blob_id` / `skipped_edges` / `fields` / `first_child_blob_id`），不阻断 checkpoint 发布；不主动回拉历史 Blob（checkpoint 只回传 ID，`hydrate_messages` / `ensure_turn` 已有按需 GET + SHA-256 校验）。`put_blob_tx` 的 `blobs` / `blob_edges` 写入错误包装为 `Error::Store`，文案带表名与 `parent_blob_id` / `child_blob_id` / `field_name` 上下文。
+  - **测试**：引擎 `store::cas` 2 项单测 + `tests/root_encoding.rs::history_resume_with_missing_local_turn_blob_publishes_checkpoint`（删除本地历史 turn Blob 后带 state 续聊仍发布 settled checkpoint，历史 turn id 原样保留，anchor state 经 `SetBlobArgs` 下发）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 302 + bin 14 + 集成测试）；插件 `node --test test/*.test.js` 479 项（451 通过、28 平台跳过、0 失败）。
+  - **本机实测（macOS Apple Silicon，Grok Build 3.36.4，修复前 0.3.20/引擎 0.2.60 vs 修复后引擎 0.2.61）**：新建测试会话首轮完成后删除桥接库中该轮 turn Blob（模拟客户端持有、本地缺失）；修复前发送第二条消息 4 次 `(code: 787) FOREIGN KEY constraint failed`、界面 `Agent error: Server error. The server failed 4 times.`；替换为 0.2.61 引擎（supervisor 原位重启、代理端口不变）后同会话重试成功：日志 `WARN cursor_server::store::cas: Blob edges reference Blobs missing from the local store; skipped ... fields=["conversation_state.turns[0]"]`，多轮工具调用与 checkpoint 持续发布无失败，手动取消 `Run ended outcome=Cancelled` 正常。
+  - **插件**：版本号升至 0.3.21，构建脚本与 CI 固定 `engine-0.2.61` / `9b2a5b3a0c43d7e85b3ad0b0908807e159112cd2`，五平台重建，`integrity.json` 与 v0.3.21 引擎资产同步；`docs/capabilities.md` 记录修复。
+- **引擎**：升级至 0.2.61（`engine-0.2.61`，commit `9b2a5b3a0c43d7e85b3ad0b0908807e159112cd2`）；五平台重建，`engineAssets` 指向 `v0.3.21` 的 `.gz` 资产。
+- 版本号升至 0.3.21。
+
 ## 0.3.20（控制台虚拟账号（cursor@ai.com）登录与真实账号切换；虚拟账号下 Computer Use；issue #56；引擎 0.2.60）
 
 - **新增（控制台「账号」卡片：虚拟账号免登录 + 真实账号切换；issue #56 虚拟账号下支持 Computer Use）**：
