@@ -7,7 +7,7 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   echo 'This release supports Apple Silicon macOS only.' >&2
   exit 1
 fi
-source_dir="$(engine_ensure_source engine-0.2.59 f6e1e29a082b75e95a729a56ae7b409cba3d598a)"
+source_dir="$(engine_ensure_source engine-0.2.60 5a322f812eed6a2ba74fc27e62683d3bc8b23915)"
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
   CARGO_TARGET_DIR="$(engine_target_dir darwin-arm64)"
   export CARGO_TARGET_DIR

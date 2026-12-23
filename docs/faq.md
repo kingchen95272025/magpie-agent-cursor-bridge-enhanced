@@ -55,7 +55,7 @@
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 桥接后官方 MCP / 插件市场（Grok Build Marketplace）/ 云端技能不可用，报 `[unauthenticated] Error`，Computer Use / App Control / Subscriptions / Origin 等官方工具不显示 | 桥接在未登录真实 Cursor/Grok Build 账号时会注入本地体验账号（`cursor@ai.com`、Ultra），仅用于免登录使用 Magpie 模型与官方模型共存；官方插件市场、云端技能、Code Indexing 与云端官方工具需要真实账号令牌，因此返回 `unauthenticated`，Statsig 也会回退到不含这些官方功能 gate 的本地配置。已登录真实账号时引擎不会覆盖令牌（`engine.log` 为 `serving Cursor Statsig bootstrap source="upstream"`） | 在 Cursor/Grok Build 设置中登录真实账号（若当前显示 `cursor@ai.com` 先退出再登录），完全退出并重启客户端后再打开桥接；用控制台「日志与诊断」或 `engine.log` 确认不再出现 `injected local Cursor account`、Statsig 为 `source="upstream"`。浏览器控制等本地工具不依赖账号，仍会正常连接（issue #56） |
+| 桥接后官方 MCP / 插件市场（Grok Build Marketplace）/ 云端技能不可用，报 `[unauthenticated] Error`，部分官方工具不显示 | 官方插件市场、云端技能、Code Indexing 与云端 MCP / 官方云端工具需要真实账号令牌；虚拟账号（`cursor@ai.com`，本地注入的免登录账号）调用上游返回 `unauthenticated`，Statsig 回退到本地配置。虚拟账号下仍可使用 Magpie 模型与本地工具：浏览器控制、App Control 与 **Computer Use**（桥接在本机已安装 sidecar 时为虚拟账号开启 `local_computer_use` gate 并下发 `local_computer_use_sidecar_manifest`）。已登录真实账号时引擎不会覆盖令牌（`engine.log` 为 `serving Cursor Statsig bootstrap source="upstream"`） | 在控制台「账号」卡片一键切换：**使用虚拟账号（免登录）** 或 **切回真实账号**（切虚拟账号前会自动备份真实账号凭据到本机桥接数据目录，可随时切回；无备份时可退出虚拟账号后重新登录）。点击切换会弹出确认弹窗（提示需要重启 Grok Build（Cursor）），确认后自动退出并重新启动 Grok Build（Cursor）生效（未保存的编辑会先被关闭）。官方市场 / 云端 MCP / 云端技能需真实账号登录后使用；用控制台「日志与诊断」或 `engine.log` 确认 Statsig 为 `source="upstream"`（真实账号）或 `source="local"`（虚拟账号）。浏览器控制、Computer Use 等本地工具在虚拟账号下可用（issue #56） |
 | 提示未登录 / `ERROR_NOT_LOGGED_IN` | 非 AI 请求被转发到 Grok Build 官方，属预期 | 忽略；不影响 Agent 对话 |
 
 ## Auto-Review

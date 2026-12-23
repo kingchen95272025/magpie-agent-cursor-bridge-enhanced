@@ -3320,6 +3320,157 @@ Rules:
     return labels.join(' / ');
   }
 
+  // ---- account card: virtual (cursor@ai.com) / real account switching ----
+  const accountView = {loading: false, current: null};
+
+  function accountModeLabel(account) {
+    if (!account) return '未知';
+    if (account.mode === 'virtual') return '虚拟账号（cursor@ai.com）';
+    if (account.mode === 'real') return account.email ? `真实账号（${account.email}）` : '真实账号';
+    return '未登录';
+  }
+
+  function renderAccount(data) {
+    const account = data?.account || null;
+    const connected = data?.connected !== false && !!account;
+    const notice = $('accountNotice');
+    if (notice) {
+      let tone = 'warn';
+      let headline = '未登录';
+      let detail = '登录真实账号功能更加完整；也可使用虚拟账号免登录（部分功能无法使用）。';
+      if (!connected) {
+        headline = '桥接未连接';
+        detail = '无法读取账号状态，请先启动桥接。';
+      } else if (account.mode === 'virtual') {
+        headline = '虚拟账号：部分功能无法使用';
+        detail = '官方插件市场、云端 MCP、云端技能、Code Indexing 需真实账号登录；虚拟账号可免登录使用 Magpie 模型与本地工具（浏览器控制、Computer Use 等）。';
+      } else if (account.mode === 'real') {
+        tone = 'ok';
+        headline = '真实账号登录，功能更加完整';
+        detail = '官方插件市场、云端 MCP、云端技能与 Code Indexing 可用；虚拟账号部分功能无法使用，可随时一键切换。';
+      }
+      const strong = document.createElement('strong');
+      strong.textContent = headline;
+      const note = document.createElement('span');
+      note.textContent = detail;
+      notice.dataset.tone = tone;
+      notice.replaceChildren(strong, note);
+      notice.hidden = false;
+    }
+    const items = [
+      statusItem('当前账号', connected ? accountModeLabel(account) : '未知（桥接未连接）', {
+        tone: account?.mode === 'virtual' ? 'warn' : (account?.mode === 'real' ? 'ok' : (connected ? '' : 'warn')),
+        tip: account?.mode === 'virtual'
+          ? '虚拟账号（cursor@ai.com）是桥接写入本机的免登录账号，仅用于 Magpie 模型与本地工具。'
+          : (account?.mode === 'real' ? '当前使用真实 Cursor 账号；官方云端能力（市场、云端 MCP、云端技能、Code Indexing）可用。' : '尚未登录任何账号。')
+      }),
+      statusItem('真实账号备份', account?.hasBackup ? (account.backupEmail || '已备份') : '无', {
+        tone: account?.hasBackup ? 'ok' : '',
+        tip: '切到虚拟账号前自动保存的真实账号凭据（仅保存在本机桥接数据目录，权限 0600），用于一键切回。'
+      })
+    ];
+    if (data?.cursorRunning) {
+      items.push(statusItem('Grok Build', '运行中（切换时将自动重启）', {
+        tone: 'warn',
+        tip: '切换账号时控制台会自动退出并重新启动 Grok Build（Cursor）；请先保存未保存的编辑。'
+      }));
+    }
+    $('accountSummary').replaceChildren(...items);
+    const virtual = account?.mode === 'virtual';
+    const virtualButton = $('accountVirtual');
+    const realButton = $('accountReal');
+    if (virtualButton) virtualButton.hidden = !connected || virtual;
+    if (realButton) {
+      realButton.hidden = !connected || !virtual;
+      realButton.textContent = account?.hasBackup ? '切回真实账号' : '退出虚拟账号（去登录真实账号）';
+    }
+    const state = $('accountState');
+    if (state) {
+      state.textContent = connected
+        ? (account.mode === 'real' ? '真实账号 · 功能完整' : (account.mode === 'virtual' ? '虚拟账号 · 部分功能不可用' : '未登录'))
+        : '桥接未连接';
+    }
+  }
+
+  async function loadAccount({force = false} = {}) {
+    if (accountView.loading) return;
+    if (!force && !$('accountCard')?.open) return;
+    accountView.loading = true;
+    try {
+      const data = await api('/api/account');
+      accountView.current = data;
+      renderAccount(data);
+      const hint = $('accountHint');
+      if (hint && data?.error) hint.textContent = data.error;
+    } catch (error) {
+      const hint = $('accountHint');
+      if (hint) hint.textContent = `读取账号状态失败：${error.message}`;
+    } finally {
+      accountView.loading = false;
+    }
+  }
+
+  function openAccountSwitchDialog(mode) {
+    const dialog = $('accountSwitchDialog');
+    if (!dialog) {
+      switchAccount(mode);
+      return;
+    }
+    const account = accountView.current?.account || null;
+    const hasBackup = !!account?.hasBackup;
+    let title = '切换到虚拟账号';
+    let message = '当前账号将切换为虚拟账号（cursor@ai.com）：可免登录使用 Magpie 模型与本地工具（浏览器控制、Computer Use 等），但官方插件市场、云端 MCP、云端技能与 Code Indexing 等需真实账号登录。切换前会自动备份当前真实账号凭据，可随时切回。';
+    if (mode === 'real') {
+      title = hasBackup ? '切回真实账号' : '退出虚拟账号';
+      message = hasBackup
+        ? `将从本机备份恢复真实账号${account?.backupEmail ? `（${account.backupEmail}）` : ''}；恢复后官方插件市场、云端 MCP、云端技能与 Code Indexing 可用。`
+        : '将退出虚拟账号；重启 Grok Build（Cursor）后可在客户端登录真实账号。';
+    }
+    const titleNode = $('accountSwitchTitle');
+    const messageNode = $('accountSwitchMessage');
+    if (titleNode) titleNode.textContent = title;
+    if (messageNode) messageNode.textContent = message;
+    dialog.dataset.mode = mode;
+    if (!dialog.open) dialog.showModal();
+  }
+
+  async function confirmAccountSwitch() {
+    const dialog = $('accountSwitchDialog');
+    const mode = dialog?.dataset.mode === 'real' ? 'real' : 'virtual';
+    if (dialog?.open) dialog.close();
+    await switchAccount(mode);
+  }
+
+  async function switchAccount(mode) {
+    const hint = $('accountHint');
+    const buttons = [$('accountVirtual'), $('accountReal')].filter(Boolean);
+    for (const button of buttons) button.disabled = true;
+    if (hint) hint.textContent = '正在重启 Grok Build（Cursor）并切换账号…';
+    try {
+      const data = await api('/api/account/switch', {method: 'POST', body: {mode}});
+      const account = data.account || null;
+      accountView.current = {connected: true, account, cursorRunning: false};
+      renderAccount(accountView.current);
+      const base = mode === 'virtual'
+        ? '已切换到虚拟账号'
+        : (account?.mode === 'signedOut' ? '已退出虚拟账号' : '已切回真实账号');
+      let next = `${base}，Grok Build（Cursor）已自动重启`;
+      if (data.launched === false) {
+        next = data.launchError
+          ? `${base}，但自动重启 Grok Build（Cursor）失败（${data.launchError}），请手动打开`
+          : `${base}，请重新打开 Grok Build（Cursor）生效`;
+      }
+      if (hint) hint.textContent = next;
+      // Cursor reads the new account on launch; refresh the card once it is up.
+      setTimeout(() => { if ($('accountCard')?.open) loadAccount({force: true}); }, 3500);
+    } catch (error) {
+      if (hint) hint.textContent = `切换失败：${error.message}`;
+      loadAccount({force: true}).catch(() => {});
+    } finally {
+      for (const button of buttons) button.disabled = false;
+    }
+  }
+
   function renderRemoteSsh(data) {
     const settings = data.settings || {hosts: [], port: 18672};
     const hosts = data.hosts || [];
@@ -3955,6 +4106,19 @@ Rules:
     $('agentCliOrcaInstall').addEventListener('click', () => changeAgentCli('orca-install'));
     $('agentCliOrcaRemove').addEventListener('click', () => changeAgentCli('orca-remove'));
     $('agentCliCopy').addEventListener('click', copyAgentCli);
+    $('accountCard')?.addEventListener('toggle', () => {
+      if ($('accountCard').open) loadAccount({force: true});
+    });
+    $('accountRefresh')?.addEventListener('click', () => loadAccount({force: true}));
+    $('accountVirtual')?.addEventListener('click', () => openAccountSwitchDialog('virtual'));
+    $('accountReal')?.addEventListener('click', () => openAccountSwitchDialog('real'));
+    $('accountSwitchConfirm')?.addEventListener('click', confirmAccountSwitch);
+    for (const id of ['accountSwitchCancel', 'accountSwitchClose']) {
+      $(id)?.addEventListener('click', () => $('accountSwitchDialog')?.close());
+    }
+    $('accountSwitchDialog')?.addEventListener('click', (event) => {
+      if (event.target === $('accountSwitchDialog')) $('accountSwitchDialog').close();
+    });
     $('remoteSshCard')?.addEventListener('toggle', () => {
       if ($('remoteSshCard').open) loadRemoteSsh({force: true});
     });

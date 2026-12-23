@@ -18,6 +18,9 @@ import {
   cursorDirCandidatesFor,
   cursorExeFor,
   cursorVersionFrom,
+  cursorQuitFor,
+  cursorForceQuitFor,
+  cursorLaunchFor,
   sqlite3For,
   bashFor
 } from '../lib/platform.js';
@@ -215,4 +218,39 @@ test('capability probes stay null when the platform cannot provide them', () => 
   const empty = {PATH: '', PATHEXT: '.EXE'};
   assert.equal(sqlite3For({plat: 'win32', environment: empty}), null);
   assert.equal(bashFor({plat: 'win32', environment: empty}), null);
+});
+
+test('cursor quit and relaunch commands cover every platform', () => {
+  assert.deepEqual(cursorQuitFor({plat: 'win32'}), {command: 'taskkill', args: ['/IM', 'Cursor.exe']});
+  assert.deepEqual(cursorForceQuitFor({plat: 'win32'}), {command: 'taskkill', args: ['/F', '/IM', 'Cursor.exe']});
+  const darwinQuit = cursorQuitFor({plat: 'darwin'});
+  assert.equal(darwinQuit.command, 'osascript');
+  assert.ok(darwinQuit.args.join(' ').includes('Cursor'));
+  const darwinForce = cursorForceQuitFor({plat: 'darwin'});
+  assert.equal(darwinForce.command, 'pkill');
+  assert.ok(darwinForce.args.includes('Cursor.app/Contents/MacOS/Cursor'));
+  const linuxQuit = cursorQuitFor({plat: 'linux'});
+  assert.equal(linuxQuit.command, 'pkill');
+  assert.ok(linuxQuit.args.includes('-TERM'));
+  const linuxForce = cursorForceQuitFor({plat: 'linux'});
+  assert.ok(linuxForce.args.includes('-KILL'));
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-launch-'));
+  try {
+    for (const name of ['open', 'cursor']) {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, '#!/bin/sh\nexit 0\n');
+      fs.chmodSync(file, 0o755);
+    }
+    const darwinLaunch = cursorLaunchFor('/Users/u', {plat: 'darwin', environment: {PATH: dir}});
+    assert.ok(darwinLaunch);
+    assert.deepEqual(darwinLaunch.args, ['-a', 'Cursor']);
+    assert.ok(darwinLaunch.command.endsWith('/open') || darwinLaunch.command === 'open');
+    const linuxLaunch = cursorLaunchFor('/home/u', {plat: 'linux', environment: {PATH: dir}});
+    assert.ok(linuxLaunch);
+    assert.ok(linuxLaunch.command.endsWith('/cursor') || linuxLaunch.command === 'cursor');
+    assert.equal(cursorLaunchFor('C:\\Users\\u', {plat: 'win32', environment: {}}), null);
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
 });

@@ -193,6 +193,16 @@ a.link-button:hover { border-color: var(--line-strong); background: var(--surfac
 /* ---------- 组件层：卡片 ---------- */
 .card { border: 1px solid var(--magpie-line, var(--line)); border-radius: var(--r-lg); background: var(--magpie-card, var(--card)); padding: 14px 16px 16px; box-shadow: var(--shadow-1); }
 .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+/* Account card callout: the difference between the real and virtual account
+   decides which official features work, so it stays louder than a normal hint. */
+.account-notice { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 9px 12px; border-radius: var(--r-md); border: 1px solid var(--magpie-line, var(--line)); font-size: 12px; line-height: 1.55; }
+.account-notice strong { font-size: 13px; font-weight: 600; }
+.account-notice span { color: var(--magpie-muted, var(--muted)); }
+.account-notice[data-tone="warn"] { border-color: var(--warn-line); background: var(--warn-wash); }
+.account-notice[data-tone="warn"] strong { color: var(--amber); }
+.account-notice[data-tone="ok"] { border-color: var(--ok-line); background: var(--ok-wash); }
+.account-notice[data-tone="ok"] strong { color: var(--green); }
+.account-notice[data-tone="muted"] { color: var(--magpie-muted, var(--muted)); }
 .hint { font-size: 11.5px; line-height: 1.6; color: var(--magpie-muted, var(--muted)); }
 
 /* ---------- 组件层：表单 ---------- */
@@ -445,6 +455,8 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .port-dialog .store-dialog-foot { justify-content: flex-end; }
 /* 强制重置弹窗：确认按钮贴右；关闭与升级弹窗一样用 × 图标，不再占一整枚「取消」 */
 .reset-dialog .store-dialog-foot { justify-content: flex-end; }
+/* 账号切换确认弹窗：确认按钮组贴右下 */
+.account-switch-dialog .store-dialog-foot { justify-content: flex-end; }
 .model-endpoint-close, .reset-close { width: 28px; height: 28px; padding: 0; border-color: transparent; background: transparent; display: inline-flex; align-items: center; justify-content: center; font-size: 17px; line-height: 1; }
 .model-endpoint-close:hover, .reset-close:hover { border-color: var(--magpie-line, var(--line)); background: var(--surface-2); }
 .model-endpoint-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; line-height: 1.55; }

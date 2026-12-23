@@ -63,6 +63,32 @@
 
   <section class="grid" id="overview" aria-live="polite"></section>
 
+  <details id="accountCard" class="card db-card">
+    <summary>
+      <span class="db-title"><h2>账号</h2><span class="hint">虚拟账号（cursor@ai.com）免登录 · 与真实账号切换</span></span>
+      <span class="hint db-state" id="accountState">展开时读取</span>
+    </summary>
+    <div class="db-body">
+      <p id="accountNotice" class="account-notice" hidden></p>
+      <div class="settings settings-grouped cli-settings">
+        <div class="settings-group">
+          <div class="settings-group-head"><span>当前账号</span></div>
+          <div class="settings-row" id="accountSummary"></div>
+        </div>
+        <div class="settings-group">
+          <div class="settings-group-head"><span>切换</span></div>
+          <div class="settings-row cli-actions">
+            <span class="action-label">账号切换</span>
+            <button id="accountVirtual" class="primary" type="button" hidden>使用虚拟账号（免登录）</button>
+            <button id="accountReal" type="button" hidden>切回真实账号</button>
+            <button id="accountRefresh" class="ghost link" type="button">刷新</button>
+            <span id="accountHint" class="hint">切换账号会自动重启 Grok Build（Cursor）；切到虚拟账号时会自动备份真实账号凭据</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </details>
+
   <details id="settingsCard" class="card settings-card">
     <summary>
       <span class="settings-title"><h2>可编辑参数</h2><span class="hint">写入 bridge-settings.json</span></span>
@@ -732,6 +758,26 @@
   </div>
   <div class="store-dialog-foot">
     <button id="resetGo" class="danger" type="button">确认重置</button>
+  </div>
+</dialog>
+
+<dialog id="accountSwitchDialog" class="store-dialog store-confirm-dialog account-switch-dialog">
+  <div class="store-dialog-head">
+    <div class="store-dialog-title">
+      <strong id="accountSwitchTitle">切换账号</strong>
+      <span class="hint">需要重启 Grok Build（Cursor）</span>
+    </div>
+    <button id="accountSwitchClose" class="ghost" type="button" aria-label="关闭" title="关闭">×</button>
+  </div>
+  <div class="store-dialog-body">
+    <div class="store-delete-summary">
+      <p id="accountSwitchMessage"></p>
+    </div>
+    <span class="hint">确认后将自动退出并重新启动 Grok Build（Cursor）以应用账号；未保存的编辑会先被关闭，请先保存。</span>
+  </div>
+  <div class="store-dialog-foot">
+    <button id="accountSwitchCancel" class="ghost" type="button">取消</button>
+    <button id="accountSwitchConfirm" class="primary" type="button">确认并重启</button>
   </div>
 </dialog>
 

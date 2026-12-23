@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.20（控制台虚拟账号（cursor@ai.com）登录与真实账号切换；虚拟账号下 Computer Use；issue #56；引擎 0.2.60）
+
+- **新增（控制台「账号」卡片：虚拟账号免登录 + 真实账号切换；issue #56 虚拟账号下支持 Computer Use）**：
+  - **控制台卡片**：概览下方新增「账号」卡片。顶部醒目提示按模式区分（真实账号绿色「真实账号登录，功能更加完整」+ 说明；虚拟账号琥珀色「虚拟账号：部分功能无法使用」+ 说明，两行结构），显示当前账号（真实账号（邮箱）/ 虚拟账号（cursor@ai.com）/ 未登录）、真实账号备份状态与 Grok Build 运行状态（运行中提示「切换时将自动重启」）；切换行提供「使用虚拟账号（免登录）」「切回真实账号」（无备份时「退出虚拟账号（去登录真实账号）」）与操作提示（切换账号会自动重启 Grok Build（Cursor）；切到虚拟账号时会自动备份真实账号凭据）。点击切换弹出二次确认弹窗（标题 +「需要重启 Grok Build（Cursor）」），点「确认并重启」后自动完成退出、切换与重新启动。
+  - **服务端路由（`control/server.js`）**：新增 `GET /api/account`（经引擎 `GET /__byok-api__/account` 读取状态并附带 `cursorRunning`；未连接返回 `connected:false`）与 `POST /api/account/switch`（未连接 503；校验 `mode`；若 Grok Build 运行中先调用 `quitCursor()` 优雅退出并在超时后强制结束，退出失败则中止并返回错误；随后转发引擎 `POST /__byok-api__/account/switch`，完成后调用 `launchCursor()` 重新启动，返回 `restarted` / `launched` / `launchError`；切换失败但客户端原本在运行时也会重新启动客户端）。`lib/platform.js` 新增 `cursorQuitFor` / `cursorForceQuitFor` / `cursorLaunchFor`（macOS osascript+open、Windows taskkill+Cursor.exe、Linux pkill TERM/KILL+`cursor`），`control/cursor-store.js` 新增 `quitCursor` / `launchCursor`。
+  - **引擎 0.2.60（`cursor-byok-enhanced`，commit `5a322f8`）**：本地 Statsig 回退追加 `local_computer_use` gate（仅读到本机 `~/.cursor/computer-use-sidecar/installed.json` 的官方 manifest URL 或 `CURSOR_BRIDGE_COMPUTER_USE_MANIFEST_URL` 覆盖时开启）与 `local_computer_use_sidecar_manifest` 动态配置（`darwin` / `win32.{x64,arm64}`）；账号注入写 `cursor.accessToken` 与 `workbench.experiments.statsigBootstrap` 缓存；新增 `/__byok-api__/account`（状态）与 `/__byok-api__/account/switch`（虚拟 ↔ 真实账号，`<data_dir>/account-backup.json` 0600 备份恢复；详见引擎 CHANGELOG）。
+  - **测试**：引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 300 + 集成测试）；插件 `node --test test/*.test.js` 479 项（451 通过、28 平台跳过、0 失败；新增跨平台退出/启动命令与 `quitCursor` 等待退出用例）。
+  - **本机实测（macOS，Grok Build 3.36.4，控制台 + 真机客户端）**：点「使用虚拟账号（免登录）」弹窗「切换到虚拟账号 / 需要重启 Grok Build（Cursor）」→ 确认并重启：控制台自动退出 Grok Build、切换（生成 0600 备份 15 项、写入虚拟令牌与含 `local_computer_use` gate 的 Statsig 缓存）并重新启动；提示「已切换到虚拟账号，Grok Build（Cursor）已自动重启」，新进程**首次启动**即 `local_computer_use gate on at activation`、sidecar 0.0.1030 校验通过、`serving Cursor Statsig bootstrap source="local"`；客户端把虚拟令牌加密为 `cursor-safe-storage:v1:`（347 字节），`cursor.accessToken` 保持虚拟令牌、无真实账号回写。点「切回真实账号」弹窗「切回真实账号」→ 确认并重启：自动退出、恢复原密文（859）、原 JWT（413）与真实 Statsig 缓存并删除备份，重新启动后提示「已切回真实账号，Grok Build（Cursor）已自动重启」，`source="upstream"`、Computer Use 日志正常。
+  - **插件**：版本号升至 0.3.20，构建脚本与 CI 固定 `engine-0.2.60` / `5a322f812eed6a2ba74fc27e62683d3bc8b23915`，`integrity.json` 五平台摘要与 v0.3.20 引擎资产计划更新；`docs/console.md` 新增「账号」章节、`docs/faq.md` 与 `docs/capabilities.md` 同步。
+- **引擎**：升级至 0.2.60（`engine-0.2.60`，commit `5a322f812eed6a2ba74fc27e62683d3bc8b23915`）；五平台重建，`engineAssets` 指向 `v0.3.20` 的 `.gz` 资产。
+- 版本号升至 0.3.20。
+
 ## 0.3.19（issue #59 复测：Cursor 3.35.19 编辑已发送消息仍报错；每轮 UserMessage 写入 conversation_state_blob_id 锚点；引擎 0.2.59）
 
 - **修复（issue #59 复测：Cursor 3.35.19 下新建对话「发消息 → Stop/完成 → 编辑已发送消息重发」仍报 `turn N is not in the model prompt`，引擎日志无新 RunRequest，错误在客户端本地抛出）**：

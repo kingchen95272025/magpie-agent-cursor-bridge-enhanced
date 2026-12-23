@@ -18,6 +18,7 @@ import {
   deleteComposers,
   vacuumStore,
   cursorRunning,
+  quitCursor,
   CATEGORIES,
   OFFICIAL_ACTIONS
 } from '../control/cursor-store.js';
@@ -412,6 +413,31 @@ test('vacuum rewrites the database and reports the size change', {skip: SKIP}, a
 
 test('cursorRunning always resolves to a boolean', async () => {
   assert.equal(typeof await cursorRunning(), 'boolean');
+});
+
+test('quitCursor leaves a stopped app alone', async () => {
+  let ran = false;
+  const result = await quitCursor({
+    isRunning: async () => false,
+    run: async () => { ran = true; }
+  });
+  assert.deepEqual(result, {ok: true, wasRunning: false});
+  assert.equal(ran, false);
+});
+
+test('quitCursor waits for the app to exit after the graceful quit', async () => {
+  let alive = true;
+  const commands = [];
+  const result = await quitCursor({
+    timeoutMs: 2000,
+    isRunning: async () => alive,
+    run: async (command, args) => {
+      commands.push({command, args});
+      alive = false;
+    }
+  });
+  assert.deepEqual(result, {ok: true, wasRunning: true});
+  assert.equal(commands.length, 1);
 });
 
 test('every category declares prefixes or a table', () => {

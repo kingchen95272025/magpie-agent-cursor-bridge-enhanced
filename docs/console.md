@@ -18,6 +18,7 @@
 10. [版本更新](#版本更新)
 11. [分层自检](#分层自检)
 12. [Grok Build 版本](#grok-build-版本)
+13. [账号](#账号)
 
 ## 启动、停止、状态与重启
 
@@ -115,3 +116,11 @@
 ## Grok Build 版本
 
 控制台读取本机 Grok Build 安装版本，与已实测范围 3.28.x–3.36.4 比较；超出范围显示「未验证」并提示先运行自检。
+
+## 账号
+
+- **当前账号**：显示 `真实账号（邮箱）`、`虚拟账号（cursor@ai.com）` 或 `未登录`；顶部醒目提示按模式区分颜色：真实账号为绿色「真实账号登录，功能更加完整」，虚拟账号为琥珀色「虚拟账号：部分功能无法使用」（官方插件市场、云端 MCP、云端技能、Code Indexing 需真实账号登录）。
+- **使用虚拟账号（免登录）**：切到虚拟账号前自动备份当前真实账号凭据（`cursorAuth/%`、`cursor.accessToken` 与 Statsig 缓存）到桥接数据目录 `account-backup.json`（权限 0600）；虚拟账号可使用 Magpie 模型与本地工具（浏览器控制、Computer Use 等）。
+- **切回真实账号**：从备份恢复原值并删除备份；没有备份时按钮为「退出虚拟账号（去登录真实账号）」，会移除虚拟账号字段，重新启动 Grok Build（Cursor）后可登录真实账号。
+- **二次确认与自动重启**：点击切换后弹窗提示「需要重启 Grok Build（Cursor）」；点「确认并重启」后控制台自动退出 Grok Build（Cursor）→ 切换账号 → 自动重新启动 Grok Build（Cursor）（若当前未运行则直接启动）。未保存的编辑会先被关闭，请先保存；Grok Build 状态行会提示「运行中（切换时将自动重启）」。若自动退出失败（超时）切换会中止并提示手动退出。
+- **实现**：前端弹窗确认 → `POST /api/account/switch` → 服务端 `quitCursor()`（`lib/platform.js` 的 `cursorQuitFor` / `cursorForceQuitFor`；优雅退出超时后强制结束）→ 引擎 `POST /__byok-api__/account/switch` → `launchCursor()`（`cursorLaunchFor`）；状态读取 `GET /api/account` → 引擎 `GET /__byok-api__/account`。

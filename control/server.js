@@ -16,7 +16,7 @@ import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryS
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls} from './database.js';
-import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
+import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
 import {readTimeline} from '../lib/timeline.js';
 import {runSelfTest} from './selftest.js';
@@ -1945,6 +1945,90 @@ export function createControlServer({
           busy: busyInfo(job),
           cleanup: cleanupSnapshot(),
           job
+        });
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/account') {
+        const p = paths(repoRoot);
+        const backend = readJson(p.status)?.backend || null;
+        const running = await cursorRunning();
+        if (!backend) {
+          return sendJson(res, 200, {ok: true, connected: false, cursorRunning: running, account: null});
+        }
+        try {
+          const response = await fetch(`${String(backend).replace(/\/$/, '')}/__byok-api__/account`, {signal: AbortSignal.timeout(5000)});
+          const data = await response.json();
+          return sendJson(res, 200, {ok: true, connected: true, cursorRunning: running, account: data?.account || null});
+        } catch (error) {
+          return sendJson(res, 200, {
+            ok: true,
+            connected: false,
+            cursorRunning: running,
+            account: null,
+            error: `引擎账号接口不可达：${String(error?.message || error)}`
+          });
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/account/switch') {
+        const body = await readBody(req);
+        const mode = String(body.mode || '');
+        if (mode !== 'virtual' && mode !== 'real') {
+          return sendJson(res, 400, {ok: false, error: `未知的账号模式：${mode || '空'}`});
+        }
+        const p = paths(repoRoot);
+        const backend = readJson(p.status)?.backend || null;
+        if (!backend) {
+          return sendJson(res, 503, {ok: false, error: '桥接尚未连接：请先启动桥接后再切换账号'});
+        }
+        // The client rewrites its own login state while it runs, so close it
+        // before writing the account rows and relaunch it once the switch is
+        // written. The user confirms the restart in the console dialog.
+        const wasRunning = await cursorRunning();
+        if (wasRunning) {
+          const quit = await quitCursor();
+          if (!quit.ok) {
+            log(`account switch: ${mode} failed (cursor quit: ${quit.error})`);
+            return sendJson(res, 500, {
+              ok: false,
+              code: 'cursor-quit-failed',
+              error: `未能自动退出 Grok Build（Cursor）：${quit.error}；请手动退出后重试。`
+            });
+          }
+        }
+        let response = null;
+        let data = null;
+        let failure = '';
+        try {
+          response = await fetch(`${String(backend).replace(/\/$/, '')}/__byok-api__/account/switch`, {
+            method: 'POST',
+            headers: {'content-type': 'application/json'},
+            body: JSON.stringify({mode}),
+            signal: AbortSignal.timeout(15000)
+          });
+          data = await response.json().catch(() => null);
+          if (!response.ok || !data?.ok) failure = data?.error || `引擎返回 HTTP ${response.status}`;
+        } catch (error) {
+          failure = `引擎账号接口不可达：${String(error?.message || error)}`;
+        }
+        log(`account switch: ${mode} ${failure ? 'failed' : 'ok'}`);
+        // On failure while the app was running, bring Cursor back so the user
+        // is not left without it; otherwise leave a non-running app closed.
+        const launch = (wasRunning || !failure) ? await launchCursor({home: p.home}) : {ok: false, error: null};
+        if (failure) {
+          return sendJson(res, response && !response.ok ? response.status : 502, {
+            ok: false,
+            error: failure,
+            restarted: wasRunning && launch.ok,
+            launched: launch.ok,
+            launchError: launch.ok ? null : launch.error
+          });
+        }
+        return sendJson(res, 200, {
+          ...data,
+          restarted: wasRunning && launch.ok,
+          launched: launch.ok,
+          launchError: launch.ok ? null : launch.error
         });
       }
 

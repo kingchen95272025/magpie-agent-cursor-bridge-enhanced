@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
-import {execFile} from 'node:child_process';
+import {execFile, spawn} from 'node:child_process';
 import path from 'node:path';
+import {promisify} from 'node:util';
 import platform from '../lib/platform.js';
 import {sqlite, quoteText} from './database.js';
 
@@ -713,6 +714,48 @@ export function cursorRunning() {
       done(false);
     }
   });
+}
+
+// `quitCursor` gracefully closes Grok Build (Cursor) and waits until its
+// processes are gone, escalating to a forced kill if it ignores the request.
+// The account switch needs the app closed or it may rewrite its login state.
+const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function runQuiet(command, args, timeoutMs = 8000) {
+  try {
+    await promisify(execFile)(command, args, {timeout: timeoutMs, windowsHide: true});
+  } catch { /* the app may already be gone; the poll below decides */ }
+}
+
+export async function quitCursor({timeoutMs = 12000, isRunning = cursorRunning, run = runQuiet} = {}) {
+  if (!(await isRunning())) return {ok: true, wasRunning: false};
+  const graceful = platform.cursorQuitFor?.({plat: platform.platform, environment: process.env});
+  if (graceful) await run(graceful.command, graceful.args);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await waitMs(300);
+    if (!(await isRunning())) return {ok: true, wasRunning: true};
+  }
+  const forced = platform.cursorForceQuitFor?.({plat: platform.platform, environment: process.env});
+  if (forced) await run(forced.command, forced.args, 5000);
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    await waitMs(300);
+    if (!(await isRunning())) return {ok: true, wasRunning: true};
+  }
+  return {ok: false, wasRunning: true, error: 'Grok Build（Cursor）未能在超时时间内退出'};
+}
+
+// Starts Grok Build (Cursor) again after switching the account state.
+export async function launchCursor({home = os.homedir()} = {}) {
+  const plan = platform.cursorLaunchFor?.(home, {plat: platform.platform, environment: process.env});
+  if (!plan) return {ok: false, error: '未找到 Grok Build（Cursor）启动入口'};
+  try {
+    const child = spawn(plan.command, plan.args, {detached: true, stdio: 'ignore', windowsHide: false});
+    child.unref();
+    return {ok: true};
+  } catch (error) {
+    return {ok: false, error: String(error?.message || error)};
+  }
 }
 
 export async function previewComposers(stateDb, ids) {
