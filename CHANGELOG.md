@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.19（issue #59 复测：Cursor 3.35.19 编辑已发送消息仍报错；每轮 UserMessage 写入 conversation_state_blob_id 锚点；引擎 0.2.59）
+
+- **修复（issue #59 复测：Cursor 3.35.19 下新建对话「发消息 → Stop/完成 → 编辑已发送消息重发」仍报 `turn N is not in the model prompt`，引擎日志无新 RunRequest，错误在客户端本地抛出）**：
+  - **根因（3.35.19 客户端行为）**：客户端编辑重发（`Rme`）先读被编辑轮 `UserMessage.conversation_state_blob_id`（proto 字段 10）指向的历史 `ConversationStateStructure`，`turns` 前缀一致就直接采用；字段为空才退回到 `state.rootPromptMessagesJson` 中按 `{"role":"user"` 前缀 + `<user_query>\n{文本前 200 字}` 文本匹配，且 3.35.19 的备用路径不解析 32 字节 Blob 引用。agent-host daemon 只在官方本地 loop 路径为 `UserMessage` 写入 field 10（`stateBeforeMessageBlobId`）；BYOK 桥接引擎原样保存客户端 `UserMessageAction.user_message`（无 field 10），而 daemon 持久化的 `rootPromptMessagesJson` 全为 32 字节 Blob 引用（linear root 的 `promptPrefix`/`body`），备用路径必然匹配失败——与根消息内容、字段顺序无关（0.3.17 的 role 首位修复仍必要且已生效）。
+  - **引擎 0.2.59（`cursor-byok-enhanced`，commit `f6e1e29`）**：`checkpoint/turns.rs::ensure_turn` 在写入新 turn 的 `UserMessage` 前调用 `anchor_user_message_state`：`conversation_state_blob_id` 为空时把本轮开始前的 `ConversationStateStructure`（`CheckpointBuilder.base`，来自请求的 `conversation_state`）编码为 Blob，经 `BlobSynchronizer::persist`（`SetBlobArgs`）下发，并写入 `UserMessage.conversation_state_blob_id`；锚点 Blob 与 `UserMessage` Blob 附 Blob edges（turns / root_prompt_messages_json / anchor）。新增 `warn_missing_state_anchor`：复用既有 turn（resume / 续写）时若其 `UserMessage` 缺 field 10 记录 warn 日志便于诊断。客户端快路径校验 `anchor.turns == state.turns[..r]` 严格成立。
+  - **边界**：升级前生成的旧 turn 的 `UserMessage` 没有 field 10，3.35.x 下编辑这些旧消息仍会失败（需新建会话）；升级后的新消息一律带锚点；3.36.4 兼容。
+  - **测试**：引擎 `server/tests/root_encoding.rs` 新增 `user_message_anchors_pre_turn_state_for_history_edit_fast_path`（首轮锚点空 state、第二轮锚点 turns 严格等于被编辑前缀、锚点 Blob 经 `SetBlobArgs` 下发、锚点 root 与 pre-turn 一致）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（459 passed, 0 failed；lib 291 + bin 14 + 集成测试）；插件 `node --test test/*.test.js` 476 项（448 通过、28 平台跳过、0 失败）。
+  - **本机实测（macOS Apple Silicon，Grok Build 3.36.4，引擎 0.2.59）**：新会话发送消息 → `session.sqlite` 中 `UserMessage` blob 出现 field 10（锚点 `5edc5f44…`，空 pre-turn state），锚点经 `getSessionBlobs` 可读且 SHA-256 与 Blob id 一致；编辑该消息重发成功（同一 `user_message_id`、`turns=0`）；发送 `sleep 120` 执行中点击 Stop（日志 `cancel action received` / `pending tool call settled as interrupted` / `Run ended outcome=Cancelled`）后编辑重发成功（同一 `user_message_id`、`turns=1 root_messages=4`），新 turn 的锚点为含 1 个 turn 的 pre-turn state（daemon `agentHost:anchor:5f39d12e…` 索引按需重建，`getSessionBlobs` 返回 182 字节、SHA-256 一致）；resume / 续写路径无自检告警。
+  - **插件**：版本号升至 0.3.19，构建脚本与 CI 固定 `engine-0.2.59` / `f6e1e29a082b75e95a729a56ae7b409cba3d598a`，`integrity.json` 五平台摘要与 v0.3.19 引擎资产计划更新；无插件运行时代码改动。
+- **引擎**：升级至 0.2.59（`engine-0.2.59`，commit `f6e1e29a082b75e95a729a56ae7b409cba3d598a`）；五平台重建，`engineAssets` 指向 `v0.3.19` 的 `.gz` 资产。
+- 版本号升至 0.3.19。
+
 ## 0.3.18（模型默认 Context / Effort 预设，更新与重启后保留；引擎 0.2.58；issue #58）
 
 - **新增（issue #58：为每个模型配置默认的上下文长度（Context）与思考程度（Effort）预设，插件/引擎更新、重启桥接后保留，不被模型目录重新生成的默认值覆盖；不再支持的档位回退默认并提示）**：
