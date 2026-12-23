@@ -6,8 +6,8 @@ set -euo pipefail
 # Docker-Hub-restricted network still produce both binaries (only Debian and
 # static.rust-lang.org need to be reachable).
 bridge_package="$(cd -- "$(dirname -- "$0")/.." && pwd)"
-bridge_build="$(mktemp -d "${TMPDIR:-/tmp}/cursor-bridge-linux.XXXXXX")"
-trap 'rm -rf -- "$bridge_build"' EXIT
+source "$bridge_package/scripts/engine-build-common.sh"
+started="$(date +%s)"
 if [ "$(uname -s)" != Linux ]; then
   echo 'This script builds the Linux engine and expects a Linux host; use scripts/build-native-linux-docker.sh from macOS.' >&2
   exit 1
@@ -28,19 +28,30 @@ else
   esac
   rust_target=""
 fi
-git clone --branch engine-0.2.58 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
-[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = 697e01ee50a26c34cebcddcf3299942fad97f753 ]
-# Share one target directory between the test and release builds: otherwise
-# every dependency is compiled twice in a fresh container.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$bridge_build/target}"
-# A cross-compiled test binary cannot run on this host, so only the native
-# build executes the upstream test suite.
-if [ -z "$rust_target" ]; then
-  cargo test --manifest-path "$bridge_build/source/Cargo.toml" -p cursor-server
+source_dir="$(engine_ensure_source engine-0.2.58 697e01ee50a26c34cebcddcf3299942fad97f753)"
+# Keep release artifacts in a persistent per-architecture target directory so
+# dependencies are compiled once, not on every release.
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  CARGO_TARGET_DIR="$(engine_target_dir "linux-$bridge_arch")"
+  export CARGO_TARGET_DIR
 fi
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
-cargo build --manifest-path "$bridge_build/source/Cargo.toml" --release --locked -p cursor-server --bin cursor-magpie-bridge \
-  ${rust_target:+--target "$rust_target"}
+jobs="$(engine_default_jobs)"
+echo "==> linux-$bridge_arch: source=$source_dir target=$CARGO_TARGET_DIR jobs=$jobs"
+# A cross-compiled test binary cannot run on this host, so only the native
+# build executes the upstream test suite. Docker release builds skip it by
+# default (CURSOR_BRIDGE_SKIP_TESTS=1); pass CURSOR_BRIDGE_LINUX_TESTS=1 to the
+# Docker wrapper (or run this script natively) to include the tests.
+if [ -z "$rust_target" ] && [ "${CURSOR_BRIDGE_SKIP_TESTS:-0}" != "1" ]; then
+  echo "==> linux-$bridge_arch: cargo test"
+  CARGO_BUILD_JOBS="$jobs" cargo test --manifest-path "$source_dir/Cargo.toml" -p cursor-server
+fi
+if [ -n "$rust_target" ]; then
+  CARGO_BUILD_JOBS="$jobs" \
+  cargo build --manifest-path "$source_dir/Cargo.toml" --release --locked -p cursor-server --bin cursor-magpie-bridge --target "$rust_target"
+else
+  CARGO_BUILD_JOBS="$jobs" \
+  cargo build --manifest-path "$source_dir/Cargo.toml" --release --locked -p cursor-server --bin cursor-magpie-bridge
+fi
 bridge_target="$CARGO_TARGET_DIR${rust_target:+/$rust_target}/release/cursor-magpie-bridge"
 mkdir -p "$bridge_package/bin/linux-$bridge_arch"
 cp "$bridge_target" "$bridge_package/bin/linux-$bridge_arch/cursor-magpie-bridge.new"
@@ -53,36 +64,10 @@ if command -v "$strip_bin" >/dev/null 2>&1; then
   "$strip_bin" "$bridge_package/bin/linux-$bridge_arch/cursor-magpie-bridge.new" || true
 fi
 mv "$bridge_package/bin/linux-$bridge_arch/cursor-magpie-bridge.new" "$bridge_package/bin/linux-$bridge_arch/cursor-magpie-bridge"
-python3 - "$bridge_package" "$bridge_arch" "$rust_target" <<'PY'
-import hashlib,json,pathlib,subprocess,sys
-p=pathlib.Path(sys.argv[1]);arch=sys.argv[2];rust_target=sys.argv[3] if len(sys.argv)>3 else ''
-manifest=json.loads((p/'package.json').read_text())
-binary=p/f'bin/linux-{arch}/cursor-magpie-bridge'
-data=json.loads((p/'integrity.json').read_text())
-# The engine is rebuilt only when its sources change, so the package version
-# and the engine version can legitimately differ; engineVersion pins the
-# binary's own --version output.
-engine_version=data.get('engineVersion') or data['version']
-if rust_target:
-    # A cross-compiled binary cannot run here; read the verbatim version
-    # constant the --version branch prints.
-    strings=subprocess.check_output(['strings',str(binary)],text=True).splitlines()
-    assert engine_version in strings, f'engine version {engine_version} missing from the binary'
-else:
-    reported=subprocess.check_output([str(binary),'--version'],text=True).strip()
-    assert reported==engine_version, f'expected engine {engine_version}, got {reported}'
-data['version']=manifest['version']
-data.setdefault('platforms',{})[f'linux-{arch}']=hashlib.sha256(binary.read_bytes()).hexdigest()
-# A rebuilt engine satisfies the global engineVersion; drop the stale pin.
-if data.get('platformEngineVersions'):
-    data['platformEngineVersions'].pop(f'linux-{arch}',None)
-    if not data['platformEngineVersions']: data.pop('platformEngineVersions')
-# Publish this platform as a release asset instead of a committed binary.
-assets=data.setdefault('engineAssets',{})
-assets.setdefault('baseUrl','https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/download')
-assets.setdefault('files',{})[f'linux-{arch}']={
-    'release': f"v{data['version']}",
-    'name': f"cursor-magpie-bridge-{engine_version}-linux-{arch}.gz",
-}
-(p/'integrity.json').write_text(json.dumps(data,indent=2)+'\n')
-PY
+if [ -n "$rust_target" ]; then
+  verify_mode=strings
+else
+  verify_mode=exec
+fi
+engine_record_platform "$bridge_package" "linux-$bridge_arch" "bin/linux-$bridge_arch/cursor-magpie-bridge" "$verify_mode" "linux-$bridge_arch.gz"
+engine_report_elapsed "linux-$bridge_arch" "$started"

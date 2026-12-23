@@ -235,7 +235,7 @@ bash setup.command status    # 输出 status.json 原文
 
 ```sh
 cd <项目目录>
-bash scripts/build-native.sh      # 重新编译原生桥接（约 3 分钟）
+bash scripts/build-native.sh      # 重新编译原生桥接（首次冷编较慢，之后复用构建缓存）
 bash setup.command                # stage 新版本并切换后台
 ```
 

@@ -1,44 +1,23 @@
 #!/bin/bash
 set -euo pipefail
 bridge_package="$(cd -- "$(dirname -- "$0")/.." && pwd)"
-bridge_build="$(mktemp -d "${TMPDIR:-/tmp}/cursor-bridge-build.XXXXXX")"
-trap 'rm -rf -- "$bridge_build"' EXIT
+source "$bridge_package/scripts/engine-build-common.sh"
+started="$(date +%s)"
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   echo 'This release supports Apple Silicon macOS only.' >&2
   exit 1
 fi
-git clone --branch engine-0.2.58 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
-[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = 697e01ee50a26c34cebcddcf3299942fad97f753 ]
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo build --manifest-path "$bridge_build/source/Cargo.toml" --release --locked -p cursor-server --bin cursor-magpie-bridge
+source_dir="$(engine_ensure_source engine-0.2.58 697e01ee50a26c34cebcddcf3299942fad97f753)"
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  CARGO_TARGET_DIR="$(engine_target_dir darwin-arm64)"
+  export CARGO_TARGET_DIR
+fi
+jobs="$(engine_default_jobs)"
+echo "==> darwin-arm64: source=$source_dir target=$CARGO_TARGET_DIR jobs=$jobs"
+CARGO_BUILD_JOBS="$jobs" cargo build --manifest-path "$source_dir/Cargo.toml" --release --locked -p cursor-server --bin cursor-magpie-bridge
 mkdir -p "$bridge_package/bin"
-cp "$bridge_build/source/target/release/cursor-magpie-bridge" "$bridge_package/bin/cursor-magpie-bridge.new"
+cp "$CARGO_TARGET_DIR/release/cursor-magpie-bridge" "$bridge_package/bin/cursor-magpie-bridge.new"
 chmod 755 "$bridge_package/bin/cursor-magpie-bridge.new"
 mv "$bridge_package/bin/cursor-magpie-bridge.new" "$bridge_package/bin/cursor-magpie-bridge"
-python3 - "$bridge_package" <<'PY'
-import hashlib,json,pathlib,subprocess,sys
-p=pathlib.Path(sys.argv[1]);b=p/'bin/cursor-magpie-bridge'
-# The engine is rebuilt only when its sources change, so the package version
-# and the engine version can legitimately differ; engineVersion pins the
-# binary's own --version output.
-data=json.loads((p/'integrity.json').read_text()) if (p/'integrity.json').exists() else {}
-engine_version=data.get('engineVersion') or json.loads((p/'package.json').read_text())['version']
-assert subprocess.check_output([str(b),'--version'],text=True).strip()==engine_version, f'expected engine {engine_version}'
-digest=hashlib.sha256(b.read_bytes()).hexdigest()
-data['version']=json.loads((p/'package.json').read_text())['version']
-data['engine']=digest
-data.setdefault('platforms',{})['darwin-arm64']=digest
-# A rebuilt engine satisfies the global engineVersion; drop the stale pin.
-if data.get('platformEngineVersions'):
-    data['platformEngineVersions'].pop('darwin-arm64',None)
-    if not data['platformEngineVersions']: data.pop('platformEngineVersions')
-# The binary is published as a GitHub Release asset instead of being committed.
-# The name carries engineVersion, so a later release that reuses this engine
-# keeps pointing at the same file.
-assets=data.setdefault('engineAssets',{})
-assets.setdefault('baseUrl','https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/download')
-assets.setdefault('files',{})['darwin-arm64']={
-    'release': f"v{data['version']}",
-    'name': f"cursor-magpie-bridge-{engine_version}-darwin-arm64.gz",
-}
-(p/'integrity.json').write_text(json.dumps(data,indent=2)+'\n')
-PY
+engine_record_platform "$bridge_package" darwin-arm64 bin/cursor-magpie-bridge exec darwin-arm64.gz
+engine_report_elapsed darwin-arm64 "$started"

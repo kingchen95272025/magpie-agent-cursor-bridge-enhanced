@@ -5,22 +5,27 @@ set -euo pipefail
 # bin/cursor-magpie-bridge path; Intel ships from bin/darwin-x64/ so both
 # architectures can live in one package.
 bridge_package="$(cd -- "$(dirname -- "$0")/.." && pwd)"
-bridge_build="$(mktemp -d "${TMPDIR:-/tmp}/cursor-bridge-macos-x64.XXXXXX")"
-trap 'rm -rf -- "$bridge_build"' EXIT
+source "$bridge_package/scripts/engine-build-common.sh"
+started="$(date +%s)"
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   echo 'This script cross-builds macOS x64 and expects an Apple Silicon host.' >&2
   exit 1
 fi
 rustup target list --installed | grep -qx x86_64-apple-darwin || rustup target add x86_64-apple-darwin
-git clone --branch engine-0.2.58 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
-[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = 697e01ee50a26c34cebcddcf3299942fad97f753 ]
+source_dir="$(engine_ensure_source engine-0.2.58 697e01ee50a26c34cebcddcf3299942fad97f753)"
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  CARGO_TARGET_DIR="$(engine_target_dir darwin-x64)"
+  export CARGO_TARGET_DIR
+fi
+jobs="$(engine_default_jobs)"
+echo "==> darwin-x64: source=$source_dir target=$CARGO_TARGET_DIR jobs=$jobs"
 # CMake-based crates need the explicit architecture when the host and target
 # differ; cc-based crates pick up -arch x86_64 from the Rust target.
 CMAKE_OSX_ARCHITECTURES=x86_64 \
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" \
-cargo build --manifest-path "$bridge_build/source/Cargo.toml" --target x86_64-apple-darwin --release --locked -p cursor-server --bin cursor-magpie-bridge
+CARGO_BUILD_JOBS="$jobs" \
+cargo build --manifest-path "$source_dir/Cargo.toml" --target x86_64-apple-darwin --release --locked -p cursor-server --bin cursor-magpie-bridge
 mkdir -p "$bridge_package/bin/darwin-x64"
-cp "$bridge_build/source/target/x86_64-apple-darwin/release/cursor-magpie-bridge" "$bridge_package/bin/darwin-x64/cursor-magpie-bridge.new"
+cp "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/cursor-magpie-bridge" "$bridge_package/bin/darwin-x64/cursor-magpie-bridge.new"
 chmod 755 "$bridge_package/bin/darwin-x64/cursor-magpie-bridge.new"
 # Apple Silicon is ad-hoc signed by the linker automatically; Intel builds are
 # not, so sign them explicitly for parity (and a stable Gatekeeper story).
@@ -28,36 +33,5 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - --timestamp=none "$bridge_package/bin/darwin-x64/cursor-magpie-bridge.new"
 fi
 mv "$bridge_package/bin/darwin-x64/cursor-magpie-bridge.new" "$bridge_package/bin/darwin-x64/cursor-magpie-bridge"
-python3 - "$bridge_package" <<'PY'
-import hashlib,json,pathlib,subprocess,sys
-p=pathlib.Path(sys.argv[1])
-manifest=json.loads((p/'package.json').read_text())
-binary=p/'bin/darwin-x64/cursor-magpie-bridge'
-data=json.loads((p/'integrity.json').read_text())
-# The engine is rebuilt only when its sources change, so the package version
-# and the engine version can legitimately differ; engineVersion pins the
-# binary's own --version output.
-engine_version=data.get('engineVersion') or data['version']
-try:
-    reported=subprocess.check_output([str(binary),'--version'],text=True).strip()
-except OSError:
-    # Rosetta is normally available on Apple Silicon; strings is the fallback.
-    strings=subprocess.check_output(['strings',str(binary)],text=True).splitlines()
-    assert engine_version in strings, f'engine version {engine_version} missing from the binary'
-else:
-    assert reported==engine_version, f'expected engine {engine_version}, got {reported}'
-data['version']=manifest['version']
-data.setdefault('platforms',{})['darwin-x64']=hashlib.sha256(binary.read_bytes()).hexdigest()
-# A rebuilt engine satisfies the global engineVersion; drop the stale pin.
-if data.get('platformEngineVersions'):
-    data['platformEngineVersions'].pop('darwin-x64',None)
-    if not data['platformEngineVersions']: data.pop('platformEngineVersions')
-# Publish this platform as a release asset instead of a committed binary.
-assets=data.setdefault('engineAssets',{})
-assets.setdefault('baseUrl','https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/download')
-assets.setdefault('files',{})['darwin-x64']={
-    'release': f"v{data['version']}",
-    'name': f"cursor-magpie-bridge-{engine_version}-darwin-x64.gz",
-}
-(p/'integrity.json').write_text(json.dumps(data,indent=2)+'\n')
-PY
+engine_record_platform "$bridge_package" darwin-x64 bin/darwin-x64/cursor-magpie-bridge exec-or-strings darwin-x64.gz
+engine_report_elapsed darwin-x64 "$started"

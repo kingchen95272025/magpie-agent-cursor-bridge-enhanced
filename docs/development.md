@@ -46,11 +46,13 @@
 │   ├── engine-assets.js     # 按平台解析/下载/校验原生引擎（Release 资产或本地目录）
 │   └── settings.js          # Grok Build settings.json 的原子写与代理恢复
 ├── bin/                     # 本地构建产物（gitignored；发布时上传为 Release 资产）
-├── scripts/build-native.sh  # macOS arm64：克隆 cursor-byok-enhanced → cargo build → 写摘要
+├── scripts/build-native.sh  # macOS arm64：复用缓存源码 → cargo build → 写摘要
 ├── scripts/build-native-macos-x64.sh # Apple Silicon 上交叉编译 Intel x64
 ├── scripts/build-native-windows.sh        # macOS 上交叉编译 Windows x64
 ├── scripts/build-native-linux.sh          # Linux 原生构建（Linux 主机或容器内）
-├── scripts/build-native-linux-docker.sh   # macOS/Linux 上用 Docker 构建 x64 + arm64
+├── scripts/build-native-linux-docker.sh   # macOS/Linux 上用 Docker 并行构建 x64 + arm64
+├── scripts/engine-build-common.sh         # 共享辅助：缓存、jobs、摘要片段合并与其余平台并行编排
+├── scripts/engine-linux-builder.Dockerfile # Linux 引擎构建镜像（一次性安装工具链与依赖）
 ├── scripts/upload-engine-assets.sh        # 把五平台引擎上传到对应 GitHub Release
 ├── .github/workflows/test.yml # 三平台 CI：语法检查、测试、固定引擎标签校验
 ├── docs/                    # 文档中心与详细文档（入口见 docs/README.md）
@@ -64,12 +66,15 @@
 `scripts/build-native.sh`：
 
 ```text
-1. git clone --branch engine-0.2.58 --depth 1 kingchen95272025/cursor-byok-enhanced
-2. 校验 HEAD == 22b484c63422efe9b14a701b1fea59e38200afce
+1. 准备固定标签源码：复用或浅克隆 engine-0.2.58 到 ~/.cache/cursor-bridge-engine/sources/<tag>
+2. 校验 HEAD == 697e01ee50a26c34cebcddcf3299942fad97f753
 3. cargo build --release --locked -p cursor-server --bin cursor-magpie-bridge
+   （target 位于 ~/.cache/cursor-bridge-engine/target/<platform>，依赖跨发版复用）
 4. 复制到 bin/，校验 --version 与 integrity.json 的 engineVersion 一致
-5. 重写 integrity.json（version + engine + platforms.darwin-arm64 + engineAssets.darwin-arm64）
+5. 写平台摘要片段并合并 integrity.json（version + engine + platforms.darwin-arm64 + engineAssets.darwin-arm64）
 ```
+
+构建缓存默认位于 `${XDG_CACHE_HOME:-$HOME/.cache}/cursor-bridge-engine`，可用 `CURSOR_BRIDGE_ENGINE_CACHE` 覆盖：`sources/<tag>/` 保存按标签复用、提交校验通过的源码树，`target/<platform>/` 按平台保存 Cargo 产物。首次冷编仍需编译全部依赖，之后发版只重编变更的 workspace crate 并重新链接，不再重复编译约 847 个依赖。
 
 `engineAssets` 记录该平台资产所在的 Release 与文件名（`cursor-magpie-bridge-<engineVersion>-<平台>.gz`，上传前 gzip 压缩，安装器下载后解压并按 `integrity.json` 的二进制 SHA-256 校验）；某平台本次未重建时保留原 Release 指向，不会重复上传。
 
@@ -78,7 +83,7 @@
 ```sh
 brew install mingw-w64
 rustup target add x86_64-pc-windows-gnu
-CARGO_BUILD_JOBS=2 bash scripts/build-native-windows.sh
+bash scripts/build-native-windows.sh
 ```
 
 产出 `bin/win32-x64/cursor-magpie-bridge.exe`，并写入 `integrity.json` 的 `platforms.win32-x64` 摘要。
@@ -86,31 +91,46 @@ CARGO_BUILD_JOBS=2 bash scripts/build-native-windows.sh
 **macOS Intel x64**（在 Apple Silicon 上交叉编译；arm64 仍由 `build-native.sh` 产出到历史路径 `bin/cursor-magpie-bridge`）：
 
 ```sh
-CARGO_BUILD_JOBS=2 bash scripts/build-native-macos-x64.sh
+bash scripts/build-native-macos-x64.sh
 ```
 
 脚本安装 `x86_64-apple-darwin` target，产出 `bin/darwin-x64/cursor-magpie-bridge`，并写入 `integrity.json` 的 `platforms.darwin-x64` 摘要。Rosetta 可用时直接执行 `--version` 自检，否则回退 `strings` 校验版本常量。
 
-**Linux x64 / arm64**：可用 Docker 从 macOS 或 Linux 构建。两个架构都在已缓存的 `linux/amd64` 容器内完成：x64 原生编译，arm64 用 Debian 的 `aarch64-linux-gnu` 工具链交叉编译（只需 Debian 源与 `static.rust-lang.org` 可达，不依赖 Docker Hub 的 arm64 镜像）：
+**其余四平台并行编排**（darwin-arm64 构建并本机实测通过之后）：
 
 ```sh
-bash scripts/build-native-linux-docker.sh                 # 默认构建 x64 + arm64
-CURSOR_BRIDGE_LINUX_ARCHES=arm64 bash scripts/build-native-linux-docker.sh
+bash scripts/engine-build-common.sh remaining
 ```
 
-也可直接在 Linux 主机上构建（在目标发行版上构建即可获得一致的 glibc 基线）：
+并发执行 `build-native-macos-x64.sh`、`build-native-windows.sh` 与 `build-native-linux-docker.sh`，总 Cargo jobs 预算默认等于 CPU 核数（上限 8，可用 `CURSOR_BRIDGE_PARALLEL_JOBS` 覆盖）并按并发构建数均分；各脚本先把平台摘要写入 `bin/.engine-build/` 片段（设置 `CURSOR_BRIDGE_DEFER_INTEGRITY=1` 时暂不合并），全部结束后由编排器统一合并一次 `integrity.json`，避免并发读改写丢更新。单个脚本独立运行时仍会在结束时立即合并自己的摘要片段。若上次合并被中断，可手动执行 `bash scripts/engine-build-common.sh merge`。
+
+**Linux x64 / arm64**：可用 Docker 从 macOS 或 Linux 构建。两个架构都在预构建的 `linux/amd64` 镜像内并行完成：x64 原生编译，arm64 用 Debian 的 `aarch64-linux-gnu` 工具链交叉编译（只需 Debian 源与 `static.rust-lang.org` 可达，不依赖 Docker Hub 的 arm64 镜像）：
+
+```sh
+bash scripts/build-native-linux-docker.sh                 # 默认并行构建 x64 + arm64
+CURSOR_BRIDGE_LINUX_ARCHES=arm64 bash scripts/build-native-linux-docker.sh
+CURSOR_BRIDGE_LINUX_TESTS=1 bash scripts/build-native-linux-docker.sh  # 额外运行 Linux cargo test
+```
+
+也可直接在 Linux 主机上构建（在目标发行版上构建即可获得一致的 glibc 基线；原生直跑默认执行 `cargo test`，可设 `CURSOR_BRIDGE_SKIP_TESTS=1` 跳过）：
 
 ```sh
 bash scripts/build-native-linux.sh
 ```
 
-两者都克隆 `cursor-byok-enhanced` 的固定标签；Linux target 使用 vendored OpenSSL（`Cargo.lock` 已在引擎仓库锁定），产出 `bin/linux-<arch>/cursor-magpie-bridge` 并写入 `integrity.json` 的 `platforms.linux-<arch>` 摘要。Docker 方式默认使用 `rust:1-bookworm`（glibc 2.34），可用 `CURSOR_BRIDGE_LINUX_IMAGE` 覆盖镜像；交叉编译的 arm64 产物用 `strings` 校验版本常量，x64 原生产物直接执行 `--version`。Docker 使用命名卷缓存 Cargo registry 与 target；切换镜像或干净重建时删除 `cursor-bridge-cargo-registry-{x64,arm64}` 与 `cursor-bridge-target-{x64,arm64}` 四个卷。在 Apple Silicon 上构建 `linux/amd64` 建议在 Docker Desktop / OrbStack 中启用 Rosetta，否则走 QEMU 模拟，耗时显著增加。
+两者都复用/克隆 `cursor-byok-enhanced` 的固定标签；Linux target 使用 vendored OpenSSL（`Cargo.lock` 已在引擎仓库锁定），产出 `bin/linux-<arch>/cursor-magpie-bridge` 并写入 `integrity.json` 的 `platforms.linux-<arch>` 摘要。Docker 方式首次使用会从 `scripts/engine-linux-builder.Dockerfile` 构建一次 `cursor-bridge-linux-builder:bookworm` 镜像（基于 `rust:1-bookworm`，预装 cmake / libssl-dev / pkg-config / python3 / perl 与 aarch64 交叉工具链），之后每次发版不再执行 `apt-get`；也可用 `CURSOR_BRIDGE_LINUX_IMAGE` 指定自备镜像（需包含同一套工具链与依赖）。交叉编译的 arm64 产物用 `strings` 校验版本常量，x64 原生构建产物直接执行 `--version`。Docker 命名卷 `cursor-bridge-cargo-registry-<arch>`、`cursor-bridge-target-<arch>` 与 `cursor-bridge-source-<arch>` 分别缓存 Cargo registry、target 与源码；干净重建时删除这六个卷即可。在 Apple Silicon 上构建 `linux/amd64` 建议在 Docker Desktop / OrbStack 中启用 Rosetta，否则走 QEMU 模拟，耗时显著增加。
 
-依赖：Git、Rust/Cargo、Python 3（Windows 交叉编译另需 mingw-w64；macOS x64 交叉编译需 Xcode Command Line Tools；Linux Docker 构建需 Docker）。默认 `CARGO_BUILD_JOBS=2`，可覆盖：
+依赖：Git、Rust/Cargo、Python 3（Windows 交叉编译另需 mingw-w64；macOS x64 交叉编译需 Xcode Command Line Tools；Linux Docker 构建需 Docker）。`CARGO_BUILD_JOBS` 默认按 CPU 核数推导（最多 6），可覆盖：
 
 ```sh
 CARGO_BUILD_JOBS=4 bash scripts/build-native.sh
 ```
+
+### 构建缓存与清理
+
+- 宿主机缓存：`~/.cache/cursor-bridge-engine`（`sources/` 每个标签约 20–30MB，`target/<platform>/` 每个平台约 1–2GB）；重置缓存直接删除该目录。
+- 摘要片段目录 `bin/.engine-build/` 在合并后自动清空并删除；中断后可用 `bash scripts/engine-build-common.sh merge` 补合并。
+- Docker 命名卷：`docker volume rm cursor-bridge-cargo-registry-{x64,arm64} cursor-bridge-target-{x64,arm64} cursor-bridge-source-{x64,arm64}`；构建镜像可用 `docker image rm cursor-bridge-linux-builder:bookworm` 删除（下次构建会重新生成）。
 
 ## 发布引擎资产
 
