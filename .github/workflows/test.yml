@@ -19,8 +19,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # GitHub-hosted macOS arm64 runners (what macos-latest resolves to) are
+      # capacity constrained: jobs sit in the queue and are eventually
+      # cancelled with "The job was not acquired by Runner of type hosted even
+      # after multiple attempts". The Intel (x64) macOS pool starts promptly
+      # and runs the same Node test suite, so pin it explicitly.
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-15-intel, ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
