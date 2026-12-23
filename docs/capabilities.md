@@ -62,6 +62,7 @@
 | 提交信息直连不再误走公共 Tab 服务（修复经桥接生成提交信息 HTTP 525，issue #50）；历史会话图片与工具结果图片解码兼容 Cursor 客户端 `Uint8Array` 等形态，Fork 后纯文本追问不再报 `Cursor message is missing image`，prepare 阶段脱敏诊断、缺失 Blob 重试一次、历史附件不可恢复返回 `failed_precondition`（issue #48） | ✅ 0.3.5（引擎 0.2.50） |
 | Grok Build 3.29+ 二进制协议编码 | ✅ 0.2.3 |
 | Grok Build 3.27 本地循环开关回退 | ✅ 上游 0.2.2 |
+| 根消息 JSON 固定 `role` 首位编码（匹配客户端 `{"role":"user"`/`{"role":"tool"` 前缀与 `<user_query>` 搜索）并按摘要迁移旧根 Blob：修复编辑已发送消息（含 Stop 后）重发报 `turn N is not in the model prompt`（issue #59） | ✅ 0.3.17（引擎 0.2.57） |
 
 ## 控制台、诊断与数据管理
 

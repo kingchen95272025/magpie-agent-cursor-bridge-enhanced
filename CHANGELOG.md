@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.17（修复暂停后编辑已发送消息重发报错 `turn N is not in the model prompt`；引擎 0.2.57；issue #59）
+
+- **修复（issue #59：暂停任务后编辑已发送的消息再次提交报错「无法重新提交此消息：turn N is not in the model prompt」）**：
+  - **根因**：Cursor 客户端编辑/回滚历史时按根消息 JSON 的字节前缀识别消息——`_be`（`molten/dist/engine/engine.cjs`）只在以 `{"role":"user"` 开头的根消息中搜索 JSON 转义的 `<user_query>\n{用户文本前 200 字}`，找不到即抛出该错误；`SP` 的 toolCallId 回滚替换（`{"role":"tool"` 前缀）与 `<user_info>` 路径重写同样依赖 `role` 首位。引擎 `wire_message` 原先经 `serde_json::Map` 序列化，而 `cursor-server` 目标构建未启用 `serde_json/preserve_order`（`Map = BTreeMap`），顶层键按字母序输出为 `{"content":…,"id":…,"role":"user"}`，前缀检查恒为 false，任意编辑重发都会失败（与是否 Stop 无关，取消链路无额外影响）。
+  - **引擎 0.2.57（`cursor-byok-enhanced`，commit `c699dfe`）**：`checkpoint/messages/encode.rs` 新增定序结构 `WireMessage`（`role → content → id → providerOptions`），`stable_messages` / `staged_tool_round` / `staged_final` 统一走新编码；不启用全局 `serde_json/preserve_order`，避免既有 `bridge.db` 的 `payload_json` 键序变化触发同 id 不同内容错误。`checkpoint/roots.rs::project_roots` 按 `BlobId::digest` 比对根 Blob：一致复用，不一致（旧键序 / system prompt 变化）重新 persist 并经 `SetBlobArgs` 下发；升级后旧会话下一条消息会一次性把全部根消息迁移为新键序。新增单测 `root_messages_encode_role_first_and_match_client_history_edit` 与集成测试 `server/tests/root_encoding.rs` 两项。
+  - **测试**：引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 287 + bin 13 + 集成测试全部通过）；插件 `node --test test/*.test.js` 475 项（447 通过、28 平台跳过、0 失败）。
+  - **本机实测（macOS Apple Silicon，Grok Build 3.36.4）**：旧会话发新消息后客户端会话库中的根 Blob 全部迁移为 `{"role":"…` 开头；编辑最后一条消息重发成功（同一 `user_message_id`、`turns=1` 截断历史）；发送 `sleep 120` 长命令执行中点击 Stop（日志 `cancel action received`、`pending tool call settled as interrupted`、`Run ended outcome=Cancelled`）后编辑该消息重发成功（同一 `user_message_id`、`turns=3` 截断历史）；编辑第 3 轮旧消息成功（`turns=2` 截断）。注：旧会话升级后不先发新消息而直接编辑历史消息仍会失败一次（根 Blob 尚未迁移，属客户端本地状态限制）。
+  - **插件**：版本号升至 0.3.17，构建脚本与 CI 固定 `engine-0.2.57` / `c699dfe8cb281ecc1dd7ed9ccf9802f2799b9e77`，`integrity.json` 五平台摘要与 v0.3.17 引擎资产计划更新；无插件运行时代码改动。
+  - **兼容范围**：本机 Grok Build（Cursor）3.36.4 上完成上述真机实测，`CURSOR_TESTED` 上限由 3.35.4 扩至 3.36.4（范围 3.28.x–3.36.4），README / 控制台文档与兼容性测试同步。
+- **引擎**：升级至 0.2.57（`engine-0.2.57`，commit `c699dfe8cb281ecc1dd7ed9ccf9802f2799b9e77`）；五平台重建，`engineAssets` 指向 `v0.3.17` 的 `.gz` 资产。
+- 版本号升至 0.3.17。
+
 ## 0.3.16（文档：README 精简与多文档拆分；引擎 0.2.56 不变）
 
 - **文档结构**：README 由 957 行 / 约 122 KB 精简为 320 行 / 约 21.4 KB，保留介绍、工作原理、快速上手、开发摘要、致谢与文档导航；按主题拆分与整理：

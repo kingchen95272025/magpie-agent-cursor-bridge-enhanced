@@ -64,7 +64,7 @@
 `scripts/build-native.sh`：
 
 ```text
-1. git clone --branch engine-0.2.56 --depth 1 kingchen95272025/cursor-byok-enhanced
+1. git clone --branch engine-0.2.57 --depth 1 kingchen95272025/cursor-byok-enhanced
 2. 校验 HEAD == 22b484c63422efe9b14a701b1fea59e38200afce
 3. cargo build --release --locked -p cursor-server --bin cursor-magpie-bridge
 4. 复制到 bin/，校验 --version 与 integrity.json 的 engineVersion 一致
@@ -141,8 +141,8 @@ cargo fmt --all && cargo clippy -p cursor-server --all-targets -- -D warnings
 cargo test -p cursor-server
 
 # 2. 提交、提升引擎版本并打标签
-git tag -a engine-0.2.56 -m "cursor-byok-enhanced engine 0.2.56"
-git push origin main engine-0.2.56
+git tag -a engine-0.2.57 -m "cursor-byok-enhanced engine 0.2.56"
+git push origin main engine-0.2.57
 
 # 3. 回到本仓库更新四个构建脚本与 CI 的固定标签/commit
 #    scripts/build-native*.sh、.github/workflows/test.yml
