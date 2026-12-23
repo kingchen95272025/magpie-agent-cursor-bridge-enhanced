@@ -237,19 +237,35 @@ test('cursor quit and relaunch commands cover every platform', () => {
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-launch-'));
   try {
-    for (const name of ['open', 'cursor']) {
-      const file = path.join(dir, name);
-      fs.writeFileSync(file, '#!/bin/sh\nexit 0\n');
-      fs.chmodSync(file, 0o755);
+    if (process.platform === 'win32') {
+      // POSIX PATH parsing needs POSIX separators; on a Windows host exercise
+      // the native ProgramFiles discovery instead.
+      const programs = path.join(dir, 'ProgramFiles');
+      fs.mkdirSync(path.join(programs, 'cursor'), {recursive: true});
+      const exe = path.join(programs, 'cursor', 'Cursor.exe');
+      fs.writeFileSync(exe, '');
+      const windowsLaunch = cursorLaunchFor(path.join(dir, 'home'), {
+        plat: 'win32',
+        environment: {ProgramFiles: programs}
+      });
+      assert.ok(windowsLaunch);
+      assert.equal(path.win32.normalize(windowsLaunch.command), path.win32.normalize(exe));
+      assert.deepEqual(windowsLaunch.args, []);
+    } else {
+      for (const name of ['open', 'cursor']) {
+        const file = path.join(dir, name);
+        fs.writeFileSync(file, '#!/bin/sh\nexit 0\n');
+        fs.chmodSync(file, 0o755);
+      }
+      const darwinLaunch = cursorLaunchFor('/Users/u', {plat: 'darwin', environment: {PATH: dir}});
+      assert.ok(darwinLaunch);
+      assert.deepEqual(darwinLaunch.args, ['-a', 'Cursor']);
+      assert.ok(darwinLaunch.command.endsWith('/open') || darwinLaunch.command === 'open');
+      const linuxLaunch = cursorLaunchFor('/home/u', {plat: 'linux', environment: {PATH: dir}});
+      assert.ok(linuxLaunch);
+      assert.ok(linuxLaunch.command.endsWith('/cursor') || linuxLaunch.command === 'cursor');
+      assert.equal(cursorLaunchFor('C:\\Users\\u', {plat: 'win32', environment: {}}), null);
     }
-    const darwinLaunch = cursorLaunchFor('/Users/u', {plat: 'darwin', environment: {PATH: dir}});
-    assert.ok(darwinLaunch);
-    assert.deepEqual(darwinLaunch.args, ['-a', 'Cursor']);
-    assert.ok(darwinLaunch.command.endsWith('/open') || darwinLaunch.command === 'open');
-    const linuxLaunch = cursorLaunchFor('/home/u', {plat: 'linux', environment: {PATH: dir}});
-    assert.ok(linuxLaunch);
-    assert.ok(linuxLaunch.command.endsWith('/cursor') || linuxLaunch.command === 'cursor');
-    assert.equal(cursorLaunchFor('C:\\Users\\u', {plat: 'win32', environment: {}}), null);
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});
   }
