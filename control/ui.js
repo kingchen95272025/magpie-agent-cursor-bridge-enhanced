@@ -40,6 +40,19 @@
   // declared window numeric value.
   const PRESET_CONTEXTS = Object.freeze({'200k': 200000, '356k': 356000, '500k': 500000, '800k': 800000, '1m': 1000000});
   const PRESET_EFFORTS = Object.freeze({low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max'});
+  const PRESET_FASTS = Object.freeze([['true', '开启（Fast）'], ['false', '关闭']]);
+  // Stored presets use real booleans; the select uses strings so an explicit
+  // "关闭" stays distinguishable from "跟随默认" (absent).
+  function savedPresetFastValue(savedPreset) {
+    if (savedPreset?.fast === true) return 'true';
+    if (savedPreset?.fast === false) return 'false';
+    return '';
+  }
+  function presetFastSetting(value) {
+    if (value === 'true') return true;
+    if (value === 'false') return false;
+    return undefined;
+  }
   function presetContextLabel(value) {
     const key = String(value || '').toLowerCase();
     if (Object.hasOwn(PRESET_CONTEXTS, key)) return key.toUpperCase();
@@ -52,6 +65,16 @@
       values.push(String(declared));
     }
     return values;
+  }
+  // Mirrors the engine's short_name(): keep Magpie's full "model · provider"
+  // label and only strip a trailing " · <id>" left by older catalogues, so the
+  // quick-fill default matches what an empty display-name input shows.
+  function defaultModelLabel(model) {
+    const id = String(model?.id || '');
+    const name = String(model?.name || '').trim() || id;
+    const suffix = id ? ` · ${id}` : '';
+    const stripped = suffix && name.endsWith(suffix) ? name.slice(0, -suffix.length).trim() : '';
+    return stripped || name;
   }
   const AGENT_REVIEW_BUDGETS = Object.freeze({
     economy: '省（约 50K）',
@@ -1169,14 +1192,30 @@ Rules:
         : (show.checked ? '在 Grok Build 菜单中显示' : '已从 Grok Build 菜单隐藏');
       showCell.append(show);
       const nameCell = document.createElement('td');
+      const nameWrap = document.createElement('span');
+      nameWrap.className = 'model-name-edit';
+      const defaultName = defaultModelLabel(model);
       const input = document.createElement('input');
       input.type = 'text';
       input.maxLength = 80;
       input.draggable = false;
-      input.placeholder = model.name || model.id;
+      input.placeholder = defaultName;
       input.dataset.modelId = model.id;
       input.value = savedNames[model.id] || '';
-      nameCell.append(input);
+      const defaultButton = document.createElement('button');
+      defaultButton.type = 'button';
+      defaultButton.className = 'ghost model-default-fill';
+      defaultButton.dataset.fillDefault = model.id;
+      defaultButton.textContent = '默认';
+      defaultButton.title = `填入默认显示名：${defaultName}`;
+      defaultButton.setAttribute('aria-label', `填入默认显示名 ${defaultName}`);
+      defaultButton.addEventListener('click', () => {
+        if (isBusy()) return;
+        input.value = defaultName.slice(0, input.maxLength);
+        input.focus();
+      });
+      nameWrap.append(input, defaultButton);
+      nameCell.append(nameWrap);
       const endpointCell = document.createElement('td');
       const endpointWrap = document.createElement('span');
       endpointWrap.className = 'field select model-endpoint-select';
@@ -1243,6 +1282,24 @@ Rules:
       }
       effortWrap.append(effortSelect);
       effortCell.append(effortWrap);
+      const fastCell = document.createElement('td');
+      fastCell.dataset.presetCell = '';
+      const fastWrap = document.createElement('span');
+      fastWrap.className = 'field select model-endpoint-select';
+      const fastSelect = document.createElement('select');
+      fastSelect.dataset.presetFast = model.id;
+      fastSelect.title = '该模型默认变体是否开启 Fast（更快但消耗更多用量）；Cursor 模型菜单里手动选择的偏好优先';
+      const fastChoices = [['', '跟随默认'], ...PRESET_FASTS];
+      const savedFast = savedPresetFastValue(savedPreset);
+      for (const [value, label] of fastChoices) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        if (savedFast === value) option.selected = true;
+        fastSelect.append(option);
+      }
+      fastWrap.append(fastSelect);
+      fastCell.append(fastWrap);
       const presetWarn = document.createElement('span');
       presetWarn.className = 'model-preset-warn';
       presetWarn.hidden = true;
@@ -1276,7 +1333,7 @@ Rules:
       rowSave.dataset.saveModel = model.id;
       rowSave.textContent = '保存';
       actionCell.append(rowTest, rowSave);
-      tr.append(dragCell, modelCell, showCell, nameCell, endpointCell, contextCell, effortCell, actionCell);
+      tr.append(dragCell, modelCell, showCell, nameCell, endpointCell, contextCell, effortCell, fastCell, actionCell);
       rows.push(tr);
     }
     body.replaceChildren(...rows);
@@ -1290,7 +1347,7 @@ Rules:
       ? `${rows.length} 个模型${custom ? ` · ${custom} 个自定义` : ''}${hiddenCount ? ` · ${hiddenCount} 个隐藏` : ''}${unconnectedCount ? ` · ${unconnectedCount} 个未连接` : ''}`
       : '当前没有模型目录';
     $('modelNamesHint').textContent = rows.length
-      ? '拖动排序、勾选「菜单」、设置显示名与请求格式；显示名请避免与官方模型同名；「未连接」模型不会出现在 Grok Build 菜单。'
+      ? '拖动排序、勾选「菜单」、设置显示名、请求格式与预设；显示名请避免与官方模型同名；显示名列点「默认」可快速填入 Magpie 原名；「未连接」模型不会出现在 Grok Build 菜单。'
       : '当前没有可用的模型目录；连接模型或刷新页面后即可在这里自定义显示名。';
     filterModelRows();
   }
@@ -1765,7 +1822,7 @@ Rules:
       if (value) modelEndpoints[id] = value;
       else delete modelEndpoints[id];
     }
-    // Per-model Context/Effort presets; an empty pair removes the model's
+    // Per-model Context/Effort/Fast presets; an empty set removes the model's
     // preset so its default variant follows the computed catalogue default.
     const modelPresets = {...(values.modelPresets || {})};
     for (const row of document.querySelectorAll('#modelNameRows tr')) {
@@ -1773,10 +1830,12 @@ Rules:
       if (!id) continue;
       const context = row.querySelector('select[data-preset-context]')?.value || '';
       const effort = row.querySelector('select[data-preset-effort]')?.value || '';
-      if (context || effort) {
+      const fast = presetFastSetting(row.querySelector('select[data-preset-fast]')?.value || '');
+      if (context || effort || fast !== undefined) {
         modelPresets[id] = {
           ...(context ? {context} : {}),
-          ...(effort ? {effort} : {})
+          ...(effort ? {effort} : {}),
+          ...(fast !== undefined ? {fast} : {})
         };
       } else {
         delete modelPresets[id];
@@ -1787,7 +1846,7 @@ Rules:
     const previousEndpoints = values.modelEndpoints || {};
     const endpointsChanged = [...new Set([...Object.keys(previousEndpoints), ...Object.keys(modelEndpoints)])]
       .some((id) => (previousEndpoints[id] || '') !== (modelEndpoints[id] || ''));
-    busy = '保存模型显示名';
+    busy = '保存模型设置';
     setBusy(true);
     $('modelNamesStatus').textContent = '正在保存…';
     const result = await saveModelSettings(
@@ -1834,13 +1893,16 @@ Rules:
     // The preset selects live in the same row, so a row save submits them too.
     const contextSelect = row.querySelector('select[data-preset-context]');
     const effortSelect = row.querySelector('select[data-preset-effort]');
+    const fastSelect = row.querySelector('select[data-preset-fast]');
     const presets = {...(values.modelPresets || {})};
     const nextContext = contextSelect?.value || '';
     const nextEffort = effortSelect?.value || '';
-    if (nextContext || nextEffort) {
+    const nextFast = presetFastSetting(fastSelect?.value || '');
+    if (nextContext || nextEffort || nextFast !== undefined) {
       presets[id] = {
         ...(nextContext ? {context: nextContext} : {}),
-        ...(nextEffort ? {effort: nextEffort} : {})
+        ...(nextEffort ? {effort: nextEffort} : {}),
+        ...(nextFast !== undefined ? {fast: nextFast} : {})
       };
     } else {
       delete presets[id];
@@ -1862,6 +1924,7 @@ Rules:
       const savedPreset = result.settings.modelPresets?.[id] || {};
       if (contextSelect) contextSelect.value = savedPreset.context || '';
       if (effortSelect) effortSelect.value = savedPreset.effort || '';
+      if (fastSelect) fastSelect.value = savedPresetFastValue(savedPreset);
       if (endpointChanged) {
         showEndpointSavedDialog();
         $('modelNamesStatus').textContent = '请求格式已保存：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型';

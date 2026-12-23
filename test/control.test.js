@@ -1742,6 +1742,21 @@ test('console model display-name card warns against official model name collisio
   assert.match(html, /data-tip="[^"]*自定义显示名（别名）原样显示，不自动追加供应商/);
 });
 
+test('console model card renames to 模型 and adds Fast preset and default-name fill controls', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  assert.match(html, /<details id="modelNamesCard"[^>]*>[\s\S]*?<h2>模型<\/h2>/);
+  assert.match(html, /<th>Fast 预设<\/th>/);
+  assert.match(html, /data-tip="[^"]*Context 预设、Effort 预设与 Fast 预设决定该模型默认变体/);
+  assert.match(ui, /PRESET_FASTS/);
+  assert.match(ui, /dataset\.presetFast = model\.id/);
+  assert.match(ui, /data-preset-fast/);
+  assert.match(ui, /dataset\.fillDefault = model\.id/);
+  assert.match(ui, /defaultButton\.textContent = '默认'/);
+  assert.match(ui, /input\.value = defaultName\.slice\(0, input\.maxLength\)/);
+  assert.match(ui, /fast !== undefined \? \{fast\} : \{\}/);
+});
+
 test('console exposes a Windows certificate install fallback button', () => {
   const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
   const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');

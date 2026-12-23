@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.22（控制台「模型」卡片：改名、Fast 预设列与显示名快速填入默认值；引擎 0.2.62）
+
+- **控制台「模型」卡片（原「模型显示名」）**：
+  - **改名**：卡片标题由「模型显示名」改为「模型」，摘要、说明文案、`data-tip` 与文档同步；`agent.js` 插件说明同步。
+  - **Fast 预设列**：表格新增「Fast 预设」下拉（跟随默认 / 开启（Fast）/ 关闭），与 Context / Effort 预设一致随行内「保存」或「保存全部」写入 `bridge-settings.json` 的 `modelPresets[id].fast`（布尔值；缺省跟随引擎默认非 Fast）；`applyModelPreferences` 为每个模型写入 `preset.fast`（`"true"` / `"false"` / `""`），旧引擎忽略该键，新引擎据此区分显式清除。
+  - **显示名快速填入**：显示名列输入框旁新增「默认」按钮，点击把 Magpie 原名快速填入输入框（按引擎 `short_name` 规则仅剥离旧目录末尾 ` · 模型ID` 段，可继续修改或保存；留空仍跟随原名）；输入框 placeholder 同步使用同一默认名。
+  - **测试**：`test/bridge-settings.test.js` 新增 Fast 预设规范化/严格校验/目录透传断言；`test/control.test.js` 新增卡片标题、Fast 列、默认按钮静态断言；插件 `node --test test/*.test.js` 480 项（424 通过、56 平台跳过、0 失败）。
+- **引擎 0.2.62（`cursor-byok-enhanced`，commit `6e0094f`）**：
+  - `effective.json` `preset.fast`（缺失=保留已存值兼容旧插件，空串=清除，`"true"`/`"false"`=设置）；`ModelConfigInput/ModelConfig` 增加 `preset_fast`（兼容 `on`/`off`/`1`/`0`）；迁移 `0014_model_preset_fast.sql` 为 `model_configs` 增加 `preset_fast`；`replace_bridge_models` 目录重建保留未携带的既有 Fast 预设、空串清除、有值写入。
+  - `available_model()` 将合法 Fast 预设作为默认变体（`fast == default_fast`），非法值 warn 回退 `false`；`ModelSpec` 增加 `latency_explicit`，Cursor 请求显式 `fast` 参数（含 `fast=false`）优先，未携带时 `ModelConfig::configure()` 才应用 `preset_fast`。
+  - 引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings` 通过；`cargo test --locked -p cursor-server` 在 Linux 容器中 lib 303 + bin 14 及集成测试通过（Windows CRLF 工作区下 `prefix_stability` / `root_encoding` 3 项既有模板换行敏感失败，与本次改动无关）。
+- **插件**：版本号升至 0.3.22，构建脚本与 CI 固定 `engine-0.2.62` / `6e0094fa10eb5d806e01037f4da068d3762fcfd9`，五平台引擎重建，`integrity.json` 摘要与 v0.3.22 资产计划更新；`CHANGELOG` / `README` / `docs` 同步。
+- 版本号升至 0.3.22。
+
 ## 0.3.21（继续历史会话 checkpoint 发布报 SQLite 787 外键失败修复；issue #61；引擎 0.2.61）
 
 - **修复（issue #61：v0.3.19 起，继续已有长会话发送新消息时 Agent 中断并显示 Server error，日志 `failed to build or publish Cursor checkpoint` / `(code: 787) FOREIGN KEY constraint failed`，重试与 resume 仍失败）**：

@@ -279,7 +279,7 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .settings-card > form { padding: 4px 16px 16px; }
 .settings-intro { margin: 0; }
 
-/* ---------- 组件层：模型显示名 ---------- */
+/* ---------- 组件层：模型 ---------- */
 .model-names-body { display: flex; flex-direction: column; gap: 10px; padding: 4px 16px 16px; }
 .model-names-hint { display: flex; align-items: flex-start; gap: 2px; }
 .model-names-hint .tip { flex: none; margin-top: 2px; }
@@ -304,7 +304,9 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .model-names-table th:nth-child(7),
 .model-names-table td:nth-child(7) { width: 104px; }
 .model-names-table th:nth-child(8),
-.model-names-table td:nth-child(8) { width: 124px; text-align: right; }
+.model-names-table td:nth-child(8) { width: 104px; }
+.model-names-table th:nth-child(9),
+.model-names-table td:nth-child(9) { width: 124px; text-align: right; }
 .model-names-table .model-endpoint-select { display: block; width: 100%; max-width: 150px; height: 28px; }
 .model-names-table .model-endpoint-select select { width: 100%; min-width: 0; height: 28px; padding: 0 26px 0 9px; font-size: 11.5px; }
 .model-names-table .model-endpoint-select::after { right: 10px; }
@@ -322,6 +324,9 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .model-names-table .model-name-wrap .model-label { min-width: 0; }
 .model-offline-tag { flex: none; display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; line-height: 1.4; color: var(--amber); border: 1px solid var(--warn-line); background: var(--warn-wash); white-space: nowrap; }
 .model-names-table input[type="text"] { width: 100%; max-width: 460px; height: 28px; }
+.model-names-table .model-name-edit { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.model-names-table .model-name-edit input[type="text"] { flex: 1; min-width: 0; }
+.model-names-table .model-default-fill { flex: none; height: 28px; padding: 0 8px; font-size: 11.5px; color: var(--magpie-muted, var(--muted)); }
 .model-names-table tbody tr:last-child td { border-bottom: 0; }
 .model-names-table tbody tr:hover { background: var(--surface-2); }
 .settings .form-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

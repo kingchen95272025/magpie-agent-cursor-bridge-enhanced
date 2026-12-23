@@ -290,7 +290,7 @@ test('model endpoints ride the catalogue only when explicitly set', () => {
     {id: 'a', name: 'A'},
     {id: 'b', name: 'B'}
   ];
-  const emptyPreset = {context: '', effort: ''};
+  const emptyPreset = {context: '', effort: '', fast: ''};
   // No endpoint configured: models stay untouched (no endpoint field).
   assert.deepEqual(applyModelPreferences(models, {}), [
     {id: 'a', name: 'A', preset: emptyPreset},
@@ -307,9 +307,10 @@ test('model endpoints ride the catalogue only when explicitly set', () => {
 test('model presets normalize, validate strictly and ride the catalogue', (t) => {
   const root = setup(t);
   assert.deepEqual(
-    normalize({modelPresets: {' group/opus ': {context: '200K', effort: 'Medium'}}}).modelPresets,
-    {'group/opus': {context: '200k', effort: 'medium'}}
+    normalize({modelPresets: {' group/opus ': {context: '200K', effort: 'Medium', fast: true}}}).modelPresets,
+    {'group/opus': {context: '200k', effort: 'medium', fast: true}}
   );
+  assert.deepEqual(normalize({modelPresets: {a: {fast: false}}}).modelPresets, {a: {fast: false}});
   // A numeric value equal to a standard option canonicalises to its spelling.
   assert.deepEqual(normalize({modelPresets: {a: {context: '1000000'}}}).modelPresets, {a: {context: '1m'}});
   // Other numeric values stay verbatim (valid only while the model declares them).
@@ -317,15 +318,17 @@ test('model presets normalize, validate strictly and ride the catalogue', (t) =>
     normalize({modelPresets: {a: {context: '128000', effort: ''}}}).modelPresets,
     {a: {context: '128000'}}
   );
-  assert.deepEqual(normalize({modelPresets: {a: {context: '', effort: ''}}}).modelPresets, {});
+  assert.deepEqual(normalize({modelPresets: {a: {context: '', effort: '', fast: ''}}}).modelPresets, {});
 
-  assert.equal(write(root, {modelPresets: {'group/opus': {context: '1m', effort: 'medium'}}}).modelPresets['group/opus'].effort, 'medium');
-  assert.deepEqual(read(root).modelPresets, {'group/opus': {context: '1m', effort: 'medium'}});
+  assert.equal(write(root, {modelPresets: {'group/opus': {context: '1m', effort: 'medium', fast: true}}}).modelPresets['group/opus'].effort, 'medium');
+  assert.deepEqual(read(root).modelPresets, {'group/opus': {context: '1m', effort: 'medium', fast: true}});
+  assert.equal(write(root, {modelPresets: {a: {fast: false}}}).modelPresets.a.fast, false);
   assert.throws(() => write(root, {modelPresets: {a: {context: 'huge'}}}), /Context 预设需为/);
   assert.throws(() => write(root, {modelPresets: {a: {context: '0'}}}), /Context 预设需为/);
   assert.throws(() => write(root, {modelPresets: {a: {effort: 'turbo'}}}), /Effort 预设需为/);
+  assert.throws(() => write(root, {modelPresets: {a: {fast: 'on'}}}), /Fast 预设需为/);
   assert.throws(() => write(root, {modelPresets: {a: {context: 200}}}), /Context 预设需为文本/);
-  assert.throws(() => write(root, {modelPresets: []}), /模型 ID → \{context, effort\}/);
+  assert.throws(() => write(root, {modelPresets: []}), /模型 ID → \{context, effort, fast\}/);
 
   assert.deepEqual(supportedPresetContexts(1000000).includes('1m'), true);
   assert.deepEqual(supportedPresetContexts(128000).includes('128000'), true);
@@ -334,11 +337,12 @@ test('model presets normalize, validate strictly and ride the catalogue', (t) =>
   assert.deepEqual(presetSupported({context: '128000'}, 128000), {context: true, effort: true});
   assert.deepEqual(presetSupported({effort: 'max'}, null), {context: true, effort: true});
 
-  const models = [{id: 'a', name: 'A'}, {id: 'b', name: 'B'}];
-  const out = applyModelPreferences(models, {modelPresets: {a: {context: '200k', effort: 'low'}}});
-  assert.deepEqual(out[0].preset, {context: '200k', effort: 'low'});
+  const models = [{id: 'a', name: 'A'}, {id: 'b', name: 'B'}, {id: 'c', name: 'C'}];
+  const out = applyModelPreferences(models, {modelPresets: {a: {context: '200k', effort: 'low', fast: true}, c: {fast: false}}});
+  assert.deepEqual(out[0].preset, {context: '200k', effort: 'low', fast: 'true'});
+  assert.deepEqual(out[2].preset, {context: '', effort: '', fast: 'false'});
   // Always present so an explicit clear is distinguishable from an old catalogue.
-  assert.deepEqual(out[1].preset, {context: '', effort: ''});
+  assert.deepEqual(out[1].preset, {context: '', effort: '', fast: ''});
 });
 
 

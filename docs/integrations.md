@@ -54,7 +54,7 @@ api_backend = "chat_completions"
 context_window = 1000000
 ```
 
-接管后 `grok models` 会列出全部 Magpie 模型，`grok -m magpie-group-opus` 直接对话。桥接启动时 supervisor 按 `connection.json` 自动写入并随模型目录更新，桥接断开时移除该块、恢复官方菜单。控制台「Grok CLI 接管」卡片提供一键接管/恢复、复制启动命令，设置区「接管 Grok CLI」可即时开关；开关状态保存在 `bridge-settings.json` 的 `grokTakeover`，关闭后不会被后台重连悄悄打开。「模型显示名」中的名称、排序与隐藏列表同样作用于 grok 菜单。
+接管后 `grok models` 会列出全部 Magpie 模型，`grok -m magpie-group-opus` 直接对话。桥接启动时 supervisor 按 `connection.json` 自动写入并随模型目录更新，桥接断开时移除该块、恢复官方菜单。控制台「Grok CLI 接管」卡片提供一键接管/恢复、复制启动命令，设置区「接管 Grok CLI」可即时开关；开关状态保存在 `bridge-settings.json` 的 `grokTakeover`，关闭后不会被后台重连悄悄打开。「模型」卡片中的名称、排序与隐藏列表同样作用于 grok 菜单。
 
 **官方模型共存边界**：Grok 2.0.9 在存在自定义模型时不再请求官方模型目录，菜单无法同时显示 `grok-4.7` 与 Magpie 模型（`[models] default` 指向哪一侧，目录就只显示哪一侧）；接管期间官方 `grok-4.7` 仍可用 `grok -m grok-4.7` 或 `/model grok-4.7` 选择。Cursor CLI 侧不受此限制：设置区「显示 Grok Build 官方模型」开启后，`cursor-agent` 与 IDE 共用「官方 + Magpie」合并目录。Orca 的 Grok 聊天读取同一份 `config.toml`，随配置自动生效，无需单独接管。
 

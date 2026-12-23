@@ -10,7 +10,7 @@
 2. [强制重置](#强制重置)
 3. [运行模式](#运行模式)
 4. [可编辑参数](#可编辑参数)
-5. [模型显示名、顺序、隐藏、请求格式与预设](#模型显示名顺序隐藏请求格式与预设)
+5. [模型（显示名、顺序、隐藏、请求格式与预设）](#模型显示名顺序隐藏请求格式与预设)
 6. [快捷入口](#快捷入口)
 7. [日志与诊断](#日志与诊断)
 8. [Grok Build 存储](#grok-build-存储)
@@ -54,16 +54,16 @@
 - 保留策略由 supervisor 启动独立子进程后台分批执行，不占用主循环、不中断对话、不执行 VACUUM；结果写入 `retention.json` 并显示在控制台「自动清理」一栏。
 - `orcaTakeover` 是持久意图：保存后立即应用；Orca 运行中则在它退出后由 supervisor 自动完成，重跑 setup 也遵循该值。
 
-## 模型显示名、顺序、隐藏、请求格式与预设
+## 模型（显示名、顺序、隐藏、请求格式与预设）
 
-- 独立的「模型显示名」折叠卡片，默认收起，展开才读取模型目录。
-- 每个模型一行：拖动行首 `⋮⋮` 调整顺序；勾选「菜单」决定是否在 Grok Build 中显示；填写显示名；选择请求格式（未设置 / OpenAI chat-completions / Responses / Anthropic）；设置默认 **Context 预设** 与 **Effort 预设**（跟随默认 / 标准 Context 5 档或模型声明窗口数值 / Low…Max）；行内「保存」更新该行名称、请求格式与预设；「测试」向 Magpie 网关发送一条极短请求并显示延迟。
-- Context / Effort 预设决定该模型默认变体：新会话以及未在 Grok Build 模型菜单里手动选择过的客户端按预设发送；在 Grok Build 模型菜单里手动改过的偏好（按模型哈希保存在 Cursor 本地）优先级更高，不会被预设或更新覆盖。预设保存在 `bridge-settings.json` 与引擎 `model_configs`，插件/引擎更新、重启桥接后保留，不被模型目录重新生成的默认值覆盖。若更新后模型不再支持所选档位（例如自定义数值 Context 与声明窗口不再一致），该行显示「已不受当前模型支持，将回退默认」，引擎回退默认并记录 `model preset is not supported` 日志。
+- 独立的「模型」折叠卡片，默认收起，展开才读取模型目录。
+- 每个模型一行：拖动行首 `⋮⋮` 调整顺序；勾选「菜单」决定是否在 Grok Build 中显示；填写显示名（输入框旁「默认」按钮可把 Magpie 原名快速填入输入框，可继续修改；留空表示跟随 Magpie 原名）；选择请求格式（未设置 / OpenAI chat-completions / Responses / Anthropic）；设置默认 **Context 预设**、**Effort 预设** 与 **Fast 预设**（跟随默认 / 标准 Context 5 档或模型声明窗口数值 / Low…Max / 开启 Fast 或关闭）；行内「保存」更新该行名称、请求格式与预设；「测试」向 Magpie 网关发送一条极短请求并显示延迟。
+- Context / Effort / Fast 预设决定该模型默认变体：新会话以及未在 Grok Build 模型菜单里手动选择过的客户端按预设发送；在 Grok Build 模型菜单里手动改过的偏好（按模型哈希保存在 Cursor 本地）优先级更高，不会被预设或更新覆盖。Fast 预设开启后默认变体带 Fast（更快但消耗更多用量），选择「关闭」固定不使用 Fast。预设保存在 `bridge-settings.json` 与引擎 `model_configs`，插件/引擎更新、重启桥接后保留，不被模型目录重新生成的默认值覆盖。若更新后模型不再支持所选档位（例如自定义数值 Context 与声明窗口不再一致），该行显示「已不受当前模型支持，将回退默认」，引擎回退默认并记录 `model preset is not supported` 日志。
 - 顶部搜索框可按模型 ID 或名称过滤；底部「保存全部」一次保存名称、顺序、隐藏项、请求格式与预设。
 - 表格按 `modelOrder` 渲染（与 Grok Build 菜单一致，未列入的按目录顺序跟随）。不在 Magpie 已选/连接目录（`pickedModels`）中的模型显示「未连接」徽标，不会出现在 Grok Build 菜单，需先在 Magpie 的 Agents 页面为 Grok Build 勾选。
 - Grok Build 自带 Settings → Models 的开关是 Cursor 本地状态，独立于本卡片的「菜单」勾选（关闭的模型会被 Cursor 排到列表末尾并隐藏）。
 - 当前连接选中的模型作为默认模型（引擎 0.2.32 起通过显式默认模型提供，不再强制排在菜单第一位）；当前选中的模型即使被隐藏也始终保留，避免路由失效。
-- 配置写入 `bridge-settings.json` 的 `modelNames`、`modelOrder`、`modelHidden` 与 `modelEndpoints`，只影响传给引擎的目录，模型 ID、路由、计费与连接语义不变。
+- 配置写入 `bridge-settings.json` 的 `modelNames`、`modelOrder`、`modelHidden`、`modelEndpoints` 与 `modelPresets`，只影响传给引擎的目录，模型 ID、路由、计费与连接语义不变。
 - 请求格式未设置时保持桥接默认（OpenAI Responses 协议），只有显式选择后才改变该模型的协议；选择 Anthropic 时桥接只做协议映射，不额外附加 thinking 或 effort，思考档位仍由 Cursor 请求决定。
 - 模型 ID 由请求 URL 参与计算，切换请求格式后会重新生成该模型 ID；保存后需到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID。
 - 保存后 supervisor 更新 `effective.json`，引擎热更新模型目录，约 2–4 秒生效。
