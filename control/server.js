@@ -603,7 +603,9 @@ export async function magpieCatalogue(home) {
       id: entry.id,
       name: typeof entry.magpie_label === 'string' && entry.magpie_label
         ? entry.magpie_label
-        : (typeof entry.display_name === 'string' && entry.display_name ? entry.display_name : entry.id)
+        : (typeof entry.display_name === 'string' && entry.display_name ? entry.display_name : entry.id),
+      // Declared context window (tokens) used to validate numeric Context presets.
+      context: Number.isFinite(entry.context_window) && entry.context_window > 0 ? entry.context_window : null
     }));
 }
 

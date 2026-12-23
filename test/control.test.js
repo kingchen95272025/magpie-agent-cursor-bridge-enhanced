@@ -272,7 +272,7 @@ test('console lists Magpie models and connects the agent in one click', async (t
       return;
     }
     res.end(JSON.stringify({data: [
-      {id: 'group/opus', magpie_label: 'Opus · Group', display_name: 'Opus'},
+      {id: 'group/opus', magpie_label: 'Opus · Group', display_name: 'Opus', context_window: 1000000},
       {id: 'group/sonnet', display_name: 'Sonnet'}
     ]}));
   });
@@ -307,8 +307,8 @@ test('console lists Magpie models and connects the agent in one click', async (t
   const catalogue = JSON.parse((await request(port, {path: '/api/agent/models', headers})).body);
   assert.equal(catalogue.ok, true);
   assert.deepEqual(catalogue.models, [
-    {id: 'group/opus', name: 'Opus · Group'},
-    {id: 'group/sonnet', name: 'Sonnet'}
+    {id: 'group/opus', name: 'Opus · Group', context: 1000000},
+    {id: 'group/sonnet', name: 'Sonnet', context: null}
   ]);
 
   const connected = JSON.parse((await request(port, {
@@ -521,7 +521,7 @@ test('control settings validate and are written to the bridge root', async (t) =
   assert.equal(badAutoReview.status, 400);
   assert.match(badAutoReview.body, /必须指定模型/);
 
-  const expected = {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'off', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 20, gatewayGraceSeconds: 90, logLimitMB: 6, tracesRetentionDays: 14, sessionsRetentionDays: 30, modelNames: {'group/opus': 'Opus 4.5'}, modelOrder: ['group/sonnet', 'group/opus'], modelHidden: ['group/sonnet'], modelEndpoints: {'group/opus': 'chat'}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}};
+  const expected = {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'off', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 20, gatewayGraceSeconds: 90, logLimitMB: 6, tracesRetentionDays: 14, sessionsRetentionDays: 30, modelNames: {'group/opus': 'Opus 4.5'}, modelOrder: ['group/sonnet', 'group/opus'], modelHidden: ['group/sonnet'], modelEndpoints: {'group/opus': 'chat'}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}};
   const good = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify(expected)});
   assert.equal(good.status, 200);
   assert.deepEqual(JSON.parse(good.body).settings, expected);
@@ -539,6 +539,7 @@ test('control settings validate and are written to the bridge root', async (t) =
   assert.deepEqual(merged.modelNames, expected.modelNames);
   assert.deepEqual(merged.modelHidden, expected.modelHidden);
   assert.deepEqual(merged.modelEndpoints, expected.modelEndpoints);
+  assert.deepEqual(merged.modelPresets, expected.modelPresets);
 
   const protocol = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({httpProtocol: 'http2'})});
   assert.equal(protocol.status, 200);

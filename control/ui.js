@@ -35,6 +35,24 @@
     'daemon-log': 'grok-agents daemon 日志',
     'legacy-network-log': '旧版 Agent Host 网络日志'
   };
+  // Mirrors lib/bridge-settings.js `modelPresetContexts` / `modelPresetEfforts`
+  // and the native catalogue rule: standard Context values plus the model's
+  // declared window numeric value.
+  const PRESET_CONTEXTS = Object.freeze({'200k': 200000, '356k': 356000, '500k': 500000, '800k': 800000, '1m': 1000000});
+  const PRESET_EFFORTS = Object.freeze({low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max'});
+  function presetContextLabel(value) {
+    const key = String(value || '').toLowerCase();
+    if (Object.hasOwn(PRESET_CONTEXTS, key)) return key.toUpperCase();
+    return String(value || '');
+  }
+  function presetContextsFor(model) {
+    const values = [...Object.keys(PRESET_CONTEXTS)];
+    const declared = Number(model?.context);
+    if (Number.isFinite(declared) && declared > 0 && !Object.values(PRESET_CONTEXTS).includes(declared)) {
+      values.push(String(declared));
+    }
+    return values;
+  }
   const AGENT_REVIEW_BUDGETS = Object.freeze({
     economy: '省（约 50K）',
     standard: '标准（约 100K）',
@@ -1084,6 +1102,7 @@ Rules:
     const body = $('modelNameRows');
     const savedNames = saved?.modelNames || {};
     const savedEndpoints = saved?.modelEndpoints || {};
+    const savedPresets = saved?.modelPresets || {};
     const hidden = new Set(saved?.modelHidden || []);
     const connectedSet = Array.isArray(connected) ? new Set(connected) : null;
     const seen = new Set();
@@ -1179,6 +1198,71 @@ Rules:
       }
       endpointWrap.append(endpoint);
       endpointCell.append(endpointWrap);
+      // Per-model default Context / Effort preset. The engine marks the chosen
+      // combination as the default variant; a Cursor-side manual selection
+      // still wins for that client. Unsupported values fall back with a hint.
+      const savedPreset = savedPresets[model.id] || {};
+      const allowedContexts = presetContextsFor(model);
+      const contextCell = document.createElement('td');
+      contextCell.dataset.presetCell = '';
+      const contextWrap = document.createElement('span');
+      contextWrap.className = 'field select model-endpoint-select';
+      const contextSelect = document.createElement('select');
+      contextSelect.dataset.presetContext = model.id;
+      contextSelect.title = '该模型默认变体使用的 Context 档位；Cursor 模型菜单里手动选择的偏好优先';
+      const contextChoices = [['', '跟随默认'], ...allowedContexts.map((value) => [value, presetContextLabel(value)])];
+      if (savedPreset.context && !allowedContexts.includes(savedPreset.context)) {
+        contextChoices.push([savedPreset.context, `${presetContextLabel(savedPreset.context)}（不支持）`]);
+      }
+      for (const [value, label] of contextChoices) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        if ((savedPreset.context || '') === value) option.selected = true;
+        contextSelect.append(option);
+      }
+      contextWrap.append(contextSelect);
+      contextCell.append(contextWrap);
+      const effortCell = document.createElement('td');
+      effortCell.dataset.presetCell = '';
+      const effortWrap = document.createElement('span');
+      effortWrap.className = 'field select model-endpoint-select';
+      const effortSelect = document.createElement('select');
+      effortSelect.dataset.presetEffort = model.id;
+      effortSelect.title = '该模型默认变体使用的思考程度（Effort）';
+      const effortChoices = [['', '跟随默认'], ...Object.entries(PRESET_EFFORTS)];
+      if (savedPreset.effort && !Object.hasOwn(PRESET_EFFORTS, savedPreset.effort)) {
+        effortChoices.push([savedPreset.effort, `${savedPreset.effort}（不支持）`]);
+      }
+      for (const [value, label] of effortChoices) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        if ((savedPreset.effort || '') === value) option.selected = true;
+        effortSelect.append(option);
+      }
+      effortWrap.append(effortSelect);
+      effortCell.append(effortWrap);
+      const presetWarn = document.createElement('span');
+      presetWarn.className = 'model-preset-warn';
+      presetWarn.hidden = true;
+      const refreshPresetWarning = () => {
+        const context = contextSelect.value;
+        const effort = effortSelect.value;
+        const parts = [];
+        if (context && !allowedContexts.includes(context)) {
+          parts.push(`Context 预设 ${presetContextLabel(context)} 已不受当前模型支持，将回退默认`);
+        }
+        if (effort && !Object.hasOwn(PRESET_EFFORTS, effort)) {
+          parts.push(`Effort 预设 ${effort} 已不受当前模型支持，将回退默认`);
+        }
+        presetWarn.hidden = parts.length === 0;
+        presetWarn.textContent = parts.join('；');
+      };
+      contextSelect.addEventListener('change', refreshPresetWarning);
+      effortSelect.addEventListener('change', refreshPresetWarning);
+      refreshPresetWarning();
+      contextCell.append(presetWarn);
       const actionCell = document.createElement('td');
       actionCell.className = 'action-col';
       const rowTest = document.createElement('button');
@@ -1192,7 +1276,7 @@ Rules:
       rowSave.dataset.saveModel = model.id;
       rowSave.textContent = '保存';
       actionCell.append(rowTest, rowSave);
-      tr.append(dragCell, modelCell, showCell, nameCell, endpointCell, actionCell);
+      tr.append(dragCell, modelCell, showCell, nameCell, endpointCell, contextCell, effortCell, actionCell);
       rows.push(tr);
     }
     body.replaceChildren(...rows);
@@ -1634,6 +1718,7 @@ Rules:
         modelOrder: values.modelOrder,
         modelHidden: values.modelHidden,
         modelEndpoints: values.modelEndpoints,
+        modelPresets: values.modelPresets,
         ...overrides
       }});
       if (lastOverview?.settings) lastOverview.settings.values = result.settings;
@@ -1680,6 +1765,23 @@ Rules:
       if (value) modelEndpoints[id] = value;
       else delete modelEndpoints[id];
     }
+    // Per-model Context/Effort presets; an empty pair removes the model's
+    // preset so its default variant follows the computed catalogue default.
+    const modelPresets = {...(values.modelPresets || {})};
+    for (const row of document.querySelectorAll('#modelNameRows tr')) {
+      const id = row.dataset.modelId;
+      if (!id) continue;
+      const context = row.querySelector('select[data-preset-context]')?.value || '';
+      const effort = row.querySelector('select[data-preset-effort]')?.value || '';
+      if (context || effort) {
+        modelPresets[id] = {
+          ...(context ? {context} : {}),
+          ...(effort ? {effort} : {})
+        };
+      } else {
+        delete modelPresets[id];
+      }
+    }
     // Request formats feed the engine's model hash, so changing one retires the
     // old model id: the user must refresh Cursor's model list and pick again.
     const previousEndpoints = values.modelEndpoints || {};
@@ -1689,8 +1791,8 @@ Rules:
     setBusy(true);
     $('modelNamesStatus').textContent = '正在保存…';
     const result = await saveModelSettings(
-      {modelNames: names, modelOrder: visibleModelOrder(values.modelOrder), modelHidden, modelEndpoints},
-      '已保存全部显示名、顺序、菜单显示与请求格式'
+      {modelNames: names, modelOrder: visibleModelOrder(values.modelOrder), modelHidden, modelEndpoints, modelPresets},
+      '已保存全部显示名、顺序、菜单显示、请求格式与预设'
     );
     busy = null;
     setBusy(false);
@@ -1729,20 +1831,37 @@ Rules:
     if (nextEndpoint) endpoints[id] = nextEndpoint;
     else delete endpoints[id];
     const endpointChanged = previousEndpoint !== nextEndpoint;
+    // The preset selects live in the same row, so a row save submits them too.
+    const contextSelect = row.querySelector('select[data-preset-context]');
+    const effortSelect = row.querySelector('select[data-preset-effort]');
+    const presets = {...(values.modelPresets || {})};
+    const nextContext = contextSelect?.value || '';
+    const nextEffort = effortSelect?.value || '';
+    if (nextContext || nextEffort) {
+      presets[id] = {
+        ...(nextContext ? {context: nextContext} : {}),
+        ...(nextEffort ? {effort: nextEffort} : {})
+      };
+    } else {
+      delete presets[id];
+    }
     busy = '保存模型设置';
     setBusy(true);
     $('modelNamesStatus').textContent = '正在保存…';
     const result = await saveModelSettings(
-      {modelNames: names, modelEndpoints: endpoints},
+      {modelNames: names, modelEndpoints: endpoints, modelPresets: presets},
       endpointChanged
         ? `已保存 ${input.placeholder || id} 的显示名与请求格式`
-        : `已保存 ${input.placeholder || id} 的显示名`
+        : `已保存 ${input.placeholder || id} 的显示名与预设`
     );
     busy = null;
     setBusy(false);
     if (result) {
       input.value = result.settings.modelNames?.[id] || '';
       if (select) select.value = result.settings.modelEndpoints?.[id] || '';
+      const savedPreset = result.settings.modelPresets?.[id] || {};
+      if (contextSelect) contextSelect.value = savedPreset.context || '';
+      if (effortSelect) effortSelect.value = savedPreset.effort || '';
       if (endpointChanged) {
         showEndpointSavedDialog();
         $('modelNamesStatus').textContent = '请求格式已保存：请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型';

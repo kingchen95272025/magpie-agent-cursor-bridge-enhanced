@@ -269,18 +269,18 @@
 
   <details id="modelNamesCard" class="card model-names-card">
     <summary>
-      <span class="model-names-title"><h2>模型显示名</h2><span class="hint">仅改 Grok Build 菜单显示，不改模型 ID、路由与计费</span></span>
+      <span class="model-names-title"><h2>模型显示名</h2><span class="hint">菜单显示、请求格式与默认 Context / Effort 预设；不改模型 ID 与路由</span></span>
       <span id="modelNamesState" class="hint model-names-state">展开后编辑</span>
     </summary>
     <div class="model-names-body">
       <div class="model-names-hint">
-        <span id="modelNamesHint" class="hint">拖动排序、勾选「菜单」、设置显示名与请求格式；显示名请避免与官方模型同名；「未连接」模型不会出现在 Grok Build 菜单。</span>
-        <span class="tip" role="button" tabindex="0" aria-label="模型显示名说明" data-tip="名称、菜单勾选、排序与请求格式只影响 Grok Build 的模型菜单和发给 Magpie 的请求协议，不改变模型 ID、路由与计费；显示名留空使用 Magpie 原名：按「模型名 · 供应商」完整显示（如「GPT-5.6 Sol · 供应商」），多个供应商共用同名模型时可凭供应商区分，仅去掉末尾的模型 ID 段。自定义显示名（别名）原样显示，不自动追加供应商，填什么就显示什么。自定义显示名请避免与 Grok Build 官方模型显示名同名：同名时菜单与 Settings → Models 会出现两个同名项，容易关闭了其中一项却仍看到另一个同名模型。开启「显示 Grok Build 官方模型」时请特别注意。标记「未连接」的模型未在 Magpie 中为 Grok Build 勾选，不会出现在 Grok Build 菜单，需先到 Magpie 的 Agents 页面勾选。拖动行首 ⋮⋮ 会立即保存顺序；行内「保存」只保存该行显示名与请求格式；勾选「菜单」后点「保存全部」应用，保存后约 2–4 秒写入引擎目录。切换请求格式会重新生成模型 ID，保存后请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID。Grok Build 自带 Settings → Models 的开关是 Cursor 本地状态，独立于本卡片的「菜单」勾选（关闭的模型会被 Cursor 排到列表末尾并隐藏）。当前连接选中的模型作为默认模型，不再强制排在菜单第一位。">?</span>
+        <span id="modelNamesHint" class="hint">拖动排序、勾选「菜单」、设置显示名、请求格式与默认 Context / Effort 预设；显示名请避免与官方模型同名；「未连接」模型不会出现在 Grok Build 菜单。</span>
+        <span class="tip" role="button" tabindex="0" aria-label="模型显示名说明" data-tip="名称、菜单勾选、排序、请求格式与预设只影响 Grok Build 的模型菜单和发给 Magpie 的请求参数，不改变模型 ID 与路由（预设会改变默认 Context 档位与思考程度，可能影响用量与压缩预算）。Context 预设与 Effort 预设决定该模型默认变体使用的档位：新会话以及未在 Grok Build 模型菜单里手动选择过的客户端按预设发送；在 Grok Build 模型菜单里手动改过的偏好（按模型哈希持久保存在 Cursor 本地）优先级更高，不会被预设或更新覆盖。预设保存在桥接设置文件中，插件/引擎更新、重启桥接后仍保留，不会被模型目录重新生成的默认值覆盖。若更新后模型不再支持所选档位（例如自定义数值 Context 与模型声明窗口不再一致），引擎会回退到默认档位并在控制台该行给出提示。显示名留空使用 Magpie 原名：按「模型名 · 供应商」完整显示（如「GPT-5.6 Sol · 供应商」），多个供应商共用同名模型时可凭供应商区分，仅去掉末尾的模型 ID 段。自定义显示名（别名）原样显示，不自动追加供应商，填什么就显示什么。自定义显示名请避免与 Grok Build 官方模型显示名同名：同名时菜单与 Settings → Models 会出现两个同名项，容易关闭了其中一项却仍看到另一个同名模型。开启「显示 Grok Build 官方模型」时请特别注意。标记「未连接」的模型未在 Magpie 中为 Grok Build 勾选，不会出现在 Grok Build 菜单，需先到 Magpie 的 Agents 页面勾选。拖动行首 ⋮⋮ 会立即保存顺序；行内「保存」只保存该行显示名与请求格式；勾选「菜单」后点「保存全部」应用，保存后约 2–4 秒写入引擎目录。切换请求格式会重新生成模型 ID，保存后请到 Grok Build（Cursor）的模型菜单刷新列表，并在新会话中重新选择模型，否则会出现 Unknown model ID。Grok Build 自带 Settings → Models 的开关是 Cursor 本地状态，独立于本卡片的「菜单」勾选（关闭的模型会被 Cursor 排到列表末尾并隐藏）。当前连接选中的模型作为默认模型，不再强制排在菜单第一位。">?</span>
       </div>
       <div class="model-search"><input id="modelSearch" type="search" placeholder="搜索模型 ID 或名称" autocomplete="off" spellcheck="false"></div>
       <table id="modelNamesTable" class="model-names-table" hidden>
         <thead>
-          <tr><th class="drag-col"></th><th>模型</th><th class="show-col">菜单</th><th>Grok Build 显示名</th><th>请求格式</th><th class="action-col">操作</th></tr>
+          <tr><th class="drag-col"></th><th>模型</th><th class="show-col">菜单</th><th>Grok Build 显示名</th><th>请求格式</th><th>Context 预设</th><th>Effort 预设</th><th class="action-col">操作</th></tr>
         </thead>
         <tbody id="modelNameRows"></tbody>
       </table>

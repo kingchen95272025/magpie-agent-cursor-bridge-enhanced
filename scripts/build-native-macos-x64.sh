@@ -12,8 +12,8 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   exit 1
 fi
 rustup target list --installed | grep -qx x86_64-apple-darwin || rustup target add x86_64-apple-darwin
-git clone --branch engine-0.2.57 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
-[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = c699dfe8cb281ecc1dd7ed9ccf9802f2799b9e77 ]
+git clone --branch engine-0.2.58 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$bridge_build/source"
+[ "$(git -C "$bridge_build/source" rev-parse HEAD)" = 697e01ee50a26c34cebcddcf3299942fad97f753 ]
 # CMake-based crates need the explicit architecture when the host and target
 # differ; cc-based crates pick up -arch x86_64 from the Rust target.
 CMAKE_OSX_ARCHITECTURES=x86_64 \

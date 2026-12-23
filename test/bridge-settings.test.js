@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {applyModelNames, applyModelPreferences, defaults, normalize, read, settingsFile, write} from '../lib/bridge-settings.js';
+import {applyModelNames, applyModelPreferences, defaults, normalize, presetSupported, read, settingsFile, supportedPresetContexts, write} from '../lib/bridge-settings.js';
 
 const setup = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-settings-'));
@@ -87,7 +87,7 @@ test('missing or malformed bridge settings fall back to defaults', (t) => {
 test('out-of-range values fall back per key when read', (t) => {
   const root = setup(t);
   fs.writeFileSync(settingsFile(root), JSON.stringify({refreshSeconds: 30, gatewayGraceSeconds: 9999, logLimitMB: 8}));
-  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
 });
 
 test('official models are off by default and validated strictly', (t) => {
@@ -143,7 +143,7 @@ test('writes validate strictly, round-trip and keep the file private', (t) => {
   const root = setup(t);
   assert.throws(() => write(root, {refreshSeconds: 1}), /5–300/);
   const saved = write(root, {runMode: 'lite', subagentMode: 'sync', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8});
-  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
   assert.deepEqual(read(root), saved);
   if (process.platform !== 'win32') assert.equal(fs.statSync(settingsFile(root)).mode & 0o777, 0o600);
   assert.deepEqual(normalize({}), defaults);
@@ -290,11 +290,55 @@ test('model endpoints ride the catalogue only when explicitly set', () => {
     {id: 'a', name: 'A'},
     {id: 'b', name: 'B'}
   ];
+  const emptyPreset = {context: '', effort: ''};
   // No endpoint configured: models stay untouched (no endpoint field).
-  assert.deepEqual(applyModelPreferences(models, {}), models);
+  assert.deepEqual(applyModelPreferences(models, {}), [
+    {id: 'a', name: 'A', preset: emptyPreset},
+    {id: 'b', name: 'B', preset: emptyPreset}
+  ]);
   // Explicit endpoint: the field rides along, other models unchanged.
   const out = applyModelPreferences(models, {modelEndpoints: {a: 'chat'}});
-  assert.deepEqual(out, [{id: 'a', name: 'A', endpoint: 'chat'}, {id: 'b', name: 'B'}]);
+  assert.deepEqual(out, [
+    {id: 'a', name: 'A', endpoint: 'chat', preset: emptyPreset},
+    {id: 'b', name: 'B', preset: emptyPreset}
+  ]);
+});
+
+test('model presets normalize, validate strictly and ride the catalogue', (t) => {
+  const root = setup(t);
+  assert.deepEqual(
+    normalize({modelPresets: {' group/opus ': {context: '200K', effort: 'Medium'}}}).modelPresets,
+    {'group/opus': {context: '200k', effort: 'medium'}}
+  );
+  // A numeric value equal to a standard option canonicalises to its spelling.
+  assert.deepEqual(normalize({modelPresets: {a: {context: '1000000'}}}).modelPresets, {a: {context: '1m'}});
+  // Other numeric values stay verbatim (valid only while the model declares them).
+  assert.deepEqual(
+    normalize({modelPresets: {a: {context: '128000', effort: ''}}}).modelPresets,
+    {a: {context: '128000'}}
+  );
+  assert.deepEqual(normalize({modelPresets: {a: {context: '', effort: ''}}}).modelPresets, {});
+
+  assert.equal(write(root, {modelPresets: {'group/opus': {context: '1m', effort: 'medium'}}}).modelPresets['group/opus'].effort, 'medium');
+  assert.deepEqual(read(root).modelPresets, {'group/opus': {context: '1m', effort: 'medium'}});
+  assert.throws(() => write(root, {modelPresets: {a: {context: 'huge'}}}), /Context 预设需为/);
+  assert.throws(() => write(root, {modelPresets: {a: {context: '0'}}}), /Context 预设需为/);
+  assert.throws(() => write(root, {modelPresets: {a: {effort: 'turbo'}}}), /Effort 预设需为/);
+  assert.throws(() => write(root, {modelPresets: {a: {context: 200}}}), /Context 预设需为文本/);
+  assert.throws(() => write(root, {modelPresets: []}), /模型 ID → \{context, effort\}/);
+
+  assert.deepEqual(supportedPresetContexts(1000000).includes('1m'), true);
+  assert.deepEqual(supportedPresetContexts(128000).includes('128000'), true);
+  assert.deepEqual(supportedPresetContexts(null).includes('128000'), false);
+  assert.deepEqual(presetSupported({context: '128000'}, 1000000), {context: false, effort: true});
+  assert.deepEqual(presetSupported({context: '128000'}, 128000), {context: true, effort: true});
+  assert.deepEqual(presetSupported({effort: 'max'}, null), {context: true, effort: true});
+
+  const models = [{id: 'a', name: 'A'}, {id: 'b', name: 'B'}];
+  const out = applyModelPreferences(models, {modelPresets: {a: {context: '200k', effort: 'low'}}});
+  assert.deepEqual(out[0].preset, {context: '200k', effort: 'low'});
+  // Always present so an explicit clear is distinguishable from an old catalogue.
+  assert.deepEqual(out[1].preset, {context: '', effort: ''});
 });
 
 

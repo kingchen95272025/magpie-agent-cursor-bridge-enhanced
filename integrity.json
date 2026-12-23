@@ -1,37 +1,37 @@
 {
-  "version": "0.3.17",
-  "engineVersion": "0.2.57",
+  "version": "0.3.18",
+  "engineVersion": "0.2.58",
   "engineAssets": {
     "baseUrl": "https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/download",
     "files": {
       "darwin-arm64": {
-        "release": "v0.3.17",
-        "name": "cursor-magpie-bridge-0.2.57-darwin-arm64.gz"
+        "release": "v0.3.18",
+        "name": "cursor-magpie-bridge-0.2.58-darwin-arm64.gz"
       },
       "darwin-x64": {
-        "release": "v0.3.17",
-        "name": "cursor-magpie-bridge-0.2.57-darwin-x64.gz"
+        "release": "v0.3.18",
+        "name": "cursor-magpie-bridge-0.2.58-darwin-x64.gz"
       },
       "win32-x64": {
-        "release": "v0.3.17",
-        "name": "cursor-magpie-bridge-0.2.57-win32-x64.exe.gz"
+        "release": "v0.3.18",
+        "name": "cursor-magpie-bridge-0.2.58-win32-x64.exe.gz"
       },
       "linux-x64": {
-        "release": "v0.3.17",
-        "name": "cursor-magpie-bridge-0.2.57-linux-x64.gz"
+        "release": "v0.3.18",
+        "name": "cursor-magpie-bridge-0.2.58-linux-x64.gz"
       },
       "linux-arm64": {
-        "release": "v0.3.17",
-        "name": "cursor-magpie-bridge-0.2.57-linux-arm64.gz"
+        "release": "v0.3.18",
+        "name": "cursor-magpie-bridge-0.2.58-linux-arm64.gz"
       }
     }
   },
-  "engine": "561cc1eff04affaa03df23acdf1a6f1402ae64fea7fe96327bf8cdfb52e37173",
+  "engine": "d65f037454731e5631e88152442db72bd619516167fe61220500e9189d1feb95",
   "platforms": {
-    "darwin-arm64": "561cc1eff04affaa03df23acdf1a6f1402ae64fea7fe96327bf8cdfb52e37173",
-    "darwin-x64": "e5f6aa45e63487cb2746fd1e8e42a2f3a9ae54c9c95adfa5e0a272d1ea5e6ac6",
-    "linux-x64": "2b74fd6b2afcffa3c175f278542a2d87d6147f0566ce5c7685ea3cb8372e410a",
-    "linux-arm64": "58cf3497a89445c1867670922318441b6060e14a42ef3b1873586e61233f9cfb",
-    "win32-x64": "2a1a74743207c6c3829fe531f0c74322f34b8844c9222deec8b32bc53915f6b8"
+    "darwin-arm64": "d65f037454731e5631e88152442db72bd619516167fe61220500e9189d1feb95",
+    "darwin-x64": "f03a40800e386eb37deedf7ebe95bfd4a82bb1e21796e902182eaddf38b475b3",
+    "linux-x64": "162a1a1545d62e390bbe210081179cb1020a8ead40a999b2b172944128092c0d",
+    "linux-arm64": "4deff037dff5fe4e8df6d61bd695feece27b728b81cd8eecb3f39fe0972ad7f7",
+    "win32-x64": "e0bbea08df46d631dfad9d243039d9765ca4be4262aba79adf1655f0722c689a"
   }
 }

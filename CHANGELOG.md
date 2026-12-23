@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.18（模型默认 Context / Effort 预设，更新与重启后保留；引擎 0.2.58；issue #58）
+
+- **新增（issue #58：为每个模型配置默认的上下文长度（Context）与思考程度（Effort）预设，插件/引擎更新、重启桥接后保留，不被模型目录重新生成的默认值覆盖；不再支持的档位回退默认并提示）**：
+  - **控制台**：`bridge-settings.json` 新增 `modelPresets`（`模型 ID → {context?, effort?}`，空/缺省跟随模型默认；context 为标准 `200k/356k/500k/800k/1m` 或正整数 token 数，effort 为 `low/medium/high/xhigh/max`，最多 200 条）；「模型显示名」卡片表格新增「Context 预设」「Effort 预设」两列下拉，行内「保存」与「保存全部」一并保存；`applyModelPreferences` 为每个模型写入 `preset: {context, effort}`（空串=显式清除）到 `effective.json`；`/api/agent/models` 返回模型声明窗口 `context` 供校验自定义数值档位；supervisor 的 `modelPrefsSignature` 纳入 `modelPresets`，预设变更即时刷新 `effective.json`。
+  - **失效提示**：当前模型可用 Context = 标准 5 档 ∪ 声明窗口数值；若保存的预设不在其中，控制台该行显示「Context 预设 X 已不受当前模型支持，将回退默认」（Effort 同理）；引擎同时回退默认并记录 warn 日志。
+  - **引擎 0.2.58（`cursor-byok-enhanced`）**：`effective.json` `preset` → `ModelConfigInput.preset_context/preset_effort`；迁移 `0013_model_presets.sql` 给 `model_configs` 增加 `preset_context`/`preset_effort`；`replace_bridge_models` 在目录重建时保留未携带的既有预设（旧插件/待机刷新不重置）、空串清除、有值写入；`available_model()` 将合法预设作为默认变体（`is_default_*` 与显示名后缀随之变化），不支持的预设回退（Context → 声明窗口/200k，Effort → high）并 warn；`ModelConfig::configure()` 在请求未携带 context/effort 时回退有效预设，请求显式参数仍优先（Cursor 模型菜单里的手动偏好在客户端按模型哈希保存，不会被预设覆盖）。
+  - **测试**：引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（lib 291 + bin 14 + 集成测试全部通过）；插件 `node --test test/*.test.js` 476 项（448 通过、28 平台跳过、0 失败）。
+  - **本机实测（macOS，Grok Build 3.36.4）**：控制台给 Fable 设 Context=200K、Effort=Medium → 重启 Grok Build 后模型选择器显示「Fable Medium」，发送请求日志 `resolved run model model_id=ea79fdfa… effort="medium" fast=false context=200000`；Opus 在客户端手动设为 200K/Medium 后控制台预设改为 1M/High，请求仍为 `effort="medium" context=200000`（手动偏好优先）；重启引擎后预设保留；预设改为不支持的 `128000` 后引擎日志 `model preset is not supported … preset=128000 fallback=1m`、客户端默认变体回退 `context=1m`、控制台该行显示回退提示；清空预设后引擎清除 `preset_*` 列。
+  - **插件**：版本号升至 0.3.18，构建脚本与 CI 固定 `engine-0.2.58` / `697e01ee50a26c34cebcddcf3299942fad97f753`，`integrity.json` 五平台摘要与 v0.3.18 引擎资产计划更新。
+- **引擎**：升级至 0.2.58（`engine-0.2.58`，commit `697e01ee50a26c34cebcddcf3299942fad97f753`）；五平台重建，`engineAssets` 指向 `v0.3.18` 的 `.gz` 资产。
+- 版本号升至 0.3.18。
+
 ## 0.3.17（修复暂停后编辑已发送消息重发报错 `turn N is not in the model prompt`；引擎 0.2.57；issue #59）
 
 - **修复（issue #59：暂停任务后编辑已发送的消息再次提交报错「无法重新提交此消息：turn N is not in the model prompt」）**：

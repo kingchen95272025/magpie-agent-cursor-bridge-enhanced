@@ -346,7 +346,7 @@ if(command==='status') {
       };
       if(!connection.models.length) return {...connection,agentReview,autoReview};
       const catalogue=await gatewayModels(connection);
-      return {...catalogue,agentReview,autoReview,models:applyModelPreferences(catalogue.models,{modelNames:config.modelNames,modelOrder:config.modelOrder,modelHidden:config.modelHidden,modelEndpoints:config.modelEndpoints,keep:connection.model})};
+      return {...catalogue,agentReview,autoReview,models:applyModelPreferences(catalogue.models,{modelNames:config.modelNames,modelOrder:config.modelOrder,modelHidden:config.modelHidden,modelEndpoints:config.modelEndpoints,modelPresets:config.modelPresets,keep:connection.model})};
     },
     writeEffective:text=>atomic(file('effective.json'),text),
     // status.json always advertises the configured mode, so the control panel

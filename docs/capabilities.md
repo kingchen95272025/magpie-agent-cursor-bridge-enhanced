@@ -63,6 +63,7 @@
 | Grok Build 3.29+ 二进制协议编码 | ✅ 0.2.3 |
 | Grok Build 3.27 本地循环开关回退 | ✅ 上游 0.2.2 |
 | 根消息 JSON 固定 `role` 首位编码（匹配客户端 `{"role":"user"`/`{"role":"tool"` 前缀与 `<user_query>` 搜索）并按摘要迁移旧根 Blob：修复编辑已发送消息（含 Stop 后）重发报 `turn N is not in the model prompt`（issue #59） | ✅ 0.3.17（引擎 0.2.57） |
+| 模型默认 Context / Effort 预设：控制台「模型显示名」卡片按模型设置默认档位并持久化（`bridge-settings.json modelPresets` → `effective.json preset` → `model_configs.preset_*`），预设成为默认变体，更新/重启后保留且目录重建不覆盖，失效档位回退默认并在控制台与引擎日志提示（issue #58） | ✅ 0.3.18（引擎 0.2.58） |
 
 ## 控制台、诊断与数据管理
 
