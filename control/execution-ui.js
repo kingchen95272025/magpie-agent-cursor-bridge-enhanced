@@ -1033,9 +1033,10 @@ ${session.projectName}` : ''}`;
     return `tool:${round.id}:${call.id || call.index}`;
   }
 
-  function cardSummary({icon, iconTone = '', title, sub, meta, metaState = '', chevron = true}) {
+  function cardSummary({icon, iconTone = '', chip = '', title, sub, meta, metaState = '', chevron = true}) {
     const summary = document.createElement('summary');
     if (icon) summary.append(iconSpan(icon, iconTone));
+    if (chip) summary.append(el('span', 'cx-task-chip', chip));
     if (title) summary.append(el('span', 'cx-card-title', title));
     if (sub) summary.append(el('span', 'cx-card-sub', sub));
     if (meta) {
@@ -1537,6 +1538,7 @@ ${session.projectName}` : ''}`;
       main.className = 'cx-task-main';
       main.title = `打开子代理会话：${sub.title || description}`;
       main.append(iconSpan('sparkle', 'cx-task-icon'));
+      main.append(el('span', 'cx-task-chip', '子代理'));
       main.append(el('span', 'cx-task-title', sub.title || description));
       const meta = el('span', 'cx-task-meta');
       if (sub.running) meta.append(spinnerSpan());
@@ -1566,6 +1568,7 @@ ${session.projectName}` : ''}`;
     card.append(cardSummary({
       icon: 'sparkle',
       iconTone: 'cx-icon-tone',
+      chip: '子代理',
       title: description,
       meta: pending ? '等待子代理' : cancelled ? '已取消' : error ? '失败' : '已完成',
       metaState: pending ? 'waiting' : (error ? 'error' : '')
