@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
@@ -160,6 +161,17 @@ function fakeServer(t) {
     else process.env.CURSOR_BRIDGE_HOME = previous;
   });
   return layout;
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const {port} = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
 }
 
 function request(port, {method = 'GET', path: pathname = '/', headers = {}, body} = {}) {
@@ -582,13 +594,64 @@ test('console stores the execution port and remote link through the settings API
   assert.equal(badUrl.status, 400);
 });
 
+test('console API starts, reports and stops the standalone execution service', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const execPort = await freePort();
+  fs.writeFileSync(path.join(layout.root, 'bridge-settings.json'), JSON.stringify({executionPort: execPort}));
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(async () => {
+    await request(port, {method: 'POST', path: '/api/execution-service/stop', headers: {}}).catch(() => {});
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const before = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
+  assert.equal(before.ok, true);
+  assert.equal(before.running, false);
+  assert.equal(before.port, execPort);
+
+  const started = await request(port, {method: 'POST', path: '/api/execution-service/start', headers, body: '{}'});
+  assert.equal(started.status, 200);
+  const startedData = JSON.parse(started.body);
+  assert.equal(startedData.ok, true);
+  assert.equal(startedData.running, true);
+  assert.equal(startedData.managed, true);
+  assert.equal(startedData.port, execPort);
+  assert.ok(Number.isInteger(startedData.pid) && startedData.pid > 0);
+  assert.equal((await request(execPort, {path: '/healthz'})).status, 200);
+
+  const running = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
+  assert.equal(running.running, true);
+  assert.equal(running.managed, true);
+  assert.equal(running.pid, startedData.pid);
+
+  // A second start reuses the managed service instead of spawning another.
+  const again = JSON.parse((await request(port, {method: 'POST', path: '/api/execution-service/start', headers, body: '{}'})).body);
+  assert.equal(again.ok, true);
+  assert.equal(again.already, true);
+  assert.equal(again.pid, startedData.pid);
+
+  const stopped = await request(port, {method: 'POST', path: '/api/execution-service/stop', headers, body: '{}'});
+  assert.equal(stopped.status, 200);
+  const stoppedData = JSON.parse(stopped.body);
+  assert.equal(stoppedData.ok, true);
+  assert.equal(stoppedData.running, false);
+  const after = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
+  assert.equal(after.running, false);
+});
+
 test('console keeps an execution entry and settings card while the page stays standalone', () => {
   // The console never renders or serves the execution page: it only stores the
   // port / remote link and opens the target through /api/open.
   const server = fs.readFileSync(path.join(repoRoot, 'control/server.js'), 'utf8');
-  assert.doesNotMatch(server, /execution\.html|\/api\/execution|readExecutionState|execution-ui/);
+  assert.doesNotMatch(server, /execution\.html|\/api\/execution\/(state|sessions)|readExecutionState|execution-ui/);
   assert.match(server, /export function executionOpenUrl/);
   assert.match(server, /body\.target === 'execution'/);
+  assert.match(server, /\/api\/execution-service\/start/);
+  assert.match(server, /\/api\/execution-service\/stop/);
+  assert.match(server, /readExecutionServiceStatus/);
   const consoleHtml = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
   const consoleJs = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
   assert.match(consoleHtml, /<button id="executionOpen" class="ghost" type="button"/);
@@ -596,10 +659,17 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(consoleHtml, /id="executionPort"/);
   assert.match(consoleHtml, /id="executionRemoteUrl"/);
   assert.match(consoleHtml, /id="executionSave"/);
+  assert.match(consoleHtml, /id="executionServiceState"/);
+  assert.match(consoleHtml, /id="executionStart"/);
+  assert.match(consoleHtml, /id="executionStop"/);
+  assert.match(consoleHtml, /id="executionRefresh"/);
   assert.doesNotMatch(consoleHtml, /execution\.html/);
   assert.match(consoleJs, /\$\('executionOpen'\)\.addEventListener\('click'/);
   assert.match(consoleJs, /target: 'execution'/);
   assert.match(consoleJs, /saveExecutionSettings/);
+  assert.match(consoleJs, /startExecutionServiceAction/);
+  assert.match(consoleJs, /stopExecutionServiceAction/);
+  assert.match(consoleJs, /\/api\/execution-service\/start/);
 
   // Standalone service entry: own loopback port, CLI, token-checked API.
   const entry = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
@@ -609,6 +679,10 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(entry, /--port/);
   assert.match(entry, /--open/);
   assert.match(entry, /readBridgeSettings/);
+  assert.match(entry, /export async function readExecutionServiceStatus/);
+  assert.match(entry, /export async function startExecutionService/);
+  assert.match(entry, /export async function stopExecutionService/);
+  assert.match(entry, /execution-service\.json/);
   const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   assert.equal(manifest.scripts.execution, 'node control/execution-server.js');
 

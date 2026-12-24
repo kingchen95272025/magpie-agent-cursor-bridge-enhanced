@@ -147,6 +147,8 @@ Rules:
   let settingsFilled = false;
   let httpProtocolDirty = false;
   let executionDirty = false;
+  let executionServiceData = null;
+  let executionServiceLoading = false;
   let modelNamesFilled = false;
   let modelNamesLoading = false;
   let modelNamesRetryAt = 0;
@@ -881,10 +883,12 @@ Rules:
     if (openButton) {
       openButton.title = remote
         ? `在浏览器打开远程控制链接：${remote}`
-        : `在浏览器打开实时执行页：http://127.0.0.1:${port}/（独立本机服务，可在「实时执行」卡片配置端口）`;
+        : `在浏览器打开实时执行页：http://127.0.0.1:${port}/（独立本机服务，未启动时自动启动）`;
     }
     const localHint = $('executionLocalHint');
-    if (localHint) localHint.textContent = `本机地址：http://127.0.0.1:${port}/ · 服务未启动时运行：node control/execution-server.js --port ${port}`;
+    if (localHint && (!executionServiceData || Number(executionServiceData.port) !== port)) {
+      localHint.textContent = `本机地址：http://127.0.0.1:${port}/ · 点击「启动服务」在端口 ${port} 启动独立服务（也可手动运行 node control/execution-server.js --port ${port}）`;
+    }
     if (force || !executionDirty) {
       const portInput = $('executionPort');
       if (portInput && (force || document.activeElement !== portInput)) portInput.value = String(port);
@@ -914,8 +918,84 @@ Rules:
       applyExecutionSettings(result.settings, {force: true});
       if (hint) hint.textContent = '已保存；「实时执行」按钮将打开新目标';
       loadStatus({quiet: true});
+      if ($('executionCard')?.open) loadExecutionService({quiet: true});
     } catch (error) {
       if (hint) hint.textContent = `保存失败：${error.message}`;
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  // 独立执行服务（control/execution-server.js）的运行状态与控制：
+  // 由控制台拉起/停止独立进程，状态文件与日志位于桥接配置目录。
+  function renderExecutionService(data) {
+    executionServiceData = data;
+    const stateNode = $('executionServiceState');
+    const start = $('executionStart');
+    const stop = $('executionStop');
+    if (!stateNode) return;
+    const running = Boolean(data?.running);
+    stateNode.className = `field-value ${running ? 'ok' : 'warn'}`;
+    stateNode.textContent = running
+      ? `运行中 · 127.0.0.1:${data.port}${data.managed ? ` · PID ${data.pid}` : (data.note ? ` · ${data.note}` : ' · 外部启动')}`
+      : '未启动';
+    if (start) start.hidden = running;
+    if (stop) stop.hidden = !(running && data.managed);
+    const localHint = $('executionLocalHint');
+    if (localHint) {
+      localHint.textContent = running
+        ? `本机地址：http://127.0.0.1:${data.port}/ · 点击页头「实时执行」在浏览器打开`
+        : `本机地址：http://127.0.0.1:${data.port}/ · 点击「启动服务」在端口 ${data.port} 启动独立服务（也可手动运行 node control/execution-server.js --port ${data.port}）`;
+    }
+  }
+
+  async function loadExecutionService({quiet = true} = {}) {
+    if (executionServiceLoading) return;
+    executionServiceLoading = true;
+    try {
+      const data = await api('/api/execution-service');
+      renderExecutionService(data);
+    } catch (error) {
+      const stateNode = $('executionServiceState');
+      if (stateNode) {
+        stateNode.className = 'field-value warn';
+        stateNode.textContent = `读取失败：${error.message}`;
+      }
+      if (!quiet) notice(`读取执行服务状态失败：${error.message}`, 'error');
+    } finally {
+      executionServiceLoading = false;
+    }
+  }
+
+  async function startExecutionServiceAction() {
+    const hint = $('executionHint');
+    const button = $('executionStart');
+    if (button) button.disabled = true;
+    if (hint) hint.textContent = '正在启动执行服务…';
+    try {
+      const data = await api('/api/execution-service/start', {method: 'POST', body: {}});
+      renderExecutionService(data);
+      if (hint) hint.textContent = `执行服务已启动：http://127.0.0.1:${data.port}/`;
+    } catch (error) {
+      if (hint) hint.textContent = `启动失败：${error.message}`;
+      loadExecutionService({quiet: true});
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function stopExecutionServiceAction() {
+    const hint = $('executionHint');
+    const button = $('executionStop');
+    if (button) button.disabled = true;
+    if (hint) hint.textContent = '正在停止执行服务…';
+    try {
+      const data = await api('/api/execution-service/stop', {method: 'POST', body: {}});
+      renderExecutionService(data);
+      if (hint) hint.textContent = data.note || '执行服务已停止';
+    } catch (error) {
+      if (hint) hint.textContent = `停止失败：${error.message}`;
+      loadExecutionService({quiet: true});
     } finally {
       if (button) button.disabled = false;
     }
@@ -4105,9 +4185,21 @@ Rules:
       const button = $('executionOpen');
       button.disabled = true;
       try {
+        const values = lastOverview?.settings?.values || {};
+        const hasRemote = Boolean(String(values.executionRemoteUrl || '').trim());
+        if (!hasRemote) {
+          // One click should work: start the standalone service when needed,
+          // then hand the target URL to the browser.
+          const status = await api('/api/execution-service');
+          if (!status.running) {
+            const started = await api('/api/execution-service/start', {method: 'POST', body: {}});
+            if ($('executionCard')?.open) renderExecutionService(started);
+          }
+        }
         await api('/api/open', {method: 'POST', body: {target: 'execution'}});
       } catch (error) {
         notice(`打开实时执行页失败：${error.message}`, 'error');
+        if ($('executionCard')?.open) loadExecutionService({quiet: true});
       } finally {
         button.disabled = false;
       }
@@ -4115,7 +4207,11 @@ Rules:
     $('executionCard')?.addEventListener('toggle', () => {
       executionDirty = false;
       applyExecutionSettings(lastOverview?.settings?.values, {force: true});
+      if ($('executionCard')?.open) loadExecutionService({quiet: true});
     });
+    $('executionStart')?.addEventListener('click', startExecutionServiceAction);
+    $('executionStop')?.addEventListener('click', stopExecutionServiceAction);
+    $('executionRefresh')?.addEventListener('click', () => loadExecutionService({quiet: false}));
     for (const id of ['executionPort', 'executionRemoteUrl']) {
       $(id)?.addEventListener('input', () => {
         executionDirty = true;

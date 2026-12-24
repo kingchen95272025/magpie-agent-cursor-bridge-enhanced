@@ -16,6 +16,7 @@ import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryS
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls} from './database.js';
+import {readExecutionServiceStatus, startExecutionService, stopExecutionService} from './execution-server.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
 import {readTimeline} from '../lib/timeline.js';
@@ -2095,6 +2096,35 @@ export function createControlServer({
         settingsQueue = job.then(() => {}, () => {});
         const result = await job;
         return sendJson(res, result.status, result.body);
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution-service') {
+        const p = paths(repoRoot);
+        try {
+          return sendJson(res, 200, {ok: true, ...(await readExecutionServiceStatus({home: p.home}))});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取执行服务状态失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-service/start') {
+        const p = paths(repoRoot);
+        try {
+          const result = await startExecutionService({home: p.home, log: (line) => log(line)});
+          return sendJson(res, result.ok ? 200 : 500, result);
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `启动执行服务失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-service/stop') {
+        const p = paths(repoRoot);
+        try {
+          const result = await stopExecutionService({home: p.home});
+          return sendJson(res, result.ok ? 200 : 500, result);
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `停止执行服务失败：${error.message}`});
+        }
       }
 
       if (req.method === 'GET' && url.pathname === '/api/calls') {
