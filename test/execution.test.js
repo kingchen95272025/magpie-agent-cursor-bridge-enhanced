@@ -1584,7 +1584,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function submitAskAnswer/);
   assert.match(script, /function pendingInteractionForCall/);
   assert.match(script, /'multitask'/);
-  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(css, /\.cx-composer \{ position: fixed;/);
   assert.match(css, /\.cx-jump \{\n  display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px;/);
   assert.match(css, /\.cx-composer-fold \{/);
