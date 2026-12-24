@@ -9,7 +9,7 @@ bridge_package="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 source "$bridge_package/scripts/engine-build-common.sh"
 started="$(date +%s)"
 if [ "$(uname -s)" != Linux ]; then
-  echo 'This script builds the Linux engine and expects a Linux host; use scripts/build-native-linux-docker.sh from macOS.' >&2
+  echo 'This script builds the Linux engine and expects a Linux host; use scripts/build-native-linux-docker.sh from macOS or Windows hosts.' >&2
   exit 1
 fi
 cross_arch="${CURSOR_BRIDGE_TARGET_ARCH:-}"

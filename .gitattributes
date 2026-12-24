@@ -1,0 +1,6 @@
+# Shell scripts and Dockerfiles are also executed inside Linux containers from
+# a Windows checkout; keep them LF even when core.autocrlf=true.
+.gitattributes text eol=lf
+*.sh text eol=lf
+*.command text eol=lf
+scripts/engine-linux-builder.Dockerfile text eol=lf

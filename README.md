@@ -269,7 +269,7 @@ bash setup.command uninstall
 ## 四、如何开发
 
 - 测试：`node --test test/*.test.js`；CI 在 macOS、Ubuntu、Windows 三平台运行。
-- 构建与发布：`scripts/build-native*.sh` 构建五平台引擎，`scripts/upload-engine-assets.sh` 上传 Release 资产。
+- 构建与发布：`scripts/build-native*.sh` 构建五平台引擎（Windows 主机可用 `bash scripts/engine-build-common.sh windows-host` 经 Docker 并行构建 win32-x64 + linux-x64 + linux-arm64），`scripts/upload-engine-assets.sh` 上传 Release 资产。
 - 引擎源码位于 `cursor-byok-enhanced`，不要直接改编译产物或在仓库给上游打补丁；版本号变更需同步 `version.js`、`package.json`、`integrity.json`。
 
 目录结构、构建流程、发布引擎资产、修改引擎、测试覆盖与调试方法见 [docs/development.md](docs/development.md)。

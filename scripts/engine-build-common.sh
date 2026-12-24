@@ -9,6 +9,7 @@
 # Also runnable directly:
 #   bash scripts/engine-build-common.sh merge
 #   bash scripts/engine-build-common.sh remaining
+#   bash scripts/engine-build-common.sh windows-host
 
 ENGINE_BUILD_COMMON_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ENGINE_BUILD_PACKAGE_ROOT="$(dirname -- "$ENGINE_BUILD_COMMON_DIR")"
@@ -20,6 +21,120 @@ engine_cache_root() {
     return 0
   fi
   printf '%s/cursor-bridge-engine\n' "${XDG_CACHE_HOME:-$HOME/.cache}"
+}
+
+engine_is_windows_host() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Host path usable as a Docker bind-mount source / --file argument. Git Bash
+# reports POSIX paths like /d/... while docker.exe expects D:/...; the
+# converted form also survives MSYS_NO_PATHCONV=1 in engine_docker.
+engine_docker_path() {
+  if engine_is_windows_host && command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# Runs docker with MSYS path mangling disabled on Git Bash so container paths
+# such as /work and /target are not rewritten to C:/Program Files/Git/....
+engine_docker() {
+  if engine_is_windows_host; then
+    MSYS_NO_PATHCONV=1 docker "$@"
+  else
+    docker "$@"
+  fi
+}
+
+engine_require_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    echo 'Docker is required for the containerized engine build.' >&2
+    exit 1
+  fi
+}
+
+# One shared builder image serves Linux x64/arm64 and Windows x64 in Docker.
+# CURSOR_BRIDGE_BUILDER_IMAGE overrides its name; CURSOR_BRIDGE_LINUX_IMAGE is
+# kept as a backwards-compatible alias.
+engine_builder_image() {
+  if [ -n "${CURSOR_BRIDGE_BUILDER_IMAGE:-}" ]; then
+    printf '%s\n' "$CURSOR_BRIDGE_BUILDER_IMAGE"
+  elif [ -n "${CURSOR_BRIDGE_LINUX_IMAGE:-}" ]; then
+    printf '%s\n' "$CURSOR_BRIDGE_LINUX_IMAGE"
+  else
+    printf 'cursor-bridge-linux-builder:bookworm\n'
+  fi
+}
+
+engine_ensure_builder_image() {
+  local bridge_package="$1"
+  local image
+  engine_require_docker
+  image="$(engine_builder_image)"
+  if engine_docker image inspect "$image" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -n "${CURSOR_BRIDGE_BUILDER_IMAGE:-}" ] || [ -n "${CURSOR_BRIDGE_LINUX_IMAGE:-}" ]; then
+    echo "==> Pulling custom builder image $image"
+    engine_docker pull "$image" >/dev/null
+    return 0
+  fi
+  echo "==> Building engine builder image $image (one-time setup)"
+  engine_docker build --platform linux/amd64 \
+    --build-arg "RUST_BASE_IMAGE=${CURSOR_BRIDGE_RUST_BASE_IMAGE:-rust:1-bookworm}" \
+    --tag "$image" \
+    --file "$(engine_docker_path "$bridge_package/scripts/engine-linux-builder.Dockerfile")" \
+    "$(engine_docker_path "$bridge_package/scripts")"
+}
+
+engine_docker_cpu_count() {
+  local value
+  value="$(engine_docker info --format '{{.NCPU}}' 2>/dev/null || true)"
+  case "$value" in
+    ''|*[!0-9]*) engine_cpu_count ;;
+    *) printf '%s\n' "$value" ;;
+  esac
+}
+
+engine_docker_memory_mb() {
+  local bytes
+  bytes="$(engine_docker info --format '{{.MemTotal}}' 2>/dev/null || true)"
+  case "$bytes" in
+    ''|*[!0-9]*) printf '0\n' ;;
+    *) printf '%s\n' "$((bytes / 1024 / 1024))" ;;
+  esac
+}
+
+# Cargo jobs for builds running inside Docker. Bounded by one job per GiB of
+# Docker memory (a 3 GB WSL2 VM thrashes at 6+ jobs) and capped at 6 like
+# engine_default_jobs; CARGO_BUILD_JOBS still wins when set.
+engine_default_docker_jobs() {
+  if [ -n "${CARGO_BUILD_JOBS:-}" ]; then
+    printf '%s\n' "$CARGO_BUILD_JOBS"
+    return 0
+  fi
+  local cpus mem_mb jobs mem_jobs
+  cpus="$(engine_docker_cpu_count)"
+  mem_mb="$(engine_docker_memory_mb)"
+  jobs="$cpus"
+  if [ "$mem_mb" -ge 1024 ]; then
+    mem_jobs=$((mem_mb / 1024))
+    if [ "$jobs" -gt "$mem_jobs" ]; then
+      jobs="$mem_jobs"
+    fi
+  fi
+  if [ "$jobs" -gt 6 ]; then
+    jobs=6
+  fi
+  if [ "$jobs" -lt 1 ]; then
+    jobs=1
+  fi
+  printf '%s\n' "$jobs"
 }
 
 engine_cpu_count() {
@@ -188,7 +303,10 @@ fragment = {
 fragment_dir = package / 'bin' / '.engine-build'
 fragment_dir.mkdir(parents=True, exist_ok=True)
 tmp = fragment_dir / f'.{platform}.json.tmp'
-tmp.write_text(json.dumps(fragment, indent=2) + '\n')
+# Always write LF so Windows hosts keep integrity.json diffs clean under
+# core.autocrlf=true.
+with open(tmp, 'w', encoding='utf-8', newline='\n') as handle:
+    handle.write(json.dumps(fragment, indent=2) + '\n')
 os.replace(tmp, fragment_dir / f'{platform}.json')
 PY
   if [ "${CURSOR_BRIDGE_DEFER_INTEGRITY:-0}" != "1" ]; then
@@ -257,7 +375,8 @@ for path in fragment_paths:
     }
     processed.append((path, platform))
 tmp = fragment_dir / '.integrity.json.tmp'
-tmp.write_text(json.dumps(data, indent=2) + '\n')
+with open(tmp, 'w', encoding='utf-8', newline='\n') as handle:
+    handle.write(json.dumps(data, indent=2) + '\n')
 os.replace(tmp, integrity_path)
 for path, _platform in processed:
     path.unlink()
@@ -316,20 +435,119 @@ engine_build_remaining() {
   return "$status"
 }
 
+# Builds Windows x64 plus Linux x64/arm64 from a Windows host (Git Bash +
+# Docker Desktop) inside the shared builder image. macOS targets are still
+# built on a Mac; platform fragments are merged once at the end. Runs the
+# builds concurrently unless Docker has less than 4GB RAM or
+# CURSOR_BRIDGE_SEQUENTIAL=1 is set.
+engine_build_windows_host() {
+  local bridge_package="$ENGINE_BUILD_PACKAGE_ROOT"
+  local cpus mem_mb mem_jobs total builds arches arch_count per sequential
+  local started pids pid status
+  engine_require_docker
+  engine_ensure_builder_image "$bridge_package"
+  cpus="$(engine_docker_cpu_count)"
+  mem_mb="$(engine_docker_memory_mb)"
+  arches="${CURSOR_BRIDGE_LINUX_ARCHES:-x64 arm64}"
+  arch_count=0
+  for arch in $arches; do
+    arch_count=$((arch_count + 1))
+  done
+  builds=$((1 + arch_count))
+  total="${CURSOR_BRIDGE_PARALLEL_JOBS:-}"
+  if [ -z "$total" ]; then
+    total="$cpus"
+    if [ "$mem_mb" -ge 1024 ]; then
+      mem_jobs=$((mem_mb / 1024))
+      if [ "$total" -gt "$mem_jobs" ]; then
+        total="$mem_jobs"
+      fi
+    fi
+    if [ "$total" -gt 8 ]; then
+      total=8
+    fi
+    if [ "$total" -lt 1 ]; then
+      total=1
+    fi
+  fi
+  sequential=0
+  if [ "${CURSOR_BRIDGE_SEQUENTIAL:-0}" = "1" ]; then
+    sequential=1
+  fi
+  if [ "$mem_mb" -gt 0 ] && [ "$mem_mb" -lt 6144 ]; then
+    echo "==> Warning: Docker only has ${mem_mb}MB RAM; Rust codegen/linking needs 6-8GB." >&2
+    if engine_is_windows_host; then
+      echo '    Set memory=8192MB in %USERPROFILE%\.wslconfig, run `wsl --shutdown`, then restart Docker Desktop.' >&2
+    else
+      echo '    Increase the Docker Desktop memory limit, then retry.' >&2
+    fi
+  fi
+  if [ "$mem_mb" -gt 0 ] && [ "$mem_mb" -lt 4096 ]; then
+    sequential=1
+  fi
+  if [ "$sequential" = 1 ]; then
+    per="$total"
+    echo "==> Sequential Windows-host build: win32-x64 + linux-[${arches}], jobs=$per"
+  else
+    per=$((total / builds))
+    if [ "$per" -lt 1 ]; then
+      per=1
+    fi
+    echo "==> Parallel Windows-host build: win32-x64 + linux-[${arches}], total jobs budget=$total, per build=$per"
+  fi
+  started="$(date +%s)"
+  pids=()
+  status=0
+  if [ "$sequential" = 1 ]; then
+    CURSOR_BRIDGE_DEFER_INTEGRITY=1 CARGO_BUILD_JOBS="$per" \
+      bash "$bridge_package/scripts/build-native-windows-docker.sh" || status=1
+    if [ "$status" -eq 0 ]; then
+      CURSOR_BRIDGE_DEFER_INTEGRITY=1 \
+        bash "$bridge_package/scripts/build-native-linux-docker.sh" || status=1
+    fi
+  else
+    CURSOR_BRIDGE_DEFER_INTEGRITY=1 CARGO_BUILD_JOBS="$per" \
+      bash "$bridge_package/scripts/build-native-windows-docker.sh" &
+    pids+=("$!")
+    CURSOR_BRIDGE_DEFER_INTEGRITY=1 CARGO_BUILD_JOBS="$per" \
+      bash "$bridge_package/scripts/build-native-linux-docker.sh" &
+    pids+=("$!")
+    for pid in "${pids[@]}"; do
+      wait "$pid" || status=1
+    done
+  fi
+  engine_merge_integrity "$bridge_package" || status=1
+  engine_report_elapsed 'windows-host platforms' "$started"
+  if [ "$status" -ne 0 ]; then
+    echo '==> One or more platform builds failed.' >&2
+  fi
+  return "$status"
+}
+
 engine_cli_usage() {
   cat >&2 <<'USAGE'
 Usage: scripts/engine-build-common.sh <command>
 
 Commands:
-  merge      Merge pending bin/.engine-build/*.json fragments into integrity.json.
-  remaining  After darwin-arm64 has been built and verified locally, build
-             darwin-x64, win32-x64 and Linux x64/arm64 in parallel, then merge
-             all platform digests into integrity.json.
+  merge         Merge pending bin/.engine-build/*.json fragments into integrity.json.
+  remaining     After darwin-arm64 has been built and verified locally on a Mac,
+                build darwin-x64, win32-x64 and Linux x64/arm64 in parallel, then
+                merge all platform digests into integrity.json.
+  windows-host  From a Windows host (Git Bash + Docker Desktop), build win32-x64
+                plus Linux x64/arm64 in Docker, then merge the platform digests.
+                Runs sequentially when Docker has less than 4GB RAM.
 
 Environment:
   CURSOR_BRIDGE_ENGINE_CACHE     Cache root (default: ${XDG_CACHE_HOME:-$HOME/.cache}/cursor-bridge-engine)
   CARGO_BUILD_JOBS               Override the per-build Cargo job count
-  CURSOR_BRIDGE_PARALLEL_JOBS    Total job budget for `remaining` (default: CPU count, capped at 8)
+  CURSOR_BRIDGE_PARALLEL_JOBS    Total job budget for `remaining` / `windows-host`
+                                 (default: CPU count, capped at 8; windows-host also
+                                 capped at one job per GiB of Docker memory)
+  CURSOR_BRIDGE_LINUX_ARCHES     Linux architectures to build (default: x64 arm64)
+  CURSOR_BRIDGE_SEQUENTIAL=1     windows-host: run the platform builds one after another
+  CURSOR_BRIDGE_BUILDER_IMAGE    Shared Docker builder image (default: cursor-bridge-linux-builder:bookworm)
+  CURSOR_BRIDGE_LINUX_IMAGE      Backwards-compatible alias for CURSOR_BRIDGE_BUILDER_IMAGE
+  CURSOR_BRIDGE_RUST_BASE_IMAGE  Rust base image used when building the builder image (default: rust:1-bookworm)
   CURSOR_BRIDGE_LINUX_TESTS=1    Run Linux cargo tests inside the Docker release build
 USAGE
 }
@@ -342,6 +560,9 @@ engine_cli_main() {
       ;;
     remaining)
       engine_build_remaining
+      ;;
+    windows-host)
+      engine_build_windows_host
       ;;
     *)
       engine_cli_usage

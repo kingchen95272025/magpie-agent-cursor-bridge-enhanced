@@ -1,16 +1,23 @@
 #!/bin/bash
 set -euo pipefail
-# Cross-compiles the Windows x64 engine from a macOS host. The resulting PE is
-# self-contained (system DLLs only), so no mingw runtime has to ship with it.
+# Cross-compiles the Windows x64 engine from a macOS host, or from a Linux host
+# inside the shared Docker builder image used by
+# scripts/build-native-windows-docker.sh. The resulting PE is self-contained
+# (system DLLs only), so no mingw runtime has to ship with it.
 bridge_package="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 source "$bridge_package/scripts/engine-build-common.sh"
 started="$(date +%s)"
-if [ "$(uname -s)" != Darwin ]; then
-  echo 'This cross-build script expects a macOS host.' >&2
+host_os="$(uname -s)"
+if [ "$host_os" != Darwin ] && [ "$host_os" != Linux ]; then
+  echo 'This Windows cross-build expects a macOS host or the Linux Docker builder image.' >&2
   exit 1
 fi
 if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-  echo 'Install the mingw-w64 toolchain first: brew install mingw-w64' >&2
+  if [ "$host_os" = Darwin ]; then
+    echo 'Install the mingw-w64 toolchain first: brew install mingw-w64' >&2
+  else
+    echo 'Install the mingw-w64 toolchain (gcc-mingw-w64-x86-64) and retry.' >&2
+  fi
   exit 1
 fi
 rustup target list --installed | grep -qx x86_64-pc-windows-gnu || rustup target add x86_64-pc-windows-gnu
