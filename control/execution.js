@@ -753,7 +753,7 @@ function navigationEntry(link) {
 export async function readExecutionTrace(dbPath, {conversationId} = {}) {
   if (!validConversationId(conversationId)) return null;
   const q = quoteText(conversationId);
-  const [metaRows, workspaceRows, runRows, userRows, roundRows, callRows, llmRows] = await Promise.all([
+  const [metaRows, workspaceRows, runRows, userRows, roundRows, assistantRows, callRows, llmRows] = await Promise.all([
     query(dbPath, `SELECT c.conversation_id, c.active_run_id, c.updated_at_ms,
       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.conversation_id AND m.role='user' AND m.origin='runtime' AND instr(m.payload_json,'Task subagent')>0) AS subagent_hits
       FROM conversations c WHERE c.conversation_id = ${q};`),
@@ -776,6 +776,20 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
         ${assistantField('model_call_id', 0, 'plain')}
       FROM tool_rounds WHERE run_id IN (SELECT run_id FROM runs WHERE conversation_id = ${q})
       ORDER BY created_at_ms, round_id;`),
+    // A final model answer with no tool calls is stored as an assistant
+    // checkpoint message (tool rounds only cover prompts that call tools).
+    query(dbPath, `SELECT message_id, created_at_ms,
+        substr(COALESCE(json_extract(payload_json,'$.content.text'),''), 1, ${FIELD_CAP}) AS text_raw,
+        length(COALESCE(json_extract(payload_json,'$.content.text'),'')) AS text_length,
+        substr(COALESCE(json_extract(payload_json,'$.content.thinking'),''), 1, ${FIELD_CAP}) AS thinking_raw,
+        length(COALESCE(json_extract(payload_json,'$.content.thinking'),'')) AS thinking_length,
+        COALESCE(json_extract(payload_json,'$.content.tool_round_id'),'') AS tool_round_id,
+        json_array_length(COALESCE(json_extract(payload_json,'$.content.tool_calls'),'[]')) AS tool_call_count
+      FROM messages
+      WHERE conversation_id = ${q} AND role='assistant' AND origin='assistant'
+        AND json_valid(payload_json)
+        AND COALESCE(json_extract(payload_json,'$.content.kind'),'')='assistant'
+      ORDER BY created_at_ms, message_id;`),
     query(dbPath, `SELECT rc.round_id, rc.call_index, rc.call_id, rc.name, rc.status,
         substr(rc.arguments_json, 1, ${FIELD_CAP}) AS arguments_json, length(rc.arguments_json) AS arguments_length,
         ${argumentsFieldsSql()},
@@ -826,6 +840,13 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     };
   });
   const llmById = new Map(llmCalls.map((call) => [call.id, call]));
+  const llmRefOf = (llm) => (llm ? {
+    callId: llm.id, model: llm.model, modelId: llm.modelId, status: llm.status,
+    durationMs: llm.durationMs, ttftMs: llm.ttftMs,
+    inputTokens: llm.inputTokens, outputTokens: llm.outputTokens,
+    cacheReadTokens: llm.cacheReadTokens, reasoningTokens: llm.reasoningTokens,
+    finishReason: llm.finishReason, error: llm.error
+  } : null);
 
   const callsByRound = new Map();
   for (const row of callRows) {
@@ -873,13 +894,7 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     const modelCallId = String(row.model_call_id || '');
     const llm = llmById.get(modelCallId) || null;
     const indexMatch = /:(\d+)$/.exec(roundId) || /:(\d+)$/.exec(modelCallId);
-    const llmRef = llm ? {
-      callId: llm.id, model: llm.model, modelId: llm.modelId, status: llm.status,
-      durationMs: llm.durationMs, ttftMs: llm.ttftMs,
-      inputTokens: llm.inputTokens, outputTokens: llm.outputTokens,
-      cacheReadTokens: llm.cacheReadTokens, reasoningTokens: llm.reasoningTokens,
-      finishReason: llm.finishReason, error: llm.error
-    } : null;
+    const llmRef = llmRefOf(llm);
     steps.push({
       kind: 'round',
       id: roundId,
@@ -894,6 +909,55 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
       llm: llmRef,
       calls
     });
+    fallbackIndex += 1;
+  }
+  const assistantSteps = [];
+  const importedAssistantSteps = [];
+  for (const row of assistantRows) {
+    if (row.tool_round_id || (Number(row.tool_call_count) || 0) > 0) continue;
+    const text = cappedField(row.text_raw, row.text_length);
+    const thinking = cappedField(row.thinking_raw, row.thinking_length);
+    if (!text.text && !thinking.text) continue;
+    const messageId = String(row.message_id || '');
+    const match = /^(.*):assistant:(\d+)$/.exec(messageId);
+    const runId = match ? match[1] : '';
+    const index = match ? Number(match[2]) : 0;
+    const modelCallId = runId ? `${runId}:${index}` : '';
+    const llm = llmById.get(modelCallId) || null;
+    const at = Number(row.created_at_ms) || 0;
+    const step = {
+      kind: 'round',
+      id: messageId,
+      runId,
+      index,
+      at,
+      updatedAt: at,
+      status: 'completed',
+      modelCallId,
+      thinking,
+      text,
+      llm: llmRefOf(llm),
+      calls: []
+    };
+    if (match) assistantSteps.push(step);
+    else importedAssistantSteps.push(step);
+  }
+  // Cursor root checkpoint recovery mirrors earlier assistant answers into the
+  // messages table; keep only imported texts that no engine round already shows.
+  const knownAssistantTexts = new Set();
+  for (const step of steps) {
+    if (step.kind === 'round' && step.text?.text) knownAssistantTexts.add(step.text.text.trim());
+  }
+  for (const step of assistantSteps) {
+    steps.push(step);
+    if (step.text?.text) knownAssistantTexts.add(step.text.text.trim());
+    fallbackIndex += 1;
+  }
+  for (const step of importedAssistantSteps) {
+    const key = step.text?.text ? step.text.text.trim() : '';
+    if (key && knownAssistantTexts.has(key)) continue;
+    steps.push(step);
+    if (key) knownAssistantTexts.add(key);
     fallbackIndex += 1;
   }
   // Chronological timeline; a user prompt posted in the same millisecond as a
@@ -1080,7 +1144,8 @@ export function executionEtag(state) {
     projects: state.projects,
     active: state.active,
     trace: state.trace,
-    mode: state.mode ?? null
+    mode: state.mode ?? null,
+    interactions: state.interactions || []
   });
   return createHash('sha1').update(payload).digest('hex').slice(0, 24);
 }

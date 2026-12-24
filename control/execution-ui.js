@@ -24,6 +24,19 @@
   const PROJECT_PAGE_SIZE = 5;
   const USER_CLAMP = 900;
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
+  let composerSlash = null;
+  let composerFullscreenSlash = null;
+  let newSessionSlash = null;
+  const FALLBACK_MODES = [
+    {id: 'agent', label: 'Agent', hint: '默认执行：读写文件、运行命令'},
+    {id: 'plan', label: 'Plan', hint: '只读规划：先调研并给出计划'},
+    {id: 'debug', label: 'Debug', hint: '调试：结合运行轨迹系统排查问题'},
+    {id: 'multitask', label: 'Multitask', hint: '多任务：并行运行并协调多个任务'},
+    {id: 'ask', label: 'Ask', hint: '只读问答：解释代码与方案'}
+  ];
+  const COMPOSER_PARAM_FIELDS = [['composerContext', 'context'], ['composerEffort', 'reasoning'], ['composerFast', 'fast']];
+  const COMPOSER_SETTINGS_PARAM_FIELDS = [['composerSettingsContext', 'context'], ['composerSettingsEffort', 'reasoning'], ['composerSettingsFast', 'fast']];
+  const NEW_SESSION_PARAM_FIELDS = [['newSessionContext', 'context'], ['newSessionEffort', 'reasoning'], ['newSessionFast', 'fast']];
 
   // ---------- theme: ?theme=dark|light, otherwise follow the OS ----------
   function paintTheme(dark) {
@@ -165,6 +178,8 @@
       add('path', {d: 'M2.5 4h11M2.5 8h11M2.5 12h11'});
     } else if (name === 'close') {
       add('path', {d: 'M4 4l8 8M12 4l-8 8'});
+    } else if (name === 'expand') {
+      add('path', {d: 'M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9'});
     } else {
       add('circle', {cx: '8', cy: '8', r: '4.5'});
     }
@@ -407,6 +422,30 @@
     pollTimer: null,
     firstRender: true,
     focusReturn: null,
+    optionsCache: new Map(),
+    askDrafts: new Map(),
+    answeredInteractions: new Set(),
+    answeredCalls: new Set(),
+    answering: '',
+    composerSending: false,
+    interrupting: false,
+    composerNote: '',
+    composerNoteKind: 'info',
+    newSessionOpen: false,
+    newSessionSending: false,
+    newSessionMode: 'agent',
+    newSessionWorkspace: '',
+    newSessionModel: '',
+    newSessionParameters: {},
+    newSessionOptions: null,
+    composerConversation: '',
+    composerOptions: null,
+    composerMode: 'agent',
+    composerModel: '',
+    composerParameters: {},
+    pendingConversation: '',
+    pendingStarted: 0,
+    fullscreenMode: 'composer',
     error: '',
     tokenStale: false
   };
@@ -609,6 +648,16 @@
     if (button && !button.firstChild) button.append(svgIcon('menu'));
     const close = $('closeList');
     if (close && !close.firstChild) close.append(svgIcon('close'));
+    const modalClose = $('newSessionClose');
+    if (modalClose && !modalClose.firstChild) modalClose.append(svgIcon('close'));
+    const composerSettingsClose = $('composerSettingsClose');
+    if (composerSettingsClose && !composerSettingsClose.firstChild) composerSettingsClose.append(svgIcon('close'));
+    const composerExpand = $('composerExpand');
+    if (composerExpand && !composerExpand.firstChild) composerExpand.append(svgIcon('expand'));
+    const promptExpand = $('newSessionPromptExpand');
+    if (promptExpand && !promptExpand.firstChild) promptExpand.append(svgIcon('expand'));
+    const composerFullscreenClose = $('composerFullscreenClose');
+    if (composerFullscreenClose && !composerFullscreenClose.firstChild) composerFullscreenClose.append(svgIcon('close'));
     applySidebar();
   }
 
@@ -626,6 +675,1787 @@
     try { localStorage.setItem(SIDEBAR_STORAGE, state.sidebarVisible ? '1' : '0'); } catch { /* ignore */ }
     applySidebar();
     scheduleJump();
+  }
+
+  // ---------- control API: options / slash menu / composer / new session ----------
+  async function apiJson(pathname, {method = 'GET', body} = {}) {
+    const response = await fetch(apiPath(pathname), {
+      method,
+      headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+      cache: 'no-store',
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    let data = null;
+    try { data = await response.json(); } catch { /* handled below */ }
+    if (response.status === 403) {
+      const error = new Error('控制口令已过期：请重新加载页面');
+      error.stale = true;
+      throw error;
+    }
+    if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+    return data;
+  }
+
+  async function loadOptions({conversation = '', workspace = '', force = false} = {}) {
+    const key = `${conversation}|${workspace}`;
+    const cached = state.optionsCache.get(key);
+    if (!force && cached && Date.now() - cached.at < 30000) return cached.data;
+    const params = new URLSearchParams();
+    if (conversation) params.set('conversation', conversation);
+    if (workspace) params.set('workspace', workspace);
+    const query = params.toString();
+    const data = await apiJson(`api/execution/options${query ? `?${query}` : ''}`);
+    state.optionsCache.set(key, {at: Date.now(), data});
+    return data;
+  }
+
+  function shortWorkspaceName(value) {
+    const parts = String(value || '').split(/[\\/]+/).filter(Boolean);
+    return parts.slice(-2).join('/') || String(value || '');
+  }
+
+  function workspaceBaseName(value) {
+    const parts = String(value || '').split(/[\\/]+/).filter(Boolean);
+    return parts.at(-1) || String(value || '');
+  }
+
+  // ---------- model + context / effort / fast parameters ----------
+  function parameterOptionLabel(paramId, option) {
+    if (paramId === 'fast') return option.value === 'true' ? '开启' : '关闭';
+    if (paramId === 'reasoning') {
+      const labels = {low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max'};
+      return labels[option.value] || option.label || option.value;
+    }
+    return option.label || option.value;
+  }
+
+  function fillParameterSelect(select, model, paramId, value) {
+    if (!select) return '';
+    select.textContent = '';
+    const definition = (model?.parameters || []).find((item) => item.id === paramId);
+    const options = definition?.options || [];
+    if (!options.length) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = '—';
+      select.append(option);
+      select.disabled = true;
+      return '';
+    }
+    select.disabled = false;
+    for (const option of options) {
+      const node = document.createElement('option');
+      node.value = option.value;
+      node.textContent = parameterOptionLabel(paramId, option);
+      node.title = option.value;
+      select.append(node);
+    }
+    const wanted = String(value ?? '');
+    const fallback = (model.defaults || []).find((item) => item.id === paramId)?.value || options[0].value;
+    const chosen = options.some((option) => option.value === wanted) ? wanted : fallback;
+    select.value = chosen;
+    return chosen;
+  }
+
+  function parameterMap(list) {
+    const map = {};
+    for (const item of Array.isArray(list) ? list : []) {
+      if (item && item.id !== undefined && item.id !== null) map[String(item.id)] = String(item.value ?? '');
+    }
+    return map;
+  }
+
+  function normalizeParameterValues(model, values) {
+    const out = {};
+    for (const definition of model?.parameters || []) {
+      const options = definition.options || [];
+      if (!options.length) continue;
+      const given = String(values?.[definition.id] ?? '');
+      const fallback = (model.defaults || []).find((item) => item.id === definition.id)?.value || options[0].value;
+      out[definition.id] = options.some((option) => option.value === given) ? given : fallback;
+    }
+    return out;
+  }
+
+  function buildModelParameters(model, values) {
+    const result = [];
+    for (const definition of model?.parameters || []) {
+      const options = definition.options || [];
+      if (!options.length) continue;
+      const value = String(values?.[definition.id] ?? '');
+      if (options.some((option) => option.value === value)) result.push({id: definition.id, value});
+    }
+    if (result.length) return result;
+    return (model?.defaults || []).map((item) => ({id: item.id, value: item.value}));
+  }
+
+  function parseContextTokens(value) {
+    const match = /^(\d+(?:\.\d+)?)\s*([kmg])?$/i.exec(String(value ?? '').trim());
+    if (!match) return 0;
+    const base = Number(match[1]);
+    const unit = String(match[2] || '').toLowerCase();
+    const multiplier = unit === 'g' ? 1e9 : unit === 'm' ? 1e6 : unit === 'k' ? 1e3 : 1;
+    return Math.round(base * multiplier);
+  }
+
+  function lastContextTokens(trace) {
+    const rounds = (trace?.steps || []).filter((step) => step.kind === 'round' && step.llm);
+    for (let index = rounds.length - 1; index >= 0; index -= 1) {
+      const value = Number(rounds[index].llm.inputTokens);
+      if (Number.isFinite(value) && value > 0) return value;
+    }
+    return 0;
+  }
+
+  function modelForSession(options, session, trace) {
+    const models = options?.models || [];
+    if (session?.modelId) {
+      const found = models.find((model) => model.id === session.modelId);
+      if (found) return found;
+    }
+    const rounds = (trace?.steps || []).filter((step) => step.kind === 'round' && step.llm?.model);
+    const traced = rounds.length ? rounds[rounds.length - 1].llm.model : (trace?.conversation?.models?.at(-1) || '');
+    if (traced) {
+      const found = models.find((model) => model.name === traced || model.id === traced);
+      if (found) return found;
+    }
+    return models.find((model) => model.id === options?.defaultModelId) || models[0] || null;
+  }
+
+  function slashTokenAt(input) {
+    const pos = input.selectionStart ?? input.value.length;
+    const before = input.value.slice(0, pos);
+    const match = /(^|\s)\/([^\s/]*)$/.exec(before);
+    if (!match) return null;
+    const query = match[2];
+    return {start: pos - query.length - 1, end: pos, query};
+  }
+
+  function slashEntriesFromOptions(options, query, includeModes) {
+    const q = String(query || '').toLowerCase();
+    const matches = (...values) => !q || values.some((value) => String(value || '').toLowerCase().includes(q));
+    const groups = [];
+    if (includeModes) {
+      const modes = (options?.modes?.length ? options.modes : FALLBACK_MODES)
+        .filter((mode) => matches(mode.id, mode.label, mode.hint));
+      if (modes.length) {
+        groups.push({
+          title: '运行模式',
+          items: modes.slice(0, 12).map((mode) => ({
+            kind: 'mode', name: mode.id, display: `/${mode.id}`, desc: mode.hint || '', tag: '模式', mode: mode.id
+          }))
+        });
+      }
+    }
+    const commands = (options?.commands || []).filter((command) => matches(command.name, command.description));
+    if (commands.length) {
+      groups.push({
+        title: '命令',
+        items: commands.slice(0, 20).map((command) => ({
+          kind: 'command', name: command.name, display: `/${command.name}`,
+          desc: command.description || '自定义命令', tag: command.sourceLabel || '命令'
+        }))
+      });
+    }
+    const skills = (options?.skills || []).filter((skill) => matches(skill.name, skill.description));
+    if (skills.length) {
+      groups.push({
+        title: '技能',
+        items: skills.slice(0, 30).map((skill) => ({
+          kind: 'skill', name: skill.name, display: `/${skill.name}`,
+          desc: skill.description || '技能', tag: skill.sourceLabel || '技能'
+        }))
+      });
+    }
+    return groups;
+  }
+
+  function setupSlashMenu({input, menu, includeModes = false, optionsFor, onMode = null}) {
+    let groups = [];
+    let flat = [];
+    let active = 0;
+    let token = null;
+    let seq = 0;
+    const close = () => {
+      seq += 1;
+      token = null;
+      groups = [];
+      flat = [];
+      active = 0;
+      menu.hidden = true;
+      menu.textContent = '';
+    };
+    const choose = (entry) => {
+      if (!token || !entry) return;
+      const value = input.value;
+      const before = value.slice(0, token.start);
+      const after = value.slice(token.end);
+      if (entry.kind === 'mode') {
+        input.value = before + after;
+        input.setSelectionRange(before.length, before.length);
+        close();
+        onMode?.(entry.mode);
+        input.dispatchEvent(new Event('input', {bubbles: true}));
+        input.focus();
+        return;
+      }
+      const insert = `/${entry.name} `;
+      input.value = before + insert + after;
+      const pos = before.length + insert.length;
+      input.setSelectionRange(pos, pos);
+      close();
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+      input.focus();
+    };
+    const setActive = (index) => {
+      if (!flat.length) return;
+      active = (index + flat.length) % flat.length;
+      for (const button of menu.querySelectorAll('.cx-slash-item')) {
+        button.dataset.active = Number(button.dataset.index) === active ? '1' : '0';
+      }
+      const current = menu.querySelector(`.cx-slash-item[data-index="${active}"]`);
+      try { current?.scrollIntoView({block: 'nearest'}); } catch { /* optional */ }
+    };
+    const render = (options, query) => {
+      menu.textContent = '';
+      groups = slashEntriesFromOptions(options, query, includeModes);
+      flat = groups.flatMap((group) => group.items);
+      active = 0;
+      if (!flat.length) {
+        menu.hidden = false;
+        menu.append(el('div', 'cx-slash-empty', query ? `没有匹配「/${query}」的命令或技能` : '暂无可用的命令或技能'));
+        return;
+      }
+      let index = 0;
+      for (const group of groups) {
+        menu.append(el('div', 'cx-slash-head', group.title));
+        for (const entry of group.items) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'cx-slash-item';
+          button.dataset.index = String(index);
+          button.dataset.kind = entry.kind;
+          button.dataset.active = index === 0 ? '1' : '0';
+          button.append(el('span', 'cx-slash-name', entry.display));
+          if (entry.desc) button.append(el('span', 'cx-slash-desc', entry.desc));
+          if (entry.tag) button.append(el('span', 'cx-slash-tag', entry.tag));
+          button.addEventListener('pointerdown', (event) => {
+            event.preventDefault();
+            choose(entry);
+          });
+          menu.append(button);
+          index += 1;
+        }
+      }
+      menu.hidden = false;
+    };
+    const update = async () => {
+      const next = slashTokenAt(input);
+      if (!next) { close(); return; }
+      token = next;
+      const mySeq = ++seq;
+      if (menu.hidden) {
+        menu.hidden = false;
+        menu.textContent = '';
+        menu.append(el('div', 'cx-slash-empty', '加载命令与技能…'));
+      }
+      let options;
+      try {
+        options = await optionsFor();
+      } catch (error) {
+        if (mySeq !== seq) return;
+        menu.textContent = '';
+        menu.append(el('div', 'cx-slash-empty', `读取命令与技能失败：${error?.message || error}`));
+        flat = [];
+        groups = [];
+        token = null;
+        return;
+      }
+      if (mySeq !== seq) return;
+      const current = slashTokenAt(input);
+      if (!current) { close(); return; }
+      token = current;
+      render(options, current.query);
+    };
+    const handleKey = (event) => {
+      if (menu.hidden || !flat.length) return false;
+      if (event.key === 'ArrowDown') { event.preventDefault(); setActive(active + 1); return true; }
+      if (event.key === 'ArrowUp') { event.preventDefault(); setActive(active - 1); return true; }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        if (flat[active]) choose(flat[active]);
+        return true;
+      }
+      if (event.key === 'Escape') { event.preventDefault(); close(); return true; }
+      return false;
+    };
+    input.addEventListener('input', () => { update(); });
+    input.addEventListener('blur', () => {
+      setTimeout(() => { if (document.activeElement !== input) close(); }, 120);
+    });
+    return {update, close, handleKey};
+  }
+
+  // ---------- custom select picker (replaces native popups on mobile) ----------
+  const selectPicker = {
+    layer: null,
+    pop: null,
+    title: null,
+    list: null,
+    trigger: null,
+    select: null,
+    items: [],
+    active: 0
+  };
+
+  function ensureSelectPickerLayer() {
+    if (selectPicker.layer) return selectPicker.layer;
+    const layer = el('div', 'cx-picker-layer');
+    layer.hidden = true;
+    const backdrop = el('div', 'cx-picker-backdrop');
+    const pop = el('div', 'cx-picker-pop');
+    pop.setAttribute('role', 'listbox');
+    const head = el('div', 'cx-picker-head');
+    const title = el('span', 'cx-picker-title', '选择');
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'cx-picker-close';
+    close.setAttribute('aria-label', '关闭选择');
+    close.append(svgIcon('close'));
+    head.append(title, close);
+    const list = el('div', 'cx-picker-list');
+    pop.append(head, list);
+    layer.append(backdrop, pop);
+    document.body.append(layer);
+    backdrop.addEventListener('click', () => closeSelectPicker());
+    close.addEventListener('click', () => closeSelectPicker({restoreFocus: true}));
+    pop.addEventListener('keydown', handlePickerKeydown);
+    window.addEventListener('resize', () => closeSelectPicker());
+    selectPicker.layer = layer;
+    selectPicker.pop = pop;
+    selectPicker.title = title;
+    selectPicker.list = list;
+    return layer;
+  }
+
+  function selectLabelText(select) {
+    const field = select.closest('.cx-field, .cx-tool');
+    const label = field?.querySelector('.cx-field-label, :scope > span:first-child');
+    return label?.textContent?.trim() || select.getAttribute('aria-label') || '选择';
+  }
+
+  function syncSelectTrigger(select) {
+    const trigger = select?.__cxPickerTrigger;
+    if (!trigger) return;
+    const option = select.options[select.selectedIndex] || null;
+    const label = trigger.querySelector('.cx-picker-label');
+    const text = option ? option.textContent.trim() : '';
+    if (label) label.textContent = text || '—';
+    trigger.disabled = Boolean(select.disabled);
+    trigger.title = option?.title || option?.textContent || '';
+    trigger.setAttribute('aria-label', `${selectLabelText(select)}：${text || '—'}`);
+  }
+
+  function setPickerActive(index) {
+    if (!selectPicker.items.length) return;
+    selectPicker.active = (index + selectPicker.items.length) % selectPicker.items.length;
+    selectPicker.items.forEach((button, position) => {
+      button.dataset.active = position === selectPicker.active ? '1' : '0';
+    });
+    const active = selectPicker.items[selectPicker.active];
+    try {
+      active?.focus({preventScroll: true});
+      active?.scrollIntoView({block: 'nearest'});
+    } catch { /* optional */ }
+  }
+
+  function positionSelectPicker() {
+    if (!selectPicker.pop || !selectPicker.trigger) return;
+    if (isMobileView()) {
+      selectPicker.pop.style.removeProperty('left');
+      selectPicker.pop.style.removeProperty('top');
+      selectPicker.pop.style.removeProperty('width');
+      return;
+    }
+    const rect = selectPicker.trigger.getBoundingClientRect();
+    const width = Math.max(rect.width, 190);
+    const left = Math.min(window.innerWidth - width - 8, Math.max(8, rect.left));
+    selectPicker.pop.style.width = `${width}px`;
+    selectPicker.pop.style.left = `${left}px`;
+    selectPicker.pop.style.removeProperty('top');
+    const height = selectPicker.pop.offsetHeight;
+    const below = window.innerHeight - rect.bottom - 6;
+    const above = rect.top - 6;
+    const top = below >= height || below >= above
+      ? Math.min(window.innerHeight - height - 8, rect.bottom + 6)
+      : Math.max(8, rect.top - height - 6);
+    selectPicker.pop.style.top = `${Math.max(8, top)}px`;
+  }
+
+  function closeSelectPicker({restoreFocus = false} = {}) {
+    if (!selectPicker.layer || selectPicker.layer.hidden) return;
+    const trigger = selectPicker.trigger;
+    selectPicker.layer.hidden = true;
+    selectPicker.list.textContent = '';
+    selectPicker.items = [];
+    selectPicker.trigger = null;
+    selectPicker.select = null;
+    document.body.classList.remove('cx-picker-open');
+    if (trigger) {
+      trigger.setAttribute('aria-expanded', '0');
+      if (restoreFocus) {
+        try { trigger.focus({preventScroll: true}); } catch { /* optional */ }
+      }
+    }
+  }
+
+  function choosePicker(index) {
+    const select = selectPicker.select;
+    const trigger = selectPicker.trigger;
+    const option = select?.options[index];
+    if (!select || !option || option.disabled) return;
+    const changed = select.selectedIndex !== index || select.value !== option.value;
+    select.value = option.value;
+    syncSelectTrigger(select);
+    closeSelectPicker({restoreFocus: true});
+    if (changed) select.dispatchEvent(new Event('change', {bubbles: true}));
+    else trigger?.focus({preventScroll: true});
+  }
+
+  function handlePickerKeydown(event) {
+    if (!selectPicker.items.length) return;
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      setPickerActive(selectPicker.active + 1);
+      return;
+    }
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      setPickerActive(selectPicker.active - 1);
+      return;
+    }
+    if (event.key === 'Home') {
+      event.preventDefault();
+      setPickerActive(0);
+      return;
+    }
+    if (event.key === 'End') {
+      event.preventDefault();
+      setPickerActive(selectPicker.items.length - 1);
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      const button = selectPicker.items[selectPicker.active];
+      if (button) choosePicker(Number(button.dataset.index));
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeSelectPicker({restoreFocus: true});
+      return;
+    }
+    if (event.key === 'Tab') closeSelectPicker();
+  }
+
+  function openSelectPicker(select) {
+    const trigger = select?.__cxPickerTrigger;
+    if (!select || !trigger || select.disabled) return;
+    ensureSelectPickerLayer();
+    const reopen = !selectPicker.layer.hidden && selectPicker.select === select;
+    closeSelectPicker();
+    if (reopen) return;
+    const options = [...select.options];
+    if (!options.length) return;
+    selectPicker.select = select;
+    selectPicker.trigger = trigger;
+    selectPicker.title.textContent = selectLabelText(select);
+    selectPicker.list.textContent = '';
+    selectPicker.items = [];
+    options.forEach((option, index) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'cx-picker-item';
+      button.dataset.index = String(index);
+      button.dataset.selected = option.selected ? '1' : '0';
+      button.setAttribute('role', 'option');
+      button.setAttribute('aria-selected', option.selected ? 'true' : 'false');
+      if (option.disabled) button.disabled = true;
+      const text = el('span', 'cx-picker-item-text');
+      const labelText = option.textContent.trim() || '—';
+      text.append(el('span', 'cx-picker-item-label', labelText));
+      const description = option.title && option.title !== labelText && option.title !== option.value ? option.title : '';
+      if (description) text.append(el('span', 'cx-picker-item-desc', description));
+      const check = el('span', 'cx-picker-check', option.selected ? '✓' : '');
+      button.append(text, check);
+      button.addEventListener('click', () => choosePicker(index));
+      selectPicker.list.append(button);
+      selectPicker.items.push(button);
+    });
+    if (!selectPicker.items.length) {
+      selectPicker.list.append(el('div', 'cx-picker-empty', '暂无可选项'));
+    }
+    selectPicker.layer.hidden = false;
+    document.body.classList.add('cx-picker-open');
+    trigger.setAttribute('aria-expanded', '1');
+    positionSelectPicker();
+    let selectedPosition = selectPicker.items.findIndex((button) => button.dataset.selected === '1');
+    if (selectedPosition < 0 || selectPicker.items[selectedPosition]?.disabled) {
+      selectedPosition = selectPicker.items.findIndex((button) => !button.disabled);
+    }
+    requestAnimationFrame(() => setPickerActive(Math.max(0, selectedPosition)));
+  }
+
+  function setupSelectPickers() {
+    for (const select of document.querySelectorAll('select.cx-select, select.cx-tool-select')) {
+      if (select.__cxPickerTrigger) continue;
+      const inline = select.classList.contains('cx-tool-select');
+      const wrapper = el('div', inline ? 'cx-picker cx-picker-inline' : 'cx-picker cx-picker-block');
+      select.parentNode?.insertBefore(wrapper, select);
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = inline ? 'cx-picker-trigger cx-tool-picker' : 'cx-picker-trigger';
+      trigger.setAttribute('aria-haspopup', 'listbox');
+      trigger.setAttribute('aria-expanded', '0');
+      const label = el('span', 'cx-picker-label', '');
+      const caret = el('span', 'cx-picker-caret');
+      caret.append(svgIcon('chevron'));
+      trigger.append(label, caret);
+      select.classList.add('cx-picker-native');
+      select.setAttribute('aria-hidden', 'true');
+      select.tabIndex = -1;
+      wrapper.append(select, trigger);
+      select.__cxPickerTrigger = trigger;
+      trigger.addEventListener('click', () => openSelectPicker(select));
+      trigger.addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          openSelectPicker(select);
+        }
+      });
+      try {
+        const descriptor = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+        if (descriptor?.get && descriptor?.set) {
+          Object.defineProperty(select, 'value', {
+            configurable: true,
+            get() { return descriptor.get.call(this); },
+            set(next) {
+              descriptor.set.call(this, next);
+              syncSelectTrigger(this);
+            }
+          });
+        }
+      } catch { /* MutationObserver still keeps the label in sync */ }
+      select.addEventListener('change', () => syncSelectTrigger(select));
+      const observer = new MutationObserver(() => syncSelectTrigger(select));
+      observer.observe(select, {childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled']});
+      syncSelectTrigger(select);
+      queueMicrotask(() => syncSelectTrigger(select));
+    }
+  }
+
+  function slashNamesFromText(text, options) {
+    const skillNames = new Set((options?.skills || []).map((skill) => skill.name));
+    const commandNames = new Set((options?.commands || []).map((command) => command.name));
+    const skills = new Set();
+    const commands = new Set();
+    const re = /(^|\s)\/([^\s/]+)(?=\s|$)/g;
+    let match;
+    while ((match = re.exec(String(text || '')))) {
+      const name = match[2];
+      if (skillNames.has(name)) skills.add(name);
+      else if (commandNames.has(name)) commands.add(name);
+    }
+    return {skills: [...skills], commands: [...commands]};
+  }
+
+  function composerContext() {
+    const trace = state.data?.trace;
+    if (!trace || !trace.conversation) return null;
+    const nav = trace.navigation || {};
+    const subagent = nav.mode === 'subagent' || Boolean(trace.conversation.subagent);
+    return {
+      trace,
+      subagent,
+      conversationId: trace.conversation.id || state.data?.selected || '',
+      workspace: trace.conversation.workspace || ''
+    };
+  }
+
+  function traceIsRunning(trace) {
+    if (!trace) return false;
+    if (trace.conversation?.status === 'running') return true;
+    return Boolean(trace.live && trace.live.state && trace.live.state !== 'idle');
+  }
+
+  function loadConversationMode(conversationId) {
+    try {
+      const map = JSON.parse(localStorage.getItem('bridge-execution-conversation-modes') || '{}');
+      const saved = map && typeof map === 'object' ? map[conversationId] : '';
+      return FALLBACK_MODES.some((mode) => mode.id === saved) ? saved : 'agent';
+    } catch { return 'agent'; }
+  }
+
+  function saveConversationMode(conversationId, mode) {
+    if (!conversationId) return;
+    try {
+      const current = JSON.parse(localStorage.getItem('bridge-execution-conversation-modes') || '{}');
+      const map = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+      map[conversationId] = mode;
+      localStorage.setItem('bridge-execution-conversation-modes', JSON.stringify(map));
+    } catch { /* storage is optional */ }
+  }
+
+  function populateComposerModes(modes) {
+    const select = $('composerMode');
+    if (!select) return;
+    const list = modes?.length ? modes : FALLBACK_MODES;
+    if (!list.some((mode) => mode.id === state.composerMode)) state.composerMode = 'agent';
+    select.textContent = '';
+    for (const mode of list) {
+      const option = document.createElement('option');
+      option.value = mode.id;
+      option.textContent = mode.label;
+      option.title = mode.hint || '';
+      select.append(option);
+    }
+    select.value = state.composerMode;
+  }
+
+  function composerUsageInfo(trace = null) {
+    const contextTrace = trace || state.data?.trace;
+    if (!contextTrace) return {hasTrace: false, used: 0, limit: 0, pct: 0, label: '', level: ''};
+    const used = lastContextTokens(contextTrace);
+    const limit = parseContextTokens(state.composerParameters.context || '');
+    const label = $('composerContext')?.selectedOptions?.[0]?.textContent?.trim() || (limit ? tokenText(limit) : '');
+    const pct = limit ? (used / limit) * 100 : 0;
+    return {hasTrace: true, used, limit, pct, label, level: pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : ''};
+  }
+
+  function contextPctText(pct) {
+    if (!Number.isFinite(pct) || pct <= 0) return '0%';
+    if (pct < 1) return `${pct.toFixed(pct < 0.1 ? 2 : 1)}%`;
+    if (pct < 10) return `${pct.toFixed(1)}%`;
+    return `${Math.round(pct)}%`;
+  }
+
+  function composerUsageSummary(trace = null) {
+    const info = composerUsageInfo(trace);
+    if (!info.hasTrace) return '上下文 —';
+    if (!info.limit) return info.used ? `上下文 ${tokenText(info.used)}` : '上下文 —';
+    return `上下文 ${tokenText(info.used)} / ${info.label} · ${contextPctText(info.pct)}`;
+  }
+
+  function renderContextRing(button, info) {
+    if (!button) return;
+    button.textContent = '';
+    const hasData = Boolean(info.hasTrace && info.limit);
+    const pct = hasData ? info.pct : 0;
+    const clamped = Math.max(0, Math.min(100, pct));
+    button.dataset.level = info.level || '';
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 32 32');
+    svg.setAttribute('aria-hidden', 'true');
+    const radius = 13;
+    const circumference = 2 * Math.PI * radius;
+    const track = document.createElementNS(ns, 'circle');
+    track.setAttribute('class', 'cx-context-ring-track');
+    track.setAttribute('cx', '16');
+    track.setAttribute('cy', '16');
+    track.setAttribute('r', String(radius));
+    const arc = document.createElementNS(ns, 'circle');
+    arc.setAttribute('class', 'cx-context-ring-arc');
+    arc.setAttribute('cx', '16');
+    arc.setAttribute('cy', '16');
+    arc.setAttribute('r', String(radius));
+    arc.setAttribute('stroke-dasharray', circumference.toFixed(2));
+    arc.setAttribute('stroke-dashoffset', (circumference * (1 - clamped / 100)).toFixed(2));
+    if (!hasData) arc.style.opacity = '0';
+    svg.append(track, arc);
+    button.append(svg);
+    const ringPct = !hasData ? '—' : pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`;
+    button.append(el('span', 'cx-context-ring-text', ringPct));
+    button.setAttribute('aria-label', hasData ? `上下文占用 ${contextPctText(pct)}，点击查看详情` : '上下文占用，点击查看详情');
+  }
+
+  function updateContextPopover(info) {
+    const used = $('composerUsageUsed');
+    const limit = $('composerUsageLimit');
+    const pct = $('composerUsagePct');
+    if (used) used.textContent = info.hasTrace ? `${countText(info.used)} tokens` : '—';
+    if (limit) limit.textContent = info.limit ? `${info.label || tokenText(info.limit)} · ${countText(info.limit)} tokens` : '—';
+    if (pct) pct.textContent = info.hasTrace && info.limit ? contextPctText(info.pct) : '—';
+  }
+
+  function updateComposerUsage(trace = null) {
+    const info = composerUsageInfo(trace);
+    const ring = $('composerUsage');
+    if (ring) {
+      renderContextRing(ring, info);
+      ring.title = '点击查看上下文详情';
+    }
+    updateContextPopover(info);
+    const settingsUsage = $('composerSettingsUsage');
+    if (settingsUsage) settingsUsage.textContent = composerUsageSummary(trace);
+    updateMobileComposerSummary();
+    updateFullscreenMeta();
+  }
+
+  function updateMobileComposerSummary() {
+    const button = $('composerSettingsOpen');
+    if (!button) return;
+    button.textContent = '';
+    const modeLabel = FALLBACK_MODES.find((mode) => mode.id === state.composerMode)?.label || state.composerMode || 'Agent';
+    const selectedText = (id, fallback) => {
+      const select = $(id);
+      const text = select?.selectedOptions?.[0]?.textContent?.trim();
+      return text || fallback || '—';
+    };
+    const model = selectedText('composerModel', state.composerModel);
+    const context = selectedText('composerContext', state.composerParameters.context);
+    const effort = selectedText('composerEffort', state.composerParameters.reasoning);
+    const fastText = selectedText('composerFast', state.composerParameters.fast === 'true' ? '开启' : state.composerParameters.fast === 'false' ? '关闭' : '');
+    const fast = fastText === '关闭' ? 'Fast 关' : fastText === '开启' ? 'Fast 开' : (fastText || 'Fast —');
+    const parts = [modeLabel, model, context, effort, fast];
+    for (const text of parts) button.append(el('span', 'cx-summary-pill', text));
+    const chevron = el('span', 'cx-composer-summary-chevron');
+    chevron.append(svgIcon('chevron'));
+    button.append(chevron);
+    button.title = `调整运行模式、模型与参数（${parts.join(' · ')}）`;
+  }
+
+  function renderComposerSettings() {
+    const modal = $('composerSettingsModal');
+    if (!modal || modal.hidden) return;
+    const options = state.composerOptions;
+    const modes = options?.modes?.length ? options.modes : FALLBACK_MODES;
+    if (!modes.some((mode) => mode.id === state.composerMode)) state.composerMode = 'agent';
+    const modeBox = $('composerSettingsModes');
+    modeBox.textContent = '';
+    for (const mode of modes) {
+      const button = el('button', 'cx-mode-pick', mode.label);
+      button.type = 'button';
+      button.dataset.mode = mode.id;
+      button.dataset.active = state.composerMode === mode.id ? '1' : '0';
+      button.title = mode.hint || '';
+      button.addEventListener('click', () => {
+        state.composerMode = mode.id;
+        for (const child of modeBox.children) child.dataset.active = child.dataset.mode === mode.id ? '1' : '0';
+        const select = $('composerMode');
+        if (select) select.value = mode.id;
+        saveConversationMode(state.composerConversation, state.composerMode);
+        updateComposerUsage();
+      });
+      modeBox.append(button);
+    }
+    const modelSelect = $('composerSettingsModel');
+    modelSelect.textContent = '';
+    const models = options?.models || [];
+    if (!models.length) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = options?.error || '未读取到可用模型';
+      modelSelect.append(option);
+      modelSelect.disabled = true;
+    } else {
+      modelSelect.disabled = false;
+      for (const model of models) {
+        const option = document.createElement('option');
+        option.value = model.id;
+        option.textContent = model.name;
+        option.title = model.tagline ? `${model.name} · ${model.tagline}` : model.name;
+        modelSelect.append(option);
+      }
+      modelSelect.value = state.composerModel;
+    }
+    const model = models.find((item) => item.id === state.composerModel) || null;
+    for (const [fieldId, paramId] of COMPOSER_SETTINGS_PARAM_FIELDS) {
+      fillParameterSelect($(fieldId), model, paramId, state.composerParameters[paramId]);
+    }
+    const usage = $('composerSettingsUsage');
+    if (usage) usage.textContent = composerUsageSummary();
+  }
+
+  function openComposerSettings() {
+    const modal = $('composerSettingsModal');
+    if (!modal) return;
+    closeSelectPicker();
+    modal.hidden = false;
+    renderComposerSettings();
+  }
+
+  function closeComposerSettings() {
+    closeSelectPicker();
+    const modal = $('composerSettingsModal');
+    if (modal) modal.hidden = true;
+    updateComposerUsage();
+  }
+
+  function fullscreenSource() {
+    return state.fullscreenMode === 'newSession' ? $('newSessionPrompt') : $('composerInput');
+  }
+
+  function updateFullscreenMeta() {
+    const meta = $('composerFullscreenMeta');
+    if (!meta) return;
+    const selectedText = (id, fallback) => {
+      const select = $(id);
+      const text = select?.selectedOptions?.[0]?.textContent?.trim();
+      return text || fallback || '—';
+    };
+    const fastLabel = (value) => {
+      const text = selectedText(value.id, value.fallback);
+      return text === '关闭' ? '关' : text === '开启' ? '开' : (text || '—');
+    };
+    if (state.fullscreenMode === 'newSession') {
+      const modeLabel = FALLBACK_MODES.find((mode) => mode.id === state.newSessionMode)?.label || state.newSessionMode || 'Agent';
+      const workspace = ($('newSessionWorkspace')?.value || state.newSessionWorkspace || '').trim();
+      const workspaceLabel = workspace ? shortWorkspaceName(workspace) : '未选择工作区';
+      const model = selectedText('newSessionModel', state.newSessionModel);
+      const context = selectedText('newSessionContext', state.newSessionParameters.context);
+      const effort = selectedText('newSessionEffort', state.newSessionParameters.reasoning);
+      const fast = fastLabel({
+        id: 'newSessionFast',
+        fallback: state.newSessionParameters.fast === 'true' ? '开启' : state.newSessionParameters.fast === 'false' ? '关闭' : ''
+      });
+      meta.textContent = `${workspaceLabel} · ${modeLabel} · ${model} · 上下文 ${context} · 推理 ${effort} · Fast ${fast}`;
+      return;
+    }
+    const modeLabel = FALLBACK_MODES.find((mode) => mode.id === state.composerMode)?.label || state.composerMode || 'Agent';
+    const model = selectedText('composerModel', state.composerModel);
+    const context = selectedText('composerContext', state.composerParameters.context);
+    const effort = selectedText('composerEffort', state.composerParameters.reasoning);
+    const fast = fastLabel({
+      id: 'composerFast',
+      fallback: state.composerParameters.fast === 'true' ? '开启' : state.composerParameters.fast === 'false' ? '关闭' : ''
+    });
+    meta.textContent = `${modeLabel} · ${model} · 上下文 ${context} · 推理 ${effort} · Fast ${fast}`;
+  }
+
+  function updateFullscreenAction() {
+    const button = $('composerFullscreenSend');
+    if (!button) return;
+    if (state.fullscreenMode === 'newSession') {
+      button.textContent = state.newSessionSending ? '创建中…' : '开始会话';
+      button.disabled = state.newSessionSending;
+    } else {
+      button.textContent = '发送';
+      button.disabled = state.composerSending;
+    }
+  }
+
+  function openFullscreen(mode) {
+    if (mode === 'newSession') {
+      if (!state.newSessionOpen) return;
+    } else {
+      const context = composerContext();
+      if (!context || context.subagent || state.pendingConversation) return;
+    }
+    const overlay = $('composerFullscreen');
+    const input = $('composerFullscreenInput');
+    if (!overlay || !input) return;
+    closeSelectPicker();
+    state.fullscreenMode = mode;
+    const source = fullscreenSource();
+    const pop = $('composerUsagePop');
+    if (pop) pop.hidden = true;
+    composerSlash?.close();
+    newSessionSlash?.close();
+    input.value = source?.value || '';
+    const title = $('composerFullscreenTitle');
+    if (title) title.textContent = mode === 'newSession' ? '全屏输入提示词' : '全屏输入';
+    input.placeholder = mode === 'newSession' ? '输入提示词；/ 选择命令或技能' : '输入消息；/ 选择命令或技能';
+    input.title = mode === 'newSession' ? 'Ctrl/⌘ + Enter 开始会话，Esc 退出全屏' : 'Ctrl/⌘ + Enter 发送，Esc 退出全屏';
+    const note = $('composerFullscreenNote');
+    if (note) {
+      note.hidden = true;
+      note.textContent = '';
+    }
+    updateFullscreenMeta();
+    updateFullscreenAction();
+    overlay.hidden = false;
+    document.body.classList.add('cx-fullscreen-open');
+    composerFullscreenSlash?.close();
+    setTimeout(() => input.focus(), 30);
+  }
+
+  function openFullscreenInput() {
+    openFullscreen('composer');
+  }
+
+  function openNewSessionFullscreen() {
+    openFullscreen('newSession');
+  }
+
+  function closeFullscreenInput({sync = true} = {}) {
+    const overlay = $('composerFullscreen');
+    if (!overlay || overlay.hidden) return;
+    if (sync) {
+      const input = $('composerFullscreenInput');
+      const source = fullscreenSource();
+      if (input && source) {
+        source.value = input.value;
+        if (state.fullscreenMode === 'composer') syncComposerHeight();
+      }
+    }
+    composerFullscreenSlash?.close();
+    overlay.hidden = true;
+    document.body.classList.remove('cx-fullscreen-open');
+  }
+
+  async function sendFullscreenMessage() {
+    if (state.fullscreenMode === 'newSession') {
+      if (state.newSessionSending) return;
+      const input = $('composerFullscreenInput');
+      const source = $('newSessionPrompt');
+      if (!input || !source) return;
+      if (!input.value.trim()) {
+        input.focus();
+        return;
+      }
+      source.value = input.value;
+      const note = $('composerFullscreenNote');
+      if (note) {
+        note.hidden = true;
+        note.textContent = '';
+      }
+      newSessionSlash?.close();
+      const created = await submitNewSession();
+      if (created) return;
+      const error = $('newSessionError');
+      if (error && !error.hidden && error.textContent && note) {
+        note.hidden = false;
+        note.textContent = error.textContent;
+      }
+      updateFullscreenAction();
+      return;
+    }
+    if (state.composerSending) return;
+    const fullscreenInput = $('composerFullscreenInput');
+    const source = $('composerInput');
+    if (!fullscreenInput || !source) return;
+    if (!fullscreenInput.value.trim()) {
+      fullscreenInput.focus();
+      return;
+    }
+    source.value = fullscreenInput.value;
+    syncComposerHeight();
+    const note = $('composerFullscreenNote');
+    if (note) {
+      note.hidden = true;
+      note.textContent = '';
+    }
+    await sendComposerMessage({fromFullscreen: true});
+  }
+
+  function applyComposerModel(model, values) {
+    const normalized = normalizeParameterValues(model, values);
+    const next = {};
+    for (const [fieldId, paramId] of COMPOSER_PARAM_FIELDS) {
+      const select = $(fieldId);
+      const chosen = fillParameterSelect(select, model, paramId, normalized[paramId]);
+      if (chosen) next[paramId] = chosen;
+    }
+    state.composerParameters = next;
+    updateComposerUsage();
+  }
+
+  function readComposerParameterValues() {
+    const values = {};
+    for (const [fieldId, paramId] of COMPOSER_PARAM_FIELDS) {
+      const value = $(fieldId)?.value;
+      if (value !== undefined) values[paramId] = value;
+    }
+    return values;
+  }
+
+  async function loadComposerOptions(conversationId, workspace) {
+    let options;
+    try {
+      options = await loadOptions({conversation: conversationId, workspace});
+    } catch (error) {
+      if (state.composerConversation !== conversationId) return;
+      state.composerOptions = {available: false, models: [], modes: FALLBACK_MODES, error: String(error?.message || error)};
+      populateComposerModes(FALLBACK_MODES);
+      const modelSelect = $('composerModel');
+      if (modelSelect) {
+        modelSelect.textContent = '';
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = '读取模型失败';
+        modelSelect.append(option);
+        modelSelect.disabled = true;
+      }
+      state.composerModel = '';
+      applyComposerModel(null, {});
+      return;
+    }
+    if (state.composerConversation !== conversationId) return;
+    state.composerOptions = options;
+    if (options.session?.mode && FALLBACK_MODES.some((mode) => mode.id === options.session.mode)) {
+      state.composerMode = options.session.mode;
+      saveConversationMode(conversationId, state.composerMode);
+    }
+    populateComposerModes(options.modes?.length ? options.modes : FALLBACK_MODES);
+    const context = composerContext();
+    const trace = context?.conversationId === conversationId ? context.trace : state.data?.trace;
+    const models = options.models || [];
+    const modelSelect = $('composerModel');
+    if (modelSelect) {
+      modelSelect.textContent = '';
+      if (!models.length) {
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = options.error || '未读取到模型';
+        modelSelect.append(option);
+        modelSelect.disabled = true;
+        state.composerModel = '';
+        applyComposerModel(null, {});
+      } else {
+        modelSelect.disabled = false;
+        for (const model of models) {
+          const option = document.createElement('option');
+          option.value = model.id;
+          option.textContent = model.name;
+          option.title = model.tagline ? `${model.name} · ${model.tagline}` : model.name;
+          modelSelect.append(option);
+        }
+        const chosen = modelForSession(options, options.session || null, trace);
+        state.composerModel = chosen?.id || '';
+        modelSelect.value = state.composerModel;
+        let values = parameterMap(chosen?.defaults || []);
+        if (chosen && options.session?.modelId === chosen.id && Array.isArray(options.session.parameters)) {
+          values = parameterMap(options.session.parameters);
+        }
+        applyComposerModel(chosen, values);
+      }
+    }
+    updateComposerUsage(trace);
+    renderComposerSettings();
+  }
+
+  function ensureComposerControls(context) {
+    if (state.composerConversation !== context.conversationId) {
+      state.composerConversation = context.conversationId;
+      state.composerOptions = null;
+      state.composerModel = '';
+      state.composerParameters = {};
+      state.composerMode = loadConversationMode(context.conversationId);
+      populateComposerModes(FALLBACK_MODES);
+      const modelSelect = $('composerModel');
+      if (modelSelect) {
+        modelSelect.textContent = '';
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = '读取模型…';
+        modelSelect.append(option);
+        modelSelect.disabled = true;
+      }
+      for (const [fieldId] of COMPOSER_PARAM_FIELDS) {
+        const select = $(fieldId);
+        if (!select) continue;
+        select.textContent = '';
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = '—';
+        select.append(option);
+        select.disabled = true;
+      }
+      loadComposerOptions(context.conversationId, context.workspace);
+    }
+  }
+
+  function setComposerNote(text, kind = 'info') {
+    state.composerNote = String(text || '');
+    state.composerNoteKind = kind;
+    updateComposer();
+  }
+
+  function syncComposerHeight() {
+    const input = $('composerInput');
+    if (!input) return;
+    input.style.height = 'auto';
+    const max = isMobileView() ? 108 : 132;
+    input.style.height = `${Math.min(Math.max(input.scrollHeight, 24), max)}px`;
+  }
+
+  function updateComposer() {
+    const box = $('composer');
+    if (!box) return;
+    const context = state.pendingConversation ? null : composerContext();
+    const visible = Boolean(context && !context.subagent);
+    box.hidden = !visible;
+    if (!visible) {
+      composerSlash?.close();
+      closeComposerSettings();
+      closeFullscreenInput({sync: false});
+      const pop = $('composerUsagePop');
+      if (pop) pop.hidden = true;
+      return;
+    }
+    ensureComposerControls(context);
+    const running = traceIsRunning(context.trace);
+    const stop = $('composerStop');
+    if (stop) {
+      stop.hidden = !running;
+      stop.disabled = state.interrupting;
+      stop.textContent = state.interrupting ? '停止中…' : '■ 停止';
+    }
+    const send = $('composerSend');
+    if (send) send.disabled = state.composerSending;
+    updateFullscreenAction();
+    const note = $('composerNote');
+    if (note) {
+      note.hidden = !state.composerNote;
+      note.textContent = state.composerNote;
+      note.dataset.kind = state.composerNoteKind || '';
+    }
+    updateComposerUsage(context.trace);
+  }
+
+  async function sendComposerMessage({fromFullscreen = false} = {}) {
+    if (state.composerSending) return;
+    const context = composerContext();
+    if (!context || context.subagent || state.pendingConversation) return;
+    const input = $('composerInput');
+    if (!input) return;
+    const text = input.value.trim();
+    if (!text) return;
+    state.composerSending = true;
+    state.composerNote = '';
+    updateComposer();
+    try {
+      let options = state.composerOptions;
+      if (!options) {
+        try { options = await loadOptions({conversation: context.conversationId, workspace: context.workspace}); } catch { options = null; }
+      }
+      const names = slashNamesFromText(text, options);
+      const models = options?.models || [];
+      const model = models.find((item) => item.id === state.composerModel)
+        || modelForSession(options || {models: []}, options?.session || null, context.trace);
+      const parameterValues = readComposerParameterValues();
+      const parameters = model ? buildModelParameters(model, parameterValues) : [];
+      const body = {
+        conversation: context.conversationId,
+        text,
+        workspace: context.workspace,
+        mode: state.composerMode,
+        ...names
+      };
+      if (model) {
+        body.modelId = model.id;
+        body.parameters = parameters;
+      }
+      const result = await apiJson('api/execution/message', {method: 'POST', body});
+      saveConversationMode(context.conversationId, state.composerMode);
+      input.value = '';
+      syncComposerHeight();
+      composerSlash?.close();
+      if (fromFullscreen) {
+        const fullInput = $('composerFullscreenInput');
+        if (fullInput) fullInput.value = '';
+        closeFullscreenInput({sync: false});
+      }
+      const queued = /QUEUE/i.test(String(result.deliveredAs || ''));
+      setComposerNote(queued ? '已发送；当前回合仍在运行，消息已排队' : '已发送');
+      pollSoon();
+      requestAnimationFrame(() => { scrollToLatest(false); scheduleJump(); });
+    } catch (error) {
+      if (fromFullscreen) {
+        const note = $('composerFullscreenNote');
+        if (note) {
+          note.hidden = false;
+          note.textContent = String(error?.message || error);
+        }
+      } else {
+        setComposerNote(String(error?.message || error), 'error');
+      }
+    } finally {
+      state.composerSending = false;
+      updateComposer();
+    }
+  }
+
+  async function stopConversation() {
+    if (state.interrupting) return;
+    const context = composerContext();
+    if (!context) return;
+    state.interrupting = true;
+    updateComposer();
+    try {
+      const result = await apiJson('api/execution/interrupt', {
+        method: 'POST',
+        body: {conversation: context.conversationId}
+      });
+      if (result.interrupted) setComposerNote('已请求停止当前回合');
+      else setComposerNote(result.reason === 'not_running' ? '当前没有运行中的回合' : '未能停止当前回合', 'error');
+      pollSoon();
+    } catch (error) {
+      setComposerNote(String(error?.message || error), 'error');
+    } finally {
+      state.interrupting = false;
+      updateComposer();
+    }
+  }
+
+  function workspaceChoices() {
+    const list = [];
+    const seen = new Set();
+    const projects = state.data?.projects || [];
+    const current = state.data?.trace?.conversation?.workspace || '';
+    const add = (workspace, label) => {
+      const value = String(workspace || '').trim();
+      if (!value || seen.has(value)) return;
+      seen.add(value);
+      list.push({workspace: value, label: label || shortWorkspaceName(value)});
+    };
+    if (current) add(current, projects.find((project) => project.path === current)?.name);
+    for (const project of projects) if (project.path) add(project.path, project.name);
+    return list;
+  }
+
+  function renderNewSessionModes(modes) {
+    const box = $('newSessionModes');
+    if (!box) return;
+    const list = modes?.length ? modes : FALLBACK_MODES;
+    if (!list.some((mode) => mode.id === state.newSessionMode)) state.newSessionMode = list[0].id;
+    box.textContent = '';
+    for (const mode of list) {
+      const button = el('button', 'cx-mode-pick', mode.label);
+      button.type = 'button';
+      button.dataset.mode = mode.id;
+      button.dataset.active = state.newSessionMode === mode.id ? '1' : '0';
+      button.title = mode.hint || '';
+      button.addEventListener('click', () => {
+        state.newSessionMode = mode.id;
+        for (const child of box.children) child.dataset.active = child.dataset.mode === mode.id ? '1' : '0';
+        saveNewSessionPrefs();
+        updateFullscreenMeta();
+      });
+      box.append(button);
+    }
+  }
+
+  function updateNewSessionWorkspaceHint() {
+    const hint = $('newSessionWorkspacePath');
+    if (!hint) return;
+    const value = state.newSessionWorkspace.trim();
+    const known = value && workspaceChoices().some((item) => item.workspace === value);
+    hint.textContent = value && !known ? '自定义工作区路径（需为已存在的绝对路径）' : '';
+    hint.hidden = !hint.textContent;
+  }
+
+  function renderWorkspaceMenu(useQuery = true) {
+    const menu = $('newSessionWorkspaceMenu');
+    if (!menu) return;
+    const choices = workspaceChoices();
+    const query = useQuery ? state.newSessionWorkspace.trim().toLowerCase() : '';
+    const filtered = choices.filter((item) => !query
+      || item.workspace.toLowerCase().includes(query)
+      || item.label.toLowerCase().includes(query));
+    menu.textContent = '';
+    if (!filtered.length) {
+      menu.append(el('div', 'cx-workspace-empty', choices.length
+        ? '没有匹配的已有工作区，可直接输入绝对路径'
+        : '暂无已有工作区，请输入绝对路径'));
+      return;
+    }
+    for (const item of filtered) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'cx-workspace-item';
+      button.append(
+        el('span', 'cx-workspace-name', workspaceBaseName(item.workspace) || item.label),
+        el('span', 'cx-workspace-path', item.workspace)
+      );
+      button.addEventListener('pointerdown', (event) => {
+        event.preventDefault();
+        chooseWorkspace(item.workspace);
+      });
+      menu.append(button);
+    }
+  }
+
+  function openWorkspaceMenu(useQuery = false) {
+    const menu = $('newSessionWorkspaceMenu');
+    if (!menu) return;
+    renderWorkspaceMenu(useQuery);
+    menu.hidden = false;
+  }
+
+  function closeWorkspaceMenu() {
+    const menu = $('newSessionWorkspaceMenu');
+    if (menu) menu.hidden = true;
+  }
+
+  function chooseWorkspace(workspace) {
+    const input = $('newSessionWorkspace');
+    state.newSessionWorkspace = String(workspace || '').trim();
+    if (input) input.value = state.newSessionWorkspace;
+    updateNewSessionWorkspaceHint();
+    closeWorkspaceMenu();
+    state.newSessionOptions = null;
+    newSessionSlash?.close();
+    saveNewSessionPrefs();
+    updateFullscreenMeta();
+    refreshNewSessionOptions();
+  }
+
+  function fillNewSessionWorkspaces() {
+    const input = $('newSessionWorkspace');
+    if (!input) return;
+    const choices = workspaceChoices();
+    if (!state.newSessionWorkspace.trim()) state.newSessionWorkspace = choices[0]?.workspace || '';
+    input.value = state.newSessionWorkspace;
+    updateNewSessionWorkspaceHint();
+    closeWorkspaceMenu();
+  }
+
+  function applyNewSessionModelParams(options, values = null) {
+    const model = (options?.models || []).find((item) => item.id === state.newSessionModel) || null;
+    const source = values || state.newSessionParameters || {};
+    const normalized = model ? normalizeParameterValues(model, source) : {};
+    const next = {};
+    for (const [fieldId, paramId] of NEW_SESSION_PARAM_FIELDS) {
+      const chosen = fillParameterSelect($(fieldId), model, paramId, normalized[paramId]);
+      if (chosen) next[paramId] = chosen;
+    }
+    state.newSessionParameters = next;
+  }
+
+  function fillNewSessionModels(options) {
+    const select = $('newSessionModel');
+    if (!select) return;
+    select.textContent = '';
+    const models = options?.models || [];
+    if (!models.length) {
+      const option = el('option', '', options?.error || '未读取到可用模型');
+      option.value = '';
+      option.disabled = true;
+      select.append(option);
+      select.disabled = true;
+      state.newSessionModel = '';
+      applyNewSessionModelParams(options);
+      return;
+    }
+    select.disabled = false;
+    for (const model of models) {
+      const option = el('option', '', model.name);
+      option.value = model.id;
+      option.title = model.tagline ? `${model.name} · ${model.tagline}` : model.name;
+      select.append(option);
+    }
+    const preferred = models.find((model) => model.id === state.newSessionModel)
+      || models.find((model) => model.id === options.defaultModelId)
+      || models[0];
+    state.newSessionModel = preferred.id;
+    select.value = preferred.id;
+    applyNewSessionModelParams(options);
+  }
+
+  function saveNewSessionPrefs() {
+    try {
+      localStorage.setItem('bridge-execution-new-session', JSON.stringify({
+        mode: state.newSessionMode,
+        model: state.newSessionModel,
+        workspace: state.newSessionWorkspace,
+        parameters: state.newSessionParameters || {}
+      }));
+    } catch { /* storage is optional */ }
+  }
+
+  function loadNewSessionPrefs() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('bridge-execution-new-session') || '{}');
+      if (saved && typeof saved === 'object') {
+        if (FALLBACK_MODES.some((mode) => mode.id === saved.mode)) state.newSessionMode = saved.mode;
+        if (typeof saved.model === 'string') state.newSessionModel = saved.model;
+        if (typeof saved.workspace === 'string') state.newSessionWorkspace = saved.workspace;
+        if (saved.parameters && typeof saved.parameters === 'object' && !Array.isArray(saved.parameters)) {
+          state.newSessionParameters = {...saved.parameters};
+        }
+      }
+    } catch { /* storage is optional */ }
+  }
+
+  function showNewSessionError(message) {
+    const box = $('newSessionError');
+    if (!box) return;
+    box.hidden = !message;
+    box.textContent = message || '';
+  }
+
+  async function refreshNewSessionOptions() {
+    const workspace = $('newSessionWorkspace')?.value ?? state.newSessionWorkspace;
+    state.newSessionWorkspace = workspace;
+    updateNewSessionWorkspaceHint();
+    showNewSessionError('');
+    let options;
+    try {
+      options = await loadOptions({workspace});
+    } catch (error) {
+      options = {available: false, modes: FALLBACK_MODES, models: [], skills: [], commands: [], error: String(error?.message || error)};
+    }
+    if (!state.newSessionOpen) return;
+    state.newSessionOptions = options;
+    renderNewSessionModes(options.modes?.length ? options.modes : FALLBACK_MODES);
+    fillNewSessionModels(options);
+    if (!options.available && options.error) showNewSessionError(options.error);
+    updateFullscreenMeta();
+  }
+
+  function openNewSession() {
+    if (!state.data) return;
+    state.newSessionOpen = true;
+    state.newSessionSending = false;
+    state.newSessionOptions = null;
+    showNewSessionError('');
+    const modal = $('newSessionModal');
+    if (!modal) return;
+    closeComposerSettings();
+    closeFullscreenInput({sync: false});
+    closeSelectPicker();
+    state.fullscreenMode = 'composer';
+    modal.hidden = false;
+    fillNewSessionWorkspaces();
+    renderNewSessionModes(FALLBACK_MODES);
+    const modelSelect = $('newSessionModel');
+    if (modelSelect) {
+      modelSelect.textContent = '';
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = '正在读取模型…';
+      modelSelect.append(option);
+      modelSelect.disabled = true;
+    }
+    for (const [fieldId] of NEW_SESSION_PARAM_FIELDS) {
+      const select = $(fieldId);
+      if (!select) continue;
+      select.textContent = '';
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = '—';
+      select.append(option);
+      select.disabled = true;
+    }
+    const error = $('newSessionError');
+    if (error) error.hidden = true;
+    const prompt = $('newSessionPrompt');
+    if (prompt) prompt.value = '';
+    const submit = $('newSessionSubmit');
+    if (submit) {
+      submit.disabled = false;
+      submit.textContent = '开始会话';
+    }
+    newSessionSlash?.close();
+    refreshNewSessionOptions();
+    if (!isMobileView()) setTimeout(() => prompt?.focus(), 20);
+  }
+
+  function closeNewSession() {
+    if (state.newSessionSending) return;
+    state.newSessionOpen = false;
+    newSessionSlash?.close();
+    closeWorkspaceMenu();
+    closeSelectPicker();
+    const overlay = $('composerFullscreen');
+    if (state.fullscreenMode === 'newSession' && overlay && !overlay.hidden) closeFullscreenInput({sync: false});
+    state.fullscreenMode = 'composer';
+    const modal = $('newSessionModal');
+    if (modal) modal.hidden = true;
+  }
+
+  async function submitNewSession() {
+    if (state.newSessionSending) return false;
+    const prompt = $('newSessionPrompt');
+    const overlay = $('composerFullscreen');
+    const fullInput = $('composerFullscreenInput');
+    if (prompt && overlay && !overlay.hidden && state.fullscreenMode === 'newSession' && fullInput) {
+      prompt.value = fullInput.value;
+    }
+    const text = prompt?.value.trim() || '';
+    const workspace = $('newSessionWorkspace')?.value || state.newSessionWorkspace;
+    const modelId = $('newSessionModel')?.value || state.newSessionModel;
+    if (!workspace) { showNewSessionError('请选择工作区'); return false; }
+    if (!text) { showNewSessionError('请输入提示词'); return false; }
+    if (!modelId) { showNewSessionError('请选择模型'); return false; }
+    state.newSessionSending = true;
+    showNewSessionError('');
+    const submit = $('newSessionSubmit');
+    if (submit) {
+      submit.disabled = true;
+      submit.textContent = '创建中…';
+    }
+    updateFullscreenAction();
+    try {
+      let options = state.newSessionOptions;
+      if (!options) {
+        try { options = await loadOptions({workspace}); } catch { options = null; }
+      }
+      const names = slashNamesFromText(text, options);
+      const modelDef = (options?.models || []).find((item) => item.id === modelId) || null;
+      const parameters = modelDef ? buildModelParameters(modelDef, state.newSessionParameters) : [];
+      const result = await apiJson('api/execution/sessions/new', {
+        method: 'POST',
+        body: {workspace, mode: state.newSessionMode, modelId, parameters, text, ...names}
+      });
+      state.newSessionSending = false;
+      saveNewSessionPrefs();
+      saveConversationMode(result.conversationId, state.newSessionMode);
+      closeNewSession();
+      if (result.ready === false) openPendingConversation(result.conversationId);
+      else navigateTo(result.conversationId);
+      pollSoon();
+      return true;
+    } catch (error) {
+      state.newSessionSending = false;
+      if (submit) {
+        submit.disabled = false;
+        submit.textContent = '开始会话';
+      }
+      showNewSessionError(String(error?.message || error));
+      updateFullscreenAction();
+      return false;
+    }
+  }
+
+  function openPendingConversation(conversationId) {
+    if (!conversationId) return;
+    state.follow = false;
+    const follow = $('followToggle');
+    if (follow) follow.checked = false;
+    state.conversation = conversationId;
+    state.etag = '';
+    state.firstRender = true;
+    state.detailScroll = 0;
+    state.focusReturn = null;
+    state.pane = 'detail';
+    state.pendingConversation = conversationId;
+    state.pendingStarted = Date.now();
+    applyPane();
+    syncUrl();
+    pollSoon();
+    try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
+  }
+
+  function renderPendingState(data) {
+    if (!state.pendingConversation) return false;
+    if (Date.now() - state.pendingStarted > 25000) {
+      state.pendingConversation = '';
+      return false;
+    }
+    renderNotice(data);
+    renderSessions(data);
+    updateCloseListButton();
+    if (data.selected === state.pendingConversation) {
+      state.pendingConversation = '';
+      return false;
+    }
+    const badge = $('crumbMode');
+    if (badge) badge.hidden = true;
+    const switchMain = $('switchMain');
+    if (switchMain) switchMain.hidden = true;
+    const crumb = $('crumb');
+    if (crumb) {
+      crumb.textContent = '';
+      crumb.append(el('span', 'cx-crumb-label', '新建会话'));
+    }
+    const fixed = $('fixedTitle');
+    if (fixed) {
+      fixed.hidden = false;
+      fixed.textContent = '新建会话启动中…';
+      fixed.title = '';
+    }
+    hideTrace();
+    showEmpty('正在创建新会话并等待执行数据…');
+    const liveText = $('liveText');
+    if (liveText) liveText.textContent = '启动中…';
+    const liveDot = $('liveDot');
+    if (liveDot) liveDot.dataset.state = 'waiting';
+    updateComposer();
+    scheduleJump();
+    return true;
+  }
+
+  // ---------- AskQuestion answer form ----------
+  function pendingInteractionForCall(call) {
+    if (!call?.id || call.status !== 'pending') return null;
+    const list = Array.isArray(state.data?.interactions) ? state.data.interactions : [];
+    return list.find((item) => item.kind === 'ask_question' && item.toolCallId && item.toolCallId === call.id) || null;
+  }
+
+  function ensureAskDraft(key, interaction) {
+    let draft = state.askDrafts.get(key);
+    if (!draft || draft.interactionId !== interaction.interactionId) {
+      draft = {interactionId: interaction.interactionId, toolCallId: interaction.toolCallId || '', selected: new Map(), text: new Map(), error: ''};
+      state.askDrafts.set(key, draft);
+    }
+    return draft;
+  }
+
+  function activeAskInteraction() {
+    const list = Array.isArray(state.data?.interactions) ? state.data.interactions : [];
+    return list.find((item) => item.kind === 'ask_question') || null;
+  }
+
+  function renderAskDock() {
+    const dock = $('askDock');
+    if (!dock) return;
+    const context = state.pendingConversation ? null : composerContext();
+    const interaction = context && !context.subagent ? activeAskInteraction() : null;
+    const body = $('askDockBody');
+    const foot = $('askDockFoot');
+    const title = $('askDockTitle');
+    const meta = $('askDockMeta');
+    if (!interaction) {
+      dock.hidden = true;
+      dock.dataset.callId = '';
+      if (body) body.textContent = '';
+      if (foot) foot.textContent = '';
+      return;
+    }
+    dock.hidden = false;
+    dock.dataset.callId = interaction.interactionId;
+    const firstQuestion = interaction.questions?.[0]?.prompt || '';
+    if (title) title.textContent = `向用户提问${interaction.title ? ` · ${interaction.title}` : firstQuestion ? ` · ${firstQuestion}` : ''}`;
+    const answered = state.answeredInteractions.has(interaction.interactionId);
+    const busy = state.answering === interaction.interactionId;
+    if (meta) {
+      meta.textContent = answered ? '已提交' : busy ? '提交中…' : '等待回答';
+      meta.dataset.state = answered || busy ? 'done' : 'waiting';
+    }
+    if (!body || !foot) return;
+    body.textContent = '';
+    foot.textContent = '';
+    if (answered) {
+      body.append(el('div', 'cx-empty-body', '回答已提交，等待会话继续…'));
+      return;
+    }
+    const key = `ask-dock:${interaction.interactionId}`;
+    const draft = ensureAskDraft(key, interaction);
+    const refs = [];
+    const errorNode = el('div', 'cx-ask-error');
+    errorNode.hidden = true;
+    for (const question of interaction.questions || []) {
+      const wrap = el('div', 'cx-ask-q');
+      wrap.append(el('div', 'cx-ask-question', question.prompt || question.id));
+      const buttons = [];
+      if (question.options?.length) {
+        const choices = el('div', 'cx-ask-choices');
+        for (const option of question.options) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'cx-ask-choice';
+          button.dataset.optionId = option.id;
+          button.dataset.multiple = question.allowMultiple ? '1' : '0';
+          button.dataset.selected = (draft.selected.get(question.id) || []).includes(option.id) ? '1' : '0';
+          if (busy) button.disabled = true;
+          button.append(el('span', 'cx-ask-choice-mark', '✓'), el('span', 'cx-ask-choice-label', option.label || option.id));
+          button.addEventListener('click', () => {
+            if (state.answering) return;
+            const current = draft.selected.get(question.id) || [];
+            if (question.allowMultiple) {
+              draft.selected.set(question.id, current.includes(option.id) ? current.filter((id) => id !== option.id) : [...current, option.id]);
+            } else {
+              draft.selected.set(question.id, [option.id]);
+            }
+            draft.error = '';
+            errorNode.hidden = true;
+            const chosen = draft.selected.get(question.id) || [];
+            for (const entry of refs) {
+              if (entry.questionId !== question.id) continue;
+              for (const item of entry.buttons) item.dataset.selected = chosen.includes(item.dataset.optionId) ? '1' : '0';
+            }
+          });
+          buttons.push(button);
+          choices.append(button);
+        }
+        wrap.append(choices);
+      }
+      const input = document.createElement('textarea');
+      input.className = 'cx-ask-other';
+      input.dataset.questionId = question.id;
+      input.rows = 1;
+      input.placeholder = question.options?.length ? '其他 / 补充说明（可选）' : '请输入回答';
+      input.value = draft.text.get(question.id) || '';
+      if (busy) input.disabled = true;
+      input.addEventListener('input', () => {
+        draft.text.set(question.id, input.value);
+        draft.error = '';
+        errorNode.hidden = true;
+      });
+      wrap.append(input);
+      refs.push({questionId: question.id, buttons, input});
+      body.append(wrap);
+    }
+    foot.append(errorNode);
+    const row = el('div', 'cx-ask-submit-row');
+    const submit = el('button', 'cx-ask-submit', busy ? '提交中…' : '提交回答');
+    submit.type = 'button';
+    submit.disabled = busy;
+    submit.addEventListener('click', () => {
+      if (state.answering) return;
+      const answers = [];
+      for (const question of interaction.questions || []) {
+        const selected = draft.selected.get(question.id) || [];
+        const text = String(draft.text.get(question.id) || '').trim();
+        if (!selected.length && !text) {
+          draft.error = `请回答：${question.prompt || question.id}`;
+          errorNode.hidden = false;
+          errorNode.textContent = draft.error;
+          return;
+        }
+        answers.push({questionId: question.id, selectedOptionIds: selected, freeformText: text});
+      }
+      submitAskAnswer(interaction, answers, draft, {errorNode, submit});
+    });
+    row.append(submit);
+    foot.append(row);
+  }
+
+  async function submitAskAnswer(interaction, answers, draft, nodes) {
+    if (state.answering) return;
+    const conversation = state.data?.selected || state.data?.trace?.conversation?.id || state.conversation;
+    state.answering = interaction.interactionId;
+    draft.error = '';
+    nodes.errorNode.hidden = true;
+    nodes.submit.disabled = true;
+    nodes.submit.textContent = '提交中…';
+    const meta = $('askDockMeta');
+    if (meta) {
+      meta.textContent = '提交中…';
+      meta.dataset.state = 'done';
+    }
+    try {
+      await apiJson('api/execution/interactions/respond', {
+        method: 'POST',
+        body: {
+          conversation,
+          interactionId: interaction.interactionId,
+          queryId: interaction.queryId,
+          answers
+        }
+      });
+      state.answeredInteractions.add(interaction.interactionId);
+      if (interaction.toolCallId) state.answeredCalls.add(interaction.toolCallId);
+      nodes.submit.textContent = '已提交';
+      if (meta) meta.textContent = '已提交';
+      pollSoon();
+    } catch (error) {
+      draft.error = String(error?.message || error);
+      nodes.errorNode.hidden = false;
+      nodes.errorNode.textContent = draft.error;
+      nodes.submit.disabled = false;
+      nodes.submit.textContent = '提交回答';
+      if (meta) {
+        meta.textContent = '等待回答';
+        meta.dataset.state = 'waiting';
+      }
+    } finally {
+      state.answering = '';
+    }
   }
 
   // ---------- render: notice / crumb / sessions / summary ----------
@@ -1682,13 +3512,28 @@ ${session.projectName}` : ''}`;
     const firstQuestion = formTitle || questionText(questions[0]) || '提问';
     const pending = callIsPending(call);
     const error = callIsError(call);
+    const interaction = pendingInteractionForCall(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
+    if (!pending) {
+      if (call.id) state.answeredCalls.delete(call.id);
+      const existingDraftKey = [...state.askDrafts.entries()].find(([, draft]) => draft.toolCallId === call.id);
+      if (existingDraftKey) state.askDrafts.delete(existingDraftKey[0]);
+    }
     const details = makeFold('cx-card cx-ask', key, {open: openKeys.has(key) || (firstTime && error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const status = toolStatusMeta(call);
-    details.append(cardSummary({icon: 'question', title: `向用户提问 · ${firstQuestion}`, meta: status.text, metaState: status.state}));
+    const answerStatus = interaction
+      ? (state.answering === interaction.interactionId ? '提交中…'
+        : state.answeredInteractions.has(interaction.interactionId) ? '已提交' : '等待回答')
+      : status.text;
+    details.append(cardSummary({
+      icon: 'question',
+      title: `向用户提问 · ${firstQuestion}`,
+      meta: answerStatus,
+      metaState: interaction ? 'waiting' : status.state
+    }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
     details.append(body);
@@ -1708,7 +3553,10 @@ ${session.projectName}` : ''}`;
       const resultText = call.result?.text || '';
       container.append(el('div', 'cx-section-label', '回答'));
       if (pending && !resultText) {
-        container.append(el('div', 'cx-empty-body', '等待用户回答…'));
+        const hint = call.id && state.answeredCalls.has(call.id)
+          ? '回答已提交，等待会话继续…'
+          : interaction ? '请在输入框上方的提问面板中作答' : '等待用户回答…';
+        container.append(el('div', 'cx-empty-body', hint));
         return;
       }
       if (!resultText) {
@@ -1724,8 +3572,13 @@ ${session.projectName}` : ''}`;
         const value = line.slice(at + 1).trim();
         const question = questions.find((item) => String(item?.id || '') === id);
         if (!question) return null;
-        const option = (Array.isArray(question.options) ? question.options : []).find((item) => String(item?.id || '') === value || String(item?.label || '') === value);
-        return {question: questionText(question), answer: String(option?.label || value), id, value};
+        const options = Array.isArray(question.options) ? question.options : [];
+        const labelFor = (candidate) => {
+          const option = options.find((item) => String(item?.id || '') === candidate || String(item?.label || '') === candidate);
+          return String(option?.label || candidate);
+        };
+        const answer = value.split(/,\s*/).filter(Boolean).map(labelFor).join(', ') || value;
+        return {question: questionText(question), answer, id, value};
       });
       if (mapped.length && mapped.every(Boolean)) {
         const box = el('div', 'cx-ask-answers');
@@ -2260,9 +4113,14 @@ ${session.projectName}` : ''}`;
   }
 
   function render(data) {
+    if (renderPendingState(data)) return;
     renderNotice(data);
     renderSessions(data);
     updateCloseListButton();
+    const activeInteractionIds = new Set((Array.isArray(data.interactions) ? data.interactions : []).map((item) => item.interactionId));
+    for (const id of state.answeredInteractions) {
+      if (!activeInteractionIds.has(id)) state.answeredInteractions.delete(id);
+    }
     const selected = data.selected || '';
     if (selected !== state.selected) {
       // A different conversation re-applies default folds and user clamps.
@@ -2276,6 +4134,7 @@ ${session.projectName}` : ''}`;
       hideTrace();
       showEmpty('尚未生成 bridge.db：轻量模式不落盘，或桥接刚刚启动还没有写过会话。切回默认模式并在 Grok Build（Cursor）中发起对话后，这里会出现实时执行过程。');
       updateLiveHeader();
+      updateComposer();
       scheduleJump();
       return;
     }
@@ -2283,6 +4142,7 @@ ${session.projectName}` : ''}`;
       hideTrace();
       showEmpty('尚无执行记录：在 Grok Build（Cursor）中发起一次对话，执行过程会自动出现在这里。');
       updateLiveHeader();
+      updateComposer();
       scheduleJump();
       return;
     }
@@ -2296,7 +4156,35 @@ ${session.projectName}` : ''}`;
     const nearBottom = !hiddenDetail && !focus && (state.firstRender || isNearBottom(160));
     const view = scrollView();
     const prevTop = view.top();
+    // Typing in an AskQuestion freeform box must survive transcript re-renders
+    // triggered by polls; capture the field and restore focus/caret below.
+    let askFocus = null;
+    const activeNode = document.activeElement;
+    if (activeNode && activeNode.closest) {
+      const askForm = activeNode.closest('.cx-ask-form, #askDock');
+      if (askForm && activeNode.classList.contains('cx-ask-other')) {
+        askFocus = {
+          callId: askForm.dataset.callId || '',
+          questionId: activeNode.dataset.questionId || '',
+          start: activeNode.selectionStart,
+          end: activeNode.selectionEnd
+        };
+      }
+    }
+    renderAskDock();
     renderTimeline(trace);
+    if (askFocus) {
+      const formNode = [...document.querySelectorAll('.cx-ask-form, #askDock')].find((node) => (node.dataset.callId || '') === askFocus.callId);
+      const field = formNode
+        ? [...formNode.querySelectorAll('.cx-ask-other')].find((node) => (node.dataset.questionId || '') === askFocus.questionId)
+        : null;
+      if (field) {
+        try {
+          field.focus({preventScroll: true});
+          if (Number.isInteger(askFocus.start) && Number.isInteger(askFocus.end)) field.setSelectionRange(askFocus.start, askFocus.end);
+        } catch { /* focus is best effort */ }
+      }
+    }
     if (focus) {
       state.focusReturn = null;
       const card = findTaskCard(focus);
@@ -2317,6 +4205,7 @@ ${session.projectName}` : ''}`;
     state.firstRender = false;
     updateLiveHeader();
     updateTimers();
+    updateComposer();
     scheduleJump();
   }
 
@@ -2340,6 +4229,7 @@ ${session.projectName}` : ''}`;
 
   // ---------- wiring ----------
   function wire() {
+    setupSelectPickers();
     const follow = $('followToggle');
     follow.checked = state.follow;
     follow.addEventListener('change', () => {
@@ -2377,6 +4267,248 @@ ${session.projectName}` : ''}`;
       if (nav?.parent?.conversationId) returnToMain(nav);
     });
     $('sidebarToggle').addEventListener('click', handleSidebarToggle);
+
+    composerSlash = setupSlashMenu({
+      input: $('composerInput'),
+      menu: $('composerSlash'),
+      includeModes: true,
+      onMode: (modeId) => {
+        state.composerMode = modeId;
+        const select = $('composerMode');
+        if (select) select.value = modeId;
+        saveConversationMode(state.composerConversation, modeId);
+        updateComposerUsage();
+      },
+      optionsFor: () => {
+        const context = composerContext();
+        return loadOptions({conversation: context?.conversationId || '', workspace: context?.workspace || ''});
+      }
+    });
+    composerFullscreenSlash = setupSlashMenu({
+      input: $('composerFullscreenInput'),
+      menu: $('composerFullscreenSlash'),
+      includeModes: true,
+      onMode: (modeId) => {
+        if (state.fullscreenMode === 'newSession') {
+          state.newSessionMode = modeId;
+          renderNewSessionModes(state.newSessionOptions?.modes?.length ? state.newSessionOptions.modes : FALLBACK_MODES);
+          saveNewSessionPrefs();
+          updateFullscreenMeta();
+          return;
+        }
+        state.composerMode = modeId;
+        const select = $('composerMode');
+        if (select) select.value = modeId;
+        saveConversationMode(state.composerConversation, modeId);
+        updateComposerUsage();
+        renderComposerSettings();
+      },
+      optionsFor: () => {
+        if (state.fullscreenMode === 'newSession') {
+          return loadOptions({workspace: $('newSessionWorkspace')?.value || state.newSessionWorkspace});
+        }
+        const context = composerContext();
+        return loadOptions({conversation: context?.conversationId || '', workspace: context?.workspace || ''});
+      }
+    });
+    newSessionSlash = setupSlashMenu({
+      input: $('newSessionPrompt'),
+      menu: $('newSessionSlash'),
+      includeModes: true,
+      onMode: (modeId) => {
+        state.newSessionMode = modeId;
+        renderNewSessionModes(state.newSessionOptions?.modes?.length ? state.newSessionOptions.modes : FALLBACK_MODES);
+        saveNewSessionPrefs();
+        updateFullscreenMeta();
+      },
+      optionsFor: () => loadOptions({workspace: $('newSessionWorkspace')?.value || state.newSessionWorkspace})
+    });
+
+    $('newSessionOpen').addEventListener('click', openNewSession);
+    $('newSessionClose').addEventListener('click', closeNewSession);
+    $('newSessionCancel').addEventListener('click', closeNewSession);
+    $('newSessionBackdrop').addEventListener('click', closeNewSession);
+    $('newSessionSubmit').addEventListener('click', submitNewSession);
+    $('newSessionPromptExpand').addEventListener('click', openNewSessionFullscreen);
+    loadNewSessionPrefs();
+    const workspaceInput = $('newSessionWorkspace');
+    const workspacePicker = workspaceInput?.closest('.cx-workspace-picker');
+    workspaceInput.addEventListener('focus', () => openWorkspaceMenu(false));
+    workspaceInput.addEventListener('click', () => openWorkspaceMenu(false));
+    workspaceInput.addEventListener('input', () => {
+      state.newSessionWorkspace = workspaceInput.value.trim();
+      updateNewSessionWorkspaceHint();
+      updateFullscreenMeta();
+      openWorkspaceMenu(true);
+    });
+    workspaceInput.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (!workspacePicker || !workspacePicker.contains(document.activeElement)) closeWorkspaceMenu();
+      }, 130);
+    });
+    workspaceInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') { event.preventDefault(); closeWorkspaceMenu(); }
+    });
+    workspaceInput.addEventListener('change', () => {
+      state.newSessionWorkspace = workspaceInput.value.trim();
+      state.newSessionOptions = null;
+      newSessionSlash?.close();
+      saveNewSessionPrefs();
+      updateFullscreenMeta();
+      refreshNewSessionOptions();
+    });
+    $('newSessionWorkspaceToggle')?.addEventListener('mousedown', (event) => event.preventDefault());
+    $('newSessionWorkspaceToggle')?.addEventListener('click', () => {
+      const menu = $('newSessionWorkspaceMenu');
+      if (menu && !menu.hidden) { closeWorkspaceMenu(); return; }
+      workspaceInput.focus();
+      openWorkspaceMenu(false);
+    });
+    $('newSessionModel').addEventListener('change', () => {
+      state.newSessionModel = $('newSessionModel').value;
+      applyNewSessionModelParams(state.newSessionOptions || {models: []}, state.newSessionParameters);
+      saveNewSessionPrefs();
+      updateFullscreenMeta();
+    });
+    for (const [fieldId, paramId] of NEW_SESSION_PARAM_FIELDS) {
+      $(fieldId)?.addEventListener('change', () => {
+        state.newSessionParameters = {...state.newSessionParameters, [paramId]: $(fieldId).value};
+        saveNewSessionPrefs();
+        updateFullscreenMeta();
+      });
+    }
+    $('composerMode').addEventListener('change', () => {
+      state.composerMode = $('composerMode').value;
+      saveConversationMode(state.composerConversation, state.composerMode);
+      updateComposerUsage();
+      renderComposerSettings();
+    });
+    $('composerModel').addEventListener('change', () => {
+      const modelId = $('composerModel').value;
+      state.composerModel = modelId;
+      const model = (state.composerOptions?.models || []).find((item) => item.id === modelId) || null;
+      if (model) applyComposerModel(model, state.composerParameters);
+    });
+    for (const [fieldId, paramId] of COMPOSER_PARAM_FIELDS) {
+      $(fieldId)?.addEventListener('change', () => {
+        state.composerParameters = {...state.composerParameters, [paramId]: $(fieldId).value};
+        updateComposerUsage();
+        renderComposerSettings();
+      });
+    }
+    $('composerSettingsOpen').addEventListener('click', openComposerSettings);
+    $('composerSettingsClose').addEventListener('click', closeComposerSettings);
+    $('composerSettingsDone').addEventListener('click', closeComposerSettings);
+    $('composerSettingsBackdrop').addEventListener('click', closeComposerSettings);
+    $('composerSettingsModal').addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeComposerSettings();
+    });
+    $('composerSettingsModel').addEventListener('change', () => {
+      state.composerModel = $('composerSettingsModel').value;
+      const composerModelSelect = $('composerModel');
+      if (composerModelSelect && [...composerModelSelect.options].some((option) => option.value === state.composerModel)) {
+        composerModelSelect.value = state.composerModel;
+      }
+      const model = (state.composerOptions?.models || []).find((item) => item.id === state.composerModel) || null;
+      if (model) applyComposerModel(model, state.composerParameters);
+      renderComposerSettings();
+    });
+    for (const [fieldId, paramId] of COMPOSER_SETTINGS_PARAM_FIELDS) {
+      $(fieldId)?.addEventListener('change', () => {
+        const value = $(fieldId).value;
+        state.composerParameters = {...state.composerParameters, [paramId]: value};
+        const targetId = paramId === 'context' ? 'composerContext' : paramId === 'reasoning' ? 'composerEffort' : 'composerFast';
+        const target = $(targetId);
+        if (target && [...target.options].some((option) => option.value === value)) target.value = value;
+        updateComposerUsage();
+        const usage = $('composerSettingsUsage');
+        if (usage) usage.textContent = composerUsageSummary();
+      });
+    }
+    $('composerUsage').addEventListener('click', (event) => {
+      event.stopPropagation();
+      const pop = $('composerUsagePop');
+      if (!pop) return;
+      const show = pop.hidden;
+      pop.hidden = !show;
+      if (show) updateComposerUsage();
+    });
+    document.addEventListener('click', (event) => {
+      const pop = $('composerUsagePop');
+      if (!pop || pop.hidden) return;
+      const ring = $('composerUsage');
+      if (pop.contains(event.target) || ring?.contains(event.target)) return;
+      pop.hidden = true;
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      const pop = $('composerUsagePop');
+      if (pop && !pop.hidden) pop.hidden = true;
+    });
+    $('newSessionModal').addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeNewSession();
+    });
+    $('newSessionPrompt').addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (newSessionSlash?.handleKey(event)) return;
+      if (event.key === 'Escape') { event.preventDefault(); closeNewSession(); return; }
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        submitNewSession();
+      }
+    });
+
+    const composerInput = $('composerInput');
+    composerInput.addEventListener('input', () => {
+      if (state.composerNote) {
+        state.composerNote = '';
+        updateComposer();
+      }
+      syncComposerHeight();
+    });
+    composerInput.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (composerSlash?.handleKey(event)) return;
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        sendComposerMessage();
+      }
+    });
+    $('composerSend').addEventListener('click', () => sendComposerMessage());
+    $('composerStop').addEventListener('click', stopConversation);
+    $('composerExpand').addEventListener('click', openFullscreenInput);
+    $('composerFullscreenClose').addEventListener('click', () => closeFullscreenInput());
+    const fullscreenInput = $('composerFullscreenInput');
+    fullscreenInput.addEventListener('input', () => {
+      const note = $('composerFullscreenNote');
+      if (note) {
+        note.hidden = true;
+        note.textContent = '';
+      }
+      if (state.fullscreenMode === 'newSession') {
+        const source = $('newSessionPrompt');
+        if (source) source.value = fullscreenInput.value;
+      }
+    });
+    fullscreenInput.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (composerFullscreenSlash?.handleKey(event)) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeFullscreenInput();
+        return;
+      }
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        sendFullscreenMessage();
+      }
+    });
+    $('composerFullscreenSend').addEventListener('click', sendFullscreenMessage);
+    syncComposerHeight();
+    updateComposer();
+
     setInterval(updateTimers, 250);
     addEventListener('resize', scheduleJump);
   }

@@ -149,6 +149,7 @@ Rules:
   let executionDirty = false;
   let executionServiceData = null;
   let executionServiceLoading = false;
+  let executionServiceBusy = '';
   let modelNamesFilled = false;
   let modelNamesLoading = false;
   let modelNamesRetryAt = 0;
@@ -861,9 +862,10 @@ Rules:
     }
   }
 
-  // 实时执行 card: the page itself runs on a separate loopback service
-  // (control/execution-server.js); the console only stores the local port and
-  // the reserved remote link and opens the configured target in a browser.
+  // 实时执行 card: the page itself runs on a separate service
+  // (control/execution-server.js, bound to 0.0.0.0 by default for LAN access);
+  // the console only stores the local port and the reserved remote link and
+  // opens the configured target in a browser.
   function executionValues(values) {
     const rawPort = Number(values?.executionPort);
     const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 3590;
@@ -883,11 +885,11 @@ Rules:
     if (openButton) {
       openButton.title = remote
         ? `在浏览器打开远程控制链接：${remote}`
-        : `在浏览器打开实时执行页：http://127.0.0.1:${port}/（独立本机服务，未启动时自动启动）`;
+        : `在浏览器打开实时执行页：http://127.0.0.1:${port}/（独立服务，默认监听 0.0.0.0，局域网可访问）`;
     }
     const localHint = $('executionLocalHint');
-    if (localHint && (!executionServiceData || Number(executionServiceData.port) !== port)) {
-      localHint.textContent = `本机地址：http://127.0.0.1:${port}/ · 点击「启动服务」交由桥接后台托管启动（也可手动运行 node control/execution-server.js --port ${port}）`;
+    if (localHint && executionServiceData && Number(executionServiceData.port) !== port) {
+      localHint.textContent = `输入端口 ${port} 尚未生效：保存后点「重启服务」切换到新端口`;
     }
     if (force || !executionDirty) {
       const portInput = $('executionPort');
@@ -916,7 +918,7 @@ Rules:
       if (lastOverview?.settings) lastOverview.settings.values = result.settings;
       executionDirty = false;
       applyExecutionSettings(result.settings, {force: true});
-      if (hint) hint.textContent = '已保存；「实时执行」按钮将打开新目标';
+      if (hint) hint.textContent = '已保存；若服务正在运行，点「重启服务」切换到新端口';
       loadStatus({quiet: true});
       if ($('executionCard')?.open) loadExecutionService({quiet: true});
     } catch (error) {
@@ -927,49 +929,163 @@ Rules:
   }
 
   // 独立执行服务（control/execution-server.js）的运行状态与控制：
-  // 由控制台拉起/停止独立进程，状态文件与日志位于桥接配置目录。
+  // 由桥接后台监管进程托管，控制台只记录意图并等待状态文件/健康检查。
+  let executionQrTarget = '';
+
+  function renderExecutionQr(url) {
+    const wrap = $('executionQrWrap');
+    const box = $('executionQr');
+    if (!wrap || !box) return;
+    if (!url) {
+      if (executionQrTarget) {
+        box.textContent = '';
+        executionQrTarget = '';
+      }
+      wrap.hidden = true;
+      return;
+    }
+    if (executionQrTarget === url && box.firstChild) {
+      wrap.hidden = false;
+      return;
+    }
+    try {
+      const qr = window.CxQr && typeof window.CxQr.encode === 'function' ? window.CxQr.encode(url) : null;
+      if (!qr) throw new Error('二维码模块未加载');
+      const quiet = 4;
+      const dim = qr.size + quiet * 2;
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', `0 0 ${dim} ${dim}`);
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', `扫码访问 ${url}`);
+      svg.setAttribute('shape-rendering', 'crispEdges');
+      const background = document.createElementNS(ns, 'rect');
+      background.setAttribute('width', String(dim));
+      background.setAttribute('height', String(dim));
+      background.setAttribute('fill', '#ffffff');
+      svg.append(background);
+      let pathData = '';
+      for (let y = 0; y < qr.size; y += 1) {
+        for (let x = 0; x < qr.size; x += 1) {
+          if (qr.modules[y][x]) pathData += `M${x + quiet} ${y + quiet}h1v1h-1z`;
+        }
+      }
+      if (pathData) {
+        const path = document.createElementNS(ns, 'path');
+        path.setAttribute('d', pathData);
+        path.setAttribute('fill', '#111827');
+        svg.append(path);
+      }
+      box.textContent = '';
+      box.append(svg);
+      box.title = `手机扫码打开 ${url}`;
+      const caption = $('executionQrCaption');
+      if (caption) caption.textContent = '手机扫码访问';
+      wrap.hidden = false;
+      executionQrTarget = url;
+    } catch {
+      box.textContent = '';
+      executionQrTarget = '';
+      wrap.hidden = true;
+    }
+  }
+
   function renderExecutionService(data) {
-    executionServiceData = data;
+    if (data) executionServiceData = data;
+    const info = data || executionServiceData || {};
     const stateNode = $('executionServiceState');
+    const metaNode = $('executionServiceMeta');
+    const cardNode = $('executionStatusCard');
     const start = $('executionStart');
     const stop = $('executionStop');
+    const restart = $('executionRestart');
+    const refresh = $('executionRefresh');
     if (!stateNode) return;
-    const running = Boolean(data?.running);
-    const supervisorDown = data?.supervisorRunning === false;
-    const desiredOn = data?.desired === 'on';
-    stateNode.className = `field-value ${running && !supervisorDown ? 'ok' : 'warn'}`;
+    const running = Boolean(info.running);
+    const supervisorDown = info.supervisorRunning === false;
+    const desiredOn = info.desired === 'on';
+    const port = Number(info.port) || Number($('executionPort')?.value) || 3590;
+    const pid = Number(info.pid) || 0;
+    const busy = executionServiceBusy;
+    const lanUrls = Array.isArray(info.lanUrls)
+      ? info.lanUrls.filter((item) => typeof item === 'string' && item)
+      : [];
+    const bind = `0.0.0.0:${port}`;
+    let state = 'stopped';
+    let title = '未启动';
+    let meta = `${bind} · 未监听`;
+    let detail = '';
     if (supervisorDown) {
-      stateNode.textContent = running
-        ? `运行中 · 127.0.0.1:${data.port}${data.managed ? ` · PID ${data.pid}` : ''} · 桥接后台未运行`
-        : '桥接后台未运行';
-    } else if (running) {
-      stateNode.textContent = `运行中 · 127.0.0.1:${data.port}${data.managed ? ` · PID ${data.pid}` : (data.note ? ` · ${data.note}` : ' · 外部启动')}`;
-    } else if (desiredOn) {
-      stateNode.textContent = data.lastError ? `启动中… · ${data.lastError}` : '启动中…（桥接后台托管）';
-    } else {
-      stateNode.textContent = '未启动';
-    }
-    if (start) {
-      start.hidden = running;
-      start.disabled = supervisorDown;
-      start.title = supervisorDown ? '请先启动桥接后台服务' : '';
-    }
-    if (stop) stop.hidden = !(running && data.managed && !supervisorDown);
-    const localHint = $('executionLocalHint');
-    if (localHint) {
-      if (supervisorDown) {
-        localHint.textContent = '桥接后台未运行：请先在控制台顶部点「启动」恢复桥接后台；恢复后由桥接后台托管实时执行服务';
-      } else if (running) {
-        const extras = [];
-        if (data.restarts) extras.push(`自动重启 ${data.restarts} 次`);
-        if (data.lastError) extras.push(data.lastError);
-        localHint.textContent = `本机地址：http://127.0.0.1:${data.port}/ · 由桥接后台托管（异常退出自动重启）${extras.length ? ` · ${extras.join(' · ')}` : ''}`;
-      } else if (desiredOn && data.lastError) {
-        localHint.textContent = `本机地址：http://127.0.0.1:${data.port}/ · 桥接后台正在自动重试：${data.lastError}`;
+      if (running) {
+        state = 'warn';
+        title = '运行中 · 桥接后台未运行';
+        meta = `${bind}${pid ? ` · PID ${pid}` : ''} · 外部启动`;
+        detail = '桥接后台未运行：可点「停止服务」结束它；启动或重启前请先在控制台顶部点「启动」恢复桥接后台';
       } else {
-        localHint.textContent = `本机地址：http://127.0.0.1:${data.port}/ · 点击「启动服务」交由桥接后台托管启动（也可手动运行 node control/execution-server.js --port ${data.port}）`;
+        state = 'warn';
+        title = '桥接后台未运行';
+        meta = `${bind} · 未监听`;
+        detail = '桥接后台未运行：请先在控制台顶部点「启动」恢复桥接后台，之后由桥接后台托管实时执行服务';
       }
+    } else if (running) {
+      state = 'running';
+      title = '运行中';
+      meta = `${bind}${pid ? ` · PID ${pid}` : ''} · ${info.managed ? '由桥接后台托管' : '外部启动'}`;
+      if (info.managed) {
+        const extras = [];
+        if (info.restarts) extras.push(`自动重启 ${info.restarts} 次`);
+        if (info.lastError) extras.push(info.lastError);
+        detail = `由桥接后台托管（异常退出自动重启）${extras.length ? ` · ${extras.join(' · ')}` : ''}`;
+      } else {
+        detail = '检测到外部启动的实时执行服务：可点「停止服务」结束，或点「重启服务」切换为桥接后台托管';
+      }
+    } else if (desiredOn) {
+      state = 'starting';
+      title = '启动中…';
+      meta = `${bind} · 正在由桥接后台拉起`;
+      detail = info.lastError ? `桥接后台正在自动重试：${info.lastError}` : '桥接后台正在拉起实时执行服务，请稍候…';
+    } else if (info.lastError) {
+      state = 'error';
+      title = '启动失败';
+      meta = bind;
+      detail = info.lastError;
+    } else {
+      meta = `${bind} · 未监听`;
+      detail = `点「启动服务」由桥接后台托管启动（也可手动运行 node control/execution-server.js --port ${port}）`;
     }
+    if (cardNode) cardNode.dataset.state = state;
+    stateNode.textContent = title;
+    if (metaNode) metaNode.textContent = meta;
+    const localHint = $('executionLocalHint');
+    if (localHint) localHint.textContent = detail;
+    const access = $('executionAccess');
+    if (access) access.hidden = false;
+    const localUrlNode = $('executionLocalUrl');
+    if (localUrlNode) localUrlNode.textContent = `http://127.0.0.1:${port}/`;
+    const lanUrlNode = $('executionLanUrl');
+    if (lanUrlNode) {
+      const hasLan = lanUrls.length > 0;
+      lanUrlNode.textContent = hasLan ? lanUrls.join('  ·  ') : '未检测到可用局域网 IPv4 地址';
+      lanUrlNode.dataset.empty = hasLan ? '0' : '1';
+      lanUrlNode.title = hasLan ? lanUrls.join('\n') : '请确认已连接 Wi-Fi 或有线局域网';
+    }
+    renderExecutionQr(running && lanUrls.length ? lanUrls[0] : '');
+    if (start) {
+      start.disabled = Boolean(busy) || running || supervisorDown;
+      start.title = supervisorDown ? '请先启动桥接后台服务' : '';
+      start.textContent = busy === 'start' ? '启动中…' : '启动服务';
+    }
+    if (stop) {
+      stop.disabled = Boolean(busy) || !running;
+      stop.title = running ? '' : '服务当前未运行';
+      stop.textContent = busy === 'stop' ? '停止中…' : '停止服务';
+    }
+    if (restart) {
+      restart.disabled = Boolean(busy) || supervisorDown;
+      restart.title = supervisorDown ? '请先启动桥接后台服务' : '';
+      restart.textContent = busy === 'restart' ? '重启中…' : '重启服务';
+    }
+    if (refresh) refresh.disabled = Boolean(busy);
   }
 
   async function loadExecutionService({quiet = true} = {}) {
@@ -980,48 +1096,61 @@ Rules:
       renderExecutionService(data);
     } catch (error) {
       const stateNode = $('executionServiceState');
-      if (stateNode) {
-        stateNode.className = 'field-value warn';
-        stateNode.textContent = `读取失败：${error.message}`;
-      }
+      const cardNode = $('executionStatusCard');
+      if (cardNode) cardNode.dataset.state = 'error';
+      if (stateNode) stateNode.textContent = '读取失败';
+      const metaNode = $('executionServiceMeta');
+      if (metaNode) metaNode.textContent = String(error.message || error);
       if (!quiet) notice(`读取执行服务状态失败：${error.message}`, 'error');
     } finally {
       executionServiceLoading = false;
     }
   }
 
-  async function startExecutionServiceAction() {
+  async function executionServiceAction(kind) {
+    if (executionServiceBusy) return;
+    const labels = {start: '启动', stop: '停止', restart: '重启'};
+    const label = labels[kind] || kind;
     const hint = $('executionHint');
-    const button = $('executionStart');
-    if (button) button.disabled = true;
-    if (hint) hint.textContent = '正在启动执行服务…';
+    executionServiceBusy = kind;
+    renderExecutionService(executionServiceData || {running: false, supervisorRunning: true, port: Number($('executionPort')?.value) || 3590});
+    if (hint) hint.textContent = `正在${label}执行服务…`;
+    let data = null;
+    let errorMessage = '';
     try {
-      const data = await api('/api/execution-service/start', {method: 'POST', body: {}});
-      renderExecutionService(data);
-      if (hint) hint.textContent = `执行服务已由桥接后台托管启动：http://127.0.0.1:${data.port}/`;
+      data = await api(`/api/execution-service/${kind}`, {method: 'POST', body: {}});
     } catch (error) {
-      if (hint) hint.textContent = `启动失败：${error.message}`;
-      loadExecutionService({quiet: true});
-    } finally {
-      if (button) button.disabled = false;
+      errorMessage = String(error?.message || error);
+    }
+    executionServiceBusy = '';
+    if (data) {
+      renderExecutionService(data);
+      if (hint) {
+        if (kind === 'start') hint.textContent = `执行服务已由桥接后台托管启动${data.pid ? `（PID ${data.pid}）` : ''}`;
+        else if (kind === 'stop') hint.textContent = '执行服务已停止';
+        else hint.textContent = `执行服务已重启${data.pid ? `（PID ${data.pid}）` : ''}${data.port ? ` · 端口 ${data.port}` : ''}`;
+      }
+      return;
+    }
+    if (hint) hint.textContent = `${label}失败：${errorMessage}`;
+    try {
+      const fresh = await api('/api/execution-service');
+      renderExecutionService({...fresh, supervisorRunning: fresh.supervisorRunning});
+    } catch {
+      renderExecutionService(executionServiceData);
     }
   }
 
-  async function stopExecutionServiceAction() {
-    const hint = $('executionHint');
-    const button = $('executionStop');
-    if (button) button.disabled = true;
-    if (hint) hint.textContent = '正在停止执行服务…';
-    try {
-      const data = await api('/api/execution-service/stop', {method: 'POST', body: {}});
-      renderExecutionService(data);
-      if (hint) hint.textContent = data.note || '执行服务已停止（桥接后台不再托管）';
-    } catch (error) {
-      if (hint) hint.textContent = `停止失败：${error.message}`;
-      loadExecutionService({quiet: true});
-    } finally {
-      if (button) button.disabled = false;
-    }
+  function startExecutionServiceAction() {
+    return executionServiceAction('start');
+  }
+
+  function stopExecutionServiceAction() {
+    return executionServiceAction('stop');
+  }
+
+  function restartExecutionServiceAction() {
+    return executionServiceAction('restart');
   }
 
   function fillAgentReview(value) {
@@ -4234,6 +4363,7 @@ Rules:
     });
     $('executionStart')?.addEventListener('click', startExecutionServiceAction);
     $('executionStop')?.addEventListener('click', stopExecutionServiceAction);
+    $('executionRestart')?.addEventListener('click', restartExecutionServiceAction);
     $('executionRefresh')?.addEventListener('click', () => loadExecutionService({quiet: false}));
     for (const id of ['executionPort', 'executionRemoteUrl']) {
       $(id)?.addEventListener('input', () => {

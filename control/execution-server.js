@@ -6,33 +6,94 @@ import http from 'node:http';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import platform from '../lib/platform.js';
+import platform, {localNetworkUrls} from '../lib/platform.js';
 import {read as readBridgeSettings} from '../lib/bridge-settings.js';
-import {readExecutionState, readExecutionProjectSessions, executionEtag} from './execution.js';
+import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, executionEtag} from './execution.js';
+import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
 
-// Standalone local HTTP service for the 执行过程（实时） page.
+// Standalone HTTP service for the 执行过程（实时） page.
 //
 // The bridge console (control/server.js) intentionally carries no route and no
 // menu entry for this view: the execution page is its own process on its own
-// loopback port, so the console and the execution view can evolve (and later
-// be exposed remotely) independently. It only reads bridge.db through
-// control/execution.js and never writes to the database or talks to the
-// engine. Run it in a browser:
+// port, so the console and the execution view can evolve (and later be exposed
+// remotely) independently. It reads bridge.db through control/execution.js and
+// drives input / stop / AskQuestion answers through Cursor's local Agent Host
+// daemon (control/agent-host.js, the same process the IDE uses). Run it in a
+// browser:
 //
-//   node control/execution-server.js [--port 3590] [--open]
+//   node control/execution-server.js [--port 3590] [--host 0.0.0.0] [--open]
 //
-// The page is served at http://127.0.0.1:<port>/ with a per-process token
-// inlined into the HTML (the API refuses requests without it).
+// The service binds 0.0.0.0 by default so phones on the same LAN can open
+// http://<lan-ip>:<port>/; pass --host 127.0.0.1 (or set
+// CURSOR_BRIDGE_EXECUTION_HOST) to keep it loopback-only. The page carries a
+// per-process token inlined into the HTML (the API refuses requests without
+// it); Host/Origin checks still reject DNS-rebinding hostnames.
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PORT = 3590;
-const DEFAULT_HOST = '127.0.0.1';
+const DEFAULT_HOST = '0.0.0.0';
 const TOKEN_HEADER = 'x-magpiebridge-token';
 const EXECUTION_MEMO_TTL = 4000;
 const ASSETS = new Map([
   ['/execution.css', {file: 'execution.css', type: 'text/css; charset=utf-8'}],
   ['/execution-ui.js', {file: 'execution-ui.js', type: 'text/javascript; charset=utf-8'}]
 ]);
+
+function normalizeHostname(value) {
+  return String(value || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
+}
+
+function urlHost(host) {
+  const raw = String(host || '').trim();
+  if (!raw || raw === '0.0.0.0') return '127.0.0.1';
+  if (raw === '::') return '[::1]';
+  return raw.includes(':') ? `[${raw}]` : raw;
+}
+
+// Host/Origin allow-list for one request. Loopback names are always accepted;
+// when bound to a LAN-reachable address (0.0.0.0 / :: / a specific interface),
+// the machine's own interface addresses and hostname are accepted too. A
+// public hostname such as evil.example stays rejected to block DNS rebinding.
+export function executionAllowedHosts(port, {bindHost = DEFAULT_HOST, interfaces = os.networkInterfaces(), hostname = os.hostname()} = {}) {
+  const value = Number(port);
+  const bind = normalizeHostname(bindHost);
+  const loopbackOnly = bind === 'localhost' || bind === '::1' || /^127\./.test(bind);
+  const hostnames = new Set(['localhost', '127.0.0.1', '::1']);
+  if (!loopbackOnly) {
+    for (const entries of Object.values(interfaces || {})) {
+      for (const info of entries || []) {
+        if (!info || info.internal) continue;
+        const address = normalizeHostname(info.address);
+        if (!address || address === '0.0.0.0' || address === '::') continue;
+        if (/^169\.254\./.test(address) || /^fe80:/.test(address)) continue;
+        hostnames.add(address);
+      }
+    }
+    const localName = normalizeHostname(hostname);
+    if (localName) {
+      hostnames.add(localName);
+      if (!localName.includes('.')) hostnames.add(`${localName}.local`);
+      else if (localName.endsWith('.local')) hostnames.add(localName.slice(0, -'.local'.length));
+    }
+    if (bind && bind !== '0.0.0.0' && bind !== '::') hostnames.add(bind);
+  }
+  const hosts = new Set();
+  for (const name of hostnames) hosts.add(name.includes(':') ? `[${name}]:${value}` : `${name}:${value}`);
+  return {hostnames, hosts, loopbackOnly};
+}
+
+function parseHostHeader(value) {
+  const raw = String(value || '').trim().toLowerCase();
+  if (!raw) return null;
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    if (end < 2 || !/^:\d+$/.test(raw.slice(end + 1))) return null;
+    return {hostname: normalizeHostname(raw.slice(1, end)), port: Number(raw.slice(end + 2))};
+  }
+  const match = /^([^:]+):(\d+)$/.exec(raw);
+  if (!match) return null;
+  return {hostname: normalizeHostname(match[1]), port: Number(match[2])};
+}
 
 function pageCsp() {
   return "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -60,6 +121,73 @@ function sendText(res, status, body, type = 'text/plain; charset=utf-8') {
   res.end(body);
 }
 
+function readJsonBody(req, limit = 512 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error('请求体过大'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (!text) return resolve({});
+      try {
+        const value = JSON.parse(text);
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return reject(new Error('请求格式无效'));
+        resolve(value);
+      } catch {
+        reject(new Error('请求格式无效'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeNameList(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  for (const item of value) {
+    const name = String(item || '').trim();
+    if (!/^[^\u0000-\u001f\s/\\]{1,120}$/.test(name) || seen.has(name)) continue;
+    seen.add(name);
+    if (seen.size >= 32) break;
+  }
+  return [...seen];
+}
+
+const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
+const AGENT_MODE_IDS = new Set(AGENT_MODES.map((mode) => mode.id));
+
+function resolveModelParameters(model, raw) {
+  const provided = Array.isArray(raw) ? raw : [];
+  const definitions = Array.isArray(model?.parameters) ? model.parameters : [];
+  const defaults = Array.isArray(model?.defaults) ? model.defaults : [];
+  const resolved = [];
+  for (const definition of definitions) {
+    const options = Array.isArray(definition.options) ? definition.options.map((option) => String(option.value)) : [];
+    const given = provided.find((item) => item && String(item.id) === String(definition.id));
+    const fallback = defaults.find((item) => String(item.id) === String(definition.id))?.value
+      ?? options[0]
+      ?? '';
+    let value = String(fallback ?? '');
+    if (given !== undefined && options.includes(String(given.value))) value = String(given.value);
+    if (value !== '') resolved.push({id: String(definition.id), value});
+  }
+  if (resolved.length) return resolved;
+  if (defaults.length) return defaults.map((item) => ({id: String(item.id), value: String(item.value)}));
+  return provided.filter((item) => item && item.id).map((item) => ({id: String(item.id), value: String(item.value ?? '')}));
+}
+
 // Cheap change detector: when the page repeats its etag and bridge.db (plus
 // WAL/SHM) has not been touched, the whole trace does not need to be re-read.
 // A short TTL bounds any filesystem timestamp coarseness on Windows.
@@ -75,12 +203,13 @@ function executionFileSignature(files) {
   return `${part(files.database)}|${part(files.databaseWal)}|${part(files.databaseShm)}`;
 }
 
-export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST, home, log = () => {}, now = Date.now} = {}) {
+export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST, home, log = () => {}, now = Date.now, agentHost = null, newSessionWaitMs = 3000} = {}) {
   const homeDir = home || process.env.CURSOR_BRIDGE_HOME || os.homedir();
   const root = platform.current.paths(homeDir).config;
   const database = path.join(root, 'data', 'bridge.db');
   const statusFile = path.join(root, 'status.json');
   const files = {database, databaseWal: `${database}-wal`, databaseShm: `${database}-shm`};
+  const control = agentHost || createAgentHostControl({home: homeDir, log});
   const token = randomBytes(32).toString('hex');
   let ownPort = port;
   let memo = null;
@@ -95,18 +224,27 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
 
   const server = http.createServer(async (req, res) => {
     try {
-      const url = new URL(req.url || '/', `http://${host}:${ownPort}`);
-      const hostHeader = String(req.headers.host || '').toLowerCase();
-      if (hostHeader !== `127.0.0.1:${ownPort}` && hostHeader !== `localhost:${ownPort}`) {
+      const url = new URL(req.url || '/', `http://${urlHost(host)}:${ownPort}`);
+      const access = executionAllowedHosts(ownPort, {bindHost: host});
+      const hostHeader = parseHostHeader(req.headers.host);
+      if (!hostHeader || hostHeader.port !== ownPort || !access.hostnames.has(hostHeader.hostname)) {
         return sendText(res, 421, 'misdirected request');
       }
       const origin = req.headers.origin;
-      if (origin !== undefined && origin !== 'null' && origin !== `http://127.0.0.1:${ownPort}` && origin !== `http://localhost:${ownPort}`) {
-        return sendText(res, 403, 'origin not allowed');
+      if (origin !== undefined && origin !== 'null') {
+        let allowed = false;
+        try {
+          const parsed = new URL(String(origin));
+          allowed = parsed.protocol === 'http:'
+            && !parsed.username && !parsed.password
+            && Number(parsed.port || 80) === ownPort
+            && access.hostnames.has(normalizeHostname(parsed.hostname));
+        } catch { /* malformed origin stays forbidden */ }
+        if (!allowed) return sendText(res, 403, 'origin not allowed');
       }
 
       if (req.method === 'GET' && url.pathname === '/healthz') {
-        return sendJson(res, 200, {ok: true, port: ownPort});
+        return sendJson(res, 200, {ok: true, port: ownPort, pid: process.pid});
       }
 
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/execution.html' || url.pathname === '/execution')) {
@@ -134,21 +272,180 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         const etagParam = String(url.searchParams.get('etag') || '').trim();
         const stamp = now();
         const mode = readJson(statusFile)?.mode || null;
+        const emptyWatch = {interactions: [], version: 0, error: ''};
+        const previewId = conversation || memo?.selected || '';
+        const preview = previewId ? control.interactionsFor(previewId) : emptyWatch;
+        const previewKey = `${previewId}:${preview.version}:${preview.error || ''}`;
         try {
           const signature = executionFileSignature(files);
           if (etagParam && memo && memo.etag === etagParam && memo.signature === signature
-            && memo.mode === mode && stamp - memo.at < EXECUTION_MEMO_TTL) {
+            && memo.mode === mode && memo.watchKey === previewKey && stamp - memo.at < EXECUTION_MEMO_TTL) {
             return sendJson(res, 200, {ok: true, unchanged: true, etag: etagParam, now: stamp, mode});
           }
           const state = await readExecutionState(database, {conversation, now: stamp});
-          const etag = executionEtag({...state, mode});
-          memo = {signature, etag, mode, at: stamp};
+          const watchId = state.selected || previewId || '';
+          const watch = watchId === previewId ? preview : (watchId ? control.interactionsFor(watchId) : emptyWatch);
+          const interactions = watch.interactions || [];
+          const full = {...state, mode, interactions};
+          const etag = executionEtag(full);
+          memo = {
+            signature, etag, mode, at: stamp,
+            watchKey: `${watchId}:${watch.version}:${watch.error || ''}`,
+            selected: state.selected || ''
+          };
           if (etagParam && etagParam === etag) {
             return sendJson(res, 200, {ok: true, unchanged: true, etag, now: stamp, mode});
           }
-          return sendJson(res, 200, {ok: true, etag, mode, ...state});
+          return sendJson(res, 200, {ok: true, etag, ...full});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取执行过程失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/options') {
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const workspace = String(url.searchParams.get('workspace') || '').trim();
+        try {
+          const options = await control.options({conversation, workspace});
+          return sendJson(res, 200, {ok: true, ...options});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取会话选项失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/sessions/new') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const workspace = String(body.workspace || '').trim();
+        const text = String(body.text || '').trim();
+        const mode = AGENT_MODE_IDS.has(body.mode) ? body.mode : 'agent';
+        const modelId = String(body.modelId || '').trim();
+        if (!text) return sendJson(res, 400, {ok: false, error: '请输入提示词'});
+        if (text.length > 100000) return sendJson(res, 400, {ok: false, error: '提示词过长（最多 10 万字符）'});
+        if (!workspace || !path.isAbsolute(workspace)) return sendJson(res, 400, {ok: false, error: '请选择工作区'});
+        try {
+          if (!fs.statSync(workspace).isDirectory()) return sendJson(res, 400, {ok: false, error: `工作区不是目录：${workspace}`});
+        } catch {
+          return sendJson(res, 400, {ok: false, error: `工作区目录不存在：${workspace}`});
+        }
+        const skills = normalizeNameList(body.skills);
+        const commands = normalizeNameList(body.commands);
+        try {
+          let parameters = [];
+          if (modelId) {
+            const listed = await control.options({workspace});
+            const model = (listed.models || []).find((item) => item.id === modelId);
+            if (!model) return sendJson(res, 400, {ok: false, error: `模型不可用：${modelId}`});
+            parameters = resolveModelParameters(model, body.parameters);
+          }
+          const created = await control.createSession({workspace});
+          const sessionId = created.sessionId;
+          const sent = await control.sendUserMessage({
+            sessionId, text, mode, modelId, parameters, skills, commands, workspace
+          });
+          // The engine registers the conversation in bridge.db within a few
+          // hundred milliseconds; wait briefly so the page can select it.
+          let ready = false;
+          const waitMs = Math.max(0, Number(newSessionWaitMs) || 0);
+          const deadline = now() + waitMs;
+          for (;;) {
+            try {
+              const trace = await readExecutionTrace(database, {conversationId: sessionId});
+              if (trace) { ready = true; break; }
+            } catch { /* keep waiting for the engine write */ }
+            if (now() >= deadline) break;
+            await sleep(80);
+          }
+          return sendJson(res, 200, {
+            ok: true, conversationId: sessionId, turnId: sent.turnId, deliveredAs: sent.deliveredAs, ready, mode
+          });
+        } catch (error) {
+          return sendJson(res, 502, {ok: false, error: `新建会话失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/message') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        const text = String(body.text || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!text) return sendJson(res, 400, {ok: false, error: '请输入消息内容'});
+        if (text.length > 100000) return sendJson(res, 400, {ok: false, error: '消息过长（最多 10 万字符）'});
+        const mode = AGENT_MODE_IDS.has(body.mode) ? body.mode : '';
+        const skills = normalizeNameList(body.skills);
+        const commands = normalizeNameList(body.commands);
+        try {
+          let workspace = String(body.workspace || '').trim();
+          let tracedModel = '';
+          try {
+            const trace = await readExecutionTrace(database, {conversationId: conversation});
+            workspace = workspace || trace?.conversation?.workspace || '';
+            const rounds = (trace?.steps || []).filter((step) => step.kind === 'round' && step.llm?.model);
+            tracedModel = rounds.length ? rounds[rounds.length - 1].llm.model : (trace?.conversation?.models?.at(-1) || '');
+          } catch { /* trace lookup is best effort */ }
+          let modelId = String(body.modelId || '').trim();
+          let parameters = [];
+          let modelDef = null;
+          if (modelId) {
+            try {
+              const listed = typeof control.models === 'function'
+                ? await control.models()
+                : await control.options({conversation, workspace});
+              modelDef = (listed.models || []).find((model) => model.id === modelId) || null;
+            } catch { /* handled below */ }
+            if (!modelDef) return sendJson(res, 400, {ok: false, error: `模型不可用：${modelId}`});
+            parameters = resolveModelParameters(modelDef, body.parameters);
+          } else if (tracedModel) {
+            try {
+              const listed = typeof control.models === 'function'
+                ? await control.models()
+                : await control.options({conversation, workspace});
+              const match = (listed.models || []).find((model) => model.name === tracedModel || model.id === tracedModel);
+              if (match) {
+                modelId = match.id;
+                parameters = resolveModelParameters(match, body.parameters);
+              }
+            } catch { /* daemon resolves its own default */ }
+          }
+          const sent = await control.sendUserMessage({
+            sessionId: conversation, text, mode, modelId, parameters, skills, commands, workspace
+          });
+          return sendJson(res, 200, {ok: true, ...sent});
+        } catch (error) {
+          return sendJson(res, 502, {ok: false, error: `发送消息失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/interrupt') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        try {
+          const result = await control.interruptTurn({sessionId: conversation, turnId: String(body.turnId || '')});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendJson(res, 502, {ok: false, error: `停止会话失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/interactions/respond') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        const interactionId = String(body.interactionId || '').trim();
+        const queryId = Number(body.queryId);
+        const answers = Array.isArray(body.answers) ? body.answers : [];
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!interactionId) return sendJson(res, 400, {ok: false, error: '缺少提问交互 ID'});
+        if (!Number.isInteger(queryId) || queryId <= 0) return sendJson(res, 400, {ok: false, error: '提问交互编号无效'});
+        if (!answers.length) return sendJson(res, 400, {ok: false, error: '缺少回答内容'});
+        try {
+          const result = await control.respondAskQuestion({sessionId: conversation, interactionId, queryId, answers});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendJson(res, 502, {ok: false, error: `提交回答失败：${error.message}`});
         }
       }
 
@@ -174,14 +471,20 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     }
   });
 
+  server.on('close', () => {
+    try { control.close?.(); } catch { /* best effort */ }
+  });
+
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {
       server.removeListener('error', reject);
       ownPort = server.address().port;
-      const url = `http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${ownPort}/`;
+      const url = `http://${urlHost(host)}:${ownPort}/`;
+      const lanUrls = host === '0.0.0.0' || host === '::' ? localNetworkUrls(ownPort) : [];
       log(`execution view: ${url}`);
-      resolve({server, port: ownPort, token, url, database});
+      for (const lanUrl of lanUrls) log(`execution view (LAN): ${lanUrl}`);
+      resolve({server, port: ownPort, token, url, lanUrls, database});
     });
   });
 }
@@ -192,10 +495,16 @@ function parsePort(raw) {
   return Number.isInteger(value) && value >= 1024 && value <= 65535 ? value : NaN;
 }
 
+function parseHost(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const value = String(raw).trim();
+  return value && !/\s/.test(value) && !value.startsWith('-') ? value : NaN;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.includes('-h')) {
-    console.log('用法: node control/execution-server.js [--port 3590] [--open]\n  独立本机执行过程服务（只读 bridge.db）；默认 http://127.0.0.1:3590/；--open 自动打开浏览器');
+    console.log('用法: node control/execution-server.js [--port 3590] [--host 0.0.0.0] [--open]\n  独立执行过程服务（读取 bridge.db，控制经本机 Cursor Agent Host）；默认监听 0.0.0.0:3590（本机 http://127.0.0.1:3590/，局域网 http://<本机局域网IP>:3590/）；--host 127.0.0.1 可仅监听本机回环（也可用 CURSOR_BRIDGE_EXECUTION_HOST）；--open 自动打开浏览器');
     return;
   }
   const portAt = args.indexOf('--port');
@@ -216,10 +525,23 @@ async function main() {
       if (Number.isInteger(saved) && saved >= 1024 && saved <= 65535) port = saved;
     } catch { /* fall back to DEFAULT_PORT */ }
   }
+  const hostAt = args.indexOf('--host');
+  const rawHost = hostAt >= 0 ? args[hostAt + 1] : process.env.CURSOR_BRIDGE_EXECUTION_HOST;
+  const parsedHost = parseHost(rawHost);
+  if (Number.isNaN(parsedHost) || (hostAt >= 0 && rawHost === undefined)) {
+    console.error(`无效监听地址：${rawHost ?? ''}（例如 0.0.0.0、127.0.0.1 或本机局域网 IP）`);
+    process.exitCode = 1;
+    return;
+  }
+  const host = parsedHost || DEFAULT_HOST;
   try {
-    const {url} = await createExecutionServer({port, log: (line) => console.log(line)});
+    const {url, lanUrls} = await createExecutionServer({port, host, log: (line) => console.log(line)});
     console.log(`实时执行页已启动：${url}`);
-    console.log('只读 bridge.db；仅监听本机回环；按 Ctrl+C 退出。');
+    if (lanUrls.length) console.log(`局域网访问：${lanUrls.join('  ')}`);
+    const loopbackOnly = host === 'localhost' || host === '::1' || /^127\./.test(host);
+    console.log(loopbackOnly
+      ? '读取 bridge.db；输入、停止与问答经本机 Cursor Agent Host；仅监听本机回环；按 Ctrl+C 退出。'
+      : '读取 bridge.db；输入、停止与问答经本机 Cursor Agent Host；已开启局域网访问（页面含控制口令，请仅在可信局域网使用）；按 Ctrl+C 退出。');
     if (args.includes('--open')) {
       const opener = platform.current.openCommand(url);
       if (opener) execFile(opener.command, opener.args, {timeout: 10000}, () => {});

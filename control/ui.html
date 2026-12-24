@@ -205,27 +205,52 @@
 
   <details id="executionCard" class="card settings-card">
     <summary>
-      <span class="settings-title"><h2>实时执行</h2><span class="hint">独立本机服务 · 端口与远程控制链接</span></span>
+      <span class="settings-title"><h2>实时执行</h2><span class="hint">本机 / 局域网服务 · 启停 · 端口与远程控制链接</span></span>
       <span id="executionState" class="hint settings-state">展开后编辑</span>
     </summary>
     <form id="executionForm" class="settings settings-grouped execution-settings">
-      <p class="hint settings-intro">实时执行页是独立的本机服务（不在控制台内展示），页头「实时执行」按钮会在浏览器打开它（未启动时会自动启动）。可直接用下方按钮启动 / 停止服务；修改端口后需重启服务才会在新端口监听。</p>
-      <div class="settings-group">
-        <div class="settings-group-head"><span>本机服务</span><span class="hint">默认 3590</span></div>
-        <div class="settings-row">
-          <div class="setting">
-            <span class="label">服务端口<span class="tip" role="button" tabindex="0" aria-label="实时执行服务端口说明" data-tip="独立执行服务（control/execution-server.js）监听的本机回环端口，默认 3590；页头「实时执行」按钮在未配置远程链接时打开 http://127.0.0.1:该端口/。端口范围 1024–65535。保存后需重启执行服务（或按其默认端口启动）才会在新端口监听。">?</span></span>
-            <label class="field" for="executionPort"><input id="executionPort" type="number" min="1024" max="65535" step="1" inputmode="numeric" aria-label="实时执行服务端口"><span class="unit">端口</span></label>
+      <p class="hint settings-intro">实时执行页是独立的本机服务（不在控制台内展示），默认监听 0.0.0.0，同一局域网的手机/电脑可通过本机局域网 IP 或扫码访问（页面含控制口令，请仅在可信局域网使用）；页头「实时执行」按钮会在浏览器打开本机地址（未启动时会自动启动）。服务由桥接后台托管，可在下方启动、停止或重启；修改端口保存后需重启服务才会在新端口监听。</p>
+      <div class="settings-group execution-service-group">
+        <div class="settings-group-head"><span>执行服务</span><span class="hint">桥接后台托管 · 独立进程 · 局域网可访问</span></div>
+        <div class="execution-status" id="executionStatusCard" data-state="idle" aria-live="polite">
+          <div class="execution-status-main">
+            <span class="execution-status-dot" aria-hidden="true"></span>
+            <div class="execution-status-copy">
+              <strong id="executionServiceState">未读取</strong>
+              <span class="execution-status-meta" id="executionServiceMeta">等待读取服务状态…</span>
+            </div>
+          </div>
+          <p class="hint execution-status-hint" id="executionLocalHint"></p>
+          <div class="execution-access" id="executionAccess" hidden>
+            <div class="execution-access-lines">
+              <div class="execution-url-line">
+                <span class="execution-url-label">本机</span>
+                <code class="execution-url-value" id="executionLocalUrl">—</code>
+              </div>
+              <div class="execution-url-line">
+                <span class="execution-url-label">局域网</span>
+                <code class="execution-url-value" id="executionLanUrl">—</code>
+              </div>
+            </div>
+            <div class="execution-qr" id="executionQrWrap" hidden>
+              <div class="execution-qr-code" id="executionQr" aria-hidden="true"></div>
+              <span class="execution-qr-caption" id="executionQrCaption">手机扫码访问</span>
+            </div>
           </div>
         </div>
-        <div class="settings-row cli-actions">
-          <span class="action-label">服务状态</span>
-          <span class="field-value" id="executionServiceState">未读取</span>
+        <div class="execution-actions" role="group" aria-label="实时执行服务操作">
           <button id="executionStart" class="primary" type="button">启动服务</button>
-          <button id="executionStop" class="ghost" type="button" hidden>停止服务</button>
+          <button id="executionStop" class="danger" type="button">停止服务</button>
+          <button id="executionRestart" class="ghost" type="button">重启服务</button>
           <button id="executionRefresh" class="ghost link" type="button">刷新状态</button>
         </div>
-        <p class="hint" id="executionLocalHint"></p>
+        <div class="execution-port-row">
+          <div class="setting">
+            <span class="label">服务端口<span class="tip" role="button" tabindex="0" aria-label="实时执行服务端口说明" data-tip="独立执行服务（control/execution-server.js）默认监听 0.0.0.0（局域网可访问），默认端口 3590；本机可打开 http://127.0.0.1:该端口/，同局域网设备打开 http://<本机局域网IP>:该端口/。页头「实时执行」按钮在未配置远程链接时打开本机地址。端口范围 1024–65535。保存后需重启执行服务（或按其默认端口启动）才会在新端口监听。">?</span></span>
+            <label class="field" for="executionPort"><input id="executionPort" type="number" min="1024" max="65535" step="1" inputmode="numeric" aria-label="实时执行服务端口"><span class="unit">端口</span></label>
+          </div>
+          <p class="hint execution-port-hint">保存端口后，若服务正在运行，点「重启服务」切换到新端口监听；同一 Wi-Fi 下的手机等设备可扫描上方二维码或打开局域网地址。</p>
+        </div>
       </div>
       <div class="settings-group">
         <div class="settings-group-head"><span>远程控制</span><span class="hint">预留</span></div>
@@ -904,6 +929,7 @@
 </dialog>
 </main>
 <script>window.__BRIDGE_TOKEN__="__CONTROL_TOKEN__";window.__BRIDGE_PORT__=__CONTROL_PORT__;window.__BRIDGE_REPO__=__REPO_URL__;</script>
+<script src="qr.js"></script>
 <script src="ui.js"></script>
 </body>
 </html>

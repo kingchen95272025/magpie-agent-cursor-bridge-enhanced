@@ -8,7 +8,8 @@ import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import platform from '../lib/platform.js';
-import {createExecutionServer} from '../control/execution-server.js';
+import {createExecutionServer, executionAllowedHosts} from '../control/execution-server.js';
+import {AGENT_MODES} from '../control/agent-host.js';
 import {createControlServer, executionOpenUrl} from '../control/server.js';
 import {normalize as normalizeBridgeSettings} from '../lib/bridge-settings.js';
 import {createExecutionServiceManager, readExecutionServiceState, readExecutionServiceStatus} from '../lib/execution-service.js';
@@ -162,6 +163,16 @@ function fakeServer(t) {
     else process.env.CURSOR_BRIDGE_HOME = previous;
   });
   return layout;
+}
+
+function lanIPv4() {
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const info of entries || []) {
+      const family = typeof info.family === 'string' ? info.family : (info.family === 4 ? 'IPv4' : '');
+      if (info && !info.internal && family === 'IPv4' && !/^169\.254\./.test(info.address)) return info.address;
+    }
+  }
+  return '';
 }
 
 function freePort() {
@@ -460,15 +471,45 @@ test('executionEtag is stable for identical state and changes with mode or selec
   assert.notEqual(a, other);
 });
 
+test('executionAllowedHosts keeps loopback and local LAN names while rejecting public hostnames', () => {
+  const interfaces = {
+    lo0: [
+      {address: '127.0.0.1', family: 'IPv4', internal: true},
+      {address: '::1', family: 'IPv6', internal: true}
+    ],
+    en0: [
+      {address: '192.168.1.20', family: 'IPv4', internal: false},
+      {address: 'fe80::abcd', family: 'IPv6', internal: false}
+    ]
+  };
+  const wildcard = executionAllowedHosts(3590, {bindHost: '0.0.0.0', interfaces, hostname: 'Demo-Mac.local'});
+  assert.ok(wildcard.hosts.has('localhost:3590'));
+  assert.ok(wildcard.hosts.has('127.0.0.1:3590'));
+  assert.ok(wildcard.hosts.has('[::1]:3590'));
+  assert.ok(wildcard.hosts.has('192.168.1.20:3590'));
+  assert.ok(wildcard.hosts.has('demo-mac.local:3590'));
+  assert.ok(wildcard.hosts.has('demo-mac:3590'));
+  assert.equal(wildcard.hostnames.has('evil.example'), false);
+  assert.equal(wildcard.hostnames.has('fe80::abcd'), false);
+
+  const loopback = executionAllowedHosts(3590, {bindHost: '127.0.0.1', interfaces, hostname: 'Demo-Mac.local'});
+  assert.equal(loopback.loopbackOnly, true);
+  assert.deepEqual([...loopback.hostnames].sort(), ['127.0.0.1', '::1', 'localhost']);
+});
+
 test('standalone execution server serves the page and state API on its own port', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const {server, port, url} = await createExecutionServer({home: layout.home, port: 0, log: () => {}});
   t.after(() => new Promise((resolve) => server.close(resolve)));
+  assert.equal(server.address().address, '0.0.0.0', 'default binding accepts LAN connections');
   assert.equal(url, `http://127.0.0.1:${port}/`);
 
   const health = await request(port, {path: '/healthz'});
   assert.equal(health.status, 200);
-  assert.deepEqual(JSON.parse(health.body), {ok: true, port});
+  const healthBody = JSON.parse(health.body);
+  assert.equal(healthBody.ok, true);
+  assert.equal(healthBody.port, port);
+  assert.equal(healthBody.pid, process.pid);
 
   const page = await request(port, {path: '/'});
   assert.equal(page.status, 200);
@@ -493,11 +534,25 @@ test('standalone execution server serves the page and state API on its own port'
 
   const evilHost = await request(port, {path: '/', headers: {host: 'evil.example'}});
   assert.equal(evilHost.status, 421);
+  const evilHostWithPort = await request(port, {path: '/', headers: {host: `evil.example:${port}`}});
+  assert.equal(evilHostWithPort.status, 421);
   const evilOrigin = await request(port, {path: '/api/execution/state', headers: {origin: 'http://evil.example'}});
   assert.equal(evilOrigin.status, 403);
 
   const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
   const headers = {'x-magpiebridge-token': token};
+
+  const lanIp = lanIPv4();
+  if (lanIp) {
+    const lanHost = `${lanIp}:${port}`;
+    assert.equal((await request(port, {path: '/', headers: {host: lanHost}})).status, 200, 'LAN Host header is accepted');
+    const lanState = await request(port, {path: '/api/execution/state', headers: {...headers, host: lanHost, origin: `http://${lanHost}`}});
+    assert.equal(lanState.status, 200, 'LAN Origin is accepted for the token-checked API');
+    const evilLanOrigin = await request(port, {path: '/api/execution/state', headers: {...headers, host: lanHost, origin: `http://evil.example:${port}`}});
+    assert.equal(evilLanOrigin.status, 403);
+  } else {
+    t.diagnostic('no non-internal IPv4 interface on this host; skipped LAN Host/Origin request checks');
+  }
 
   const refused = await request(port, {path: '/api/execution/state'});
   assert.equal(refused.status, 403);
@@ -555,6 +610,196 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(lite.mode, 'lite');
   assert.equal(lite.unchanged, undefined);
   assert.notEqual(lite.etag, picked.etag);
+});
+
+test('execution server can be restricted to loopback with the host option', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  assert.equal(server.address().address, '127.0.0.1');
+  assert.equal((await request(port, {path: '/healthz'})).status, 200);
+  const lanIp = lanIPv4();
+  if (lanIp) {
+    const denied = await request(port, {path: '/', headers: {host: `${lanIp}:${port}`}});
+    assert.equal(denied.status, 421, 'loopback-only mode rejects LAN Host headers');
+  }
+});
+
+test('execution trace includes final assistant answers stored as messages', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  const payload = JSON.stringify({
+    message_id: 'run-answer:assistant:0',
+    role: 'assistant',
+    origin: 'assistant',
+    content: {kind: 'assistant', text: '最终回答内容', thinking: '最后思考', tool_calls: []}
+  });
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-answer', NULL, ${T(700100)});
+INSERT INTO runs VALUES ('run-answer', 'conv-answer', 'completed', ${T(700000)}, ${T(700100)}, NULL, NULL);
+INSERT INTO messages VALUES ('conv-answer', 'a-u0', 'user', 'runtime', ${S(parts('<user_query>简单问题</user_query>'))}, NULL, ${T(700010)});
+INSERT INTO llm_calls VALUES ('run-answer:0', 'run-answer', 'conv-answer', 'group/ds', 'DeepSeek-Flash', 'completed', 1200, 300, 100, 20, 0, 0, ${T(700020)}, ${T(700090)}, 'stop', NULL, NULL);
+INSERT INTO messages VALUES ('conv-answer', 'run-answer:assistant:0', 'assistant', 'assistant', ${S(payload)}, NULL, ${T(700100)});
+INSERT INTO messages VALUES ('conv-answer', 'cursor-root:dup:1', 'assistant', 'assistant', ${S(JSON.stringify({...JSON.parse(payload), message_id: 'cursor-root:dup:1'}))}, NULL, ${T(700050)});
+`);
+  const trace = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-answer'});
+  assert.equal(trace.conversation.rounds, 1);
+  assert.deepEqual(trace.steps.map((step) => step.kind), ['user', 'round']);
+  const round = trace.steps[1];
+  assert.equal(round.id, 'run-answer:assistant:0');
+  assert.equal(round.runId, 'run-answer');
+  assert.equal(round.index, 0);
+  assert.equal(round.status, 'completed');
+  assert.equal(round.text.text, '最终回答内容');
+  assert.equal(round.thinking.text, '最后思考');
+  assert.equal(round.llm.model, 'DeepSeek-Flash');
+  assert.deepEqual(round.calls, []);
+});
+
+test('execution server control endpoints drive Agent Host and merge pending questions', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-control-ws-'));
+  t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
+  const calls = [];
+  let watch = {interactions: [], version: 0, error: ''};
+  const models = [
+    {
+      id: 'm1', name: 'Model One',
+      parameters: [{id: 'context', name: 'Context', options: [{value: '200k', label: '200K'}, {value: '1m', label: '1M'}]}],
+      defaults: [{id: 'context', value: '1m'}],
+      variants: [{id: 'context', value: '1m'}]
+    },
+    {
+      id: 'm-opus', name: 'Opus',
+      parameters: [
+        {id: 'context', name: 'Context', options: [{value: '200k', label: '200K'}, {value: '1m', label: '1M'}]},
+        {id: 'reasoning', name: 'Effort', options: [{value: 'low', label: 'Low'}, {value: 'max', label: 'Max'}]}
+      ],
+      defaults: [{id: 'context', value: '1m'}, {id: 'reasoning', value: 'max'}],
+      variants: [{id: 'context', value: '1m'}, {id: 'reasoning', value: 'max'}]
+    }
+  ];
+  const control = {
+    models: async () => ({models, defaultModelId: 'm1'}),
+    options: async ({conversation = '', workspace: ws = ''}) => {
+      calls.push({kind: 'options', conversation, workspace: ws});
+      return {
+        available: true, modes: AGENT_MODES, models, defaultModelId: 'm1',
+        skills: [{name: 'foo', description: 'Foo', sourceLabel: '用户', fullPath: '/x'}],
+        commands: [{name: 'cmd', description: 'Cmd', sourceLabel: '用户'}], error: ''
+      };
+    },
+    createSession: async (args) => { calls.push({kind: 'create', args}); return {sessionId: 'new-conv'}; },
+    sendUserMessage: async (args) => {
+      calls.push({kind: 'send', args});
+      return {turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'};
+    },
+    interruptTurn: async (args) => { calls.push({kind: 'interrupt', args}); return {interrupted: true, turnId: 'turn-9'}; },
+    respondAskQuestion: async (args) => {
+      calls.push({kind: 'respond', args});
+      return {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'};
+    },
+    interactionsFor: (id) => ({interactions: watch.interactions, version: watch.version, error: watch.error, id}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const options = JSON.parse((await request(port, {path: `/api/execution/options?workspace=${encodeURIComponent(workspace)}`, headers})).body);
+  assert.equal(options.ok, true);
+  assert.deepEqual(options.modes.map((mode) => mode.id), ['agent', 'plan', 'debug', 'multitask', 'ask']);
+  assert.equal(options.models[1].id, 'm-opus');
+  assert.deepEqual(options.skills.map((skill) => skill.name), ['foo']);
+  assert.equal(calls.find((call) => call.kind === 'options').workspace, workspace);
+
+  // Pending AskQuestion snapshots change the state fingerprint even while
+  // bridge.db itself is unchanged.
+  const first = JSON.parse((await request(port, {path: '/api/execution/state?conversation=conv-run', headers})).body);
+  assert.deepEqual(first.interactions, []);
+  const interaction = {
+    interactionId: 'turn-9:2', turnId: 'turn-9', queryId: 2, toolCallId: 'call_ask',
+    kind: 'ask_question', title: '偏好', questions: [{id: 'q1', prompt: '选哪个', allowMultiple: false, options: [{id: 'a', label: '甲'}]}]
+  };
+  watch = {interactions: [interaction], version: 1, error: ''};
+  const changed = JSON.parse((await request(port, {path: `/api/execution/state?conversation=conv-run&etag=${first.etag}`, headers})).body);
+  assert.equal(changed.ok, true);
+  assert.equal(changed.unchanged, undefined);
+  assert.equal(changed.etag !== first.etag, true);
+  assert.deepEqual(changed.interactions, [interaction]);
+  const stable = JSON.parse((await request(port, {path: `/api/execution/state?conversation=conv-run&etag=${changed.etag}`, headers})).body);
+  assert.equal(stable.unchanged, true);
+
+  const badNew = await request(port, {method: 'POST', path: '/api/execution/sessions/new', headers, body: JSON.stringify({workspace, mode: 'ask'})});
+  assert.equal(badNew.status, 400);
+  const badWorkspace = await request(port, {method: 'POST', path: '/api/execution/sessions/new', headers, body: JSON.stringify({workspace: '/definitely/missing/dir', mode: 'ask', modelId: 'm1', text: 'hi'})});
+  assert.equal(badWorkspace.status, 400);
+  const created = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/new', headers,
+    body: JSON.stringify({workspace, mode: 'multitask', modelId: 'm1', text: 'hello', skills: ['foo'], commands: ['cmd']})
+  });
+  assert.equal(created.status, 200);
+  const createdBody = JSON.parse(created.body);
+  assert.equal(createdBody.ok, true);
+  assert.equal(createdBody.conversationId, 'new-conv');
+  assert.equal(createdBody.mode, 'multitask');
+  const createCall = calls.find((call) => call.kind === 'create');
+  assert.deepEqual(createCall.args, {workspace});
+  const newSend = calls.find((call) => call.kind === 'send');
+  assert.deepEqual(newSend.args, {
+    sessionId: 'new-conv', text: 'hello', mode: 'multitask', modelId: 'm1',
+    parameters: [{id: 'context', value: '1m'}], skills: ['foo'], commands: ['cmd'], workspace
+  });
+
+  const follow = await request(port, {
+    method: 'POST', path: '/api/execution/message', headers,
+    body: JSON.stringify({
+      conversation: 'conv-run', text: '继续', mode: 'plan',
+      modelId: 'm-opus',
+      parameters: [{id: 'context', value: '200k'}, {id: 'reasoning', value: 'low'}],
+      skills: ['foo'], commands: ['cmd']
+    })
+  });
+  assert.equal(follow.status, 200);
+  assert.equal(JSON.parse(follow.body).ok, true);
+  const followSend = calls.filter((call) => call.kind === 'send').at(-1);
+  assert.equal(followSend.args.sessionId, 'conv-run');
+  assert.equal(followSend.args.text, '继续');
+  assert.equal(followSend.args.mode, 'plan');
+  assert.equal(followSend.args.modelId, 'm-opus');
+  assert.deepEqual(followSend.args.parameters, [{id: 'context', value: '200k'}, {id: 'reasoning', value: 'low'}]);
+  assert.equal(followSend.args.workspace, '/Users/demo/project');
+  assert.deepEqual(followSend.args.skills, ['foo']);
+  assert.deepEqual(followSend.args.commands, ['cmd']);
+
+  const interrupted = await request(port, {
+    method: 'POST', path: '/api/execution/interrupt', headers,
+    body: JSON.stringify({conversation: 'conv-run'})
+  });
+  assert.equal(interrupted.status, 200);
+  assert.deepEqual(JSON.parse(interrupted.body), {ok: true, interrupted: true, turnId: 'turn-9'});
+  assert.deepEqual(calls.find((call) => call.kind === 'interrupt').args, {sessionId: 'conv-run', turnId: ''});
+
+  const badRespond = await request(port, {
+    method: 'POST', path: '/api/execution/interactions/respond', headers,
+    body: JSON.stringify({conversation: 'conv-run', interactionId: 'turn-9:2', queryId: 2, answers: []})
+  });
+  assert.equal(badRespond.status, 400);
+  const answered = await request(port, {
+    method: 'POST', path: '/api/execution/interactions/respond', headers,
+    body: JSON.stringify({
+      conversation: 'conv-run', interactionId: 'turn-9:2', queryId: 2,
+      answers: [{questionId: 'q1', selectedOptionIds: ['a'], freeformText: ''}]
+    })
+  });
+  assert.equal(answered.status, 200);
+  assert.equal(JSON.parse(answered.body).status, 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED');
+  assert.deepEqual(calls.find((call) => call.kind === 'respond').args, {
+    sessionId: 'conv-run', interactionId: 'turn-9:2', queryId: 2,
+    answers: [{questionId: 'q1', selectedOptionIds: ['a'], freeformText: ''}]
+  });
 });
 
 test('bridge settings validate the execution port and reserved remote link', () => {
@@ -694,6 +939,106 @@ test('bridge execution service manager owns start, crash restart, port change an
   assert.equal(alive.size, 0);
 });
 
+test('bridge execution service manager adopts a live listener and stops it', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-exec-adopt-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const alive = new Set([4242]);
+  const killed = [];
+  const spawned = [];
+  let clock = 200000;
+  const manager = createExecutionServiceManager({
+    root,
+    home: root,
+    scriptPath: path.join(root, 'execution-server.js'),
+    spawnService: ({port}) => {
+      spawned.push(port);
+      return {pid: 9999};
+    },
+    servicePid: async () => 4242,
+    isAlive: (pid) => alive.has(pid),
+    commandOf: async () => 'node control/execution-server.js --port 3609',
+    kill: (pid, signal) => {
+      killed.push({pid, signal});
+      alive.delete(pid);
+    },
+    probe: async () => true,
+    now: () => clock,
+    sleep: async () => {},
+    log: () => {},
+    errorLog: () => {}
+  });
+  t.after(() => manager.shutdown());
+
+  await manager.reconcile({executionService: 'on', executionPort: 3609});
+  assert.deepEqual(spawned, [], 'the live listener is adopted instead of spawning a duplicate');
+  let state = readExecutionServiceState(root);
+  assert.equal(state.running, true);
+  assert.equal(state.pid, 4242);
+  assert.equal(state.port, 3609);
+
+  await manager.reconcile({executionService: 'off', executionPort: 3609});
+  assert.equal(alive.has(4242), false);
+  assert.equal(killed.some((entry) => entry.pid === 4242 && entry.signal === 'SIGTERM'), true);
+  state = readExecutionServiceState(root);
+  assert.equal(state.running, false);
+  assert.equal(state.pid, null);
+});
+
+test('console stops an externally started execution service through the live listener pid', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const execPort = await freePort();
+  fs.writeFileSync(path.join(layout.root, 'bridge-settings.json'), JSON.stringify({executionPort: execPort, executionService: 'off'}));
+  const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-ext-'));
+  t.after(() => fs.rmSync(scriptDir, {recursive: true, force: true}));
+  const script = path.join(scriptDir, 'execution-server.js');
+  fs.writeFileSync(script, [
+    "const http = require('node:http');",
+    'const port = Number(process.argv[2]);',
+    "const server = http.createServer((req, res) => {",
+    "  if (req.url === '/healthz') { res.writeHead(200, {'content-type': 'application/json'}); res.end(JSON.stringify({ok: true, port, pid: process.pid})); return; }",
+    '  res.writeHead(404); res.end();',
+    '});',
+    "server.listen(port, '127.0.0.1');",
+    "process.on('SIGTERM', () => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 200).unref(); });"
+  ].join('\n'));
+  const child = spawn(process.execPath, [script, String(execPort)], {stdio: 'ignore', windowsHide: true});
+  t.after(() => { try { child.kill('SIGKILL'); } catch { /* already gone */ } });
+  let healthy = false;
+  for (let i = 0; i < 40 && !healthy; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    try {
+      const response = await fetch(`http://127.0.0.1:${execPort}/healthz`);
+      healthy = response.ok;
+    } catch { /* keep polling */ }
+  }
+  assert.equal(healthy, true, 'fake external execution server should listen');
+
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const status = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
+  assert.equal(status.running, true);
+  assert.equal(status.managed, false);
+  assert.equal(status.pid, child.pid);
+  assert.equal(status.supervisorRunning, false);
+
+  const exited = new Promise((resolve) => child.once('exit', resolve));
+  const stopped = await request(port, {method: 'POST', path: '/api/execution-service/stop', headers, body: '{}'});
+  assert.equal(stopped.status, 200, stopped.body);
+  const stoppedData = JSON.parse(stopped.body);
+  assert.equal(stoppedData.ok, true);
+  assert.equal(stoppedData.running, false);
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 4000))]);
+  let stillHealthy = false;
+  try { stillHealthy = (await fetch(`http://127.0.0.1:${execPort}/healthz`)).ok; } catch { stillHealthy = false; }
+  assert.equal(stillHealthy, false, 'external execution server should be stopped');
+  const saved = JSON.parse((await request(port, {path: '/api/settings', headers})).body);
+  assert.equal(saved.settings.executionService, 'off');
+});
+
 test('console queues execution service start/stop to a live bridge supervisor', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const execPort = await freePort();
@@ -765,6 +1110,19 @@ test('console queues execution service start/stop to a live bridge supervisor', 
   assert.equal(again.ok, true);
   assert.equal(again.pid, startedData.pid);
 
+  // Restart cycles the intent off -> on and brings back a new managed pid.
+  const restarted = await request(port, {method: 'POST', path: '/api/execution-service/restart', headers, body: '{}'});
+  assert.equal(restarted.status, 200, restarted.body);
+  const restartedData = JSON.parse(restarted.body);
+  assert.equal(restartedData.ok, true);
+  assert.equal(restartedData.running, true);
+  assert.equal(restartedData.managed, true);
+  assert.equal(restartedData.restarted, true);
+  assert.notEqual(restartedData.pid, startedData.pid);
+  assert.equal(restartedData.port, execPort);
+  assert.equal((await request(execPort, {path: '/healthz'})).status, 200);
+  assert.equal(readExecutionServiceState(layout.root).desired, 'on');
+
   const stopped = await request(port, {method: 'POST', path: '/api/execution-service/stop', headers, body: '{}'});
   assert.equal(stopped.status, 200, stopped.body);
   const stoppedData = JSON.parse(stopped.body);
@@ -781,6 +1139,17 @@ test('console queues execution service start/stop to a live bridge supervisor', 
   await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 2500))]);
 });
 
+test('execution service status exposes LAN URLs alongside the local URL', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-exec-status-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const status = await readExecutionServiceStatus({root, probe: async () => false});
+  assert.equal(status.ok, true);
+  assert.equal(status.running, false);
+  assert.equal(status.url, 'http://127.0.0.1:3590/');
+  assert.ok(Array.isArray(status.lanUrls));
+  assert.ok(status.lanUrls.every((url) => /^http:\/\/\d+\.\d+\.\d+\.\d+:3590\/$/.test(url)));
+});
+
 test('console keeps an execution entry and settings card while the page stays standalone', () => {
   // The console never renders or serves the execution page: it only stores the
   // port / remote link and opens the target through /api/open.
@@ -790,6 +1159,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(server, /body\.target === 'execution'/);
   assert.match(server, /\/api\/execution-service\/start/);
   assert.match(server, /\/api\/execution-service\/stop/);
+  assert.match(server, /\/api\/execution-service\/restart/);
+  assert.match(server, /findPortPid/);
   assert.match(server, /readExecutionServiceStatus/);
   assert.match(server, /setExecutionServiceDesired/);
   assert.match(server, /supervisorProcessAlive/);
@@ -802,24 +1173,44 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(consoleHtml, /id="executionRemoteUrl"/);
   assert.match(consoleHtml, /id="executionSave"/);
   assert.match(consoleHtml, /id="executionServiceState"/);
+  assert.match(consoleHtml, /id="executionServiceMeta"/);
+  assert.match(consoleHtml, /id="executionStatusCard"/);
   assert.match(consoleHtml, /id="executionStart"/);
   assert.match(consoleHtml, /id="executionStop"/);
+  assert.match(consoleHtml, /id="executionRestart"/);
   assert.match(consoleHtml, /id="executionRefresh"/);
+  assert.match(consoleHtml, /id="executionAccess"/);
+  assert.match(consoleHtml, /id="executionLocalUrl"/);
+  assert.match(consoleHtml, /id="executionLanUrl"/);
+  assert.match(consoleHtml, /id="executionQr"/);
+  assert.match(consoleHtml, /id="executionQrWrap"/);
+  assert.match(consoleHtml, /<script src="qr\.js"><\/script>/);
   assert.doesNotMatch(consoleHtml, /execution\.html/);
   assert.match(consoleJs, /\$\('executionOpen'\)\.addEventListener\('click'/);
   assert.match(consoleJs, /target: 'execution'/);
   assert.match(consoleJs, /saveExecutionSettings/);
   assert.match(consoleJs, /startExecutionServiceAction/);
   assert.match(consoleJs, /stopExecutionServiceAction/);
+  assert.match(consoleJs, /restartExecutionServiceAction/);
   assert.match(consoleJs, /\/api\/execution-service\/start/);
+  assert.match(consoleJs, /execution-service\/\$\{kind\}/);
+  assert.match(consoleJs, /executionServiceAction\('restart'\)/);
   assert.match(consoleJs, /supervisorRunning/);
+  assert.match(consoleJs, /lanUrls/);
+  assert.match(consoleJs, /function renderExecutionQr/);
+  assert.match(consoleJs, /window\.CxQr/);
+  assert.match(consoleJs, /executionQrTarget/);
+  assert.match(consoleJs, /executionLocalUrl/);
 
-  // Standalone service entry: own loopback port, CLI, token-checked API.
+  // Standalone service entry: own port, CLI, LAN binding, token-checked API.
   const entry = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
   assert.match(entry, /const DEFAULT_PORT = 3590;/);
+  assert.match(entry, /const DEFAULT_HOST = '0\.0\.0\.0';/);
   assert.match(entry, /export function createExecutionServer/);
+  assert.match(entry, /export function executionAllowedHosts/);
   assert.match(entry, /\/api\/execution\/state/);
   assert.match(entry, /--port/);
+  assert.match(entry, /--host/);
   assert.match(entry, /--open/);
   assert.match(entry, /readBridgeSettings/);
   assert.doesNotMatch(entry, /export async function startExecutionService|export async function stopExecutionService/);
@@ -829,6 +1220,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(manager, /export function createExecutionServiceManager/);
   assert.match(manager, /export async function readExecutionServiceStatus/);
   assert.match(manager, /export function setExecutionServiceDesired/);
+  assert.match(manager, /lanUrls/);
   assert.match(manager, /execution-service\.json/);
   assert.match(manager, /bridge-supervisor/);
   const bridge = fs.readFileSync(path.join(repoRoot, 'bridge.js'), 'utf8');
@@ -893,7 +1285,103 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function toggleSidebar/);
   assert.match(script, /function scrollToTop/);
   assert.match(script, /dataset\.pane/);
+  // Phase 2 controls: new-session modal, slash menu, composer and AskQuestion answers.
+  assert.match(page, /id="newSessionOpen"/);
+  assert.match(page, /id="newSessionModal"/);
+  assert.match(page, /id="newSessionModes"/);
+  assert.match(page, /id="newSessionWorkspace"/);
+  assert.match(page, /id="newSessionWorkspaceMenu"/);
+  assert.match(page, /id="newSessionWorkspaceToggle"/);
+  assert.doesNotMatch(page, /id="newSessionWorkspaceList"/);
+  assert.match(page, /id="newSessionModel"/);
+  assert.match(page, /id="newSessionContext"/);
+  assert.match(page, /id="newSessionEffort"/);
+  assert.match(page, /id="newSessionFast"/);
+  assert.match(page, /id="newSessionPrompt"/);
+  assert.match(page, /id="newSessionPromptExpand"/);
+  assert.match(page, /id="newSessionSlash"/);
+  assert.match(page, /id="composerInput"/);
+  assert.match(page, /id="composerStop"/);
+  assert.match(page, /id="composerSlash"/);
+  assert.match(page, /id="composerMode"/);
+  assert.match(page, /id="composerModel"/);
+  assert.match(page, /id="composerContext"/);
+  assert.match(page, /id="composerEffort"/);
+  assert.match(page, /id="composerFast"/);
+  assert.match(page, /id="composerUsage"/);
+  assert.match(page, /id="composerUsagePop"/);
+  assert.match(page, /id="composerUsageUsed"/);
+  assert.match(page, /id="composerUsageLimit"/);
+  assert.match(page, /id="composerUsagePct"/);
+  assert.match(page, /id="composerExpand"/);
+  assert.match(page, /id="composerFullscreen"/);
+  assert.match(page, /id="composerFullscreenInput"/);
+  assert.match(page, /id="composerFullscreenSlash"/);
+  assert.match(page, /id="composerFullscreenSend"/);
+  assert.match(page, /id="composerFullscreenClose"/);
+  assert.match(page, /id="composerFullscreenTitle"/);
+  assert.match(page, /id="composerSettingsOpen"/);
+  assert.match(page, /id="composerSettingsModal"/);
+  assert.match(page, /id="composerSettingsModes"/);
+  assert.match(page, /id="composerSettingsModel"/);
+  assert.match(page, /id="composerSettingsContext"/);
+  assert.match(page, /id="composerSettingsEffort"/);
+  assert.match(page, /id="composerSettingsFast"/);
+  assert.match(page, /id="composerSettingsUsage"/);
+  assert.match(page, /id="askDock"/);
+  assert.match(page, /id="askDockTitle"/);
+  assert.match(page, /id="askDockMeta"/);
+  assert.match(page, /id="askDockBody"/);
+  assert.match(page, /id="askDockFoot"/);
+  assert.match(script, /api\/execution\/options/);
+  assert.match(script, /api\/execution\/sessions\/new/);
+  assert.match(script, /api\/execution\/message/);
+  assert.match(script, /api\/execution\/interrupt/);
+  assert.match(script, /api\/execution\/interactions\/respond/);
+  assert.match(script, /function setupSlashMenu/);
+  assert.match(script, /function renderWorkspaceMenu/);
+  assert.match(script, /function applyNewSessionModelParams/);
+  assert.match(script, /function applyComposerModel/);
+  assert.match(script, /function updateComposerUsage/);
+  assert.match(script, /function renderContextRing/);
+  assert.match(script, /function updateContextPopover/);
+  assert.match(script, /function openFullscreenInput/);
+  assert.match(script, /function openNewSessionFullscreen/);
+  assert.match(script, /function closeFullscreenInput/);
+  assert.match(script, /function sendFullscreenMessage/);
+  assert.match(script, /function updateFullscreenAction/);
+  assert.match(script, /state\.fullscreenMode/);
+  assert.match(script, /function setupSelectPickers/);
+  assert.match(script, /function openSelectPicker/);
+  assert.match(script, /function closeSelectPicker/);
+  assert.match(script, /function renderAskDock/);
+  assert.match(script, /function activeAskInteraction/);
+  assert.match(script, /function updateMobileComposerSummary/);
+  assert.match(script, /function renderComposerSettings/);
+  assert.match(script, /function openComposerSettings/);
+  assert.match(script, /function parseContextTokens/);
+  assert.match(script, /function saveConversationMode/);
+  assert.match(script, /function openNewSession/);
+  assert.match(script, /function submitNewSession/);
+  assert.match(script, /function sendComposerMessage/);
+  assert.match(script, /function stopConversation/);
+  assert.match(script, /function submitAskAnswer/);
+  assert.match(script, /function pendingInteractionForCall/);
+  assert.match(script, /'multitask'/);
   const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  assert.match(css, /\.cx-composer \{ position: fixed;/);
+  assert.match(css, /\.cx-workspace-menu \{/);
+  assert.match(css, /\.cx-composer-tools \{/);
+  assert.match(css, /\.cx-composer-summary \{ display: none;/);
+  assert.match(css, /\.cx-tool-scroll \{ display: none; \}/);
+  assert.match(css, /\.cx-context-ring \{/);
+  assert.match(css, /\.cx-fullscreen \{ position: fixed;/);
+  assert.match(css, /\.cx-picker-layer \{ position: fixed;/);
+  assert.match(css, /\.cx-picker-pop \{/);
+  assert.match(css, /\.cx-picker-block \.cx-picker-trigger/);
+  assert.match(css, /\.cx-prompt-expand \{/);
+  assert.match(css, /\.cx-ask-dock \{/);
+  assert.match(css, /\.cx-ask-dock \{ height: 60dvh;/);
   assert.match(css, /data-pane="list"\] \.cx-main/);
   assert.match(css, /data-pane="detail"\] \.cx-sidebar/);
   assert.match(css, /data-sidebar="hidden"/);

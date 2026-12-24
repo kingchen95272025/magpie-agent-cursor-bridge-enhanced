@@ -22,10 +22,33 @@ import {
   cursorForceQuitFor,
   cursorLaunchFor,
   sqlite3For,
-  bashFor
+  bashFor,
+  localNetworkUrls
 } from '../lib/platform.js';
 
 const win = path.win32;
+
+test('localNetworkUrls lists usable IPv4 LAN addresses only', () => {
+  const urls = localNetworkUrls(3590, {
+    lo0: [{address: '127.0.0.1', family: 'IPv4', internal: true}],
+    bridge100: [{address: '192.168.139.3', family: 'IPv4', internal: false}],
+    en0: [
+      {address: '192.168.1.20', family: 'IPv4', internal: false},
+      {address: 'fe80::1', family: 'IPv6', internal: false},
+      {address: '169.254.3.4', family: 'IPv4', internal: false}
+    ],
+    en1: [
+      {address: '192.168.1.20', family: 'IPv4', internal: false},
+      {address: '10.0.0.5', family: 4, internal: false}
+    ]
+  });
+  assert.deepEqual(urls, ['http://192.168.1.20:3590/', 'http://10.0.0.5:3590/']);
+  const bridgeOnly = localNetworkUrls(3590, {
+    bridge100: [{address: '192.168.139.3', family: 'IPv4', internal: false}]
+  });
+  assert.deepEqual(bridgeOnly, ['http://192.168.139.3:3590/']);
+  assert.deepEqual(localNetworkUrls(70000, {}), []);
+});
 
 test('paths follow the macOS layout and keep XDG ignored there', () => {
   const layout = pathsFor('/Users/u', 'darwin', {XDG_CONFIG_HOME: '/xdg'});

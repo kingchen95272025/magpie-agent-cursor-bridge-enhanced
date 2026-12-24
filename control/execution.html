@@ -16,6 +16,9 @@
         <button id="closeList" class="cx-close-list" type="button" hidden aria-label="关闭侧栏并返回会话"></button>
       </div>
     </div>
+    <div class="cx-new-session-wrap">
+      <button id="newSessionOpen" class="cx-new-session-btn" type="button">＋ 新建会话</button>
+    </div>
     <section class="cx-active" aria-label="活跃会话">
       <div class="cx-active-head"><span class="cx-active-heading">活跃会话</span><span class="cx-active-count" id="activeCount"></span></div>
       <div class="cx-active-list" id="activeList"></div>
@@ -48,8 +51,48 @@
         <p class="cx-empty" id="empty" hidden></p>
       </div>
     </div>
+    <div class="cx-composer" id="composer" hidden>
+      <div class="cx-ask-dock" id="askDock" hidden>
+        <div class="cx-ask-dock-head">
+          <span class="cx-ask-dock-title" id="askDockTitle">向用户提问</span>
+          <span class="cx-ask-dock-meta" id="askDockMeta">等待回答</span>
+        </div>
+        <div class="cx-ask-dock-body" id="askDockBody"></div>
+        <div class="cx-ask-dock-foot" id="askDockFoot"></div>
+      </div>
+      <div class="cx-composer-box">
+        <div class="cx-composer-tools">
+          <button id="composerSettingsOpen" class="cx-composer-summary" type="button" aria-label="调整运行模式、模型与参数"></button>
+          <div class="cx-tool-scroll">
+            <div class="cx-tool"><span>模式</span><select id="composerMode" class="cx-tool-select" aria-label="运行模式"></select></div>
+            <div class="cx-tool"><span>模型</span><select id="composerModel" class="cx-tool-select" aria-label="模型"></select></div>
+            <div class="cx-tool"><span>上下文</span><select id="composerContext" class="cx-tool-select" aria-label="上下文大小"></select></div>
+            <div class="cx-tool"><span>推理</span><select id="composerEffort" class="cx-tool-select" aria-label="推理深度"></select></div>
+            <div class="cx-tool"><span>Fast</span><select id="composerFast" class="cx-tool-select" aria-label="Fast 模式"></select></div>
+          </div>
+          <button id="composerUsage" class="cx-context-ring" type="button" aria-label="查看上下文占用"></button>
+        </div>
+        <div class="cx-composer-main">
+          <textarea id="composerInput" class="cx-composer-input" rows="1" placeholder="输入消息；/ 选择命令或技能" title="Enter 发送，Shift+Enter 换行；输入 / 选择命令或技能"></textarea>
+          <div class="cx-slash-menu cx-slash-up" id="composerSlash" hidden></div>
+          <div class="cx-composer-side">
+            <button id="composerStop" class="cx-stop-btn" type="button" hidden>■ 停止</button>
+            <button id="composerExpand" class="cx-expand-btn" type="button" aria-label="全屏输入" title="全屏输入"></button>
+            <button id="composerSend" class="cx-send-btn" type="button" aria-label="发送消息">↑</button>
+          </div>
+        </div>
+        <div class="cx-context-pop" id="composerUsagePop" hidden>
+          <div class="cx-context-pop-title">上下文占用</div>
+          <div class="cx-context-pop-row"><span>最近请求输入</span><strong id="composerUsageUsed">—</strong></div>
+          <div class="cx-context-pop-row"><span>上下文窗口</span><strong id="composerUsageLimit">—</strong></div>
+          <div class="cx-context-pop-row"><span>占用比例</span><strong id="composerUsagePct">—</strong></div>
+          <div class="cx-context-pop-hint">按最近一次模型请求输入 token / 当前所选上下文窗口估算</div>
+        </div>
+      </div>
+      <div class="cx-composer-note" id="composerNote" hidden></div>
+    </div>
     <footer class="cx-foot">
-      <span>只读 bridge.db，不写入、不控制客户端。</span>
+      <span>读取 bridge.db；输入、停止与问答经由本机 Cursor Agent Host。</span>
       <span>页面含本机执行内容（命令、路径、输出），请勿外传。</span>
     </footer>
     <div class="cx-jump-stack" id="jumpStack">
@@ -58,6 +101,117 @@
     </div>
   </section>
 </main>
+<div class="cx-modal" id="newSessionModal" hidden>
+  <div class="cx-modal-backdrop" id="newSessionBackdrop"></div>
+  <section class="cx-modal-card" role="dialog" aria-modal="true" aria-labelledby="newSessionTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="newSessionTitle">新建会话</span>
+      <button id="newSessionClose" class="cx-icon-btn" type="button" aria-label="关闭新建会话"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-field-grid">
+        <div class="cx-field">
+          <label class="cx-field-label" for="newSessionWorkspace">工作区</label>
+          <div class="cx-workspace-picker">
+            <input id="newSessionWorkspace" class="cx-select" placeholder="输入或选择工作区路径" autocomplete="off" spellcheck="false">
+            <button id="newSessionWorkspaceToggle" class="cx-picker-toggle" type="button" aria-label="展开工作区列表" title="选择已有工作区">▾</button>
+            <div class="cx-workspace-menu" id="newSessionWorkspaceMenu" hidden></div>
+          </div>
+        </div>
+        <div class="cx-field">
+          <span class="cx-field-label">模型</span>
+          <select id="newSessionModel" class="cx-select"></select>
+        </div>
+      </div>
+      <p class="cx-field-hint" id="newSessionWorkspacePath"></p>
+      <div class="cx-field-grid cx-field-grid-3">
+        <div class="cx-field">
+          <span class="cx-field-label">上下文</span>
+          <select id="newSessionContext" class="cx-select"></select>
+        </div>
+        <div class="cx-field">
+          <span class="cx-field-label">推理深度</span>
+          <select id="newSessionEffort" class="cx-select"></select>
+        </div>
+        <div class="cx-field">
+          <span class="cx-field-label">Fast</span>
+          <select id="newSessionFast" class="cx-select"></select>
+        </div>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">运行模式</span>
+        <div class="cx-mode-picks" id="newSessionModes" role="group" aria-label="运行模式"></div>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">提示词</span>
+        <div class="cx-prompt-wrap">
+          <textarea id="newSessionPrompt" class="cx-prompt-input" rows="4" placeholder="输入提示词；输入 / 选择命令或技能"></textarea>
+          <button id="newSessionPromptExpand" class="cx-expand-btn cx-prompt-expand" type="button" aria-label="全屏输入提示词" title="全屏输入提示词"></button>
+          <div class="cx-slash-menu" id="newSessionSlash" hidden></div>
+        </div>
+      </div>
+      <p class="cx-field-error" id="newSessionError" hidden></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="newSessionCancel" class="cx-btn" type="button">取消</button>
+      <button id="newSessionSubmit" class="cx-btn cx-btn-primary" type="button">开始会话</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="composerSettingsModal" hidden>
+  <div class="cx-modal-backdrop" id="composerSettingsBackdrop"></div>
+  <section class="cx-modal-card" role="dialog" aria-modal="true" aria-labelledby="composerSettingsTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="composerSettingsTitle">会话设置</span>
+      <button id="composerSettingsClose" class="cx-icon-btn" type="button" aria-label="关闭会话设置"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-field">
+        <span class="cx-field-label">运行模式</span>
+        <div class="cx-mode-picks" id="composerSettingsModes" role="group" aria-label="运行模式"></div>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">模型</span>
+        <select id="composerSettingsModel" class="cx-select"></select>
+      </div>
+      <div class="cx-field-grid cx-field-grid-3">
+        <div class="cx-field">
+          <span class="cx-field-label">上下文</span>
+          <select id="composerSettingsContext" class="cx-select"></select>
+        </div>
+        <div class="cx-field">
+          <span class="cx-field-label">推理深度</span>
+          <select id="composerSettingsEffort" class="cx-select"></select>
+        </div>
+        <div class="cx-field">
+          <span class="cx-field-label">Fast</span>
+          <select id="composerSettingsFast" class="cx-select"></select>
+        </div>
+      </div>
+      <p class="cx-field-hint" id="composerSettingsUsage"></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="composerSettingsDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-fullscreen" id="composerFullscreen" hidden>
+  <div class="cx-fullscreen-head">
+    <span class="cx-fullscreen-title" id="composerFullscreenTitle">全屏输入</span>
+    <button id="composerFullscreenClose" class="cx-icon-btn" type="button" aria-label="退出全屏输入"></button>
+  </div>
+  <div class="cx-fullscreen-body">
+    <textarea id="composerFullscreenInput" class="cx-fullscreen-input" placeholder="输入消息；/ 选择命令或技能" title="Ctrl/⌘ + Enter 发送，Esc 退出全屏"></textarea>
+    <div class="cx-slash-menu cx-slash-dock" id="composerFullscreenSlash" hidden></div>
+  </div>
+  <div class="cx-fullscreen-foot">
+    <div class="cx-fullscreen-foot-row">
+      <span class="cx-fullscreen-meta" id="composerFullscreenMeta"></span>
+      <button id="composerFullscreenSend" class="cx-btn cx-btn-primary" type="button">发送</button>
+    </div>
+    <div class="cx-fullscreen-note" id="composerFullscreenNote" hidden></div>
+  </div>
+</div>
 <script>window.__BRIDGE_TOKEN__="__CONTROL_TOKEN__";</script>
 <script src="execution-ui.js"></script>
 </body>

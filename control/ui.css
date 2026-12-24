@@ -281,6 +281,50 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 /* 实时执行卡片：URL 输入占满一行可用宽度，端口输入保持紧凑 */
 .execution-settings .execution-url { width: min(520px, 72vw); }
 .execution-settings .settings-intro code { font-size: 11px; }
+.execution-settings .execution-service-group { gap: 12px; background: linear-gradient(180deg, color-mix(in srgb, var(--magpie-accent, var(--accent)) 4%, var(--surface-2)), var(--surface-2) 70%); }
+.execution-status { display: flex; flex-direction: column; gap: 10px; padding: 13px 14px; border: 1px solid var(--magpie-line, var(--line)); border-radius: var(--r-md); background: var(--magpie-card, var(--card)); box-shadow: var(--shadow-1); }
+.execution-status-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.execution-status-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: var(--magpie-muted, var(--muted)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--magpie-muted, var(--muted)) 16%, transparent); }
+.execution-status[data-state="running"] .execution-status-dot { background: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 20%, transparent); }
+.execution-status[data-state="starting"] .execution-status-dot { background: var(--amber); box-shadow: 0 0 0 3px color-mix(in srgb, var(--amber) 22%, transparent); animation: execution-status-pulse 1.4s ease-in-out infinite; }
+.execution-status[data-state="warn"] .execution-status-dot { background: var(--amber); box-shadow: 0 0 0 3px color-mix(in srgb, var(--amber) 20%, transparent); }
+.execution-status[data-state="error"] .execution-status-dot { background: var(--red); box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 20%, transparent); }
+.execution-status-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.execution-status-copy strong { font-size: 13px; font-weight: 600; line-height: 1.35; color: var(--magpie-fg, var(--fg)); }
+.execution-status[data-state="running"] .execution-status-copy strong { color: var(--green); }
+.execution-status[data-state="starting"] .execution-status-copy strong,
+.execution-status[data-state="warn"] .execution-status-copy strong { color: var(--amber); }
+.execution-status[data-state="error"] .execution-status-copy strong { color: var(--red); }
+.execution-status-meta { min-width: 0; font: 11.5px/1.5 var(--magpie-code, var(--code)); color: var(--magpie-muted, var(--muted)); overflow-wrap: anywhere; }
+.execution-status-hint { margin: 0; line-height: 1.55; color: var(--magpie-muted, var(--muted)); }
+.execution-status-hint:empty { display: none; }
+.execution-access { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-top: 10px; border-top: 1px dashed var(--line-2); }
+.execution-access[hidden] { display: none; }
+.execution-access-lines { display: flex; flex-direction: column; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.execution-url-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.execution-url-label { flex: 0 0 42px; font-size: 11px; font-weight: 600; color: var(--magpie-muted, var(--muted)); letter-spacing: .02em; }
+.execution-url-value { min-width: 0; padding: 4px 8px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--surface-2); color: var(--magpie-fg, var(--fg)); font: 11.5px/1.5 var(--magpie-code, var(--code)); overflow-wrap: anywhere; user-select: all; }
+.execution-url-value[data-empty="1"] { color: var(--magpie-muted, var(--muted)); font-family: inherit; user-select: none; }
+.execution-qr { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.execution-qr[hidden] { display: none; }
+.execution-qr-code { width: 106px; height: 106px; padding: 4px; border: 1px solid var(--line-2); border-radius: 10px; background: #fff; box-shadow: var(--shadow-1); }
+.execution-qr-code svg { display: block; width: 100%; height: 100%; }
+.execution-qr-caption { font-size: 10.5px; color: var(--magpie-muted, var(--muted)); white-space: nowrap; }
+.execution-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.execution-actions button { height: 30px; padding: 0 12px; font-size: 12px; }
+.execution-actions button.link { border-color: color-mix(in srgb, var(--magpie-line, var(--line)) 80%, transparent); background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); }
+.execution-actions button.link:hover:not(:disabled) { border-color: var(--line-strong); background: var(--surface-3); }
+.execution-port-row { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: var(--r-md); background: var(--magpie-card, var(--card)); }
+.execution-port-row .setting { flex-direction: row; align-items: center; gap: 8px; white-space: nowrap; }
+.execution-port-row .setting > label.field { align-items: center; }
+.execution-port-row input[type="number"] { width: 92px; }
+.execution-port-hint { margin: 0; line-height: 1.55; }
+.execution-settings .form-actions { align-items: flex-start; flex-direction: column; gap: 8px; }
+.execution-settings .form-actions .hint { min-height: 16px; line-height: 1.5; }
+@keyframes execution-status-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) {
+  .execution-status[data-state="starting"] .execution-status-dot { animation: none; }
+}
 
 /* ---------- 组件层：模型 ---------- */
 .model-names-body { display: flex; flex-direction: column; gap: 10px; padding: 4px 16px 16px; }
@@ -567,6 +611,11 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
   .cleanup-row { align-items: flex-start; flex-direction: column; }
   .cleanup-controls { width: 100%; }
   :is(.db-card, .settings-card) > summary { align-items: flex-start; }
+  .execution-access { align-items: stretch; flex-direction: column; }
+  .execution-qr { align-self: flex-start; flex-direction: row; align-items: center; gap: 10px; }
+  .execution-qr-code { width: 92px; height: 92px; }
+  .execution-url-label { flex-basis: 36px; }
+  .execution-url-value { padding: 3px 6px; font-size: 11px; }
 }
 
 /* Remote-SSH hosts: one compact row per host with status and actions. */

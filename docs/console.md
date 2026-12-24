@@ -128,16 +128,32 @@
 
 ## 实时执行（独立页入口与配置）
 
-实时执行页本身由独立的本机服务（`control/execution-server.js`，默认 `127.0.0.1:3590`）提供，**不在控制台内渲染**；控制台只保留入口按钮与配置。
+实时执行页本身由独立服务（`control/execution-server.js`，默认监听 `0.0.0.0:3590`，局域网可访问）提供，**不在控制台内渲染**；控制台只保留入口按钮与配置。
 
 - **页头「实时执行」按钮**：未配置远程链接且本机服务未运行时，先调用 `POST /api/execution-service/start` 交给桥接后台托管启动，再调用 `POST /api/open`（`target: execution`）用系统默认浏览器打开执行页；配置了「远程控制链接」时直接打开该链接。启动或打开失败（桥接后台未运行、端口被占用、无可用打开命令等）会在顶部提示。
 - **折叠卡片「实时执行」**：
+  - **服务状态与启停（由桥接后台托管）**：卡片内状态卡展示当前状态（运行中 / 启动中… / 未启动 / 桥接后台未运行）、监听地址、PID、托管方式（由桥接后台托管 / 外部启动）、自动重启次数与最近错误；操作按钮提供「启动服务」「停止服务」「重启服务」「刷新状态」：
+    - 启动：写入持久意图 `executionService: on`，由桥接后台监管进程在配置端口拉起（`/healthz` 现在同时返回 `pid`，供状态显示与外部进程定位）；桥接后台未运行时禁用并提示先恢复桥接后台；
+    - 停止：写入 `off`；由监管进程停止托管子进程；对外部启动的执行服务会按 `/healthz` 的 pid 或端口监听进程（校验命令行包含 `execution-server`）停止；桥接后台未运行时也可直接停止在运行的监听进程；
+    - 重启：写入 `off` 等待旧进程（托管的或被停止的、PID 会变化）退出后写入 `on`，由桥接后台拉起新的托管进程；需要桥接后台正在运行，否则返回 `409 supervisor-not-running`；
+    - 监管器发现外部启动的 `execution-server` 监听在配置端口时也会自动接管（按 `/healthz` pid 或端口定位），避免启动时端口冲突。
   - **服务状态与启停（由桥接后台托管）**：点「启动服务」/「停止服务」只在 `bridge-settings.json` 写入持久意图 `executionService: on/off`，真正的进程由**桥接后台监管进程**（`bridge.js supervise` 的 `reconcileExecutionService` 钩子）托管：
     - 意图 `on` 时在配置端口拉起 `control/execution-server.js`（子进程输出追加 `execution-service.log`）；
     - 进程异常退出时按指数退避自动重启（1s→2s…上限 30s）；连续 3 次 `/healthz` 健康检查失败会杀掉并重启；端口设置变化时自动在旧端口停止、新端口拉起；
     - 意图 `off` 或桥接后台停止（SIGTERM/重启）时停止执行服务，并保留意图状态以便桥接下次启动时恢复；
     - 状态由监管器发布到 `execution-service.json`（`managedBy: bridge-supervisor`、`desired`、`running`、`pid`、`port`、`restarts`、`lastError`、`updatedAt`），重启后可接管仍在运行的既有子进程。
-  - 展开卡片自动探测状态并显示 `运行中 · 127.0.0.1:<端口> · PID` / `启动中…` / `未启动` / `桥接后台未运行`，提供「启动服务」「停止服务」「刷新状态」按钮。**桥接后台未运行时**（`supervisorRunning: false`）启动按钮禁用并提示先在顶部点「启动」，启动/停止接口返回 `supervisor-not-running`，不会拉出无人看管的进程；外部手动启动的服务标记为「外部启动」且不提供停止。修改端口并保存后，桥接后台会在下一轮 reconcile 自动把托管服务切到新端口。
+  - 展开卡片自动探测状态并显示 `运行中 · 0.0.0.0:<端口> · PID` / `启动中…` / `未启动` / `桥接后台未运行`，并在状态卡提示本机与局域网访问地址（`本机：http://127.0.0.1:<端口>/ · 局域网：http://<本机局域网IP>:<端口>/`）；提供「启动服务」「停止服务」「重启服务」「刷新状态」按钮。**桥接后台未运行时**（`supervisorRunning: false`）启动按钮禁用并提示先在顶部点「启动」，启动/停止接口返回 `supervisor-not-running`，不会拉出无人看管的进程；外部手动启动的服务标记为「外部启动」且不提供停止。修改端口并保存后，桥接后台会在下一轮 reconcile 自动把托管服务切到新端口。
   - **服务端口**：默认 `3590`，范围 1024–65535；写入 `bridge-settings.json` 的 `executionPort`。控制台启动服务时按该端口传入 `--port`；命令行手动运行 `node control/execution-server.js` 且未显式指定 `--port`（或环境变量 `CURSOR_BRIDGE_EXECUTION_PORT`）时也读取此端口。
+  - **局域网访问**：执行服务默认绑定 `0.0.0.0`，同一 Wi-Fi 下的手机/电脑打开状态卡显示的局域网地址或扫码即可访问（页面通过相对路径访问 API，不依赖 localhost）。状态卡将「本机」与「局域网」地址分两行展示（URL 可整段选中复制）；服务运行且存在局域网 IPv4 地址时，右侧自动生成对应的二维码（`control/qr.js` 纯前端字节模式 M 级编码，版本 1–10，无外部依赖、离线可用，SVG 内联渲染），手机扫码即可打开执行页；无可用地址或服务未运行时显示提示/隐藏二维码。`readExecutionServiceStatus` 额外返回 `lanUrls`（物理网卡优先的可用 IPv4 地址，排除 `169.254.*` 链路本地地址与常见虚拟网桥/隧道）；`--host 127.0.0.1` 或环境变量 `CURSOR_BRIDGE_EXECUTION_HOST=127.0.0.1` 可收紧为仅本机回环。Host/Origin 校验保留：只接受 `localhost` / `127.0.0.1` / `[::1]`、本机网卡地址、`os.hostname()`（含 `.local`）及显式绑定地址，`evil.example` 等公共域名仍返回 421/403 以防 DNS rebinding；每进程令牌与 CSP 也保持不变。**安全提示**：页面内联控制口令，同一局域网内能访问该端口的人即可查看并控制会话（输入、停止、回答提问），请仅在可信局域网开启；后续远程访问会再引入独立鉴权。
   - **远程控制链接（预留）**：`executionRemoteUrl`，可为空；非空时必须是 `http://` 或 `https://` 地址（≤500 字符）。填写后页头按钮优先打开该链接，留空打开本机地址；远程访问与控制能力将在后续版本接入。
-  - 保存通过 `POST /api/settings` 即时写入，不需要重启桥接；卡片标题右侧显示当前保存的 `端口 N` 与是否已配置远程链接，卡片内显示本机地址与启动命令提示。
+  - 保存通过 `POST /api/settings` 即时写入，不需要重启桥接；卡片标题右侧显示当前保存的 `端口 N` 与是否已配置远程链接，卡片内显示本机/局域网地址与启动命令提示。
+
+### 实时执行页：输入、停止与提问回答（第二阶段）
+
+执行页除读取 `bridge.db` 外，还可通过本机 Cursor Agent Host（`~/.grok/agent-host-daemon/daemon.sock` 的 `agent.v1.AgentHostService` Connect 接口）下发控制动作；不修改 Cursor 数据库，也不依赖 Magpie 宿主：
+
+- **新建会话**：侧栏「＋ 新建会话」弹层可选或直接输入工作区路径（候选项来自项目列表的自定义下拉：名称 + 完整路径，无重复；冷启动无会话时也可输入绝对路径）、5 种运行模式（Agent / Plan / Debug / Multitask / Ask）、模型以及模型参数（上下文大小 200K–1M、推理深度 Low–Max、Fast 开关，选项来自 Agent Host `ListModels` 的参数定义/默认变体）与提示词；提示词支持「全屏输入」按钮打开全屏编辑层（与弹层草稿双向同步、`/` 菜单与 Ctrl/⌘+Enter 开始会话、底部实时显示工作区/模式/模型/参数摘要、Esc/关闭退出）；在提示词里输入 `/` 弹出斜杠菜单，可切换运行模式、选择自定义命令（`<workspace>/.cursor/commands`、`~/.cursor/commands`）或技能（`ListSkills`，技能与命令内容随消息附加到 `selectedContext`）；模式/模型/参数/工作区会记忆上次选择。
+- **延续会话**：会话详情底部输入框（桌面内嵌、移动端 fixed 底部）上方胶囊工具条可快速切换运行模式、模型、上下文大小、推理深度与 Fast（初始化自会话当前模式——经 `AttachSession` 读取 conversationState.mode——及 `requestedModel`，发送时随 `mode` / `requestedModel` 一起下发并写回偏好）；上下文占用以圆环显示占用百分比（≥70% 琥珀、≥90% 红色，<1% 显示 `<1%`），点击圆环弹出详情（最近一次请求输入 token、所选上下文窗口、占用比例）；输入框旁「全屏输入」按钮打开全屏编辑页（与输入框双向同步草稿、支持 `/` 菜单与 Ctrl/⌘+Enter 发送、Esc/关闭退出）；运行中可点「■ 停止」经 `InterruptTurn` 中断当前回合；输入 `/` 同样支持模式、命令与技能。输入框与弹层内滚动条隐藏；全页所有下拉（新建会话、会话设置、桌面输入栏工具栏）统一由自定义选择器渲染（保留原生 `<select>` 作为状态与无障碍后端，触发按钮 + 浮层选项；桌面为锚定浮层，移动端为底部弹层大触控项，支持键盘 ↑/↓/Home/End/Enter/Esc 与选中标记，避免移动端原生 select 弹层错位）；移动端输入栏改为一行当前设置摘要（模式/模型/上下文/推理/Fast 胶囊）加占用圆环，点按摘要打开与「新建会话」同风格的「会话设置」底部弹窗调整模式、模型与参数。
+- **回答提问**：`AskQuestion` 等待回答时，服务通过 `WatchSessionInteractions` 获取待处理交互；回答面板停靠在输入框上方（`#askDock`，高度 60% 视口、内容区滚动、底部固定「提交回答」），支持单选/多选/自由输入；时间线中的提问卡片保留为只读摘要并提示在输入面板作答；提交经 `RespondToInteraction` 下发后会话继续，`GET /api/execution/state` 合并 `interactions` 并参与 etag 计算。
+- **最终回答展示**：无工具调用的最终模型回复存放在 `messages` 表（`origin=assistant`），执行轨迹会将其作为最后一个轮次展示。
+- 相关接口（均需页面控制口令）：`GET /api/execution/options`、`POST /api/execution/sessions/new`、`POST /api/execution/message`、`POST /api/execution/interrupt`、`POST /api/execution/interactions/respond`。

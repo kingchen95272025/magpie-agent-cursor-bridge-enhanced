@@ -16,7 +16,7 @@ import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryS
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls} from './database.js';
-import {readExecutionServiceStatus, setExecutionServiceDesired} from '../lib/execution-service.js';
+import {readExecutionServiceStatus, setExecutionServiceDesired, findPortPid} from '../lib/execution-service.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
 import {readTimeline} from '../lib/timeline.js';
@@ -1947,7 +1947,7 @@ export function createControlServer({
         return res.end(html);
       }
 
-      if (req.method === 'GET' && (url.pathname === '/ui.css' || url.pathname === '/ui.js')) {
+      if (req.method === 'GET' && (url.pathname === '/ui.css' || url.pathname === '/ui.js' || url.pathname === '/qr.js')) {
         const asset = readAsset(url.pathname.slice(1), url.pathname.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8');
         if (!asset) { res.writeHead(404); return res.end('not found'); }
         res.writeHead(200, {'content-type': asset.type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff'});
@@ -2161,8 +2161,14 @@ export function createControlServer({
           const supervisorRunning = await supervisorProcessAlive(p);
           setExecutionServiceDesired(p.root, 'off');
           overviewCache = {at: 0, data: null, pending: null};
+          const initial = await readExecutionServiceStatus({root: p.root});
           if (!supervisorRunning) {
-            const status = await readExecutionServiceStatus({root: p.root});
+            let status = initial;
+            if (status.running) {
+              const pid = Number(status.pid) || Number(await findPortPid(status.port));
+              if (Number.isInteger(pid) && pid > 0) await stopProcess(pid, 'execution-server', 2500);
+              status = await readExecutionServiceStatus({root: p.root});
+            }
             if (!status.running) return sendJson(res, 200, {...status, ok: true, supervisorRunning: false, requested: true});
             return sendJson(res, 500, {
               ...status,
@@ -2172,11 +2178,22 @@ export function createControlServer({
               error: '桥接后台服务未运行，无法停止占用执行端口的进程；请手动结束该进程'
             });
           }
+          const killed = new Set();
+          const stopExternal = async (status) => {
+            if (!status?.running || status.managed) return;
+            let pid = Number(status.pid);
+            if (!Number.isInteger(pid) || pid <= 0) pid = Number(await findPortPid(status.port));
+            if (!Number.isInteger(pid) || pid <= 0 || killed.has(pid)) return;
+            killed.add(pid);
+            await stopProcess(pid, 'execution-server', 2500);
+          };
+          await stopExternal(initial);
           const began = Date.now();
-          let status = null;
+          let status = initial;
           while (Date.now() - began < 10000) {
             status = await readExecutionServiceStatus({root: p.root});
             if (!status.running) break;
+            await stopExternal(status);
             await new Promise((resolve) => setTimeout(resolve, 250));
           }
           if (status?.running) {
@@ -2185,12 +2202,90 @@ export function createControlServer({
               ok: false,
               code: 'stop-timeout',
               supervisorRunning: true,
-              error: '桥接后台尚未停止执行服务，请稍后再试'
+              error: status.managed ? '桥接后台尚未停止执行服务，请稍后再试' : '未能停止外部启动的执行服务，请检查进程权限'
             });
           }
           return sendJson(res, 200, {...(status || {}), ok: true, supervisorRunning: true, requested: true});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `停止执行服务失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-service/restart') {
+        const p = paths(repoRoot);
+        try {
+          if (!(await supervisorProcessAlive(p))) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'supervisor-not-running',
+              supervisorRunning: false,
+              error: '桥接后台服务未运行：请先在控制台顶部点「启动」，恢复后才能重启实时执行服务'
+            });
+          }
+          const initial = await readExecutionServiceStatus({root: p.root});
+          const oldPid = Number(initial.pid) || null;
+          if (initial.running) {
+            setExecutionServiceDesired(p.root, 'off');
+            overviewCache = {at: 0, data: null, pending: null};
+            const killed = new Set();
+            const stopExternal = async (status) => {
+              if (!status?.running || status.managed) return;
+              let pid = Number(status.pid);
+              if (!Number.isInteger(pid) || pid <= 0) pid = Number(await findPortPid(status.port));
+              if (!Number.isInteger(pid) || pid <= 0 || killed.has(pid)) return;
+              killed.add(pid);
+              await stopProcess(pid, 'execution-server', 2500);
+            };
+            await stopExternal(initial);
+            const stopBegan = Date.now();
+            let stopping = initial;
+            while (Date.now() - stopBegan < 10000) {
+              stopping = await readExecutionServiceStatus({root: p.root});
+              if (!stopping.running) break;
+              await stopExternal(stopping);
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+            if (stopping?.running) {
+              return sendJson(res, 500, {
+                ...stopping,
+                ok: false,
+                code: 'restart-stop-timeout',
+                supervisorRunning: true,
+                error: stopping.managed ? '重启失败：桥接后台未能停止旧服务' : '重启失败：无法停止外部启动的执行服务'
+              });
+            }
+          }
+          setExecutionServiceDesired(p.root, 'on');
+          overviewCache = {at: 0, data: null, pending: null};
+          const began = Date.now();
+          let status = null;
+          while (Date.now() - began < 15000) {
+            status = await readExecutionServiceStatus({root: p.root});
+            if (status.running && status.managed && (!oldPid || status.pid !== oldPid)) {
+              log(`execution service restarted by bridge supervisor (port ${status.port}, pid ${status.pid})`);
+              return sendJson(res, 200, {...status, supervisorRunning: true, requested: true, restarted: true});
+            }
+            if (status.lastError && Date.now() - began >= 3000) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+          if (status?.running) {
+            return sendJson(res, 500, {
+              ...status,
+              ok: false,
+              code: 'restart-not-managed',
+              supervisorRunning: true,
+              error: '服务已在运行，但尚未被桥接后台接管，请稍后点「刷新状态」'
+            });
+          }
+          return sendJson(res, 500, {
+            ...(status || {}),
+            ok: false,
+            code: 'restart-failed',
+            supervisorRunning: true,
+            error: status?.lastError ? `重启失败：${status.lastError}` : '已请求桥接后台重启执行服务，但尚未就绪；请稍后点「刷新状态」'
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `重启执行服务失败：${error.message}`});
         }
       }
 

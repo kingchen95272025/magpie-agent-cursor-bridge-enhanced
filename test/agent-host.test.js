@@ -1,0 +1,334 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http2 from 'node:http2';
+import os from 'node:os';
+import path from 'node:path';
+import {createAgentHostControl, AGENT_MODES} from '../control/agent-host.js';
+
+const SKIP = process.platform === 'win32' ? 'Agent Host Unix socket tests run on POSIX only' : false;
+
+function frame(value, flags = 0) {
+  const payload = Buffer.from(JSON.stringify(value));
+  const head = Buffer.alloc(5);
+  head.writeUInt8(flags, 0);
+  head.writeUInt32BE(payload.length, 1);
+  return Buffer.concat([head, payload]);
+}
+
+function respondJson(stream, value) {
+  stream.respond({':status': 200, 'content-type': 'application/json'});
+  stream.end(JSON.stringify(value));
+}
+
+function startFakeDaemon(t, handlers) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-'));
+  const socket = path.join(dir, 'daemon.sock');
+  const calls = [];
+  const sessions = new Set();
+  const server = http2.createServer();
+  server.on('session', (session) => {
+    sessions.add(session);
+    session.on('close', () => sessions.delete(session));
+  });
+  server.on('stream', (stream, headers) => {
+    const method = String(headers[':path'] || '').split('/').pop();
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const streaming = /connect\+json/.test(String(headers['content-type'] || ''));
+      let body = {};
+      try {
+        if (streaming) {
+          const length = raw.readUInt32BE(1);
+          body = JSON.parse(raw.subarray(5, 5 + length).toString('utf8'));
+        } else {
+          body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+        }
+      } catch { /* keep empty */ }
+      calls.push({method, body, headers});
+      const handler = handlers[method];
+      if (!handler) {
+        stream.respond({':status': 404, 'content-type': 'application/json'});
+        stream.end(JSON.stringify({code: 'unimplemented', message: `${method} not stubbed`}));
+        return;
+      }
+      handler({body, stream, headers, method});
+    });
+  });
+  const ready = new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socket, () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+  t.after(async () => {
+    for (const session of sessions) {
+      try { session.destroy(); } catch { /* ignore */ }
+    }
+    await new Promise((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  return {ready, socket, calls, dir};
+}
+
+function writeSkill(home, workspace, name, content) {
+  const dir = path.join(workspace || home, '.cursor', 'skills', name);
+  fs.mkdirSync(dir, {recursive: true});
+  const file = path.join(dir, 'SKILL.md');
+  fs.writeFileSync(file, content, 'utf8');
+  return file;
+}
+
+function writeCommand(root, name, content) {
+  const dir = path.join(root, '.cursor', 'commands');
+  fs.mkdirSync(dir, {recursive: true});
+  const file = path.join(dir, `${name}.md`);
+  fs.writeFileSync(file, content, 'utf8');
+  return file;
+}
+
+async function waitFor(check, timeoutMs = 4000) {
+  const started = Date.now();
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() - started > timeoutMs) return null;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+}
+
+test('agent host options expose five modes, models, skills and workspace/user commands', {skip: SKIP}, async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-ws-'));
+  t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const fooSkill = writeSkill(home, '', 'foo', '# Foo skill\nFOO BODY');
+  const barSkill = writeSkill(home, workspace, 'bar', 'BAR BODY');
+  writeCommand(home, 'hello', '---\ndescription: Home hello\n---\nHOME HELLO');
+  writeCommand(workspace, 'hello', '---\ndescription: Workspace hello\n---\nWORKSPACE HELLO');
+  writeCommand(workspace, 'deploy', 'Deploy the app');
+
+  const daemon = startFakeDaemon(t, {
+    ListModels: ({stream}) => respondJson(stream, {
+      models: [
+        {
+          modelId: 'm1', displayName: 'Model One',
+          parameters: [
+            {id: 'context', displayName: 'Context', options: [{value: '200k', displayName: '200K'}, {value: '1m', displayName: '1M'}]},
+            {id: 'reasoning', displayName: 'Effort', isCycleable: true, options: [{value: 'high', displayName: 'High'}, {value: 'max', displayName: 'Max'}]},
+            {id: 'fast', displayName: 'Fast', isBoolean: true, options: [{value: 'false', displayName: 'false'}, {value: 'true', displayName: 'Fast', increasesModelCost: true}]}
+          ],
+          variants: [
+            {parameters: [{id: 'context', value: '1m'}, {id: 'reasoning', value: 'max'}, {id: 'fast', value: 'true'}], isDefaultNonMax: true},
+            {parameters: [{id: 'context', value: '200k'}, {id: 'reasoning', value: 'high'}, {id: 'fast', value: 'false'}], isDefaultMax: true}
+          ]
+        },
+        {modelId: 'm2', displayName: 'Model Two', variants: []}
+      ]
+    }),
+    ListSessions: ({stream}) => respondJson(stream, {
+      sessions: [{sessionId: 'sess-1', status: 'AGENT_HOST_SESSION_STATUS_IDLE', requestedModel: {modelId: 'm1', parameters: [{id: 'context', value: '200k'}]}}]
+    }),
+    AttachSession: ({stream}) => {
+      stream.respond({':status': 200, 'content-type': 'application/connect+json'});
+      stream.write(frame({eventId: 1, conversationState: {mode: 'AGENT_MODE_MULTITASK'}}));
+      stream.write(frame({}, 0x02));
+      stream.end();
+    },
+    ListSkills: ({stream}) => respondJson(stream, {
+      skills: [
+        {qualifiedName: 'user:foo', source: 'AGENT_HOST_SKILL_SOURCE_USER', skill: {fullPath: fooSkill, description: 'Foo desc'}},
+        {qualifiedName: 'ws:bar', source: 'AGENT_HOST_SKILL_SOURCE_WORKSPACE', skill: {fullPath: barSkill, description: 'Bar desc'}},
+        {qualifiedName: 'builtin:disabled', source: 'AGENT_HOST_SKILL_SOURCE_BUILT_IN', skill: {fullPath: '/x/SKILL.md', description: 'Disabled', disableUserInvocation: true}}
+      ],
+      workspacePaths: [workspace]
+    })
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}});
+  // The daemon socket under the test home is not used; point the control at
+  // the fake socket explicitly.
+  const explicit = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => explicit.close());
+  assert.equal(control.available(), false);
+  const options = await explicit.options({workspace});
+  assert.equal(options.available, true);
+  assert.deepEqual(options.modes.map((mode) => mode.id), AGENT_MODES.map((mode) => mode.id));
+  assert.deepEqual(options.modes.map((mode) => mode.id), ['agent', 'plan', 'debug', 'multitask', 'ask']);
+  assert.equal(options.models.length, 2);
+  assert.equal(options.models[0].id, 'm1');
+  assert.equal(options.models[0].name, 'Model One');
+  assert.deepEqual(options.models[0].defaults, [{id: 'context', value: '1m'}, {id: 'reasoning', value: 'max'}, {id: 'fast', value: 'true'}]);
+  assert.deepEqual(options.models[0].parameters.map((parameter) => parameter.id), ['context', 'reasoning', 'fast']);
+  assert.equal(options.models[0].parameters[0].name, 'Context');
+  assert.deepEqual(options.models[0].parameters[2].options, [
+    {value: 'false', label: 'false', increasesCost: false},
+    {value: 'true', label: 'Fast', increasesCost: true}
+  ]);
+  assert.equal(options.models[0].variants.length, 2);
+  assert.deepEqual(options.models[1].defaults, []);
+  assert.deepEqual(options.skills.map((skill) => skill.name), ['bar', 'foo']);
+  assert.equal(options.skills.find((skill) => skill.name === 'bar').sourceLabel, '工作区');
+  assert.equal(options.skills.find((skill) => skill.name === 'foo').sourceLabel, '用户');
+  assert.deepEqual(options.commands.map((command) => command.name), ['deploy', 'hello']);
+  assert.equal(options.commands.find((command) => command.name === 'hello').description, 'Workspace hello');
+  assert.equal(options.commands.find((command) => command.name === 'deploy').sourceLabel, '工作区');
+  const skillCalls = daemon.calls.filter((call) => call.method === 'ListSkills');
+  assert.ok(skillCalls.every((call) => call.body.workspacePaths?.[0] === workspace && call.body.sessionId === undefined));
+
+  const withSession = await explicit.options({conversation: 'sess-1', workspace});
+  assert.deepEqual(withSession.session, {
+    modelId: 'm1',
+    parameters: [{id: 'context', value: '200k'}],
+    runningTurnId: '',
+    mode: 'multitask'
+  });
+  const afterSession = daemon.calls.filter((call) => call.method === 'ListSkills').at(-1);
+  assert.equal(afterSession.body.sessionId, 'sess-1');
+  assert.equal(afterSession.body.workspacePaths, undefined);
+});
+
+test('agent host control creates sessions, sends modes/attachments, interrupts and answers questions', {skip: SKIP}, async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-ws-'));
+  t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const skillFile = writeSkill(home, '', 'foo', '# Foo skill\nDo the foo');
+  writeCommand(workspace, 'deploy', 'Deploy steps');
+
+  const daemon = startFakeDaemon(t, {
+    CreateSession: ({stream}) => respondJson(stream, {}),
+    ListSkills: ({stream}) => respondJson(stream, {
+      skills: [{qualifiedName: 'user:foo', source: 'AGENT_HOST_SKILL_SOURCE_USER', skill: {fullPath: skillFile, description: 'Foo desc'}}]
+    }),
+    SendAction: ({stream}) => respondJson(stream, {turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'}),
+    ListSessions: ({stream}) => respondJson(stream, {
+      sessions: [{
+        sessionId: 's2',
+        status: 'AGENT_HOST_SESSION_STATUS_RUNNING',
+        runningTurnId: 'turn-9',
+        requestedModel: {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]}
+      }]
+    }),
+    InterruptTurn: ({stream}) => respondJson(stream, {interrupted: true}),
+    RespondToInteraction: ({stream}) => respondJson(stream, {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'})
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+
+  const created = await control.createSession({workspace});
+  assert.match(created.sessionId, /^[0-9a-f-]{36}$/);
+  const createCall = daemon.calls.find((call) => call.method === 'CreateSession');
+  assert.deepEqual(createCall.body, {sessionId: created.sessionId, sessionOptions: {workspacePaths: [workspace]}});
+
+  const sent = await control.sendUserMessage({
+    sessionId: created.sessionId,
+    text: 'do it',
+    mode: 'multitask',
+    modelId: 'm1',
+    parameters: [{id: 'context', value: '1m'}],
+    skills: ['foo'],
+    commands: ['deploy'],
+    workspace
+  });
+  assert.deepEqual(sent, {turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'});
+  const actionCall = daemon.calls.find((call) => call.method === 'SendAction');
+  assert.equal(actionCall.body.sessionId, created.sessionId);
+  const message = actionCall.body.action.userMessageAction.userMessage;
+  assert.equal(message.text, 'do it');
+  assert.equal(message.mode, 7);
+  assert.match(message.messageId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(actionCall.body.requestedModel, {modelId: 'm1', parameters: [{id: 'context', value: '1m'}]});
+  assert.deepEqual(message.selectedContext.selectedSkills, [{fullPath: skillFile, content: '# Foo skill\nDo the foo', description: 'Foo desc'}]);
+  assert.deepEqual(message.selectedContext.cursorCommands, [{name: 'deploy', content: 'Deploy steps'}]);
+
+  // Follow-ups reuse the session's requested model from ListSessions.
+  await control.sendUserMessage({sessionId: 's2', text: 'follow up'});
+  const followCall = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  assert.equal(followCall.body.action.userMessageAction.userMessage.mode, undefined);
+  assert.deepEqual(followCall.body.requestedModel, {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]});
+
+  const interrupted = await control.interruptTurn({sessionId: 's2'});
+  assert.deepEqual(interrupted, {interrupted: true, turnId: 'turn-9'});
+  const interruptCall = daemon.calls.find((call) => call.method === 'InterruptTurn');
+  assert.equal(interruptCall.body.sessionId, 's2');
+  assert.equal(interruptCall.body.turnId, 'turn-9');
+  assert.equal(interruptCall.body.initiatedBy, 1);
+
+  const answered = await control.respondAskQuestion({
+    sessionId: 's2',
+    interactionId: 'turn-9:1',
+    queryId: 1,
+    answers: [{questionId: 'q1', selectedOptionIds: ['a', 'b'], freeformText: 'extra'}]
+  });
+  assert.deepEqual(answered, {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'});
+  const respondCall = daemon.calls.find((call) => call.method === 'RespondToInteraction');
+  assert.deepEqual(respondCall.body, {
+    sessionId: 's2',
+    interactionId: 'turn-9:1',
+    interactionResponse: {
+      id: 1,
+      askQuestionInteractionResponse: {
+        result: {success: {answers: [{questionId: 'q1', selectedOptionIds: ['a', 'b'], freeformText: 'extra'}]}}
+      }
+    }
+  });
+});
+
+test('agent host interactions watcher parses pending AskQuestion snapshots', {skip: SKIP}, async (t) => {
+  const daemon = startFakeDaemon(t, {
+    WatchSessionInteractions: ({stream}) => {
+      stream.respond({':status': 200, 'content-type': 'application/connect+json'});
+      stream.write(frame({
+        snapshot: {
+          interactions: [{
+            interactionId: 'turn-1:7',
+            turnId: 'turn-1',
+            interactionQuery: {
+              id: 7,
+              askQuestionInteractionQuery: {
+                toolCallId: 'call_ask',
+                args: {
+                  title: '偏好',
+                  questions: [{
+                    id: 'q1', prompt: '选一个', allowMultiple: true,
+                    options: [{id: 'a', label: '甲'}, {id: 'b', label: '乙'}]
+                  }]
+                }
+              }
+            }
+          }, {interactionId: 'approval-1', turnId: 'turn-1', execApproval: {toolCallId: 'call_shell'}}]
+        }
+      }));
+      stream.write(frame({}, 0x02));
+      stream.end();
+    }
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home: daemon.dir, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const initial = control.interactionsFor('sess-watch');
+  assert.deepEqual(initial.interactions, []);
+  const found = await waitFor(() => {
+    const view = control.interactionsFor('sess-watch');
+    return view.interactions.length ? view : null;
+  });
+  assert.ok(found, 'watcher should deliver the snapshot');
+  assert.equal(found.interactions.length, 1);
+  assert.deepEqual(found.interactions[0], {
+    interactionId: 'turn-1:7',
+    turnId: 'turn-1',
+    queryId: 7,
+    toolCallId: 'call_ask',
+    kind: 'ask_question',
+    title: '偏好',
+    questions: [{
+      id: 'q1', prompt: '选一个', allowMultiple: true,
+      options: [{id: 'a', label: '甲'}, {id: 'b', label: '乙'}]
+    }]
+  });
+});
