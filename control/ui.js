@@ -887,7 +887,7 @@ Rules:
     }
     const localHint = $('executionLocalHint');
     if (localHint && (!executionServiceData || Number(executionServiceData.port) !== port)) {
-      localHint.textContent = `本机地址：http://127.0.0.1:${port}/ · 点击「启动服务」在端口 ${port} 启动独立服务（也可手动运行 node control/execution-server.js --port ${port}）`;
+      localHint.textContent = `本机地址：http://127.0.0.1:${port}/ · 点击「启动服务」交由桥接后台托管启动（也可手动运行 node control/execution-server.js --port ${port}）`;
     }
     if (force || !executionDirty) {
       const portInput = $('executionPort');
@@ -935,17 +935,40 @@ Rules:
     const stop = $('executionStop');
     if (!stateNode) return;
     const running = Boolean(data?.running);
-    stateNode.className = `field-value ${running ? 'ok' : 'warn'}`;
-    stateNode.textContent = running
-      ? `运行中 · 127.0.0.1:${data.port}${data.managed ? ` · PID ${data.pid}` : (data.note ? ` · ${data.note}` : ' · 外部启动')}`
-      : '未启动';
-    if (start) start.hidden = running;
-    if (stop) stop.hidden = !(running && data.managed);
+    const supervisorDown = data?.supervisorRunning === false;
+    const desiredOn = data?.desired === 'on';
+    stateNode.className = `field-value ${running && !supervisorDown ? 'ok' : 'warn'}`;
+    if (supervisorDown) {
+      stateNode.textContent = running
+        ? `运行中 · 127.0.0.1:${data.port}${data.managed ? ` · PID ${data.pid}` : ''} · 桥接后台未运行`
+        : '桥接后台未运行';
+    } else if (running) {
+      stateNode.textContent = `运行中 · 127.0.0.1:${data.port}${data.managed ? ` · PID ${data.pid}` : (data.note ? ` · ${data.note}` : ' · 外部启动')}`;
+    } else if (desiredOn) {
+      stateNode.textContent = data.lastError ? `启动中… · ${data.lastError}` : '启动中…（桥接后台托管）';
+    } else {
+      stateNode.textContent = '未启动';
+    }
+    if (start) {
+      start.hidden = running;
+      start.disabled = supervisorDown;
+      start.title = supervisorDown ? '请先启动桥接后台服务' : '';
+    }
+    if (stop) stop.hidden = !(running && data.managed && !supervisorDown);
     const localHint = $('executionLocalHint');
     if (localHint) {
-      localHint.textContent = running
-        ? `本机地址：http://127.0.0.1:${data.port}/ · 点击页头「实时执行」在浏览器打开`
-        : `本机地址：http://127.0.0.1:${data.port}/ · 点击「启动服务」在端口 ${data.port} 启动独立服务（也可手动运行 node control/execution-server.js --port ${data.port}）`;
+      if (supervisorDown) {
+        localHint.textContent = '桥接后台未运行：请先在控制台顶部点「启动」恢复桥接后台；恢复后由桥接后台托管实时执行服务';
+      } else if (running) {
+        const extras = [];
+        if (data.restarts) extras.push(`自动重启 ${data.restarts} 次`);
+        if (data.lastError) extras.push(data.lastError);
+        localHint.textContent = `本机地址：http://127.0.0.1:${data.port}/ · 由桥接后台托管（异常退出自动重启）${extras.length ? ` · ${extras.join(' · ')}` : ''}`;
+      } else if (desiredOn && data.lastError) {
+        localHint.textContent = `本机地址：http://127.0.0.1:${data.port}/ · 桥接后台正在自动重试：${data.lastError}`;
+      } else {
+        localHint.textContent = `本机地址：http://127.0.0.1:${data.port}/ · 点击「启动服务」交由桥接后台托管启动（也可手动运行 node control/execution-server.js --port ${data.port}）`;
+      }
     }
   }
 
@@ -975,7 +998,7 @@ Rules:
     try {
       const data = await api('/api/execution-service/start', {method: 'POST', body: {}});
       renderExecutionService(data);
-      if (hint) hint.textContent = `执行服务已启动：http://127.0.0.1:${data.port}/`;
+      if (hint) hint.textContent = `执行服务已由桥接后台托管启动：http://127.0.0.1:${data.port}/`;
     } catch (error) {
       if (hint) hint.textContent = `启动失败：${error.message}`;
       loadExecutionService({quiet: true});
@@ -992,7 +1015,7 @@ Rules:
     try {
       const data = await api('/api/execution-service/stop', {method: 'POST', body: {}});
       renderExecutionService(data);
-      if (hint) hint.textContent = data.note || '执行服务已停止';
+      if (hint) hint.textContent = data.note || '执行服务已停止（桥接后台不再托管）';
     } catch (error) {
       if (hint) hint.textContent = `停止失败：${error.message}`;
       loadExecutionService({quiet: true});

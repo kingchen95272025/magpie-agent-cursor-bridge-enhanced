@@ -18,6 +18,7 @@ import {syncGrokConfig} from './lib/grok-cli.js';
 import {createWindowsLaunchSync} from './lib/windows-launch.js';
 import {reconcileOrca} from './lib/orca.js';
 import {createRemoteSshManager} from './lib/remote-ssh.js';
+import {createExecutionServiceManager} from './lib/execution-service.js';
 import {recordTimelineForMode} from './lib/timeline.js';
 import {version} from './version.js';
 
@@ -321,6 +322,17 @@ if(command==='status') {
     recordEvent:event=>recordTimelineForMode(root,{type:'remote-ssh',...event},activeRunMode),
     manageExit:true
   });
+  // 实时执行独立服务（control/execution-server.js）由监管器托管：用户点启动
+  // 写入 bridge-settings 的 executionService=on 后，下面 reconcile 会按需拉起、
+  // 崩溃自动重启、端口变化重启，桥接停止时一并停止。
+  const executionService=createExecutionServiceManager({
+    root,
+    home:homeDir(),
+    scriptPath:path.join(packageDir,'control','execution-server.js'),
+    log:message=>console.log(`[bridge] ${message}`),
+    errorLog:message=>console.error(`[bridge] ${message}`),
+    manageExit:true
+  });
   const supervisor=createSupervisor({
     initialProxyPort:preferredProxyPort,
     readSettings:()=>{
@@ -394,6 +406,7 @@ if(command==='status') {
     onPrune:result=>atomic(file('retention.json'),JSON.stringify(result,null,2)),
     reconcileOrca:({takeover})=>applyOrcaTakeover(takeover),
     reconcileRemoteSsh:state=>remoteSsh.reconcile(state),
+    reconcileExecutionService:state=>executionService.reconcile(state.settings),
     // The engine stays in follow-client mode so switching protocols never
     // restarts it; explicit choices are enforced through Cursor's settings
     // keys (and the relaunched daemon), not through GetServerConfig.
@@ -424,6 +437,7 @@ if(command==='status') {
   try {
     await supervisor.run();
   } finally {
+    await executionService.shutdown();
     remoteSsh.shutdown();
     lockHandle.release();
   }

@@ -5,12 +5,13 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import {execFileSync} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
+import {execFileSync, spawn} from 'node:child_process';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import platform from '../lib/platform.js';
 import {createExecutionServer} from '../control/execution-server.js';
 import {createControlServer, executionOpenUrl} from '../control/server.js';
 import {normalize as normalizeBridgeSettings} from '../lib/bridge-settings.js';
+import {createExecutionServiceManager, readExecutionServiceState, readExecutionServiceStatus} from '../lib/execution-service.js';
 import {
   readExecutionProjects,
   readExecutionProjectSessions,
@@ -560,14 +561,18 @@ test('bridge settings validate the execution port and reserved remote link', () 
   const defaults = normalizeBridgeSettings({});
   assert.equal(defaults.executionPort, 3590);
   assert.equal(defaults.executionRemoteUrl, '');
-  const saved = normalizeBridgeSettings({executionPort: 3655, executionRemoteUrl: ' https://remote.example/exec '}, {strict: true});
+  assert.equal(defaults.executionService, 'off');
+  const saved = normalizeBridgeSettings({executionPort: 3655, executionRemoteUrl: ' https://remote.example/exec ', executionService: 'on'}, {strict: true});
   assert.equal(saved.executionPort, 3655);
   assert.equal(saved.executionRemoteUrl, 'https://remote.example/exec');
+  assert.equal(saved.executionService, 'on');
   assert.throws(() => normalizeBridgeSettings({executionPort: 70000}, {strict: true}), /实时执行端口/);
   assert.throws(() => normalizeBridgeSettings({executionRemoteUrl: 'ftp://example'}, {strict: true}), /远程控制链接/);
-  const relaxed = normalizeBridgeSettings({executionPort: 1, executionRemoteUrl: 'javascript:alert(1)'});
+  assert.throws(() => normalizeBridgeSettings({executionService: 'maybe'}, {strict: true}), /实时执行服务需为 on 或 off/);
+  const relaxed = normalizeBridgeSettings({executionPort: 1, executionRemoteUrl: 'javascript:alert(1)', executionService: 'maybe'});
   assert.equal(relaxed.executionPort, 3590);
   assert.equal(relaxed.executionRemoteUrl, '');
+  assert.equal(relaxed.executionService, 'off');
 });
 
 test('executionOpenUrl prefers the remote link and falls back to the local port', () => {
@@ -606,52 +611,174 @@ test('console stores the execution port and remote link through the settings API
   assert.equal(badUrl.status, 400);
 });
 
-test('console API starts, reports and stops the standalone execution service', {skip: SKIP}, async (t) => {
+test('bridge execution service manager owns start, crash restart, port change and stop', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-exec-svc-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const alive = new Set();
+  const spawned = [];
+  const killed = [];
+  let nextPid = 5000;
+  let clock = 100000;
+  const manager = createExecutionServiceManager({
+    root,
+    home: root,
+    scriptPath: path.join(root, 'execution-server.js'),
+    spawnService: ({port}) => {
+      const pid = nextPid;
+      nextPid += 1;
+      alive.add(pid);
+      spawned.push({pid, port});
+      return {pid};
+    },
+    isAlive: (pid) => alive.has(pid),
+    commandOf: async () => 'node control/execution-server.js --port 3601',
+    kill: (pid, signal) => {
+      killed.push({pid, signal});
+      alive.delete(pid);
+    },
+    probe: async () => true,
+    now: () => clock,
+    sleep: async () => {},
+    log: () => {},
+    errorLog: () => {}
+  });
+  t.after(() => manager.shutdown());
+
+  await manager.reconcile({executionService: 'off', executionPort: 3601});
+  assert.equal(spawned.length, 0);
+  assert.equal(readExecutionServiceState(root).desired, 'off');
+
+  await manager.reconcile({executionService: 'on', executionPort: 3601});
+  assert.deepEqual(spawned, [{pid: 5000, port: 3601}]);
+  let state = readExecutionServiceState(root);
+  assert.equal(state.managedBy, 'bridge-supervisor');
+  assert.equal(state.desired, 'on');
+  assert.equal(state.running, true);
+  assert.equal(state.pid, 5000);
+
+  // Repeated passes keep the single managed process.
+  await manager.reconcile({executionService: 'on', executionPort: 3601});
+  assert.equal(spawned.length, 1);
+
+  // Crash: detected on the next pass, restarted after the backoff.
+  alive.delete(5000);
+  await manager.reconcile({executionService: 'on', executionPort: 3601});
+  assert.equal(spawned.length, 1, 'restart waits for the backoff window');
+  state = readExecutionServiceState(root);
+  assert.equal(state.running, false);
+  assert.equal(state.restarts, 1);
+  assert.match(state.lastError, /退出/);
+  clock += 1500;
+  await manager.reconcile({executionService: 'on', executionPort: 3601});
+  assert.deepEqual(spawned.map((entry) => entry.pid), [5000, 5001]);
+  state = readExecutionServiceState(root);
+  assert.equal(state.running, true);
+  assert.equal(state.pid, 5001);
+
+  // A changed port restarts the managed process on the new port.
+  await manager.reconcile({executionService: 'on', executionPort: 3602});
+  assert.equal(killed.some((entry) => entry.pid === 5001), true);
+  assert.equal(spawned[spawned.length - 1].port, 3602);
+  assert.equal(readExecutionServiceState(root).port, 3602);
+
+  // Intent off stops it; shutdown stops a running process too.
+  await manager.reconcile({executionService: 'off', executionPort: 3602});
+  assert.equal(alive.size, 0);
+  state = readExecutionServiceState(root);
+  assert.equal(state.desired, 'off');
+  assert.equal(state.running, false);
+  assert.equal(state.pid, null);
+  await manager.reconcile({executionService: 'on', executionPort: 3602});
+  assert.equal(alive.size, 1);
+  await manager.shutdown();
+  assert.equal(alive.size, 0);
+});
+
+test('console queues execution service start/stop to a live bridge supervisor', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const execPort = await freePort();
   fs.writeFileSync(path.join(layout.root, 'bridge-settings.json'), JSON.stringify({executionPort: execPort}));
   const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
-  t.after(async () => {
-    await request(port, {method: 'POST', path: '/api/execution-service/stop', headers: {}}).catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
-  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
   const page = await request(port, {path: '/'});
   const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
   const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
 
-  const before = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
-  assert.equal(before.ok, true);
-  assert.equal(before.running, false);
-  assert.equal(before.port, execPort);
+  // Without a bridge supervisor the console refuses instead of spawning an
+  // unsupervised process.
+  const down = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
+  assert.equal(down.ok, true);
+  assert.equal(down.running, false);
+  assert.equal(down.desired, 'off');
+  assert.equal(down.supervisorRunning, false);
+  const refused = await request(port, {method: 'POST', path: '/api/execution-service/start', headers, body: '{}'});
+  assert.equal(refused.status, 409);
+  assert.equal(JSON.parse(refused.body).code, 'supervisor-not-running');
+  const unchanged = JSON.parse((await request(port, {path: '/api/settings', headers})).body);
+  assert.equal(unchanged.settings.executionService, 'off');
+
+  // A tiny bridge.js-shaped process drives the real manager (the same code
+  // bridge.js supervise wires) so the whole intent -> supervisor -> child path
+  // is exercised, including recognition of the supervisor by command line.
+  const script = path.join(layout.root, 'bridge.js');
+  const libUrl = pathToFileURL(path.join(repoRoot, 'lib', 'execution-service.js')).href;
+  const settingsUrl = pathToFileURL(path.join(repoRoot, 'lib', 'bridge-settings.js')).href;
+  const serverPath = path.join(repoRoot, 'control', 'execution-server.js');
+  fs.writeFileSync(script, [
+    `import {createExecutionServiceManager} from ${JSON.stringify(libUrl)};`,
+    `import {read as readSettings} from ${JSON.stringify(settingsUrl)};`,
+    'const root = process.env.TEST_BRIDGE_ROOT;',
+    `const manager = createExecutionServiceManager({root, home: process.env.CURSOR_BRIDGE_HOME, scriptPath: ${JSON.stringify(serverPath)}, log: () => {}, errorLog: () => {}});`,
+    'const tick = () => { manager.reconcile(readSettings(root)); };',
+    'const timer = setInterval(tick, 150);',
+    'tick();',
+    "process.on('SIGTERM', async () => { clearInterval(timer); await manager.shutdown(); process.exit(0); });"
+  ].join('\n'));
+  const mini = spawn(process.execPath, [script], {
+    env: {...process.env, TEST_BRIDGE_ROOT: layout.root},
+    stdio: 'ignore',
+    windowsHide: true
+  });
+  t.after(() => { try { mini.kill('SIGKILL'); } catch { /* already gone */ } });
+  fs.mkdirSync(path.join(layout.root, 'supervisor.lock'), {recursive: true});
+  fs.writeFileSync(path.join(layout.root, 'supervisor.lock', 'pid'), String(mini.pid));
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const ready = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
+  assert.equal(ready.supervisorRunning, true);
 
   const started = await request(port, {method: 'POST', path: '/api/execution-service/start', headers, body: '{}'});
-  assert.equal(started.status, 200);
+  assert.equal(started.status, 200, started.body);
   const startedData = JSON.parse(started.body);
   assert.equal(startedData.ok, true);
   assert.equal(startedData.running, true);
   assert.equal(startedData.managed, true);
   assert.equal(startedData.port, execPort);
+  assert.equal(startedData.supervisorRunning, true);
   assert.ok(Number.isInteger(startedData.pid) && startedData.pid > 0);
   assert.equal((await request(execPort, {path: '/healthz'})).status, 200);
+  const settingsAfterStart = JSON.parse((await request(port, {path: '/api/settings', headers})).body);
+  assert.equal(settingsAfterStart.settings.executionService, 'on');
+  assert.equal(readExecutionServiceState(layout.root).desired, 'on');
 
-  const running = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
-  assert.equal(running.running, true);
-  assert.equal(running.managed, true);
-  assert.equal(running.pid, startedData.pid);
-
-  // A second start reuses the managed service instead of spawning another.
+  // Reconcile is idempotent: a second start reuses the managed process.
   const again = JSON.parse((await request(port, {method: 'POST', path: '/api/execution-service/start', headers, body: '{}'})).body);
   assert.equal(again.ok, true);
-  assert.equal(again.already, true);
   assert.equal(again.pid, startedData.pid);
 
   const stopped = await request(port, {method: 'POST', path: '/api/execution-service/stop', headers, body: '{}'});
-  assert.equal(stopped.status, 200);
+  assert.equal(stopped.status, 200, stopped.body);
   const stoppedData = JSON.parse(stopped.body);
   assert.equal(stoppedData.ok, true);
   assert.equal(stoppedData.running, false);
+  const settingsAfterStop = JSON.parse((await request(port, {path: '/api/settings', headers})).body);
+  assert.equal(settingsAfterStop.settings.executionService, 'off');
   const after = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
   assert.equal(after.running, false);
+  assert.equal(after.supervisorRunning, true);
+
+  const exited = new Promise((resolve) => mini.once('exit', resolve));
+  mini.kill('SIGTERM');
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 2500))]);
 });
 
 test('console keeps an execution entry and settings card while the page stays standalone', () => {
@@ -664,6 +791,9 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(server, /\/api\/execution-service\/start/);
   assert.match(server, /\/api\/execution-service\/stop/);
   assert.match(server, /readExecutionServiceStatus/);
+  assert.match(server, /setExecutionServiceDesired/);
+  assert.match(server, /supervisorProcessAlive/);
+  assert.match(server, /supervisor-not-running/);
   const consoleHtml = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
   const consoleJs = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
   assert.match(consoleHtml, /<button id="executionOpen" class="ghost" type="button"/);
@@ -682,6 +812,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(consoleJs, /startExecutionServiceAction/);
   assert.match(consoleJs, /stopExecutionServiceAction/);
   assert.match(consoleJs, /\/api\/execution-service\/start/);
+  assert.match(consoleJs, /supervisorRunning/);
 
   // Standalone service entry: own loopback port, CLI, token-checked API.
   const entry = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
@@ -691,10 +822,21 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(entry, /--port/);
   assert.match(entry, /--open/);
   assert.match(entry, /readBridgeSettings/);
-  assert.match(entry, /export async function readExecutionServiceStatus/);
-  assert.match(entry, /export async function startExecutionService/);
-  assert.match(entry, /export async function stopExecutionService/);
-  assert.match(entry, /execution-service\.json/);
+  assert.doesNotMatch(entry, /export async function startExecutionService|export async function stopExecutionService/);
+
+  // The bridge layer (supervisor + manager) owns the background process.
+  const manager = fs.readFileSync(path.join(repoRoot, 'lib/execution-service.js'), 'utf8');
+  assert.match(manager, /export function createExecutionServiceManager/);
+  assert.match(manager, /export async function readExecutionServiceStatus/);
+  assert.match(manager, /export function setExecutionServiceDesired/);
+  assert.match(manager, /execution-service\.json/);
+  assert.match(manager, /bridge-supervisor/);
+  const bridge = fs.readFileSync(path.join(repoRoot, 'bridge.js'), 'utf8');
+  assert.match(bridge, /createExecutionServiceManager/);
+  assert.match(bridge, /reconcileExecutionService:/);
+  assert.match(bridge, /executionService\.shutdown\(\)/);
+  const supervisorLib = fs.readFileSync(path.join(repoRoot, 'lib/supervisor.js'), 'utf8');
+  assert.match(supervisorLib, /reconcileExecutionService/);
   const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   assert.equal(manifest.scripts.execution, 'node control/execution-server.js');
 

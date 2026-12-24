@@ -130,9 +130,14 @@
 
 实时执行页本身由独立的本机服务（`control/execution-server.js`，默认 `127.0.0.1:3590`）提供，**不在控制台内渲染**；控制台只保留入口按钮与配置。
 
-- **页头「实时执行」按钮**：未配置远程链接且本机服务未运行时，先调用 `POST /api/execution-service/start` 自动启动服务，再调用 `POST /api/open`（`target: execution`）用系统默认浏览器打开执行页；配置了「远程控制链接」时直接打开该链接。启动或打开失败（端口被占用、无可用打开命令等）会在顶部提示。
+- **页头「实时执行」按钮**：未配置远程链接且本机服务未运行时，先调用 `POST /api/execution-service/start` 交给桥接后台托管启动，再调用 `POST /api/open`（`target: execution`）用系统默认浏览器打开执行页；配置了「远程控制链接」时直接打开该链接。启动或打开失败（桥接后台未运行、端口被占用、无可用打开命令等）会在顶部提示。
 - **折叠卡片「实时执行」**：
-  - **服务状态与启停**：展开卡片自动探测配置端口，显示 `运行中 · 127.0.0.1:<端口> · PID` / `未启动`，并提供「启动服务」「停止服务」「刷新状态」按钮。启动由控制台拉起独立进程（`control/execution-server.js`，`detached` 脱离控制台进程，等待 `/healthz` 就绪）；PID 记录在配置目录 `execution-service.json`，输出追加到 `execution-service.log`。已运行则复用（`already`），不会重复拉起；端口被其他程序占用时提示更换端口；停止仅对命令行包含 `execution-server` 的受管进程发信号，外部启动的服务标记为「外部启动」且不提供停止。修改端口后需重启服务（先停止再启动，或直接点两次启动会自动先停旧端口实例）。
+  - **服务状态与启停（由桥接后台托管）**：点「启动服务」/「停止服务」只在 `bridge-settings.json` 写入持久意图 `executionService: on/off`，真正的进程由**桥接后台监管进程**（`bridge.js supervise` 的 `reconcileExecutionService` 钩子）托管：
+    - 意图 `on` 时在配置端口拉起 `control/execution-server.js`（子进程输出追加 `execution-service.log`）；
+    - 进程异常退出时按指数退避自动重启（1s→2s…上限 30s）；连续 3 次 `/healthz` 健康检查失败会杀掉并重启；端口设置变化时自动在旧端口停止、新端口拉起；
+    - 意图 `off` 或桥接后台停止（SIGTERM/重启）时停止执行服务，并保留意图状态以便桥接下次启动时恢复；
+    - 状态由监管器发布到 `execution-service.json`（`managedBy: bridge-supervisor`、`desired`、`running`、`pid`、`port`、`restarts`、`lastError`、`updatedAt`），重启后可接管仍在运行的既有子进程。
+  - 展开卡片自动探测状态并显示 `运行中 · 127.0.0.1:<端口> · PID` / `启动中…` / `未启动` / `桥接后台未运行`，提供「启动服务」「停止服务」「刷新状态」按钮。**桥接后台未运行时**（`supervisorRunning: false`）启动按钮禁用并提示先在顶部点「启动」，启动/停止接口返回 `supervisor-not-running`，不会拉出无人看管的进程；外部手动启动的服务标记为「外部启动」且不提供停止。修改端口并保存后，桥接后台会在下一轮 reconcile 自动把托管服务切到新端口。
   - **服务端口**：默认 `3590`，范围 1024–65535；写入 `bridge-settings.json` 的 `executionPort`。控制台启动服务时按该端口传入 `--port`；命令行手动运行 `node control/execution-server.js` 且未显式指定 `--port`（或环境变量 `CURSOR_BRIDGE_EXECUTION_PORT`）时也读取此端口。
   - **远程控制链接（预留）**：`executionRemoteUrl`，可为空；非空时必须是 `http://` 或 `https://` 地址（≤500 字符）。填写后页头按钮优先打开该链接，留空打开本机地址；远程访问与控制能力将在后续版本接入。
   - 保存通过 `POST /api/settings` 即时写入，不需要重启桥接；卡片标题右侧显示当前保存的 `端口 N` 与是否已配置远程链接，卡片内显示本机地址与启动命令提示。

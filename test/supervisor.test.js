@@ -78,6 +78,7 @@ function harness(options={}) {
     onPrune:options.onPrune,
     reconcileOrca:options.reconcileOrca,
     orcaIntervalMs:options.orcaIntervalMs??30*1000,
+    reconcileExecutionService:options.reconcileExecutionService,
     onEngineStderr:()=>{},
     wait:async(ms)=>{
       if(ms===1) loopTicks+=1;
@@ -131,6 +132,28 @@ test('a valid connection starts the engine and publishes the proxy',async()=>{
   assert.deepEqual(h.state.effective,[{models:[{id:'m'}]}]);
 });
 
+test('execution service reconcile runs on every loop pass with current settings',async()=>{
+  const calls=[];
+  const h=harness({
+    maxTicks:2,
+    configure:()=>({...BASE_SETTINGS,executionService:'on',executionPort:3655}),
+    reconcileExecutionService:({settings})=>{calls.push(`${settings.executionService}:${settings.executionPort}`);}
+  });
+  await h.supervisor.run();
+  assert.ok(calls.length>=2,'called on every loop pass');
+  assert.deepEqual([...new Set(calls)],['on:3655']);
+  // The hook also runs while the connection is inactive (bridge paused or
+  // disconnected), so the managed service survives bridge state changes.
+  const offline=[];
+  const h2=harness({
+    connection:()=>'{}',
+    maxTicks:1,
+    configure:()=>({...BASE_SETTINGS,executionService:'on',executionPort:3655}),
+    reconcileExecutionService:({settings})=>{offline.push(settings.executionService);}
+  });
+  await h2.supervisor.run();
+  assert.ok(offline.includes('on'));
+});
 test('an inactive connection never starts the engine',async()=>{
   const h=harness({connection:()=>'{}',maxTicks:1});
   await h.supervisor.run();

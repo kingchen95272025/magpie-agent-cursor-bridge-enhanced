@@ -16,7 +16,7 @@ import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryS
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls} from './database.js';
-import {readExecutionServiceStatus, startExecutionService, stopExecutionService} from './execution-server.js';
+import {readExecutionServiceStatus, setExecutionServiceDesired} from '../lib/execution-service.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
 import {readTimeline} from '../lib/timeline.js';
@@ -1491,6 +1491,16 @@ export function remoteSshOverview(p) {
   };
 }
 
+// The execution service is supervised by the bridge background process
+// (bridge.js supervise). The console only records intent; a start/stop request
+// must be picked up by a live supervisor or it would never take effect.
+async function supervisorProcessAlive(p) {
+  const pid = readPid(p.supervisorPid);
+  if (!pid || !alive(pid)) return false;
+  const command = await commandOf(pid);
+  return command.includes('bridge.js');
+}
+
 // Target of the console's 实时执行 button. The execution page lives in its own
 // loopback service (control/execution-server.js); a saved remote link wins
 // (reserved for remote access/control), otherwise the configured local port.
@@ -2101,7 +2111,8 @@ export function createControlServer({
       if (req.method === 'GET' && url.pathname === '/api/execution-service') {
         const p = paths(repoRoot);
         try {
-          return sendJson(res, 200, {ok: true, ...(await readExecutionServiceStatus({home: p.home}))});
+          const status = await readExecutionServiceStatus({root: p.root});
+          return sendJson(res, 200, {...status, supervisorRunning: await supervisorProcessAlive(p)});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取执行服务状态失败：${error.message}`});
         }
@@ -2110,8 +2121,35 @@ export function createControlServer({
       if (req.method === 'POST' && url.pathname === '/api/execution-service/start') {
         const p = paths(repoRoot);
         try {
-          const result = await startExecutionService({home: p.home, log: (line) => log(line)});
-          return sendJson(res, result.ok ? 200 : 500, result);
+          if (!(await supervisorProcessAlive(p))) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'supervisor-not-running',
+              supervisorRunning: false,
+              error: '桥接后台服务未运行：请先在控制台顶部点「启动」，启动后由桥接后台托管实时执行服务'
+            });
+          }
+          setExecutionServiceDesired(p.root, 'on');
+          overviewCache = {at: 0, data: null, pending: null};
+          const began = Date.now();
+          let status = null;
+          while (Date.now() - began < 12000) {
+            status = await readExecutionServiceStatus({root: p.root});
+            if (status.running) break;
+            if (status.lastError && Date.now() - began >= 3000) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+          if (!status?.running) {
+            return sendJson(res, 500, {
+              ...(status || {}),
+              ok: false,
+              code: 'start-failed',
+              supervisorRunning: true,
+              error: status?.lastError ? `启动失败：${status.lastError}` : '已请求桥接后台启动执行服务，但尚未就绪；请稍后点「刷新状态」'
+            });
+          }
+          log(`execution service started by bridge supervisor (port ${status.port}, pid ${status.pid})`);
+          return sendJson(res, 200, {...status, supervisorRunning: true, requested: true});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `启动执行服务失败：${error.message}`});
         }
@@ -2120,8 +2158,37 @@ export function createControlServer({
       if (req.method === 'POST' && url.pathname === '/api/execution-service/stop') {
         const p = paths(repoRoot);
         try {
-          const result = await stopExecutionService({home: p.home});
-          return sendJson(res, result.ok ? 200 : 500, result);
+          const supervisorRunning = await supervisorProcessAlive(p);
+          setExecutionServiceDesired(p.root, 'off');
+          overviewCache = {at: 0, data: null, pending: null};
+          if (!supervisorRunning) {
+            const status = await readExecutionServiceStatus({root: p.root});
+            if (!status.running) return sendJson(res, 200, {...status, ok: true, supervisorRunning: false, requested: true});
+            return sendJson(res, 500, {
+              ...status,
+              ok: false,
+              code: 'supervisor-not-running',
+              supervisorRunning: false,
+              error: '桥接后台服务未运行，无法停止占用执行端口的进程；请手动结束该进程'
+            });
+          }
+          const began = Date.now();
+          let status = null;
+          while (Date.now() - began < 10000) {
+            status = await readExecutionServiceStatus({root: p.root});
+            if (!status.running) break;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+          if (status?.running) {
+            return sendJson(res, 500, {
+              ...status,
+              ok: false,
+              code: 'stop-timeout',
+              supervisorRunning: true,
+              error: '桥接后台尚未停止执行服务，请稍后再试'
+            });
+          }
+          return sendJson(res, 200, {...(status || {}), ok: true, supervisorRunning: true, requested: true});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `停止执行服务失败：${error.message}`});
         }
