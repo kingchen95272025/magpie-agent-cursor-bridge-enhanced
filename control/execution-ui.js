@@ -5,23 +5,18 @@
   // Cursor's own agent transcript (file diff cards, thought rows, terminal and
   // search cards, clickable subagent cards).
   //
-  // Read-only observer: it polls the plugin's control service (same origin,
-  // same per-process token) and renders what bridge.db recorded. The sidebar
-  // lists only main conversations; a subagent's transcript is opened by
-  // clicking its Task card (or a subagent tab) inside the main conversation.
-  // Every database string is written through textContent or DOM nodes —
-  // tool output can contain arbitrary HTML/Markdown.
+  // Read-only observer served by control/execution-server.js on its own local
+  // port (independent from the bridge console). It polls that same-origin
+  // service with the per-process token inlined into the HTML and renders what
+  // bridge.db recorded. The sidebar lists only main conversations; a
+  // subagent's transcript is opened by clicking its Task card (or a subagent
+  // tab) inside the main conversation. Every database string is written
+  // through textContent or DOM nodes — tool output can contain arbitrary
+  // HTML/Markdown.
   const TOKEN = window.__BRIDGE_TOKEN__ || '';
   const TOKEN_HEADER = 'x-magpiebridge-token';
-  // In magpie web the page is served under the proxied service path
-  // (/_magpie/plugin/<token>/_magpie/service/), so API and links must keep it.
-  const SERVICE_BASE = (() => {
-    const marker = '/_magpie/service/';
-    const path = location.pathname || '';
-    const at = path.indexOf(marker);
-    return at >= 0 ? path.slice(0, at + marker.length) : '/';
-  })();
-  const apiPath = (pathname) => SERVICE_BASE + String(pathname).replace(/^\/+/, '');
+  // Served at the standalone service's root, so API paths are root-relative.
+  const apiPath = (pathname) => '/' + String(pathname).replace(/^\/+/, '');
   const $ = (id) => document.getElementById(id);
   const POLL_MS = 1200;
   const HIDDEN_POLL_MS = 5000;
@@ -29,100 +24,20 @@
   const USER_CLAMP = 900;
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
 
-  // ---------- theme: same host-first tokens as the console ----------
-  const urlTheme = (() => {
-    const value = new URLSearchParams(location.search).get('theme');
-    return value === 'dark' || value === 'light' ? value : null;
-  })();
-  let appliedTokens = new Set();
-  let hostThemeSource = null;
-  let hostConnected = false;
-  let themeRequestSeq = 0;
-  const themeRequests = new Set();
-
-  function applyTokens(tokens) {
-    const root = document.documentElement;
-    const next = tokens && typeof tokens === 'object' && !Array.isArray(tokens) ? tokens : {};
-    for (const key of appliedTokens) if (!(key in next)) root.style.removeProperty(`--magpie-${key}`);
-    const kept = new Set();
-    for (const [key, value] of Object.entries(next)) {
-      const text = String(value ?? '').trim();
-      if (!text) { root.style.removeProperty(`--magpie-${key}`); continue; }
-      root.style.setProperty(`--magpie-${key}`, text);
-      kept.add(key);
-    }
-    appliedTokens = kept;
-  }
-
-  function paintTheme(dark, tokens) {
+  // ---------- theme: ?theme=dark|light, otherwise follow the OS ----------
+  function paintTheme(dark) {
     const root = document.documentElement;
     root.dataset.theme = dark ? 'dark' : 'light';
     root.style.colorScheme = dark ? 'dark' : 'light only';
-    applyTokens(tokens);
-  }
-
-  function encodeTokens(tokens) {
-    try { return btoa(unescape(encodeURIComponent(JSON.stringify(tokens)))); } catch { return ''; }
-  }
-
-  function rememberThemeInUrl(dark, tokens) {
-    try {
-      const url = new URL(location.href);
-      url.searchParams.set('theme', dark ? 'dark' : 'light');
-      const raw = encodeTokens(tokens);
-      if (raw) url.searchParams.set('tokens', raw); else url.searchParams.delete('tokens');
-      history.replaceState(history.state, '', url.href);
-    } catch { /* history is optional in the sandboxed frame */ }
-  }
-
-  function applyHostTheme(theme) {
-    if (!theme || typeof theme !== 'object') return;
-    const dark = typeof theme.dark === 'boolean' ? theme.dark : document.documentElement.dataset.theme === 'dark';
-    const tokens = theme.tokens && typeof theme.tokens === 'object' && !Array.isArray(theme.tokens) ? theme.tokens : {};
-    hostConnected = true;
-    paintTheme(dark, tokens);
-    rememberThemeInUrl(dark, tokens);
-  }
-
-  function requestHostTheme() {
-    if (!hostThemeSource) return;
-    const id = ++themeRequestSeq;
-    themeRequests.add(id);
-    try { hostThemeSource.postMessage({magpie: 1, id, method: 'theme'}, '*'); }
-    catch { themeRequests.delete(id); }
   }
 
   function applyTheme() {
-    const params = new URLSearchParams(location.search);
-    let tokens = null;
-    const raw = params.get('tokens');
-    if (raw) {
-      try {
-        const bytes = Uint8Array.from(atob(raw), (c) => c.charCodeAt(0));
-        tokens = JSON.parse(new TextDecoder().decode(bytes));
-      } catch { /* keep the built-in palette */ }
-    }
-    const dark = urlTheme ? urlTheme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
-    paintTheme(dark, tokens);
-    try { if (window.parent !== window) hostThemeSource = window.parent; } catch { /* no parent channel */ }
-    if (hostThemeSource) {
-      addEventListener('message', (event) => {
-        if (event.source !== hostThemeSource) return;
-        const message = event.data;
-        if (!message || typeof message !== 'object' || message.magpie !== 1) return;
-        if (message.event === 'theme') { themeRequests.clear(); applyHostTheme(message.data); return; }
-        if (message.id === undefined || !themeRequests.has(message.id)) return;
-        themeRequests.delete(message.id);
-        if (!message.error) applyHostTheme(message.result);
-      });
-      requestHostTheme();
-      addEventListener('pageshow', requestHostTheme);
-      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') requestHostTheme(); });
-    }
-    const media = matchMedia('(prefers-color-scheme: dark)');
-    media.addEventListener?.('change', (event) => {
-      if (hostConnected || urlTheme) return;
-      paintTheme(event.matches, null);
+    const explicit = new URLSearchParams(location.search).get('theme');
+    const fixed = explicit === 'dark' || explicit === 'light';
+    paintTheme(fixed ? explicit === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches);
+    matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', (event) => {
+      if (fixed) return;
+      paintTheme(event.matches);
     });
   }
 
@@ -2046,16 +1961,6 @@
   }
 
   // ---------- wiring ----------
-  function tellSize() {
-    try {
-      parent.postMessage({
-        magpie: 1,
-        method: 'size',
-        params: {height: Math.ceil(document.documentElement.getBoundingClientRect().height)}
-      }, '*');
-    } catch { /* not inside the panel */ }
-  }
-
   function wire() {
     const follow = $('followToggle');
     follow.checked = state.follow;
@@ -2071,9 +1976,6 @@
       syncUrl();
       pollSoon();
     });
-    try {
-      $('backLink').href = new URL(SERVICE_BASE + (location.search || ''), location.href).href;
-    } catch { /* keep the relative fallback */ }
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') pollSoon();
     });
@@ -2086,7 +1988,7 @@
       setTimeout(scheduleJump, 380);
     });
     setInterval(updateTimers, 250);
-    addEventListener('resize', () => { tellSize(); scheduleJump(); });
+    addEventListener('resize', scheduleJump);
   }
 
   initConversationFromUrl();
@@ -2094,8 +1996,4 @@
   wire();
   renderNotice(null);
   poll();
-  if ('ResizeObserver' in window) new ResizeObserver(tellSize).observe(document.documentElement);
-  addEventListener('load', tellSize);
-  setTimeout(tellSize, 0);
-  setTimeout(tellSize, 300);
 })();

@@ -4052,12 +4052,6 @@ Rules:
       }
     });
     $('reload').addEventListener('click', () => location.reload());
-    // The execution view is a separate page (own markup + polling) under the
-    // same service prefix and token; navigate in this frame so it also works
-    // inside Magpie's sandboxed WebView where target=_blank is blocked.
-    $('executionOpen').addEventListener('click', () => {
-      location.href = apiPath('execution.html') + (location.search || '');
-    });
     $('dbCard').addEventListener('toggle', () => {
       if ($('dbCard').open && !dbData && !cleaning) loadDatabase();
       tellSize();

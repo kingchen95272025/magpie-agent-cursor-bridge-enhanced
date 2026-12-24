@@ -7,7 +7,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform from '../lib/platform.js';
-import {createControlServer} from '../control/server.js';
+import {createExecutionServer} from '../control/execution-server.js';
 import {
   readExecutionSessions,
   readExecutionTrace,
@@ -367,20 +367,28 @@ test('executionEtag is stable for identical state and changes with mode or selec
   assert.notEqual(a, other);
 });
 
-test('control server serves the execution page and state API behind the token', {skip: SKIP}, async (t) => {
+test('standalone execution server serves the page and state API on its own port', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
-  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  const {server, port, url} = await createExecutionServer({home: layout.home, port: 0, log: () => {}});
   t.after(() => new Promise((resolve) => server.close(resolve)));
+  assert.equal(url, `http://127.0.0.1:${port}/`);
 
-  const page = await request(port, {path: '/execution.html'});
+  const health = await request(port, {path: '/healthz'});
+  assert.equal(health.status, 200);
+  assert.deepEqual(JSON.parse(health.body), {ok: true, port});
+
+  const page = await request(port, {path: '/'});
   assert.equal(page.status, 200);
-  assert.match(page.headers['content-security-policy'], /script-src 'self' http:\/\/127\.0\.0\.1:/);
-  assert.match(page.headers['content-security-policy'], /connect-src 'self' http:\/\/127\.0\.0\.1:/);
+  assert.match(page.headers['content-security-policy'], /script-src 'self' 'unsafe-inline'/);
+  assert.match(page.headers['content-security-policy'], /connect-src 'self'/);
+  assert.doesNotMatch(page.headers['content-security-policy'], /frame-ancestors 'self'/);
   assert.doesNotMatch(page.body, /__CONTROL_TOKEN__|__CONTROL_PORT__/);
   assert.match(page.body, /window\.__BRIDGE_TOKEN__="[0-9a-f]{64}"/);
   assert.match(page.body, /src="execution-ui\.js"/);
-  const alias = await request(port, {path: '/execution'});
-  assert.equal(alias.status, 200);
+  assert.doesNotMatch(page.body, /backLink|实时执行过程监控页/);
+  for (const pathname of ['/execution.html', '/execution', '/index.html']) {
+    assert.equal((await request(port, {path: pathname})).status, 200, `page alias: ${pathname}`);
+  }
 
   const script = await request(port, {path: '/execution-ui.js'});
   assert.equal(script.status, 200);
@@ -388,12 +396,19 @@ test('control server serves the execution page and state API behind the token', 
   const css = await request(port, {path: '/execution.css'});
   assert.equal(css.status, 200);
   assert.match(css.headers['content-type'], /text\/css/);
+  assert.equal((await request(port, {path: '/api/unknown'})).status, 403, 'unknown API paths stay behind the token');
+
+  const evilHost = await request(port, {path: '/', headers: {host: 'evil.example'}});
+  assert.equal(evilHost.status, 421);
+  const evilOrigin = await request(port, {path: '/api/execution/state', headers: {origin: 'http://evil.example'}});
+  assert.equal(evilOrigin.status, 403);
 
   const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
   const headers = {'x-magpiebridge-token': token};
 
   const refused = await request(port, {path: '/api/execution/state'});
   assert.equal(refused.status, 403);
+  assert.equal((await request(port, {path: '/api/unknown', headers})).status, 404);
 
   const first = await request(port, {path: '/api/execution/state', headers});
   assert.equal(first.status, 200);
@@ -431,23 +446,40 @@ test('control server serves the execution page and state API behind the token', 
   assert.notEqual(lite.etag, picked.etag);
 });
 
-test('console exposes the execution entry without adding un-styled classes', () => {
-  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
-  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
-  assert.match(html, /<button id="executionOpen" class="ghost" type="button"/);
-  assert.match(ui, /\$\('executionOpen'\)\.addEventListener\('click'/);
-  assert.match(ui, /apiPath\('execution\.html'\)/);
+test('execution view is decoupled from the bridge console and stays DOM-only', () => {
+  // The console must not mount or link the execution view any more.
+  const server = fs.readFileSync(path.join(repoRoot, 'control/server.js'), 'utf8');
+  assert.doesNotMatch(server, /execution\.html|\/api\/execution|readExecutionState|execution-ui/);
+  const consoleHtml = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const consoleJs = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  assert.doesNotMatch(consoleHtml, /executionOpen|execution\.html/);
+  assert.doesNotMatch(consoleJs, /executionOpen|execution\.html/);
+
+  // Standalone service entry: own loopback port, CLI, token-checked API.
+  const entry = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
+  assert.match(entry, /const DEFAULT_PORT = 3590;/);
+  assert.match(entry, /export function createExecutionServer/);
+  assert.match(entry, /\/api\/execution\/state/);
+  assert.match(entry, /--port/);
+  assert.match(entry, /--open/);
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  assert.equal(manifest.scripts.execution, 'node control/execution-server.js');
+
   const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  assert.match(page, /<main class="cx-app">/);
   assert.match(page, /id="followToggle"/);
   assert.match(page, /id="sessionList"/);
   assert.match(page, /id="subagentBar"/);
   assert.match(page, /id="timeline"/);
   assert.match(page, /id="jumpLatest"/);
+  assert.doesNotMatch(page, /backLink/);
+  assert.match(page, /__CONTROL_TOKEN__/);
   const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
   // Every database string must go through textContent/DOM nodes; innerHTML
   // would execute HTML/Markdown copied from tool output.
   assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-  assert.match(script, /\/_magpie\/service\//);
+  assert.doesNotMatch(script, /backLink|tellSize|postMessage\(\{\s*magpie/);
+  assert.match(script, /api\/execution\/state/);
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {
     assert.ok(script.includes(adapter), `missing adapter: ${adapter}`);
   }

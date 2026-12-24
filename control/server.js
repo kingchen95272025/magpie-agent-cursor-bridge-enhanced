@@ -16,7 +16,6 @@ import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryS
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls} from './database.js';
-import {readExecutionState, executionEtag} from './execution.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
 import {readTimeline} from '../lib/timeline.js';
@@ -1491,34 +1490,6 @@ export function remoteSshOverview(p) {
   };
 }
 
-// Both the console and the execution page run inside Magpie's sandboxed frame
-// (opaque origin), where CSP 'self' matches nothing; the loopback sources are
-// named explicitly. 'self' stays for magpie web, where Magpie's service proxy
-// rewrites it to the proxied address the browser can reach.
-function consolePageCsp(port) {
-  const origin = `http://127.0.0.1:${port}`;
-  const alt = `http://localhost:${port}`;
-  return `default-src 'none'; script-src 'self' ${origin} ${alt} 'unsafe-inline'; style-src 'self' ${origin} ${alt} 'unsafe-inline'; img-src 'self' ${origin} ${alt} data:; connect-src 'self' ${origin} ${alt}; font-src 'self' ${origin} ${alt}; base-uri 'none'; form-action 'none'; frame-ancestors 'self' wails: http://wails.localhost http://localhost:* http://127.0.0.1:*`;
-}
-
-// Cheap change detector for /api/execution/state: when the page repeats its
-// etag and bridge.db (plus WAL/SHM) has not been touched, the whole trace does
-// not need to be re-read. A short TTL bounds any filesystem timestamp
-// coarseness on Windows.
-function executionFileSignature(p) {
-  const part = (file) => {
-    try {
-      const info = fs.statSync(file);
-      return `${info.size}:${info.mtimeMs}`;
-    } catch {
-      return '0';
-    }
-  };
-  return `${part(p.database)}|${part(p.databaseWal)}|${part(p.databaseShm)}`;
-}
-
-const EXECUTION_MEMO_TTL = 4000;
-
 export function createControlServer({
   repoRoot,
   port,
@@ -1559,8 +1530,6 @@ export function createControlServer({
   // running and since when; otherwise the buttons look idle while the server
   // refuses every action.
   let busy = null;
-  // Last /api/execution/state answer, keyed by database + file signature.
-  let executionMemo = null;
   const BUSY_ALERT_MS = 60 * 60 * 1000;
   const cleanupStatusFile = path.join(paths(repoRoot).data, 'cleanup-status.json');
 
@@ -1935,31 +1904,24 @@ export function createControlServer({
           .replace('__CONTROL_TOKEN__', token)
           .replace('__CONTROL_PORT__', String(ownPort))
           .replace('__REPO_URL__', JSON.stringify(repoUrl));
+        // A sandboxed frame has an opaque origin, where CSP 'self' matches
+        // nothing. Name the loopback sources explicitly or ui.css/ui.js are
+        // refused and the page falls back to unstyled HTML with no handlers.
+        // 'self' stays for magpie web, where Magpie's service proxy rewrites it
+        // to the proxied address the browser can reach.
+        const origin = `http://127.0.0.1:${ownPort}`;
+        const alt = `http://localhost:${ownPort}`;
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
-          'content-security-policy': consolePageCsp(ownPort)
+          'content-security-policy': `default-src 'none'; script-src 'self' ${origin} ${alt} 'unsafe-inline'; style-src 'self' ${origin} ${alt} 'unsafe-inline'; img-src 'self' ${origin} ${alt} data:; connect-src 'self' ${origin} ${alt}; font-src 'self' ${origin} ${alt}; base-uri 'none'; form-action 'none'; frame-ancestors 'self' wails: http://wails.localhost http://localhost:* http://127.0.0.1:*`
         });
         return res.end(html);
       }
 
-      if (req.method === 'GET' && (url.pathname === '/execution.html' || url.pathname === '/execution')) {
-        const html = fs.readFileSync(path.join(here, 'execution.html'), 'utf8')
-          .replace('__CONTROL_TOKEN__', token)
-          .replace('__CONTROL_PORT__', String(ownPort));
-        res.writeHead(200, {
-          'content-type': 'text/html; charset=utf-8',
-          'cache-control': 'no-store',
-          'x-content-type-options': 'nosniff',
-          'content-security-policy': consolePageCsp(ownPort)
-        });
-        return res.end(html);
-      }
-
-      if (req.method === 'GET' && ['/ui.css', '/ui.js', '/execution.css', '/execution-ui.js'].includes(url.pathname)) {
-        const name = url.pathname.slice(1);
-        const asset = readAsset(name, name.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8');
+      if (req.method === 'GET' && (url.pathname === '/ui.css' || url.pathname === '/ui.js')) {
+        const asset = readAsset(url.pathname.slice(1), url.pathname.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8');
         if (!asset) { res.writeHead(404); return res.end('not found'); }
         res.writeHead(200, {'content-type': asset.type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff'});
         return res.end(asset.body);
@@ -2127,31 +2089,6 @@ export function createControlServer({
           return sendJson(res, 200, {ok: true, ...(await readRecentCalls(p.database, {limit, errorsOnly}))});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取调用记录失败：${error.message}`});
-        }
-      }
-
-      if (req.method === 'GET' && url.pathname === '/api/execution/state') {
-        const p = paths(repoRoot);
-        const conversation = String(url.searchParams.get('conversation') || '').trim();
-        const etagParam = String(url.searchParams.get('etag') || '').trim();
-        const now = Date.now();
-        const mode = readJson(p.status)?.mode || null;
-        try {
-          const signature = executionFileSignature(p);
-          if (etagParam && executionMemo && executionMemo.database === p.database
-            && executionMemo.etag === etagParam && executionMemo.signature === signature
-            && executionMemo.mode === mode && now - executionMemo.at < EXECUTION_MEMO_TTL) {
-            return sendJson(res, 200, {ok: true, unchanged: true, etag: etagParam, now, mode});
-          }
-          const state = await readExecutionState(p.database, {conversation, now});
-          const etag = executionEtag({...state, mode});
-          executionMemo = {database: p.database, signature, etag, mode, at: now};
-          if (etagParam && etagParam === etag) {
-            return sendJson(res, 200, {ok: true, unchanged: true, etag, now, mode});
-          }
-          return sendJson(res, 200, {ok: true, etag, mode, ...state});
-        } catch (error) {
-          return sendJson(res, 500, {ok: false, error: `读取执行过程失败：${error.message}`});
         }
       }
 

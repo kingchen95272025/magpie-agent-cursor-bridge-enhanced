@@ -19,7 +19,6 @@
 11. [分层自检](#分层自检)
 12. [Grok Build 版本](#grok-build-版本)
 13. [账号](#账号)
-14. [实时执行过程（独立页）](#实时执行过程独立页)
 
 ## 启动、停止、状态与重启
 
@@ -125,29 +124,3 @@
 - **切回真实账号**：从备份恢复原值并删除备份；没有备份时按钮为「退出虚拟账号（去登录真实账号）」，会移除虚拟账号字段，重新启动 Grok Build（Cursor）后可登录真实账号。
 - **二次确认与自动重启**：点击切换后弹窗提示「需要重启 Grok Build（Cursor）」；点「确认并重启」后控制台自动退出 Grok Build（Cursor）→ 切换账号 → 自动重新启动 Grok Build（Cursor）（若当前未运行则直接启动）。未保存的编辑会先被关闭，请先保存；Grok Build 状态行会提示「运行中（切换时将自动重启）」。若自动退出失败（超时）切换会中止并提示手动退出。
 - **实现**：前端弹窗确认 → `POST /api/account/switch` → 服务端 `quitCursor()`（`lib/platform.js` 的 `cursorQuitFor` / `cursorForceQuitFor`；优雅退出超时后强制结束）→ 引擎 `POST /__byok-api__/account/switch` → `launchCursor()`（`cursorLaunchFor`）；状态读取 `GET /api/account` → 引擎 `GET /__byok-api__/account`。
-
-## 实时执行过程（独立页）
-
-控制台页头的「实时执行」进入独立页面 `/execution.html`（也可访问 `/execution`）：只读本机 `bridge.db`，约每 1.2 秒轮询一次，用 **Cursor Agent 风格**展示本机 Grok Build（Cursor）IDE 的真实执行过程（默认模式；轻量模式不落盘，页面顶部会提示数据可能停滞）。
-
-- **布局**：左侧「最近会话」列出最近 20 个**主会话**（运行中置顶并高亮，显示状态与相对更新时间）；右侧为执行流（顶部面包屑 + 状态、会话摘要、主/子代理切换条、时间线、底部只读提示）。窄屏（≤860px）会话列表变为横向滚动卡片。
-- **自动跟随**：默认勾选「跟随活跃」，自动选中最近的活跃主会话；手动点击主会话、子代理或标签后暂停跟随，可重新勾选恢复。当前选择写入 URL `?conversation=<会话 ID>`，刷新/收藏后保持。
-- **主会话与子代理**：子代理会话**不在**左侧列表出现。主会话中的 `Task` 工具调用渲染为可点击的子代理卡片（标题取 Task `description`，显示运行中/已完成/耗时 + 「查看子代理 →」）；点击进入子代理会话后，顶部标签条可在「主会话 / 各子代理」间直接切换，面包屑提供「← 返回主会话」。子代理关联规则：已完成 Task 取其结果中的 `Subagent ID: <会话 ID>`（权威）；未完成（pending）Task 用 prompt 与子代理首条 `<user_query>` 匹配（按启动时间就近选择）；被取消或未产生子代理的 Task 不关联。子代理标题展示 Task 的 `description`。
-- **执行流组件（Cursor 风格移植）**：
-  - 用户输入：圆角描边卡片，超过 900 字折叠并显示「展开全部（N 字）」；
-  - 每轮：`第 N 轮`、模型徽标、耗时与 token；`思考` 折叠行（展示首字/字数），点击展开思考正文；
-  - 助手正文按安全 Markdown 渲染（段落、标题、列表、表格、代码块、引用、加粗、行内代码、http(s) 链接），全部以 DOM 节点构建；
-  - 文件卡片：`Write` 为全新增 diff（文件类型徽标、文件名、路径尾、`+N`、行号与绿色新增行）；`StrReplace` 为删除/新增 diff（按公共前后缀裁剪，`+N -M`，标注起始行号与 `replace_all`）；`Delete` 为删除卡片；
-  - `Read` 文件卡片：显示路径/读取范围/行数/耗时，展开为带行号的只读代码视图；
-  - `Shell` 终端卡片：`description` + 命令摘要，展开显示完整命令与输出；
-  - `Grep` / `Glob` / `WebSearch` / `WebFetch` 搜索卡片：参数与结果；
-  - `Task` 子代理卡片（可点击进入子代理，另有「任务详情」折叠查看 prompt 与结果）；
-  - `AskQuestion` 提问卡片：展示表单 `title`、每个问题的 `prompt` 与选项，回答按 `question_id: option_id` 映射回「问题 → 所选选项」；
-  - `TodoWrite` 待办清单卡（✓ 完成划线 / ◐ 进行中 / ○ 待办，合并更新标注）；`UpdateCurrentStep` 步骤更新卡（当前步骤 + 已完成 + Markdown 总结）；
-  - MySQL MCP（`list_databases` / `list_tables` / `execute_query` 等）：数据库卡片，展示 SQL 与结果；结果为 JSON 行数组时自动渲染为可滚动表格（最多 200 行 / 12 列，超出给出行列数提示）；`*datetime-get_current_datetime` 当前时间卡（摘要直接显示时间）；`computer_screenshot` / 电脑控制卡（失败信息红色展示）；其余未知或 MCP 工具用通用工具卡（扳手图标，参数与结果）；
-  - 进行中条：`思考中…`（起点取运行中 `llm_calls.created_at_ms`）、`等待工具结果…`（`tool_rounds.status = pending`，可能正在执行长命令或等待审批）、`等待客户端响应…`，每秒跳秒；
-  - **移动端阅读**：≤860px 时左侧会话改为顶部横向滚动卡片、顶栏吸顶、卡片摘要换行显示（副标题/命令行/路径折到第二行，工具卡触控高度 ≥42px）、代码与 diff 区块横向滑动且不带动页面、底部右下角提供「思考中 / 等待工具 · 回到最新」浮钮（长距离瞬时定位，短距离平滑），进行中状态在阅读历史步骤时始终可见。
-- **字段级截断与结构化参数**：`tool_rounds` 文本、`tool_round_calls` 参数/结果在 SQL 中按字段截断（单字段上限 32,768 字符，返回原始长度并标记 `truncated`，不切 JSON 原文）。`arguments_json` 另由 SQLite 抽取为 `fields`（`path` / `contents` / `old_string` / `new_string` / `command` / `description` / `prompt` / `pattern` / `url` / `query` / `sql` / `questions` / `todos` / `current_step` / `completed_subtitle` / `final_summary` / `timezone` 等，各带长度与截断标记，`contentsLines` 给出未截断全文行数），大参数 `Write` 仍能正确渲染、统计 `+N` 行并预览 diff。
-- **接口**：`GET /api/execution/state?conversation=<id>&etag=<指纹>`，与其它 `/api/*` 共用控制令牌。`sessions` 仅返回主会话（最多 20 个，运行中优先）；`trace.navigation` 给出 `mode`（`main`/`subagent`）、`parent` 与 `subagents` 列表；`Task` 调用的 `call.subagent` 指向关联子会话。`etag` 是会话列表、时间线与 `mode` 的指纹，未变化时只返回 `{unchanged: true, etag, now, mode}`；`bridge.db`（含 WAL/SHM）文件签名未变时服务端直接命中缓存（4 秒 TTL 兜底）。
-- **只读与安全**：不写入 `bridge.db`，不向 Grok Build（Cursor）发送任何控制指令；页面含本机命令、文件路径与输出等敏感内容，仅监听 127.0.0.1 且必须携带控制令牌，请勿外传。全部数据库文本以 `textContent`/DOM 节点写入，无 `innerHTML`。
-- **规模参考**：74 轮的大子代理 trace 约 1.5 MB、服务端读取约 190 ms；会话列表、时间线变化才会触发全量响应，轮次间静止期走指纹/文件签名快路径（约 99 B）。

@@ -38,6 +38,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js",
+    "execution": "node control/execution-server.js",
     "status": "bash setup.command status",
     "setup": "bash setup.command",
     "uninstall": "bash setup.command uninstall"
