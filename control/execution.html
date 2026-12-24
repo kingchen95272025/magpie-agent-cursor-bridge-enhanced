@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="execution.css">
 </head>
 <body>
-<main class="cx-app">
+<main class="cx-app" id="app" data-pane="list" data-sidebar="shown">
   <aside class="cx-sidebar" aria-label="项目与会话">
     <div class="cx-side-head">
       <div class="cx-side-title">项目与会话<span class="cx-side-count" id="sessionCount"></span></div>
@@ -23,7 +23,11 @@
   </aside>
   <section class="cx-main">
     <header class="cx-topbar">
-      <div class="cx-crumb" id="crumb"></div>
+      <div class="cx-topbar-left">
+        <button id="sidebarToggle" class="cx-side-toggle" type="button" aria-label="显示或隐藏项目会话栏" title="显示/隐藏项目会话栏"></button>
+        <button id="backToList" class="cx-back-list" type="button">← 会话列表</button>
+        <div class="cx-crumb" id="crumb"></div>
+      </div>
       <div class="cx-top-right">
         <span class="cx-live" id="liveStatus"><span class="cx-dot" id="liveDot" data-state="idle"></span><span id="liveText">读取中…</span></span>
       </div>
@@ -41,7 +45,10 @@
       <span>只读 bridge.db，不写入、不控制客户端。</span>
       <span>页面含本机执行内容（命令、路径、输出），请勿外传。</span>
     </footer>
-    <button id="jumpLatest" class="cx-jump" type="button" hidden></button>
+    <div class="cx-jump-stack" id="jumpStack">
+      <button id="jumpTop" class="cx-jump" type="button" hidden>↑ 回到顶部</button>
+      <button id="jumpLatest" class="cx-jump" type="button" hidden></button>
+    </div>
   </section>
 </main>
 <script>window.__BRIDGE_TOKEN__="__CONTROL_TOKEN__";</script>

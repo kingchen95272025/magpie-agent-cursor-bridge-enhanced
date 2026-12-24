@@ -841,7 +841,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.equal(manifest.scripts.execution, 'node control/execution-server.js');
 
   const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
-  assert.match(page, /<main class="cx-app">/);
+  assert.match(page, /<main class="cx-app" id="app" data-pane="list" data-sidebar="shown">/);
   assert.match(page, /id="followToggle"/);
   assert.match(page, /id="sessionList"/);
   assert.match(page, /id="subagentBar"/);
@@ -849,6 +849,11 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="jumpLatest"/);
   assert.match(page, /id="activeList"/);
   assert.match(page, /id="activeCount"/);
+  assert.match(page, /id="sidebarToggle"/);
+  assert.match(page, /id="backToList"/);
+  assert.match(page, /id="jumpTop"/);
+  assert.match(page, /id="jumpStack"/);
+  assert.match(page, /data-pane="list"/);
   assert.match(page, /每项目默认 5 个/);
   assert.doesNotMatch(page, /backLink/);
   assert.match(page, /__CONTROL_TOKEN__/);
@@ -862,6 +867,15 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /loadMoreSessions/);
   assert.match(script, /renderActiveSessions/);
   assert.match(script, /const PROJECT_PAGE_SIZE = 5;/);
+  assert.match(script, /function initLocationState/);
+  assert.match(script, /function showList/);
+  assert.match(script, /function toggleSidebar/);
+  assert.match(script, /function scrollToTop/);
+  assert.match(script, /dataset\.pane/);
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  assert.match(css, /data-pane="list"\] \.cx-main/);
+  assert.match(css, /data-pane="detail"\] \.cx-sidebar/);
+  assert.match(css, /data-sidebar="hidden"/);
   assert.match(page, /项目与会话/);
   assert.match(page, /id="sessionList"/);
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {

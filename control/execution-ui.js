@@ -161,6 +161,8 @@
       add('path', {d: 'M10.4 2.4a3.1 3.1 0 0 0-3.9 3.9L2.9 9.9a1.5 1.5 0 0 0 2.1 2.1l3.6-3.6a3.1 3.1 0 0 0 3.9-3.9L10.7 6.3 9.7 5.3z'});
     } else if (name === 'folder') {
       add('path', {d: 'M2.2 4.4c0-.7.5-1.2 1.2-1.2h2.8l1.3 1.5h5.1c.7 0 1.2.5 1.2 1.2v5.7c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2z'});
+    } else if (name === 'menu') {
+      add('path', {d: 'M2.5 4h11M2.5 8h11M2.5 12h11'});
     } else {
       add('circle', {cx: '8', cy: '8', r: '4.5'});
     }
@@ -382,6 +384,8 @@
   const state = {
     follow: true,
     conversation: '',
+    pane: 'detail',
+    sidebarVisible: true,
     selected: '',
     selectedMain: undefined,
     etag: '',
@@ -464,19 +468,39 @@
     state.pollTimer = setTimeout(poll, 0);
   }
 
+  function isMobileView() {
+    try { return window.matchMedia('(max-width: 860px)').matches; } catch { return false; }
+  }
+
+  function applyPane() {
+    const app = $('app');
+    if (app) app.dataset.pane = state.pane;
+  }
+
+  function showList() {
+    state.pane = 'list';
+    applyPane();
+    syncUrl();
+    try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
+    scheduleJump();
+  }
+
   function navigateTo(conversationId) {
     if (!conversationId) return;
     const current = state.data?.selected;
-    if (conversationId === current && !state.follow) return;
+    const enteringDetail = state.pane !== 'detail';
+    if (conversationId === current && !state.follow && !enteringDetail) return;
     state.follow = false;
     state.conversation = conversationId;
     state.etag = '';
     state.firstRender = true;
+    state.pane = 'detail';
+    applyPane();
     const follow = $('followToggle');
     if (follow) follow.checked = false;
     syncUrl();
     pollSoon();
-    if (window.matchMedia('(max-width: 860px)').matches) {
+    if (isMobileView()) {
       try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
     }
   }
@@ -484,20 +508,52 @@
   function syncUrl() {
     try {
       const url = new URL(location.href);
-      if (state.follow || !state.conversation) url.searchParams.delete('conversation');
-      else url.searchParams.set('conversation', state.conversation);
+      // On phones the list is the primary page; a conversation id is only kept
+      // in the URL while its detail page is open.
+      if (state.pane === 'detail' && !state.follow && state.conversation) url.searchParams.set('conversation', state.conversation);
+      else url.searchParams.delete('conversation');
       history.replaceState(history.state, '', url.href);
     } catch { /* history is optional */ }
   }
 
-  function initConversationFromUrl() {
+  function initLocationState() {
     try {
       const value = new URLSearchParams(location.search).get('conversation');
       if (value && CONVERSATION_ID.test(value)) {
         state.follow = false;
         state.conversation = value;
+        state.pane = 'detail';
+      } else {
+        state.pane = isMobileView() ? 'list' : 'detail';
       }
-    } catch { /* stay on auto-follow */ }
+    } catch { /* keep defaults */ }
+    applyPane();
+  }
+
+  const SIDEBAR_STORAGE = 'bridge-execution-sidebar';
+
+  function applySidebar() {
+    const app = $('app');
+    if (app) app.dataset.sidebar = state.sidebarVisible ? 'shown' : 'hidden';
+    const button = $('sidebarToggle');
+    if (button) button.title = state.sidebarVisible ? '隐藏项目会话栏' : '显示项目会话栏';
+  }
+
+  function initSidebar() {
+    try {
+      const saved = localStorage.getItem(SIDEBAR_STORAGE);
+      if (saved === '0') state.sidebarVisible = false;
+    } catch { /* storage is optional */ }
+    const button = $('sidebarToggle');
+    if (button && !button.firstChild) button.append(svgIcon('menu'));
+    applySidebar();
+  }
+
+  function toggleSidebar() {
+    state.sidebarVisible = !state.sidebarVisible;
+    try { localStorage.setItem(SIDEBAR_STORAGE, state.sidebarVisible ? '1' : '0'); } catch { /* ignore */ }
+    applySidebar();
+    scheduleJump();
   }
 
   // ---------- render: notice / crumb / sessions / summary ----------
@@ -1980,26 +2036,42 @@ ${session.projectName}` : ''}`;
     view.to(view.full(), smooth && distance < 2400);
   }
 
-  // Floating "back to latest" pill: on phones the reader often scrolls up to
-  // read older steps; this keeps the live state visible and one tap away from
-  // the newest activity.
+  function scrollToTop(smooth = false) {
+    const view = scrollView();
+    const distance = view.top();
+    view.to(0, smooth && distance < 2400);
+  }
+
+  // Floating shortcuts on the detail page: "回到顶部" when scrolled down and
+  // "回到最新" when away from the bottom (carries the live state on phones).
   function updateJump() {
-    const button = $('jumpLatest');
-    if (!button) return;
+    const topButton = $('jumpTop');
+    const latestButton = $('jumpLatest');
+    if (!topButton || !latestButton) return;
     const trace = state.data?.trace;
-    if (!trace || isNearBottom(160)) {
-      button.hidden = true;
+    const listPage = isMobileView() && state.pane === 'list';
+    if (!trace || listPage) {
+      topButton.hidden = true;
+      latestButton.hidden = true;
       return;
     }
-    button.hidden = false;
-    button.textContent = '';
+    const view = scrollView();
+    const nearTop = view.top() <= 140;
+    const nearBottom = view.top() + view.height() >= view.full() - 160;
+    topButton.hidden = nearTop;
+    if (nearBottom) {
+      latestButton.hidden = true;
+      return;
+    }
+    latestButton.hidden = false;
+    latestButton.textContent = '';
     const live = trace.live;
     if (live && live.state !== 'idle') {
-      button.append(spinnerSpan());
+      latestButton.append(spinnerSpan());
       const label = live.state === 'model' ? '思考中' : live.state === 'tool' ? '等待工具' : '执行中';
-      button.append(el('span', '', `${label} · 回到最新`));
+      latestButton.append(el('span', '', `${label} · 回到最新`));
     } else {
-      button.append(el('span', '', '↓ 回到最新'));
+      latestButton.append(el('span', '', '↓ 回到最新'));
     }
   }
 
@@ -2055,8 +2127,10 @@ ${session.projectName}` : ''}`;
     const timeline = $('timeline');
     timeline.textContent = '';
     state.folds.clear();
-    const jump = $('jumpLatest');
-    if (jump) jump.hidden = true;
+    for (const id of ['jumpTop', 'jumpLatest']) {
+      const button = $(id);
+      if (button) button.hidden = true;
+    }
   }
 
   function render(data) {
@@ -2088,13 +2162,14 @@ ${session.projectName}` : ''}`;
     $('empty').hidden = true;
     renderSummary(trace);
     renderSubagentBar(trace);
-    const nearBottom = state.firstRender || isNearBottom(160);
+    const hiddenDetail = isMobileView() && state.pane === 'list';
+    const nearBottom = !hiddenDetail && (state.firstRender || isNearBottom(160));
     const view = scrollView();
     const prevTop = view.top();
     renderTimeline(trace);
     if (nearBottom) {
       requestAnimationFrame(() => { scrollToLatest(false); updateJump(); });
-    } else {
+    } else if (!hiddenDetail) {
       view.setTop(prevTop);
     }
     state.firstRender = false;
@@ -2148,11 +2223,19 @@ ${session.projectName}` : ''}`;
       scheduleJump();
       setTimeout(scheduleJump, 380);
     });
+    $('jumpTop').addEventListener('click', () => {
+      scrollToTop(true);
+      scheduleJump();
+      setTimeout(scheduleJump, 380);
+    });
+    $('backToList').addEventListener('click', showList);
+    $('sidebarToggle').addEventListener('click', toggleSidebar);
     setInterval(updateTimers, 250);
     addEventListener('resize', scheduleJump);
   }
 
-  initConversationFromUrl();
+  initSidebar();
+  initLocationState();
   applyTheme();
   wire();
   renderNotice(null);
