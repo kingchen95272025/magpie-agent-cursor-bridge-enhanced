@@ -66,8 +66,8 @@
 `scripts/build-native.sh`：
 
 ```text
-1. 准备固定标签源码：复用或浅克隆 engine-0.2.62 到 ~/.cache/cursor-bridge-engine/sources/<tag>
-2. 校验 HEAD == 6e0094fa10eb5d806e01037f4da068d3762fcfd9
+1. 准备固定标签源码：复用或浅克隆 engine-0.2.63 到 ~/.cache/cursor-bridge-engine/sources/<tag>
+2. 校验 HEAD == ee852f510656ef62043041b74475acdd4812b810
 3. cargo build --release --locked -p cursor-server --bin cursor-magpie-bridge
    （target 位于 ~/.cache/cursor-bridge-engine/target/<platform>，依赖跨发版复用）
 4. 复制到 bin/，校验 --version 与 integrity.json 的 engineVersion 一致
@@ -161,8 +161,8 @@ cargo fmt --all && cargo clippy -p cursor-server --all-targets -- -D warnings
 cargo test -p cursor-server
 
 # 2. 提交、提升引擎版本并打标签
-git tag -a engine-0.2.62 -m "cursor-byok-enhanced engine 0.2.62"
-git push origin main engine-0.2.62
+git tag -a engine-0.2.63 -m "cursor-byok-enhanced engine 0.2.63"
+git push origin main engine-0.2.63
 
 # 3. 回到本仓库更新四个构建脚本与 CI 的固定标签/commit
 #    scripts/build-native*.sh、.github/workflows/test.yml

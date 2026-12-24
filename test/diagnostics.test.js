@@ -274,6 +274,10 @@ test('extractAssociations tracks generation invalidation and consumed stale comp
   assert.equal(origin.generationsInvalidated, 1);
   const hints = classify('INFO background completion consumed without execution request_id=gate-b');
   assert.deepEqual(hints.map((hint) => hint.id), ['stale-completion']);
+  // Duplicate completions end the stream the same way (empty turnEnded), so the
+  // same hint applies to the duplicate-only log line from issue #45.
+  const duplicateHints = classify('INFO background completion consumed; finishing stream without execution request_id=gate-c conversation_id="gate-conv" only_duplicate=true');
+  assert.deepEqual(duplicateHints.map((hint) => hint.id), ['stale-completion']);
 });
 
 test('classify recognises a slow or unavailable official model catalogue', () => {

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.23（后台完成重复投递收流补发空 turnEnded，修复客户端判掉线持续重投；issue #45；引擎 0.2.63）
+
+- **修复（issue #45 最新现场：Bridge 0.3.22 / 引擎 0.2.62 / Grok Build 3.36.4，取消旧轮次后同一后台完成通知被反复重投，前台追问长时间无输出）**：
+  - **根因**：客户端（Grok Build 3.36.4 `@anysphere/agent-client`）只把收到 `interactionUpdate.turnEnded` 的流当正常完成；流结束但没有 `turnEnded` 时抛 `Stream ended without turnEnded — connection likely dropped mid-stream`（`isTransport: true`），按传输错误指数退避重投同一后台完成通知。引擎此前只有 `stale` 分支（`FinishConsumed`）发空 `turn_ended(None)`；`duplicate` 分支（`FinishDuplicate`、`spawn_run_request` 全已接受 / 并发 claim 被拒 / 有效完成并入活跃 run / `StaleTarget`）直接结束流，导致同一完成通知以不同 transport request ID 持续重投（0.13s → 4.85s → 13.68s → … → 277s，间隔指数退避封顶约 70s），直到 5 分钟去重窗口（`BACKGROUND_COMPLETION_RETRY_WINDOW`）过期重新判 `stale` 才结束（与现场 `+343s` 回到 `stale` 一致）。重投期间宿主 wakeup turn 占住 turn 队列，renderer 报 `host turnStarted event mismatched turnId expectedTurnId=B actualTurnId=D1..D4`，前台追问 B 一直未进入引擎（无开流 / 无 `user_message` 入站），90s 后被用户新提交 C 取消（`Request aborted before first token`）。
+  - **引擎 0.2.63（`cursor-byok-enhanced`，commit `ee852f5`）**：`cursor/conversation/runtime.rs` 中 `FinishDuplicate` 与 `FinishConsumed` 合并为同一收流分支，均先发空 `turn_ended(None)` 再 `finish_success`；`spawn_run_request` 的 all-accepted 重复、并发 claim 被拒、有效完成并入活跃 run（活跃 run 不在本 transport 时）与 `StaleTarget` 统一走 `finish_consumed_stream`（空 `turnEnded` + `RunFinished Success`）。`handlers.rs` 的 `only_duplicate` 判定与 `duplicate_completion` / `consumed_completion` trace 字段保持不变，便于对照日志。
+  - **测试**：引擎 `tests/resume_and_cancel.rs`（duplicate resend 与二次重复投递均断言空 `turnEnded`）与 `tests/conversation_delivery.rs`（并入活跃 run、重复完成用例断言自身流以空 `turnEnded` 收尾）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（28 套件 472 项通过）。
+  - **协议 harness 对照（真实 TLS / HTTP2 / Connect 帧，本机引擎二进制）**：旧 0.2.62 在 D1（stale→duplicate resend）与 D7（旧轮多后台工具 → 取消 → 同一完成通知重复投递 6 次 → 下一条用户消息）失败（`expected an empty turn_ended before stream end`）；0.2.63 default / lite 均 14/14，每轮投递（stale 与 duplicate）都收到空 `turnEnded` + 空 end、0 模型调用、0 工具派发；新 user turn 正常进入模型上下文。
+  - **本机真机实测（macOS Apple Silicon，Grok Build 3.36.4，引擎 0.2.63）**：新会话中 Background Shell（`sleep 70`, `block_until_ms=0`）+ 前台 Shell（`sleep 150`）→ 点击 Stop 取消（`cancel action received` → `generation invalidated` → `Run ended outcome=Cancelled`）→ 后台 Shell 完成时客户端发 `background_task_completion`（`verdict=stale`，`background completion consumed; finishing stream without execution only_duplicate=false`）→ daemon 日志 `[nal_agent_retries] Request successful actionCase:"backgroundTaskCompletionAction"`（attempt 0，无重试、无 `Stream ended without turnEnded`、renderer 无 `mismatched turnId`）→ 随后发送新追问，引擎 `classified Cursor RunRequest action action="user_message"` → `Run ended outcome=Completed`，界面回复 `OK`。
+  - **插件**：版本号升至 0.3.23，CI 固定 `engine-0.2.63` / `ee852f510656ef62043041b74475acdd4812b810`；`integrity.json` 更新 `engineVersion` 与 `v0.3.23` 引擎资产计划（五平台 `.gz` 摘要随本次重建更新）；`docs/capabilities.md` 记录修复；`test/diagnostics.test.js` 增加 duplicate 收流日志命中 `stale-completion` 提示的断言。
+- 版本号升至 0.3.23。
+
 ## 0.3.22（控制台「模型」卡片：改名、Fast 预设列与显示名快速填入默认值；引擎 0.2.62）
 
 - **控制台「模型」卡片（原「模型显示名」）**：
