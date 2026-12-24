@@ -8,7 +8,7 @@ import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform, {localNetworkUrls} from '../lib/platform.js';
 import {read as readBridgeSettings} from '../lib/bridge-settings.js';
-import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, executionEtag} from './execution.js';
+import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, executionEtag, deleteExecutionConversations} from './execution.js';
 import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
 
 // Standalone HTTP service for the 执行过程（实时） page.
@@ -166,6 +166,7 @@ function normalizeNameList(value) {
 }
 
 const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
+const TURN_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
 const AGENT_MODE_IDS = new Set(AGENT_MODES.map((mode) => mode.id));
 
 function resolveModelParameters(model, raw) {
@@ -273,24 +274,41 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         const stamp = now();
         const mode = readJson(statusFile)?.mode || null;
         const emptyWatch = {interactions: [], version: 0, error: ''};
+        const queueFor = async (id) => {
+          if (!id || typeof control.listQueuedTurns !== 'function') return {turns: [], queueRevision: 0};
+          try {
+            const result = await control.listQueuedTurns({sessionId: id});
+            return {
+              turns: Array.isArray(result?.turns) ? result.turns : [],
+              queueRevision: Number(result?.queueRevision) || 0
+            };
+          } catch (error) {
+            return {turns: [], queueRevision: 0, error: String(error?.message || error)};
+          }
+        };
         const previewId = conversation || memo?.selected || '';
         const preview = previewId ? control.interactionsFor(previewId) : emptyWatch;
+        const previewQueue = await queueFor(previewId);
         const previewKey = `${previewId}:${preview.version}:${preview.error || ''}`;
+        const previewQueueKey = `${previewId}:${JSON.stringify(previewQueue)}`;
         try {
           const signature = executionFileSignature(files);
           if (etagParam && memo && memo.etag === etagParam && memo.signature === signature
-            && memo.mode === mode && memo.watchKey === previewKey && stamp - memo.at < EXECUTION_MEMO_TTL) {
+            && memo.mode === mode && memo.watchKey === previewKey && memo.queueKey === previewQueueKey
+            && stamp - memo.at < EXECUTION_MEMO_TTL) {
             return sendJson(res, 200, {ok: true, unchanged: true, etag: etagParam, now: stamp, mode});
           }
           const state = await readExecutionState(database, {conversation, now: stamp});
           const watchId = state.selected || previewId || '';
           const watch = watchId === previewId ? preview : (watchId ? control.interactionsFor(watchId) : emptyWatch);
+          const queue = watchId === previewId ? previewQueue : await queueFor(watchId);
           const interactions = watch.interactions || [];
-          const full = {...state, mode, interactions};
+          const full = {...state, mode, interactions, queue};
           const etag = executionEtag(full);
           memo = {
             signature, etag, mode, at: stamp,
             watchKey: `${watchId}:${watch.version}:${watch.error || ''}`,
+            queueKey: `${watchId}:${JSON.stringify(queue)}`,
             selected: state.selected || ''
           };
           if (etagParam && etagParam === etag) {
@@ -417,6 +435,74 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         }
       }
 
+      if (req.method === 'POST' && url.pathname === '/api/execution/queue/edit') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        const turnId = String(body.turnId || '').trim();
+        const text = String(body.text || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!TURN_ID.test(turnId)) return sendJson(res, 400, {ok: false, error: '排队消息 ID 无效'});
+        if (!text) return sendJson(res, 400, {ok: false, error: '请输入消息内容'});
+        if (text.length > 100000) return sendJson(res, 400, {ok: false, error: '消息过长（最多 10 万字符）'});
+        try {
+          const result = await control.editQueuedTurn({sessionId: conversation, turnId, text});
+          if (!result.edited) return sendJson(res, 409, {ok: false, code: 'not_queued', error: '排队消息已开始执行或不存在'});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendJson(res, 502, {ok: false, error: `修改排队消息失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/queue/cancel') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        const turnId = String(body.turnId || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!TURN_ID.test(turnId)) return sendJson(res, 400, {ok: false, error: '排队消息 ID 无效'});
+        try {
+          const result = await control.cancelQueuedTurn({sessionId: conversation, turnId});
+          if (!result.cancelled) return sendJson(res, 409, {ok: false, code: 'not_queued', error: '排队消息已开始执行或不存在'});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendJson(res, 502, {ok: false, error: `删除排队消息失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/queue/send-now') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        const turnId = String(body.turnId || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!TURN_ID.test(turnId)) return sendJson(res, 400, {ok: false, error: '排队消息 ID 无效'});
+        try {
+          const result = await control.sendQueuedTurnNow({sessionId: conversation, turnId});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          if (error?.code === 'QUEUED_TURN_NOT_FOUND') return sendJson(res, 409, {ok: false, code: 'not_queued', error: error.message});
+          return sendJson(res, 502, {ok: false, error: `立即发送排队消息失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/queue/reorder') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        const turnIds = (Array.isArray(body.turnIds) ? body.turnIds : []).map((item) => String(item || '').trim());
+        if (!turnIds.length || turnIds.length > 100 || turnIds.some((id) => !TURN_ID.test(id))) {
+          return sendJson(res, 400, {ok: false, error: '排队顺序无效'});
+        }
+        try {
+          await control.reorderQueuedTurns({sessionId: conversation, turnIds});
+          return sendJson(res, 200, {ok: true});
+        } catch (error) {
+          return sendJson(res, 502, {ok: false, error: `调整排队顺序失败：${error.message}`});
+        }
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/execution/interrupt') {
         let body;
         try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
@@ -446,6 +532,46 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendJson(res, 502, {ok: false, error: `提交回答失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/sessions/delete') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (body.confirm !== true) return sendJson(res, 400, {ok: false, error: '删除会话需要二次确认'});
+        try {
+          let trace = null;
+          try { trace = await readExecutionTrace(database, {conversationId: conversation}); } catch { trace = null; }
+          if (trace && (trace.conversation?.status === 'running' || (trace.live && trace.live.state && trace.live.state !== 'idle'))) {
+            return sendJson(res, 409, {ok: false, code: 'running', error: '会话正在运行，请先停止后再删除'});
+          }
+          const ids = [conversation];
+          if (trace && !trace.conversation?.subagent) {
+            for (const sub of trace.navigation?.subagents || []) {
+              const id = String(sub?.conversationId || '').trim();
+              if (id && id !== conversation && CONVERSATION_ID.test(id) && !ids.includes(id)) ids.push(id);
+            }
+          }
+          let deleted = null;
+          if (typeof deleteExecutionConversations === 'function') {
+            deleted = await deleteExecutionConversations(database, ids);
+          }
+          let agentHostWarning = '';
+          if (typeof control.deleteSessions === 'function') {
+            try {
+              const result = await control.deleteSessions({sessionIds: ids});
+              const failed = (result?.results || []).filter((item) => item?.error);
+              if (failed.length) agentHostWarning = failed.map((item) => item.error).join('; ');
+            } catch (error) {
+              agentHostWarning = String(error?.message || error);
+            }
+          }
+          memo = null;
+          return sendJson(res, 200, {ok: true, deleted: deleted?.deleted || ids, agentHostWarning});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `删除会话失败：${error.message}`});
         }
       }
 

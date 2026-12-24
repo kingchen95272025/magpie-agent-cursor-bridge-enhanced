@@ -19,7 +19,7 @@
     <div class="head-actions">
       <span class="port">127.0.0.1:<span id="port">…</span></span>
       <button id="refresh" class="ghost" type="button" title="重新读取运行状态，不重新加载页面">刷新状态</button>
-      <button id="executionOpen" class="ghost" type="button" title="在浏览器打开实时执行页（独立本机服务，可在下方「实时执行」卡片配置端口与远程链接）">实时执行</button>
+      <button id="executionOpen" class="ghost" type="button" title="在浏览器打开远程控制页（Beta：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现）">远程控制<span class="beta-badge">Beta</span></button>
       <button id="updateCheck" class="ghost" type="button" title="检查 GitHub 最新版本">检查更新</button>
       <button id="reload" class="ghost" type="button" title="重新加载控制台页面，获取当前控制口令">刷新页面</button>
       <a id="github" class="link-button" href="#" target="_blank" rel="noreferrer" title="在浏览器中打开项目 GitHub 仓库" hidden>GitHub</a>
@@ -205,13 +205,20 @@
 
   <details id="executionCard" class="card settings-card">
     <summary>
-      <span class="settings-title"><h2>实时执行</h2><span class="hint">本机 / 局域网服务 · 启停 · 端口与远程控制链接</span></span>
-      <span id="executionState" class="hint settings-state">展开后编辑</span>
+      <span class="settings-title"><h2>远程控制</h2><span class="beta-badge">Beta</span><span class="hint">仅局域网远程控制测试 · 公网后续版本实现</span></span>
+      <span class="execution-head-actions">
+        <span id="executionState" class="hint settings-state" hidden></span>
+        <span class="execution-port-inline" id="executionPortWrap">
+          <label class="execution-port-label" for="executionPort">端口</label>
+          <input id="executionPort" type="number" min="1024" max="65535" step="1" inputmode="numeric" aria-label="远程控制服务端口">
+          <span class="tip" role="button" tabindex="0" aria-label="远程控制服务端口说明" data-tip="独立执行服务（control/execution-server.js，Beta 测试）默认监听 0.0.0.0（仅局域网访问），默认端口 3590；本机可打开 http://127.0.0.1:该端口/，同局域网设备打开 http://<本机局域网IP>:该端口/。页头「远程控制」按钮在未配置公网远程控制链接时打开本机地址。端口范围 1024–65535。保存后需重启执行服务（或按其默认端口启动）才会在新端口监听。">?</span>
+        </span>
+      </span>
     </summary>
     <form id="executionForm" class="settings settings-grouped execution-settings">
-      <p class="hint settings-intro">实时执行页是独立的本机服务（不在控制台内展示），默认监听 0.0.0.0，同一局域网的手机/电脑可通过本机局域网 IP 或扫码访问（页面含控制口令，请仅在可信局域网使用）；页头「实时执行」按钮会在浏览器打开本机地址（未启动时会自动启动）。服务由桥接后台托管，可在下方启动、停止或重启；修改端口保存后需重启服务才会在新端口监听。</p>
+      <p class="hint settings-intro"><span class="execution-beta-note"><strong>Beta 测试版</strong>：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。</span>远程控制页是独立的本机服务（不在控制台内展示），默认监听 0.0.0.0，同一局域网的手机/电脑可通过本机局域网 IP 或扫码访问（页面含控制口令，请仅在可信局域网使用）；页头「远程控制」按钮会在浏览器打开本机地址（未启动时会自动启动）。服务由桥接后台托管，可在下方启动、停止或重启；修改端口保存后需重启服务才会在新端口监听。</p>
       <div class="settings-group execution-service-group">
-        <div class="settings-group-head"><span>执行服务</span><span class="hint">桥接后台托管 · 独立进程 · 局域网可访问</span></div>
+        <div class="settings-group-head"><span>执行服务</span><span class="hint">桥接后台托管 · 独立进程 · 仅局域网访问（Beta 测试）</span></div>
         <div class="execution-status" id="executionStatusCard" data-state="idle" aria-live="polite">
           <div class="execution-status-main">
             <span class="execution-status-dot" aria-hidden="true"></span>
@@ -238,29 +245,22 @@
             </div>
           </div>
         </div>
-        <div class="execution-actions" role="group" aria-label="实时执行服务操作">
+        <div class="execution-actions" role="group" aria-label="远程控制服务操作">
           <button id="executionStart" class="primary" type="button">启动服务</button>
           <button id="executionStop" class="danger" type="button">停止服务</button>
           <button id="executionRestart" class="ghost" type="button">重启服务</button>
           <button id="executionRefresh" class="ghost link" type="button">刷新状态</button>
         </div>
-        <div class="execution-port-row">
-          <div class="setting">
-            <span class="label">服务端口<span class="tip" role="button" tabindex="0" aria-label="实时执行服务端口说明" data-tip="独立执行服务（control/execution-server.js）默认监听 0.0.0.0（局域网可访问），默认端口 3590；本机可打开 http://127.0.0.1:该端口/，同局域网设备打开 http://<本机局域网IP>:该端口/。页头「实时执行」按钮在未配置远程链接时打开本机地址。端口范围 1024–65535。保存后需重启执行服务（或按其默认端口启动）才会在新端口监听。">?</span></span>
-            <label class="field" for="executionPort"><input id="executionPort" type="number" min="1024" max="65535" step="1" inputmode="numeric" aria-label="实时执行服务端口"><span class="unit">端口</span></label>
-          </div>
-          <p class="hint execution-port-hint">保存端口后，若服务正在运行，点「重启服务」切换到新端口监听；同一 Wi-Fi 下的手机等设备可扫描上方二维码或打开局域网地址。</p>
-        </div>
       </div>
       <div class="settings-group">
-        <div class="settings-group-head"><span>远程控制</span><span class="hint">预留</span></div>
+        <div class="settings-group-head"><span>公网远程控制</span><span class="hint">后续版本 · 本期未启用</span></div>
         <div class="settings-row">
           <div class="setting">
-            <span class="label">远程控制链接<span class="tip" role="button" tabindex="0" aria-label="远程控制链接说明" data-tip="预留的远程访问/控制地址（http:// 或 https:// 开头）。填写后，页头「实时执行」按钮优先在浏览器打开该链接；留空则打开本机 http://127.0.0.1:<服务端口>/。当前仅保存与用于打开链接，远程控制能力将在后续版本接入。">?</span></span>
-            <label class="field" for="executionRemoteUrl"><input id="executionRemoteUrl" class="execution-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…（留空则打开本机端口）" aria-label="远程控制链接"></label>
+            <span class="label">公网远程控制链接<span class="tip" role="button" tabindex="0" aria-label="公网远程控制链接说明" data-tip="预留的公网远程访问/控制地址（http:// 或 https:// 开头）。本期仅实现局域网远程控制（用于测试），公网远程控制将在后续版本实现；当前仅保存该地址并在配置后让页头「远程控制」按钮优先打开它，尚不提供公网访问与控制能力。留空则打开本机 http://127.0.0.1:<服务端口>/。">?</span></span>
+            <label class="field" for="executionRemoteUrl"><input id="executionRemoteUrl" class="execution-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…（预留，后续版本接入）" aria-label="公网远程控制链接"></label>
           </div>
         </div>
-        <p class="hint">预留远程访问/控制地址：填写后按钮优先打开该链接；留空则打开本机服务地址。保存即时生效，不需要重启桥接。</p>
+        <p class="hint">预留的公网远程控制链接（后续版本接入）：本期仅实现局域网远程控制，用于测试；填写后页头按钮优先打开该链接，留空则打开本机服务地址。保存即时生效，不需要重启桥接。</p>
       </div>
       <div class="form-actions">
         <button id="executionSave" class="primary" type="button">保存</button>

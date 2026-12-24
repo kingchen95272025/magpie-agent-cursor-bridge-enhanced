@@ -443,6 +443,23 @@ function fetchSessionMode(sock, sessionId) {
   });
 }
 
+function normalizeQueuedTurn(turn) {
+  const action = turn?.action || {};
+  const message = action?.userMessageAction?.userMessage
+    || action?.action?.value?.userMessage
+    || action?.value?.userMessage
+    || null;
+  const kind = message ? 'user_message' : 'other';
+  return {
+    turnId: textOf(turn?.turnId).trim(),
+    kind,
+    text: textOf(message?.text),
+    messageId: textOf(message?.messageId).trim(),
+    mode: textOf(message?.mode),
+    held: Boolean(turn?.held)
+  };
+}
+
 export function createAgentHostControl({home = os.homedir(), environment = process.env, socketPath = '', log = () => {}} = {}) {
   const watchers = new Map();
   let modelCache = {socket: '', at: 0, payload: null};
@@ -626,6 +643,93 @@ export function createAgentHostControl({home = os.homedir(), environment = proce
     return {turnId: textOf(sent?.turnId), deliveredAs: textOf(sent?.deliveredAs)};
   }
 
+  async function listQueuedTurns({sessionId}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    if (!id) return {turns: [], queueRevision: 0};
+    const response = await rpcCall(sock, 'ListQueuedTurns', {sessionId: id}, {timeoutMs: 8000});
+    const turns = (Array.isArray(response?.turns) ? response.turns : [])
+      .map(normalizeQueuedTurn)
+      .filter((turn) => turn.turnId);
+    return {turns, queueRevision: Number(response?.queueRevision) || 0};
+  }
+
+  async function editQueuedTurn({sessionId, turnId, text}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    const turn = textOf(turnId).trim();
+    const content = textOf(text).trim();
+    if (!id || !turn) throw new Error('排队消息标识无效');
+    if (!content) throw new Error('消息内容不能为空');
+    const response = await rpcCall(sock, 'EditQueuedTurn', {
+      sessionId: id,
+      turnId: turn,
+      userMessage: {text: content}
+    }, {timeoutMs: 12000});
+    return {edited: Boolean(response?.edited)};
+  }
+
+  async function cancelQueuedTurn({sessionId, turnId, reason = ''}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    const turn = textOf(turnId).trim();
+    if (!id || !turn) throw new Error('排队消息标识无效');
+    const response = await rpcCall(sock, 'CancelQueuedTurn', {
+      sessionId: id,
+      turnId: turn,
+      reason: textOf(reason).trim() || '用户从实时执行页删除排队消息',
+      initiatedBy: 1
+    }, {timeoutMs: 12000});
+    return {cancelled: Boolean(response?.cancelled)};
+  }
+
+  async function reorderQueuedTurns({sessionId, turnIds}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    const list = (Array.isArray(turnIds) ? turnIds : []).map((item) => textOf(item).trim()).filter(Boolean);
+    if (!id) throw new Error('会话 ID 无效');
+    await rpcCall(sock, 'ReorderQueuedTurns', {sessionId: id, turnIds: list}, {timeoutMs: 12000});
+    return {ok: true};
+  }
+
+  async function sendQueuedTurnNow({sessionId, turnId}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    const turn = textOf(turnId).trim();
+    if (!id || !turn) throw new Error('排队消息标识无效');
+    const listed = await listQueuedTurns({sessionId: id});
+    const entry = listed.turns.find((item) => item.turnId === turn);
+    if (!entry) {
+      const error = new Error('排队消息已开始执行或不存在');
+      error.code = 'QUEUED_TURN_NOT_FOUND';
+      throw error;
+    }
+    const sent = await rpcCall(sock, 'SendAction', {
+      sessionId: id,
+      action: {
+        userMessageAction: {
+          userMessage: {
+            text: entry.text || ' ',
+            messageId: entry.messageId || randomUUID()
+          }
+        }
+      },
+      delivery: 'AGENT_HOST_SEND_DELIVERY_NOW',
+      replaceQueuedTurnId: turn
+    }, {timeoutMs: 20000});
+    return {turnId: textOf(sent?.turnId), deliveredAs: textOf(sent?.deliveredAs)};
+  }
+
+  async function deleteSessions({sessionIds}) {
+    const sock = requireSocket();
+    const ids = [...new Set((Array.isArray(sessionIds) ? sessionIds : []).map((item) => textOf(item).trim()).filter(Boolean))];
+    if (!ids.length) return {results: []};
+    const response = await rpcCall(sock, 'DeleteSessions', {sessionIds: ids}, {timeoutMs: 15000});
+    const listed = Array.isArray(response?.results) ? response.results : [];
+    const byId = new Map(listed.map((item) => [textOf(item?.sessionId), textOf(item?.error)]));
+    return {results: ids.map((sessionId) => ({sessionId, error: byId.get(sessionId) || ''}))};
+  }
+
   async function interruptTurn({sessionId, turnId = ''}) {
     const sock = requireSocket();
     let activeTurnId = textOf(turnId).trim();
@@ -756,6 +860,12 @@ export function createAgentHostControl({home = os.homedir(), environment = proce
     options,
     createSession,
     sendUserMessage,
+    listQueuedTurns,
+    editQueuedTurn,
+    cancelQueuedTurn,
+    reorderQueuedTurns,
+    sendQueuedTurnNow,
+    deleteSessions,
     interruptTurn,
     respondAskQuestion,
     interactionsFor,

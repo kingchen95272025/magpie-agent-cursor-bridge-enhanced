@@ -204,7 +204,7 @@ test('agent host control creates sessions, sends modes/attachments, interrupts a
     ListSkills: ({stream}) => respondJson(stream, {
       skills: [{qualifiedName: 'user:foo', source: 'AGENT_HOST_SKILL_SOURCE_USER', skill: {fullPath: skillFile, description: 'Foo desc'}}]
     }),
-    SendAction: ({stream}) => respondJson(stream, {turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'}),
+    SendAction: ({body, stream}) => respondJson(stream, body?.replaceQueuedTurnId ? {turnId: 'turn-now', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_INTERRUPTED'} : {turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'}),
     ListSessions: ({stream}) => respondJson(stream, {
       sessions: [{
         sessionId: 's2',
@@ -214,7 +214,20 @@ test('agent host control creates sessions, sends modes/attachments, interrupts a
       }]
     }),
     InterruptTurn: ({stream}) => respondJson(stream, {interrupted: true}),
-    RespondToInteraction: ({stream}) => respondJson(stream, {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'})
+    RespondToInteraction: ({stream}) => respondJson(stream, {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'}),
+    ListQueuedTurns: ({stream}) => respondJson(stream, {
+      turns: [{
+        turnId: 'queued-1',
+        action: {userMessageAction: {userMessage: {text: 'queued text', messageId: 'msg-1', mode: 'AGENT_MODE_AGENT'}}}
+      }],
+      queueRevision: 4
+    }),
+    EditQueuedTurn: ({stream}) => respondJson(stream, {edited: true}),
+    CancelQueuedTurn: ({stream}) => respondJson(stream, {cancelled: true}),
+    ReorderQueuedTurns: ({stream}) => respondJson(stream, {}),
+    DeleteSessions: ({stream, body}) => respondJson(stream, {
+      results: (body?.sessionIds || []).map((sessionId) => ({sessionId, error: sessionId === 'bad' ? 'boom' : ''}))
+    })
   });
   await daemon.ready;
   const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
@@ -277,6 +290,36 @@ test('agent host control creates sessions, sends modes/attachments, interrupts a
       }
     }
   });
+
+  const queued = await control.listQueuedTurns({sessionId: 's2'});
+  assert.deepEqual(queued, {
+    turns: [{turnId: 'queued-1', kind: 'user_message', text: 'queued text', messageId: 'msg-1', mode: 'AGENT_MODE_AGENT', held: false}],
+    queueRevision: 4
+  });
+  assert.equal((await control.editQueuedTurn({sessionId: 's2', turnId: 'queued-1', text: 'edited text'})).edited, true);
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'EditQueuedTurn').at(-1).body, {
+    sessionId: 's2', turnId: 'queued-1', userMessage: {text: 'edited text'}
+  });
+  assert.equal((await control.cancelQueuedTurn({sessionId: 's2', turnId: 'queued-1'})).cancelled, true);
+  const cancelCall = daemon.calls.filter((call) => call.method === 'CancelQueuedTurn').at(-1);
+  assert.equal(cancelCall.body.sessionId, 's2');
+  assert.equal(cancelCall.body.turnId, 'queued-1');
+  assert.equal(cancelCall.body.initiatedBy, 1);
+  assert.deepEqual(await control.reorderQueuedTurns({sessionId: 's2', turnIds: ['queued-2', 'queued-1']}), {ok: true});
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'ReorderQueuedTurns').at(-1).body, {
+    sessionId: 's2', turnIds: ['queued-2', 'queued-1']
+  });
+  const sentNow = await control.sendQueuedTurnNow({sessionId: 's2', turnId: 'queued-1'});
+  assert.deepEqual(sentNow, {turnId: 'turn-now', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_INTERRUPTED'});
+  const nowCall = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  assert.equal(nowCall.body.sessionId, 's2');
+  assert.equal(nowCall.body.delivery, 'AGENT_HOST_SEND_DELIVERY_NOW');
+  assert.equal(nowCall.body.replaceQueuedTurnId, 'queued-1');
+  assert.equal(nowCall.body.action.userMessageAction.userMessage.text, 'queued text');
+  assert.equal(nowCall.body.action.userMessageAction.userMessage.messageId, 'msg-1');
+  const deleted = await control.deleteSessions({sessionIds: ['s2', 'bad', 's2']});
+  assert.deepEqual(deleted.results, [{sessionId: 's2', error: ''}, {sessionId: 'bad', error: 'boom'}]);
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'DeleteSessions').at(-1).body, {sessionIds: ['s2', 'bad']});
 });
 
 test('agent host interactions watcher parses pending AskQuestion snapshots', {skip: SKIP}, async (t) => {

@@ -862,7 +862,7 @@ Rules:
     }
   }
 
-  // 实时执行 card: the page itself runs on a separate service
+  // 远程控制 card: the page itself runs on a separate service
   // (control/execution-server.js, bound to 0.0.0.0 by default for LAN access);
   // the console only stores the local port and the reserved remote link and
   // opens the configured target in a browser.
@@ -877,15 +877,17 @@ Rules:
     const {port, remote} = executionValues(values);
     const card = $('executionCard');
     const state = $('executionState');
-    if (card && state) {
-      const label = `端口 ${port}${remote ? ' · 远程链接' : ''}`;
-      state.textContent = card.open ? label : `${label} · 展开编辑`;
+    if (state) {
+      const label = remote ? '公网链接已预留' : '';
+      state.textContent = label ? (card?.open ? label : `${label} · 展开编辑`) : '';
+      state.hidden = !state.textContent;
     }
     const openButton = $('executionOpen');
     if (openButton) {
+      const betaNote = 'Beta：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现';
       openButton.title = remote
-        ? `在浏览器打开远程控制链接：${remote}`
-        : `在浏览器打开实时执行页：http://127.0.0.1:${port}/（独立服务，默认监听 0.0.0.0，局域网可访问）`;
+        ? `在浏览器打开预留的公网远程控制链接：${remote}（${betaNote}）`
+        : `在浏览器打开远程控制页：http://127.0.0.1:${port}/（${betaNote}）`;
     }
     const localHint = $('executionLocalHint');
     if (localHint && executionServiceData && Number(executionServiceData.port) !== port) {
@@ -908,7 +910,7 @@ Rules:
       return;
     }
     if (remote && (!/^https?:\/\/\S+$/i.test(remote) || remote.length > 500)) {
-      if (hint) hint.textContent = '远程控制链接需为 http:// 或 https:// 开头的地址（≤500 字符）';
+      if (hint) hint.textContent = '公网远程控制链接需为 http:// 或 https:// 开头的地址（≤500 字符）';
       return;
     }
     const button = $('executionSave');
@@ -1025,7 +1027,7 @@ Rules:
         state = 'warn';
         title = '桥接后台未运行';
         meta = `${bind} · 未监听`;
-        detail = '桥接后台未运行：请先在控制台顶部点「启动」恢复桥接后台，之后由桥接后台托管实时执行服务';
+        detail = '桥接后台未运行：请先在控制台顶部点「启动」恢复桥接后台，之后由桥接后台托管远程控制服务';
       }
     } else if (running) {
       state = 'running';
@@ -1037,13 +1039,13 @@ Rules:
         if (info.lastError) extras.push(info.lastError);
         detail = `由桥接后台托管（异常退出自动重启）${extras.length ? ` · ${extras.join(' · ')}` : ''}`;
       } else {
-        detail = '检测到外部启动的实时执行服务：可点「停止服务」结束，或点「重启服务」切换为桥接后台托管';
+        detail = '检测到外部启动的远程控制服务：可点「停止服务」结束，或点「重启服务」切换为桥接后台托管';
       }
     } else if (desiredOn) {
       state = 'starting';
       title = '启动中…';
       meta = `${bind} · 正在由桥接后台拉起`;
-      detail = info.lastError ? `桥接后台正在自动重试：${info.lastError}` : '桥接后台正在拉起实时执行服务，请稍候…';
+      detail = info.lastError ? `桥接后台正在自动重试：${info.lastError}` : '桥接后台正在拉起远程控制服务，请稍候…';
     } else if (info.lastError) {
       state = 'error';
       title = '启动失败';
@@ -4350,7 +4352,7 @@ Rules:
         }
         await api('/api/open', {method: 'POST', body: {target: 'execution'}});
       } catch (error) {
-        notice(`打开实时执行页失败：${error.message}`, 'error');
+        notice(`打开远程控制页失败：${error.message}`, 'error');
         if ($('executionCard')?.open) loadExecutionService({quiet: true});
       } finally {
         button.disabled = false;
@@ -4369,6 +4371,31 @@ Rules:
       $(id)?.addEventListener('input', () => {
         executionDirty = true;
         if ($('executionHint')) $('executionHint').textContent = '有未保存改动';
+      });
+    }
+    const portWrap = $('executionPortWrap');
+    if (portWrap) {
+      portWrap.addEventListener('click', (event) => {
+        const tip = event.target.closest?.('.tip');
+        if (tip) {
+          event.stopPropagation();
+          const open = !tip.classList.contains('open');
+          for (const other of document.querySelectorAll('.tip.open')) other.classList.remove('open');
+          if (open) tip.classList.add('open');
+          return;
+        }
+        event.stopPropagation();
+      });
+      portWrap.addEventListener('keydown', (event) => {
+        event.stopPropagation();
+        if (event.key === 'Enter' && event.target === $('executionPort')) {
+          event.preventDefault();
+          saveExecutionSettings();
+        }
+      });
+      portWrap.addEventListener('focusin', () => {
+        const card = $('executionCard');
+        if (card && !card.open) card.open = true;
       });
     }
     $('executionSave')?.addEventListener('click', saveExecutionSettings);

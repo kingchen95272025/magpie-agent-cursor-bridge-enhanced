@@ -38,21 +38,64 @@
   const COMPOSER_SETTINGS_PARAM_FIELDS = [['composerSettingsContext', 'context'], ['composerSettingsEffort', 'reasoning'], ['composerSettingsFast', 'fast']];
   const NEW_SESSION_PARAM_FIELDS = [['newSessionContext', 'context'], ['newSessionEffort', 'reasoning'], ['newSessionFast', 'fast']];
 
-  // ---------- theme: ?theme=dark|light, otherwise follow the OS ----------
+  // ---------- theme: ?theme=dark|light, saved choice, otherwise follow the OS ----------
+  const THEME_STORAGE = 'bridge-execution-theme';
+
+  function explicitTheme() {
+    const value = new URLSearchParams(location.search).get('theme');
+    return value === 'dark' || value === 'light' ? value : '';
+  }
+
+  function savedTheme() {
+    try {
+      const value = localStorage.getItem(THEME_STORAGE);
+      return value === 'dark' || value === 'light' ? value : '';
+    } catch { return ''; }
+  }
+
+  function currentTheme() {
+    const chosen = explicitTheme() || savedTheme();
+    if (chosen) return chosen;
+    return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+
+  function updateThemeToggle(dark) {
+    const label = dark ? '切换到浅色主题' : '切换到暗黑主题';
+    for (const button of document.querySelectorAll('.cx-theme-toggle')) {
+      button.setAttribute('aria-label', label);
+      button.title = label;
+      button.dataset.themeState = dark ? 'dark' : 'light';
+      button.textContent = '';
+      button.append(svgIcon(dark ? 'sun' : 'moon'));
+    }
+  }
+
   function paintTheme(dark) {
     const root = document.documentElement;
     root.dataset.theme = dark ? 'dark' : 'light';
     root.style.colorScheme = dark ? 'dark' : 'light only';
+    updateThemeToggle(dark);
   }
 
   function applyTheme() {
-    const explicit = new URLSearchParams(location.search).get('theme');
-    const fixed = explicit === 'dark' || explicit === 'light';
-    paintTheme(fixed ? explicit === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches);
+    paintTheme(currentTheme() === 'dark');
     matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', (event) => {
-      if (fixed) return;
+      if (explicitTheme() || savedTheme()) return;
       paintTheme(event.matches);
     });
+  }
+
+  function toggleTheme() {
+    const next = document.documentElement.dataset.theme !== 'dark';
+    try { localStorage.setItem(THEME_STORAGE, next ? 'dark' : 'light'); } catch { /* storage is optional */ }
+    if (explicitTheme()) {
+      try {
+        const url = new URL(location.href);
+        url.searchParams.set('theme', next ? 'dark' : 'light');
+        history.replaceState(history.state, '', url.href);
+      } catch { /* history is optional */ }
+    }
+    paintTheme(next);
   }
 
   // ---------- formatting ----------
@@ -180,6 +223,30 @@
       add('path', {d: 'M4 4l8 8M12 4l-8 8'});
     } else if (name === 'expand') {
       add('path', {d: 'M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9'});
+    } else if (name === 'pin') {
+      add('path', {d: 'M9.6 2.2l4.2 4.2-1.9 1.9-1.2-1.2-2.4 2.4.3 2.1-1 1-2-2-2.4 2.4-.9-.9 2.4-2.4-2-2 1-1 2.1.3 2.4-2.4-1.2-1.2z'});
+    } else if (name === 'grip') {
+      add('circle', {cx: '6', cy: '4', r: '.8', fill: 'currentColor', stroke: 'none'});
+      add('circle', {cx: '10', cy: '4', r: '.8', fill: 'currentColor', stroke: 'none'});
+      add('circle', {cx: '6', cy: '8', r: '.8', fill: 'currentColor', stroke: 'none'});
+      add('circle', {cx: '10', cy: '8', r: '.8', fill: 'currentColor', stroke: 'none'});
+      add('circle', {cx: '6', cy: '12', r: '.8', fill: 'currentColor', stroke: 'none'});
+      add('circle', {cx: '10', cy: '12', r: '.8', fill: 'currentColor', stroke: 'none'});
+    } else if (name === 'plus') {
+      add('path', {d: 'M8 3v10M3 8h10'});
+    } else if (name === 'more') {
+      add('circle', {cx: '3.5', cy: '8', r: '.9', fill: 'currentColor', stroke: 'none'});
+      add('circle', {cx: '8', cy: '8', r: '.9', fill: 'currentColor', stroke: 'none'});
+      add('circle', {cx: '12.5', cy: '8', r: '.9', fill: 'currentColor', stroke: 'none'});
+    } else if (name === 'layers') {
+      add('path', {d: 'M8 2.5l5.5 3L8 8.5 2.5 5.5zM2.5 8L8 11l5.5-3M2.5 10.5L8 13.5l5.5-3'});
+    } else if (name === 'moon') {
+      add('path', {d: 'M13 9.6A5.3 5.3 0 0 1 6.4 3a5.3 5.3 0 1 0 6.6 6.6z'});
+    } else if (name === 'sun') {
+      add('circle', {cx: '8', cy: '8', r: '3'});
+      add('path', {d: 'M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1'});
+    } else if (name === 'trash') {
+      add('path', {d: 'M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.2h5.8l.6-8.2M6.8 7v3.6M9.2 7v3.6'});
     } else {
       add('circle', {cx: '8', cy: '8', r: '4.5'});
     }
@@ -404,6 +471,7 @@
     pane: 'detail',
     detailScroll: 0,
     sidebarVisible: true,
+    sidebarWidth: 294,
     selected: '',
     selectedMain: undefined,
     etag: '',
@@ -412,6 +480,9 @@
     activeKey: '',
     projectExtra: new Map(),
     collapsedProjects: new Set(),
+    collapsedGroups: new Set(),
+    expandedPinnedSessions: new Set(),
+    projectLayout: null,
     sessionListVersion: 0,
     folds: new Map(),
     seen: new Set(),
@@ -439,6 +510,7 @@
     newSessionParameters: {},
     newSessionOptions: null,
     composerConversation: '',
+    composerCollapsed: false,
     composerOptions: null,
     composerMode: 'agent',
     composerModel: '',
@@ -446,6 +518,15 @@
     pendingConversation: '',
     pendingStarted: 0,
     fullscreenMode: 'composer',
+    fullscreenQueueTurnId: '',
+    queueEditing: '',
+    queueDrafts: new Map(),
+    queueBusy: '',
+    queueError: '',
+    jumpPosition: null,
+    mdPreview: new Set(),
+    fileChanges: new Map(),
+    fileViewer: null,
     error: '',
     tokenStale: false
   };
@@ -515,10 +596,14 @@
     try { return window.matchMedia('(max-width: 860px)').matches; } catch { return false; }
   }
 
+  function closeListTarget() {
+    return state.conversation || state.data?.selected || '';
+  }
+
   function updateCloseListButton() {
     const button = $('closeList');
     if (button) {
-      const visible = isMobileView() && state.pane === 'list' && Boolean(state.conversation);
+      const visible = isMobileView() && state.pane === 'list' && Boolean(closeListTarget());
       button.hidden = !visible;
       if (visible) {
         const title = state.data?.trace?.conversation?.title || '';
@@ -552,7 +637,7 @@
   }
 
   function resumeDetail() {
-    const conversationId = state.conversation || state.data?.selected || '';
+    const conversationId = closeListTarget();
     if (!conversationId) return;
     state.conversation = conversationId;
     state.pane = 'detail';
@@ -632,6 +717,106 @@
   }
 
   const SIDEBAR_STORAGE = 'bridge-execution-sidebar';
+  const SIDEBAR_WIDTH_STORAGE = 'bridge-execution-sidebar-width';
+  const SIDEBAR_WIDTH_DEFAULT = 294;
+  const SIDEBAR_WIDTH_MIN = 260;
+  const SIDEBAR_WIDTH_MAX = 560;
+  const SIDEBAR_MAIN_MIN = 420;
+  const COMPOSER_COLLAPSED_STORAGE = 'bridge-execution-composer-collapsed';
+  const JUMP_POSITION_STORAGE = 'bridge-execution-jump-position';
+
+  function sidebarWidthBounds() {
+    const viewport = Number(window.innerWidth) || 0;
+    const max = Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, viewport - SIDEBAR_MAIN_MIN));
+    return {min: SIDEBAR_WIDTH_MIN, max};
+  }
+
+  function clampSidebarWidth(value) {
+    const numeric = Number(value);
+    const raw = Number.isFinite(numeric) && numeric > 0 ? numeric : SIDEBAR_WIDTH_DEFAULT;
+    const {min, max} = sidebarWidthBounds();
+    return Math.round(Math.min(max, Math.max(min, raw)));
+  }
+
+  function applySidebarWidth() {
+    const width = clampSidebarWidth(state.sidebarWidth);
+    const app = $('app');
+    if (app) app.style.setProperty('--cx-side-w', `${width}px`);
+    const handle = $('sidebarResize');
+    if (handle) {
+      const bounds = sidebarWidthBounds();
+      handle.setAttribute('aria-valuemin', String(bounds.min));
+      handle.setAttribute('aria-valuemax', String(bounds.max));
+      handle.setAttribute('aria-valuenow', String(width));
+    }
+  }
+
+  function saveSidebarWidth() {
+    try { localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(clampSidebarWidth(state.sidebarWidth))); } catch { /* storage is optional */ }
+  }
+
+  function setupSidebarResize() {
+    const handle = $('sidebarResize');
+    if (!handle) return;
+    handle.addEventListener('pointerdown', (event) => {
+      if (isMobileView()) return;
+      if (event.button !== undefined && event.button !== 0) return;
+      event.preventDefault();
+      const pointerId = event.pointerId;
+      const startX = event.clientX;
+      const startWidth = clampSidebarWidth(state.sidebarWidth);
+      let moved = false;
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+        document.body.classList.remove('cx-sidebar-resizing');
+        delete handle.dataset.dragging;
+        try { handle.releasePointerCapture?.(pointerId); } catch { /* ignore */ }
+      };
+      const onMove = (moveEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
+        moveEvent.preventDefault();
+        moved = true;
+        state.sidebarWidth = clampSidebarWidth(startWidth + moveEvent.clientX - startX);
+        applySidebarWidth();
+      };
+      const finish = (finishEvent) => {
+        if (finishEvent.pointerId !== pointerId) return;
+        cleanup();
+        if (moved) saveSidebarWidth();
+      };
+      try { handle.setPointerCapture?.(pointerId); } catch { /* ignore */ }
+      handle.dataset.dragging = '1';
+      document.body.classList.add('cx-sidebar-resizing');
+      window.addEventListener('pointermove', onMove, {passive: false});
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    });
+    handle.addEventListener('dblclick', (event) => {
+      if (isMobileView()) return;
+      event.preventDefault();
+      state.sidebarWidth = SIDEBAR_WIDTH_DEFAULT;
+      applySidebarWidth();
+      saveSidebarWidth();
+    });
+    handle.addEventListener('keydown', (event) => {
+      if (isMobileView()) return;
+      const current = clampSidebarWidth(state.sidebarWidth);
+      const step = event.shiftKey ? 32 : 16;
+      let next = null;
+      if (event.key === 'ArrowLeft') next = current - step;
+      else if (event.key === 'ArrowRight') next = current + step;
+      else if (event.key === 'Home') next = SIDEBAR_WIDTH_MIN;
+      else if (event.key === 'End') next = SIDEBAR_WIDTH_MAX;
+      else if (event.key === 'Enter') next = SIDEBAR_WIDTH_DEFAULT;
+      if (next === null) return;
+      event.preventDefault();
+      state.sidebarWidth = clampSidebarWidth(next);
+      applySidebarWidth();
+      saveSidebarWidth();
+    });
+  }
 
   function applySidebar() {
     const app = $('app');
@@ -643,7 +828,13 @@
     try {
       const saved = localStorage.getItem(SIDEBAR_STORAGE);
       if (saved === '0') state.sidebarVisible = false;
+      const savedWidth = Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE));
+      if (Number.isFinite(savedWidth) && savedWidth > 0) state.sidebarWidth = savedWidth;
     } catch { /* storage is optional */ }
+    state.projectLayout = loadProjectLayout();
+    state.collapsedProjects = new Set(state.projectLayout.collapsedProjects || []);
+    state.collapsedGroups = new Set(state.projectLayout.collapsedGroups || []);
+    state.expandedPinnedSessions = new Set(state.projectLayout.expandedPinnedSessions || []);
     const button = $('sidebarToggle');
     if (button && !button.firstChild) button.append(svgIcon('menu'));
     const close = $('closeList');
@@ -654,10 +845,22 @@
     if (composerSettingsClose && !composerSettingsClose.firstChild) composerSettingsClose.append(svgIcon('close'));
     const composerExpand = $('composerExpand');
     if (composerExpand && !composerExpand.firstChild) composerExpand.append(svgIcon('expand'));
+    const composerFold = $('composerFold');
+    if (composerFold && !composerFold.firstChild) composerFold.append(svgIcon('chevron'));
+    const composerUnfoldIcon = $('composerUnfoldIcon');
+    if (composerUnfoldIcon && !composerUnfoldIcon.firstChild) composerUnfoldIcon.append(svgIcon('chevron'));
     const promptExpand = $('newSessionPromptExpand');
     if (promptExpand && !promptExpand.firstChild) promptExpand.append(svgIcon('expand'));
     const composerFullscreenClose = $('composerFullscreenClose');
     if (composerFullscreenClose && !composerFullscreenClose.firstChild) composerFullscreenClose.append(svgIcon('close'));
+    const fileViewerClose = $('fileViewerClose');
+    if (fileViewerClose && !fileViewerClose.firstChild) fileViewerClose.append(svgIcon('close'));
+    const projectGroupClose = $('projectGroupClose');
+    if (projectGroupClose && !projectGroupClose.firstChild) projectGroupClose.append(svgIcon('close'));
+    const confirmClose = $('confirmClose');
+    if (confirmClose && !confirmClose.firstChild) confirmClose.append(svgIcon('close'));
+    setupSidebarResize();
+    applySidebarWidth();
     applySidebar();
   }
 
@@ -870,7 +1073,7 @@
     return groups;
   }
 
-  function setupSlashMenu({input, menu, includeModes = false, optionsFor, onMode = null}) {
+  function setupSlashMenu({input, menu, includeModes = false, optionsFor, onMode = null, allow = null}) {
     let groups = [];
     let flat = [];
     let active = 0;
@@ -950,6 +1153,7 @@
       menu.hidden = false;
     };
     const update = async () => {
+      if (allow && !allow()) { close(); return; }
       const next = slashTokenAt(input);
       if (!next) { close(); return; }
       token = next;
@@ -1500,6 +1704,12 @@
   function updateFullscreenMeta() {
     const meta = $('composerFullscreenMeta');
     if (!meta) return;
+    if (state.fullscreenMode === 'queue') {
+      const turns = queueTurns();
+      const index = turns.findIndex((turn) => turn.turnId === state.fullscreenQueueTurnId);
+      meta.textContent = index >= 0 ? `排队消息 ${index + 1} / ${turns.length} · 当前回合结束后依次发送` : '排队消息已开始执行或不存在';
+      return;
+    }
     const selectedText = (id, fallback) => {
       const select = $(id);
       const text = select?.selectedOptions?.[0]?.textContent?.trim();
@@ -1537,6 +1747,12 @@
   function updateFullscreenAction() {
     const button = $('composerFullscreenSend');
     if (!button) return;
+    if (state.fullscreenMode === 'queue') {
+      const busy = state.queueBusy === `edit:${state.fullscreenQueueTurnId}`;
+      button.textContent = busy ? '保存中…' : '保存';
+      button.disabled = busy || !String($('composerFullscreenInput')?.value || '').trim();
+      return;
+    }
     if (state.fullscreenMode === 'newSession') {
       button.textContent = state.newSessionSending ? '创建中…' : '开始会话';
       button.disabled = state.newSessionSending;
@@ -1549,6 +1765,8 @@
   function openFullscreen(mode) {
     if (mode === 'newSession') {
       if (!state.newSessionOpen) return;
+    } else if (mode === 'queue') {
+      if (!state.fullscreenQueueTurnId) return;
     } else {
       const context = composerContext();
       if (!context || context.subagent || state.pendingConversation) return;
@@ -1558,16 +1776,23 @@
     if (!overlay || !input) return;
     closeSelectPicker();
     state.fullscreenMode = mode;
-    const source = fullscreenSource();
     const pop = $('composerUsagePop');
     if (pop) pop.hidden = true;
     composerSlash?.close();
     newSessionSlash?.close();
-    input.value = source?.value || '';
+    if (mode === 'queue') {
+      const turn = queueTurns().find((item) => item.turnId === state.fullscreenQueueTurnId);
+      input.value = state.queueDrafts.has(state.fullscreenQueueTurnId)
+        ? state.queueDrafts.get(state.fullscreenQueueTurnId)
+        : (turn?.text || '');
+    } else {
+      const source = fullscreenSource();
+      input.value = source?.value || '';
+    }
     const title = $('composerFullscreenTitle');
-    if (title) title.textContent = mode === 'newSession' ? '全屏输入提示词' : '全屏输入';
-    input.placeholder = mode === 'newSession' ? '输入提示词；/ 选择命令或技能' : '输入消息；/ 选择命令或技能';
-    input.title = mode === 'newSession' ? 'Ctrl/⌘ + Enter 开始会话，Esc 退出全屏' : 'Ctrl/⌘ + Enter 发送，Esc 退出全屏';
+    if (title) title.textContent = mode === 'newSession' ? '全屏输入提示词' : mode === 'queue' ? '全屏编辑排队消息' : '全屏输入';
+    input.placeholder = mode === 'newSession' ? '输入提示词；/ 选择命令或技能' : mode === 'queue' ? '编辑排队消息…' : '输入消息；/ 选择命令或技能';
+    input.title = mode === 'newSession' ? 'Ctrl/⌘ + Enter 开始会话，Esc 退出全屏' : mode === 'queue' ? 'Ctrl/⌘ + Enter 保存，Esc 退出全屏' : 'Ctrl/⌘ + Enter 发送，Esc 退出全屏';
     const note = $('composerFullscreenNote');
     if (note) {
       note.hidden = true;
@@ -1589,23 +1814,56 @@
     openFullscreen('newSession');
   }
 
+  function openQueueFullscreen(turnId) {
+    const id = String(turnId || '');
+    const turn = queueTurns().find((item) => item.turnId === id);
+    if (!turn || state.queueBusy) return;
+    state.queueEditing = id;
+    if (!state.queueDrafts.has(id)) state.queueDrafts.set(id, turn.text || '');
+    state.fullscreenQueueTurnId = id;
+    openFullscreen('queue');
+  }
+
   function closeFullscreenInput({sync = true} = {}) {
     const overlay = $('composerFullscreen');
     if (!overlay || overlay.hidden) return;
     if (sync) {
       const input = $('composerFullscreenInput');
-      const source = fullscreenSource();
-      if (input && source) {
-        source.value = input.value;
-        if (state.fullscreenMode === 'composer') syncComposerHeight();
+      if (state.fullscreenMode === 'queue') {
+        if (input && state.fullscreenQueueTurnId) state.queueDrafts.set(state.fullscreenQueueTurnId, input.value);
+      } else {
+        const source = fullscreenSource();
+        if (input && source) {
+          source.value = input.value;
+          if (state.fullscreenMode === 'composer') syncComposerHeight();
+        }
       }
     }
     composerFullscreenSlash?.close();
     overlay.hidden = true;
     document.body.classList.remove('cx-fullscreen-open');
+    if (state.fullscreenMode === 'queue') renderComposerQueue();
   }
 
   async function sendFullscreenMessage() {
+    if (state.fullscreenMode === 'queue') {
+      const turnId = state.fullscreenQueueTurnId;
+      const input = $('composerFullscreenInput');
+      if (!turnId || !input) return;
+      const note = $('composerFullscreenNote');
+      if (note) {
+        note.hidden = true;
+        note.textContent = '';
+      }
+      if (!input.value.trim()) {
+        input.focus();
+        return;
+      }
+      state.queueDrafts.set(turnId, input.value);
+      updateFullscreenAction();
+      await saveQueueEdit(turnId, input.value, {fromFullscreen: true});
+      return;
+    }
     if (state.fullscreenMode === 'newSession') {
       if (state.newSessionSending) return;
       const input = $('composerFullscreenInput');
@@ -1781,6 +2039,43 @@
     input.style.height = `${Math.min(Math.max(input.scrollHeight, 24), max)}px`;
   }
 
+  function applyComposerCollapsed() {
+    const box = $('composer');
+    if (!box) return;
+    box.dataset.collapsed = state.composerCollapsed ? '1' : '0';
+    const bar = $('composerCollapsedBar');
+    if (bar) bar.hidden = !state.composerCollapsed;
+    const fold = $('composerFold');
+    if (fold) fold.setAttribute('aria-expanded', state.composerCollapsed ? 'false' : 'true');
+    const unfold = $('composerUnfold');
+    if (unfold) unfold.setAttribute('aria-expanded', state.composerCollapsed ? 'true' : 'false');
+    scheduleJump();
+  }
+
+  function setComposerCollapsed(collapsed) {
+    const next = Boolean(collapsed);
+    if (state.composerCollapsed === next) {
+      applyComposerCollapsed();
+      return;
+    }
+    state.composerCollapsed = next;
+    try { localStorage.setItem(COMPOSER_COLLAPSED_STORAGE, next ? '1' : '0'); } catch { /* storage is optional */ }
+    if (next) {
+      composerSlash?.close();
+      closeComposerSettings();
+      closeFullscreenInput({sync: false});
+      closeSelectPicker();
+      const pop = $('composerUsagePop');
+      if (pop) pop.hidden = true;
+    }
+    applyComposerCollapsed();
+    renderComposerQueue();
+    if (!next) {
+      syncComposerHeight();
+      if (!isMobileView()) setTimeout(() => $('composerInput')?.focus(), 20);
+    }
+  }
+
   function updateComposer() {
     const box = $('composer');
     if (!box) return;
@@ -1859,7 +2154,7 @@
         closeFullscreenInput({sync: false});
       }
       const queued = /QUEUE/i.test(String(result.deliveredAs || ''));
-      setComposerNote(queued ? '已发送；当前回合仍在运行，消息已排队' : '已发送');
+      setComposerNote(queued ? '已加入消息队列；可在上方修改、删除或立即发送' : '已发送');
       pollSoon();
       requestAnimationFrame(() => { scrollToLatest(false); scheduleJump(); });
     } catch (error) {
@@ -2106,8 +2401,9 @@
     updateFullscreenMeta();
   }
 
-  function openNewSession() {
+  function openNewSession(workspace = '') {
     if (!state.data) return;
+    if (typeof workspace === 'string' && workspace.trim()) state.newSessionWorkspace = workspace.trim();
     state.newSessionOpen = true;
     state.newSessionSending = false;
     state.newSessionOptions = null;
@@ -2150,6 +2446,7 @@
       submit.textContent = '开始会话';
     }
     newSessionSlash?.close();
+    if (typeof workspace === 'string' && workspace.trim()) saveNewSessionPrefs();
     refreshNewSessionOptions();
     if (!isMobileView()) setTimeout(() => prompt?.focus(), 20);
   }
@@ -2298,6 +2595,296 @@
   function activeAskInteraction() {
     const list = Array.isArray(state.data?.interactions) ? state.data.interactions : [];
     return list.find((item) => item.kind === 'ask_question') || null;
+  }
+
+  // ---------- queued follow-up messages ----------
+  function queueTurns() {
+    const list = state.data?.queue?.turns;
+    return Array.isArray(list) ? list.filter((turn) => turn && turn.turnId) : [];
+  }
+
+  function queueConversationId() {
+    return composerContext()?.conversationId || state.selected || '';
+  }
+
+  function updateQueueSaveState(item, textarea) {
+    const save = item?.querySelector('.cx-queue-btn-primary');
+    if (save) save.disabled = Boolean(state.queueBusy) || !String(textarea?.value || '').trim();
+  }
+
+  function beginQueueEdit(turn) {
+    if (state.queueBusy) return;
+    state.queueEditing = turn.turnId;
+    state.queueDrafts.set(turn.turnId, turn.text || '');
+    state.queueError = '';
+    renderComposerQueue();
+    requestAnimationFrame(() => {
+      const field = [...document.querySelectorAll('#composerQueue .cx-queue-edit')].find((node) => node.dataset.turnId === turn.turnId);
+      if (!field) return;
+      try {
+        field.focus({preventScroll: true});
+        field.setSelectionRange(field.value.length, field.value.length);
+      } catch { /* optional */ }
+    });
+  }
+
+  function cancelQueueEdit(turnId) {
+    state.queueEditing = '';
+    state.queueDrafts.delete(turnId);
+    state.queueError = '';
+    renderComposerQueue();
+  }
+
+  async function saveQueueEdit(turnId, text, {fromFullscreen = false} = {}) {
+    const content = String(text || '').trim();
+    if (!content || state.queueBusy) return false;
+    const conversation = queueConversationId();
+    if (!conversation) return false;
+    state.queueBusy = `edit:${turnId}`;
+    state.queueError = '';
+    renderComposerQueue();
+    if (fromFullscreen) updateFullscreenAction();
+    try {
+      const result = await apiJson('api/execution/queue/edit', {method: 'POST', body: {conversation, turnId, text: content}});
+      if (!result.edited) throw new Error('排队消息已开始执行或不存在');
+      state.queueEditing = '';
+      state.queueDrafts.delete(turnId);
+      setComposerNote('排队消息已修改');
+      if (fromFullscreen) closeFullscreenInput({sync: false});
+      pollSoon();
+      return true;
+    } catch (error) {
+      state.queueError = `修改排队消息失败：${error.message}`;
+      if (fromFullscreen) {
+        const note = $('composerFullscreenNote');
+        if (note) {
+          note.hidden = false;
+          note.textContent = state.queueError;
+        }
+      }
+      pollSoon();
+      return false;
+    } finally {
+      state.queueBusy = '';
+      renderComposerQueue();
+      if (fromFullscreen) updateFullscreenAction();
+    }
+  }
+
+  async function deleteQueuedTurn(turn) {
+    if (state.queueBusy) return;
+    const conversation = queueConversationId();
+    if (!conversation) return;
+    state.queueBusy = `delete:${turn.turnId}`;
+    state.queueError = '';
+    renderComposerQueue();
+    try {
+      const result = await apiJson('api/execution/queue/cancel', {method: 'POST', body: {conversation, turnId: turn.turnId}});
+      if (!result.cancelled) throw new Error('排队消息已开始执行或不存在');
+      if (state.queueEditing === turn.turnId) {
+        state.queueEditing = '';
+        state.queueDrafts.delete(turn.turnId);
+      }
+      setComposerNote('已删除排队消息');
+      pollSoon();
+    } catch (error) {
+      state.queueError = `删除排队消息失败：${error.message}`;
+      pollSoon();
+    } finally {
+      state.queueBusy = '';
+      renderComposerQueue();
+    }
+  }
+
+  async function sendQueuedTurnNow(turn) {
+    if (state.queueBusy) return;
+    const conversation = queueConversationId();
+    if (!conversation) return;
+    state.queueBusy = `send:${turn.turnId}`;
+    state.queueError = '';
+    renderComposerQueue();
+    try {
+      const result = await apiJson('api/execution/queue/send-now', {method: 'POST', body: {conversation, turnId: turn.turnId}});
+      if (state.queueEditing === turn.turnId) {
+        state.queueEditing = '';
+        state.queueDrafts.delete(turn.turnId);
+      }
+      setComposerNote(/INTERRUPT|STEER/i.test(String(result.deliveredAs || '')) ? '已立即发送排队消息（当前回合已中断）' : '已立即发送排队消息');
+      pollSoon();
+    } catch (error) {
+      state.queueError = `立即发送失败：${error.message}`;
+      pollSoon();
+    } finally {
+      state.queueBusy = '';
+      renderComposerQueue();
+    }
+  }
+
+  async function moveQueuedTurn(turns, index, delta) {
+    if (state.queueBusy) return;
+    const target = index + delta;
+    if (target < 0 || target >= turns.length) return;
+    const conversation = queueConversationId();
+    if (!conversation) return;
+    const ids = turns.map((turn) => turn.turnId);
+    [ids[index], ids[target]] = [ids[target], ids[index]];
+    state.queueBusy = `move:${turns[index].turnId}`;
+    state.queueError = '';
+    renderComposerQueue();
+    try {
+      await apiJson('api/execution/queue/reorder', {method: 'POST', body: {conversation, turnIds: ids}});
+      pollSoon();
+    } catch (error) {
+      state.queueError = `调整顺序失败：${error.message}`;
+      pollSoon();
+    } finally {
+      state.queueBusy = '';
+      renderComposerQueue();
+    }
+  }
+
+  function renderComposerQueue() {
+    const panel = $('composerQueue');
+    if (!panel) return;
+    const context = state.pendingConversation ? null : composerContext();
+    const allTurns = context && !context.subagent ? queueTurns() : [];
+    const turns = !state.composerCollapsed ? allTurns : [];
+    const unfoldLabel = document.querySelector('.cx-composer-unfold-label');
+    if (unfoldLabel) unfoldLabel.textContent = allTurns.length ? `输入消息…（${allTurns.length} 条排队）` : '输入消息…';
+    const list = $('composerQueueList');
+    const meta = $('composerQueueMeta');
+    const errorNode = $('composerQueueError');
+    if (!turns.length) {
+      panel.hidden = true;
+      if (list) list.textContent = '';
+      if (errorNode) { errorNode.hidden = true; errorNode.textContent = ''; }
+      state.queueEditing = '';
+      state.queueDrafts.clear();
+      state.queueError = '';
+      return;
+    }
+    panel.hidden = false;
+    const ids = new Set(turns.map((turn) => turn.turnId));
+    for (const key of [...state.queueDrafts.keys()]) if (!ids.has(key)) state.queueDrafts.delete(key);
+    if (state.queueEditing && !ids.has(state.queueEditing)) state.queueEditing = '';
+    if (meta) meta.textContent = `${countText(turns.length)} 条 · 当前回合结束后依次发送`;
+    let focusState = null;
+    const active = document.activeElement;
+    if (active && active.closest && active.closest('#composerQueue') && active.classList.contains('cx-queue-edit')) {
+      focusState = {turnId: active.dataset.turnId || '', start: active.selectionStart, end: active.selectionEnd};
+    }
+    if (list) {
+      list.textContent = '';
+      turns.forEach((turn, index) => {
+        const turnId = turn.turnId;
+        const editing = state.queueEditing === turnId;
+        const isUserMessage = !turn.kind || turn.kind === 'user_message';
+        const item = el('div', 'cx-queue-item');
+        item.dataset.turnId = turnId;
+        if (editing) item.dataset.editing = '1';
+        const head = el('div', 'cx-queue-item-head');
+        head.append(el('span', 'cx-queue-index', String(index + 1)));
+        if (editing) {
+          const textarea = document.createElement('textarea');
+          textarea.className = 'cx-queue-edit';
+          textarea.rows = 2;
+          textarea.dataset.turnId = turnId;
+          textarea.value = state.queueDrafts.has(turnId) ? state.queueDrafts.get(turnId) : (turn.text || '');
+          textarea.placeholder = '编辑排队消息…';
+          textarea.disabled = Boolean(state.queueBusy);
+          textarea.addEventListener('input', () => {
+            state.queueDrafts.set(turnId, textarea.value);
+            state.queueError = '';
+            if (errorNode) { errorNode.hidden = true; errorNode.textContent = ''; }
+            updateQueueSaveState(item, textarea);
+          });
+          textarea.addEventListener('keydown', (event) => {
+            if (event.isComposing || event.keyCode === 229) return;
+            if (event.key === 'Escape') { event.preventDefault(); cancelQueueEdit(turnId); return; }
+            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+              event.preventDefault();
+              saveQueueEdit(turnId, textarea.value);
+            }
+          });
+          textarea.addEventListener('dblclick', () => openQueueFullscreen(turnId));
+          head.append(textarea);
+        } else {
+          const textNode = el('div', 'cx-queue-text', turn.text || (isUserMessage ? '（空消息）' : '（非用户消息动作）'));
+          textNode.title = turn.text || '';
+          head.append(textNode);
+        }
+        item.append(head);
+        const actions = el('div', 'cx-queue-actions');
+        const busy = Boolean(state.queueBusy);
+        if (editing) {
+          const full = el('button', 'cx-queue-btn cx-queue-btn-full', '全屏编辑');
+          full.type = 'button';
+          full.disabled = busy;
+          full.title = '全屏编辑这条排队消息';
+          full.addEventListener('click', () => openQueueFullscreen(turnId));
+          const save = el('button', 'cx-queue-btn cx-queue-btn-primary', state.queueBusy === `edit:${turnId}` ? '保存中…' : '保存');
+          save.type = 'button';
+          save.disabled = busy || !String(state.queueDrafts.get(turnId) ?? turn.text ?? '').trim();
+          save.addEventListener('click', () => saveQueueEdit(turnId, state.queueDrafts.get(turnId) ?? ''));
+          const cancel = el('button', 'cx-queue-btn', '取消');
+          cancel.type = 'button';
+          cancel.disabled = busy;
+          cancel.addEventListener('click', () => cancelQueueEdit(turnId));
+          actions.append(full, save, cancel);
+        } else {
+          if (isUserMessage) {
+            const edit = el('button', 'cx-queue-btn', '编辑');
+            edit.type = 'button';
+            edit.disabled = busy;
+            edit.title = '编辑排队消息';
+            edit.addEventListener('click', () => beginQueueEdit(turn));
+            actions.append(edit);
+            const send = el('button', 'cx-queue-btn cx-queue-btn-send', state.queueBusy === `send:${turnId}` ? '发送中…' : '立即发送');
+            send.type = 'button';
+            send.disabled = busy;
+            send.title = '中断当前回合并立即发送这条消息';
+            send.addEventListener('click', () => sendQueuedTurnNow(turn));
+            actions.append(send);
+          }
+          if (turns.length > 1) {
+            const up = el('button', 'cx-queue-btn cx-queue-move', '↑');
+            up.type = 'button';
+            up.title = '上移';
+            up.setAttribute('aria-label', '上移排队消息');
+            up.disabled = busy || index === 0;
+            up.addEventListener('click', () => moveQueuedTurn(turns, index, -1));
+            const down = el('button', 'cx-queue-btn cx-queue-move', '↓');
+            down.type = 'button';
+            down.title = '下移';
+            down.setAttribute('aria-label', '下移排队消息');
+            down.disabled = busy || index === turns.length - 1;
+            down.addEventListener('click', () => moveQueuedTurn(turns, index, 1));
+            actions.append(up, down);
+          }
+          const del = el('button', 'cx-queue-btn cx-queue-btn-del', state.queueBusy === `delete:${turnId}` ? '删除中…' : '删除');
+          del.type = 'button';
+          del.disabled = busy;
+          del.title = '删除这条排队消息';
+          del.addEventListener('click', () => deleteQueuedTurn(turn));
+          actions.append(del);
+        }
+        item.append(actions);
+        list.append(item);
+      });
+    }
+    if (errorNode) {
+      errorNode.hidden = !state.queueError;
+      errorNode.textContent = state.queueError || '';
+    }
+    if (focusState) {
+      const field = list ? [...list.querySelectorAll('.cx-queue-edit')].find((node) => node.dataset.turnId === focusState.turnId) : null;
+      if (field) {
+        try {
+          field.focus({preventScroll: true});
+          if (Number.isInteger(focusState.start) && Number.isInteger(focusState.end)) field.setSelectionRange(focusState.start, focusState.end);
+        } catch { /* optional */ }
+      }
+    }
   }
 
   function renderAskDock() {
@@ -2588,6 +3175,895 @@ ${session.projectName}` : ''}`;
     }
   }
 
+  const PROJECT_LAYOUT_STORAGE = 'bridge-execution-project-layout';
+
+  function defaultProjectLayout() {
+    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, expandedPinnedSessions: [], collapsedProjects: [], collapsedGroups: []};
+  }
+
+  function loadProjectLayout() {
+    let raw = null;
+    try { raw = JSON.parse(localStorage.getItem(PROJECT_LAYOUT_STORAGE) || 'null'); } catch { raw = null; }
+    const layout = defaultProjectLayout();
+    if (raw && typeof raw === 'object') {
+      if (Array.isArray(raw.groups)) {
+        const seen = new Set();
+        for (const group of raw.groups) {
+          const id = String(group?.id || '').trim();
+          const name = String(group?.name || '').trim().slice(0, 60);
+          if (!id || !name || seen.has(id)) continue;
+          seen.add(id);
+          layout.groups.push({id, name});
+        }
+      }
+      if (raw.assignments && typeof raw.assignments === 'object') {
+        for (const [key, value] of Object.entries(raw.assignments)) {
+          if (typeof value === 'string' && layout.groups.some((group) => group.id === value)) layout.assignments[key] = value;
+        }
+      }
+      if (Array.isArray(raw.pinned)) layout.pinned = [...new Set(raw.pinned.filter((key) => typeof key === 'string'))];
+      if (raw.orders && typeof raw.orders === 'object') {
+        for (const [key, list] of Object.entries(raw.orders)) {
+          if (!Array.isArray(list)) continue;
+          layout.orders[key] = [...new Set(list.filter((item) => typeof item === 'string'))];
+        }
+      }
+      if (raw.pinnedSessions && typeof raw.pinnedSessions === 'object' && !Array.isArray(raw.pinnedSessions)) {
+        for (const [id, value] of Object.entries(raw.pinnedSessions)) {
+          if (!id || !value || typeof value !== 'object') continue;
+          const projectKey = String(value.projectKey || '').trim();
+          if (!projectKey) continue;
+          layout.pinnedSessions[id] = {
+            id,
+            projectKey,
+            projectName: String(value.projectName || '').slice(0, 200),
+            title: String(value.title || '').slice(0, 500),
+            updatedAt: Number(value.updatedAt) || 0,
+            status: String(value.status || ''),
+            running: Boolean(value.running)
+          };
+        }
+      }
+      if (Array.isArray(raw.collapsedProjects)) layout.collapsedProjects = raw.collapsedProjects.filter((key) => typeof key === 'string');
+      if (Array.isArray(raw.collapsedGroups)) {
+        layout.collapsedGroups = raw.collapsedGroups.filter((id) => layout.groups.some((group) => group.id === id));
+      }
+      if (Array.isArray(raw.expandedPinnedSessions)) {
+        layout.expandedPinnedSessions = raw.expandedPinnedSessions.filter((key) => typeof key === 'string');
+      }
+    }
+    return layout;
+  }
+
+  function saveProjectLayout() {
+    const layout = state.projectLayout;
+    if (!layout) return;
+    layout.collapsedProjects = [...state.collapsedProjects];
+    layout.collapsedGroups = [...state.collapsedGroups];
+    layout.expandedPinnedSessions = [...state.expandedPinnedSessions];
+    try { localStorage.setItem(PROJECT_LAYOUT_STORAGE, JSON.stringify(layout)); } catch { /* storage is optional */ }
+  }
+
+  function bumpProjectLayout() {
+    saveProjectLayout();
+    state.sessionListVersion += 1;
+    if (state.data) renderSessions(state.data);
+  }
+
+  function projectGroupIdFor(projectKey) {
+    const layout = state.projectLayout;
+    if (!layout) return '';
+    const groupId = layout.assignments[projectKey];
+    return groupId && layout.groups.some((group) => group.id === groupId) ? groupId : '';
+  }
+
+  function containerOrder(containerId) {
+    const key = containerId ? `group:${containerId}` : '__ungrouped__';
+    const list = state.projectLayout?.orders?.[key];
+    return Array.isArray(list) ? list : [];
+  }
+
+  function setContainerOrder(containerId, keys) {
+    const key = containerId ? `group:${containerId}` : '__ungrouped__';
+    if (!state.projectLayout.orders) state.projectLayout.orders = {};
+    state.projectLayout.orders[key] = [...new Set(keys.filter((item) => typeof item === 'string'))];
+  }
+
+  function pruneProjectOrders(projectKey) {
+    const orders = state.projectLayout?.orders;
+    if (!orders) return;
+    for (const [key, list] of Object.entries(orders)) {
+      if (!Array.isArray(list) || !list.includes(projectKey)) continue;
+      orders[key] = list.filter((item) => item !== projectKey);
+    }
+  }
+
+  function expandedProjectEntries(data = state.data) {
+    const projects = data?.projects || [];
+    return projects.map((project) => {
+      const extras = state.projectExtra.get(project.key);
+      const sessions = mergedProjectSessions(project, extras);
+      const total = Math.max(Number(project.total) || 0, Number(extras?.total) || 0, sessions.length);
+      return {project, extras, sessions, total};
+    });
+  }
+
+  function sortedProjectEntries(entries, containerId) {
+    const order = containerOrder(containerId);
+    const orderIndex = new Map(order.map((key, index) => [key, index]));
+    const pinned = new Set(state.projectLayout?.pinned || []);
+    return entries.slice().sort((a, b) => {
+      const pa = pinned.has(a.project.key) ? 0 : 1;
+      const pb = pinned.has(b.project.key) ? 0 : 1;
+      if (pa !== pb) return pa - pb;
+      const ia = orderIndex.has(a.project.key) ? orderIndex.get(a.project.key) : Number.POSITIVE_INFINITY;
+      const ib = orderIndex.has(b.project.key) ? orderIndex.get(b.project.key) : Number.POSITIVE_INFINITY;
+      if (ia !== ib) return ia - ib;
+      return 0;
+    });
+  }
+
+  function moveProjectLayout(sourceKey, targetGroupId, targetKey = '', before = false) {
+    if (!sourceKey) return;
+    const destGroup = targetGroupId && state.projectLayout.groups.some((group) => group.id === targetGroupId) ? targetGroupId : '';
+    const entries = expandedProjectEntries();
+    const targetEntries = entries.filter((entry) => (projectGroupIdFor(entry.project.key) || '') === destGroup && entry.project.key !== sourceKey);
+    const keys = sortedProjectEntries(targetEntries, destGroup).map((entry) => entry.project.key);
+    let insertAt = keys.length;
+    if (targetKey && targetKey !== sourceKey) {
+      const pos = keys.indexOf(targetKey);
+      if (pos >= 0) insertAt = before ? pos : pos + 1;
+    }
+    keys.splice(insertAt, 0, sourceKey);
+    pruneProjectOrders(sourceKey);
+    if (destGroup) state.projectLayout.assignments[sourceKey] = destGroup;
+    else delete state.projectLayout.assignments[sourceKey];
+    setContainerOrder(destGroup, keys);
+    bumpProjectLayout();
+  }
+
+  function moveProjectToGroup(projectKey, groupId) {
+    const targetGroup = groupId && state.projectLayout.groups.some((group) => group.id === groupId) ? groupId : '';
+    if ((projectGroupIdFor(projectKey) || '') === targetGroup) return;
+    const entries = expandedProjectEntries().filter((entry) => (projectGroupIdFor(entry.project.key) || '') === targetGroup && entry.project.key !== projectKey);
+    const keys = sortedProjectEntries(entries, targetGroup).map((entry) => entry.project.key);
+    keys.push(projectKey);
+    pruneProjectOrders(projectKey);
+    if (targetGroup) state.projectLayout.assignments[projectKey] = targetGroup;
+    else delete state.projectLayout.assignments[projectKey];
+    setContainerOrder(targetGroup, keys);
+    bumpProjectLayout();
+  }
+
+  function moveProjectByOffset(projectKey, delta) {
+    const groupId = projectGroupIdFor(projectKey);
+    const entries = sortedProjectEntries(expandedProjectEntries().filter((entry) => (projectGroupIdFor(entry.project.key) || '') === groupId), groupId);
+    const keys = entries.map((entry) => entry.project.key);
+    const index = keys.indexOf(projectKey);
+    const target = index + delta;
+    if (index < 0 || target < 0 || target >= keys.length) return;
+    [keys[index], keys[target]] = [keys[target], keys[index]];
+    setContainerOrder(groupId, keys);
+    bumpProjectLayout();
+  }
+
+  function toggleProjectPin(projectKey) {
+    const pinned = new Set(state.projectLayout.pinned || []);
+    if (pinned.has(projectKey)) pinned.delete(projectKey);
+    else pinned.add(projectKey);
+    state.projectLayout.pinned = [...pinned];
+    bumpProjectLayout();
+  }
+
+  function toggleSessionPin(session, entry) {
+    const layout = state.projectLayout;
+    if (!layout.pinnedSessions || typeof layout.pinnedSessions !== 'object') layout.pinnedSessions = {};
+    if (layout.pinnedSessions[session.id]) {
+      delete layout.pinnedSessions[session.id];
+      const remaining = Object.values(layout.pinnedSessions).some((item) => item && item.projectKey === entry.project.key);
+      if (!remaining) state.expandedPinnedSessions.delete(entry.project.key);
+    } else {
+      layout.pinnedSessions[session.id] = {
+        id: session.id,
+        projectKey: entry.project.key,
+        projectName: entry.project.name || '',
+        title: session.title || '',
+        updatedAt: Number(session.updatedAt) || 0,
+        status: session.status || '',
+        running: Boolean(session.running)
+      };
+    }
+    bumpProjectLayout();
+  }
+
+  function refreshPinnedSessionSnapshots(expanded) {
+    const pinned = state.projectLayout?.pinnedSessions;
+    if (!pinned || typeof pinned !== 'object') return;
+    const live = new Map();
+    for (const entry of expanded) {
+      for (const session of entry.sessions) live.set(session.id, {session, entry});
+    }
+    let changed = false;
+    for (const [id, saved] of Object.entries(pinned)) {
+      const found = live.get(id);
+      if (!found) continue;
+      const next = {
+        ...saved,
+        id,
+        projectKey: found.entry.project.key,
+        projectName: found.entry.project.name || '',
+        title: found.session.title || '',
+        updatedAt: Number(found.session.updatedAt) || 0,
+        status: found.session.status || '',
+        running: Boolean(found.session.running)
+      };
+      if (JSON.stringify(next) !== JSON.stringify(saved)) {
+        pinned[id] = next;
+        changed = true;
+      }
+    }
+    if (changed) saveProjectLayout();
+  }
+
+  function pinnedSessionsForProject(projectKey, entry) {
+    const pinned = state.projectLayout?.pinnedSessions;
+    if (!pinned || typeof pinned !== 'object') return [];
+    const liveById = new Map((entry?.sessions || []).map((session) => [session.id, session]));
+    const list = [];
+    for (const saved of Object.values(pinned)) {
+      if (!saved || saved.projectKey !== projectKey) continue;
+      const live = liveById.get(saved.id);
+      list.push({
+        id: saved.id,
+        title: live?.title ?? saved.title ?? '',
+        updatedAt: live ? Number(live.updatedAt) || 0 : Number(saved.updatedAt) || 0,
+        status: live?.status ?? saved.status ?? '',
+        running: live ? Boolean(live.running) : Boolean(saved.running)
+      });
+    }
+    return list;
+  }
+
+  function removeSessionFromLocalCache(sessionId) {
+    let changed = false;
+    for (const extras of state.projectExtra.values()) {
+      if (!extras || !Array.isArray(extras.sessions)) continue;
+      const before = extras.sessions.length;
+      extras.sessions = extras.sessions.filter((item) => item.id !== sessionId);
+      if (extras.sessions.length !== before) {
+        extras.total = Math.max(0, (Number(extras.total) || 0) - 1);
+        changed = true;
+      }
+    }
+    if (state.projectLayout?.pinnedSessions && state.projectLayout.pinnedSessions[sessionId]) {
+      const removed = state.projectLayout.pinnedSessions[sessionId];
+      delete state.projectLayout.pinnedSessions[sessionId];
+      const projectKey = removed?.projectKey || '';
+      if (projectKey && !Object.values(state.projectLayout.pinnedSessions).some((item) => item && item.projectKey === projectKey)) {
+        state.expandedPinnedSessions.delete(projectKey);
+      }
+      changed = true;
+    }
+    if (changed) saveProjectLayout();
+    state.sessionListVersion += 1;
+    state.sessionsKey = '';
+  }
+
+  function deleteProjectGroup(groupId) {
+    const group = state.projectLayout.groups.find((item) => item.id === groupId);
+    if (!group) return;
+    const moved = Object.entries(state.projectLayout.assignments).filter(([, id]) => id === groupId).map(([key]) => key);
+    state.projectLayout.groups = state.projectLayout.groups.filter((item) => item.id !== groupId);
+    for (const key of moved) {
+      delete state.projectLayout.assignments[key];
+      pruneProjectOrders(key);
+    }
+    if (state.projectLayout.orders) delete state.projectLayout.orders[`group:${groupId}`];
+    state.collapsedGroups.delete(groupId);
+    bumpProjectLayout();
+  }
+
+  function updateCollapseAllButton() {
+    const button = $('projectCollapseAll');
+    if (!button) return;
+    const projects = state.data?.projects || [];
+    const groups = state.projectLayout?.groups || [];
+    const hasItems = projects.length > 0 || groups.length > 0;
+    const allCollapsed = hasItems
+      && projects.every((project) => state.collapsedProjects.has(project.key))
+      && groups.every((group) => state.collapsedGroups.has(group.id));
+    button.textContent = allCollapsed ? '全部展开' : '全部收起';
+    button.disabled = !hasItems;
+    button.title = allCollapsed ? '展开所有项目与会话分组' : '收起所有项目与会话分组';
+  }
+
+  function toggleAllProjects() {
+    const projects = state.data?.projects || [];
+    const groups = state.projectLayout?.groups || [];
+    const hasItems = projects.length > 0 || groups.length > 0;
+    if (!hasItems) return;
+    const allCollapsed = projects.every((project) => state.collapsedProjects.has(project.key))
+      && groups.every((group) => state.collapsedGroups.has(group.id));
+    if (allCollapsed) {
+      state.collapsedProjects.clear();
+      state.collapsedGroups.clear();
+    } else {
+      for (const project of projects) state.collapsedProjects.add(project.key);
+      for (const group of groups) state.collapsedGroups.add(group.id);
+      state.expandedPinnedSessions.clear();
+    }
+    bumpProjectLayout();
+    updateCollapseAllButton();
+  }
+
+  // ---------- project menu / group modal / drag ----------
+  const projectMenuUi = {layer: null, panel: null};
+  const projectGroupUi = {mode: 'create', groupId: '', selected: new Set()};
+  let projectDrag = null;
+
+  function ensureProjectMenu() {
+    if (projectMenuUi.layer) return;
+    const layer = el('div', 'cx-project-menu-layer');
+    layer.hidden = true;
+    const backdrop = el('div', 'cx-project-menu-backdrop');
+    const panel = el('div', 'cx-project-menu');
+    panel.setAttribute('role', 'menu');
+    layer.append(backdrop, panel);
+    document.body.append(layer);
+    backdrop.addEventListener('click', closeProjectMenu);
+    window.addEventListener('resize', closeProjectMenu);
+    projectMenuUi.layer = layer;
+    projectMenuUi.panel = panel;
+  }
+
+  function closeProjectMenu() {
+    if (!projectMenuUi.layer || projectMenuUi.layer.hidden) return;
+    projectMenuUi.layer.hidden = true;
+    projectMenuUi.panel.textContent = '';
+  }
+
+  function openSidebarMenu(items, anchor) {
+    ensureProjectMenu();
+    const panel = projectMenuUi.panel;
+    panel.textContent = '';
+    let firstEnabled = null;
+    for (const item of items || []) {
+      if (!item) continue;
+      if (item.separator) { panel.append(el('div', 'cx-project-menu-sep')); continue; }
+      if (item.heading) { panel.append(el('div', 'cx-project-menu-heading', item.heading)); continue; }
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `cx-project-menu-item${item.danger ? ' danger' : ''}`;
+      button.setAttribute('role', 'menuitem');
+      button.disabled = Boolean(item.disabled);
+      button.append(el('span', 'cx-project-menu-label', item.label));
+      if (item.checked) button.append(el('span', 'cx-project-menu-check', '✓'));
+      if (!button.disabled && !firstEnabled) firstEnabled = button;
+      button.addEventListener('click', () => {
+        closeProjectMenu();
+        item.action?.();
+      });
+      panel.append(button);
+    }
+    projectMenuUi.layer.hidden = false;
+    const rect = anchor?.getBoundingClientRect?.() || {left: 12, bottom: 12, top: 12};
+    panel.style.removeProperty('left');
+    panel.style.removeProperty('top');
+    const width = panel.offsetWidth || 220;
+    const height = panel.offsetHeight || 200;
+    const margin = 8;
+    const left = Math.max(margin, Math.min(window.innerWidth - width - margin, rect.left));
+    const below = rect.bottom + 6;
+    const top = below + height <= window.innerHeight - margin ? below : Math.max(margin, rect.top - height - 6);
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+    requestAnimationFrame(() => { try { firstEnabled?.focus({preventScroll: true}); } catch { /* optional */ } });
+  }
+
+  function buildProjectMenuItems(project) {
+    const pinned = (state.projectLayout.pinned || []).includes(project.key);
+    const groupId = projectGroupIdFor(project.key);
+    const entries = sortedProjectEntries(expandedProjectEntries().filter((entry) => (projectGroupIdFor(entry.project.key) || '') === groupId), groupId);
+    const index = entries.findIndex((entry) => entry.project.key === project.key);
+    const items = [
+      {label: pinned ? '取消钉住' : '钉住到顶部', action: () => toggleProjectPin(project.key)},
+      {separator: true},
+      {label: '上移', disabled: index <= 0, action: () => moveProjectByOffset(project.key, -1)},
+      {label: '下移', disabled: index < 0 || index >= entries.length - 1, action: () => moveProjectByOffset(project.key, 1)},
+      {separator: true},
+      {heading: '移动到项目组'}
+    ];
+    for (const group of state.projectLayout.groups) {
+      items.push({label: group.name, checked: group.id === groupId, action: () => moveProjectToGroup(project.key, group.id)});
+    }
+    if (groupId) items.push({label: '移出项目组', action: () => moveProjectToGroup(project.key, '')});
+    items.push({label: '新建项目组…', action: () => openProjectGroupModal({mode: 'create', selected: [project.key]})});
+    return items;
+  }
+
+  function openProjectMenu(project, anchor) {
+    openSidebarMenu(buildProjectMenuItems(project), anchor);
+  }
+
+  function openGroupMenu(group, anchor) {
+    openSidebarMenu([
+      {label: '重命名项目组', action: () => openProjectGroupModal({mode: 'rename', groupId: group.id})},
+      {label: '删除项目组（项目移出）', danger: true, action: () => deleteProjectGroup(group.id)}
+    ], anchor);
+  }
+
+  function renderProjectGroupProjectList() {
+    const list = $('projectGroupProjects');
+    if (!list) return;
+    list.textContent = '';
+    const projects = state.data?.projects || [];
+    if (!projects.length) {
+      list.append(el('div', 'cx-workspace-empty', '暂无项目'));
+      return;
+    }
+    for (const project of projects) {
+      const label = document.createElement('label');
+      label.className = 'cx-group-project-item';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = projectGroupUi.selected.has(project.key);
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) projectGroupUi.selected.add(project.key);
+        else projectGroupUi.selected.delete(project.key);
+      });
+      label.append(
+        checkbox,
+        el('span', 'cx-group-project-name', project.name || '未识别项目'),
+        el('span', 'cx-group-project-path', project.path || '')
+      );
+      list.append(label);
+    }
+  }
+
+  function openProjectGroupModal({mode = 'create', groupId = '', selected = []} = {}) {
+    const modal = $('projectGroupModal');
+    if (!modal) return;
+    closeProjectMenu();
+    projectGroupUi.mode = mode;
+    projectGroupUi.groupId = groupId;
+    projectGroupUi.selected = new Set(selected);
+    const group = mode === 'rename' ? state.projectLayout.groups.find((item) => item.id === groupId) : null;
+    if (mode === 'rename' && !group) return;
+    const title = $('projectGroupTitle');
+    if (title) title.textContent = mode === 'rename' ? '重命名项目组' : '新建项目组';
+    const nameInput = $('projectGroupName');
+    if (nameInput) nameInput.value = group?.name || '';
+    const field = $('projectGroupProjectsField');
+    if (field) field.hidden = mode === 'rename';
+    const submit = $('projectGroupSubmit');
+    if (submit) submit.textContent = mode === 'rename' ? '保存' : '创建项目组';
+    const error = $('projectGroupError');
+    if (error) { error.hidden = true; error.textContent = ''; }
+    renderProjectGroupProjectList();
+    modal.hidden = false;
+    setTimeout(() => nameInput?.focus(), 20);
+  }
+
+  function closeProjectGroupModal() {
+    const modal = $('projectGroupModal');
+    if (modal) modal.hidden = true;
+    const error = $('projectGroupError');
+    if (error) { error.hidden = true; error.textContent = ''; }
+  }
+
+  function submitProjectGroupModal() {
+    const nameInput = $('projectGroupName');
+    const name = String(nameInput?.value || '').trim();
+    const errorNode = $('projectGroupError');
+    const fail = (message) => {
+      if (errorNode) {
+        errorNode.hidden = false;
+        errorNode.textContent = message;
+      }
+    };
+    if (!name) { fail('请输入项目组名称'); nameInput?.focus(); return; }
+    if (name.length > 60) { fail('项目组名称最多 60 字'); return; }
+    const layout = state.projectLayout;
+    if (layout.groups.some((group) => group.id !== projectGroupUi.groupId && group.name.toLowerCase() === name.toLowerCase())) {
+      fail('已存在同名项目组');
+      return;
+    }
+    if (projectGroupUi.mode === 'rename') {
+      const group = layout.groups.find((item) => item.id === projectGroupUi.groupId);
+      if (!group) { fail('项目组不存在'); return; }
+      group.name = name;
+    } else {
+      const groupId = `grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      layout.groups.push({id: groupId, name});
+      const projectKeys = new Set((state.data?.projects || []).map((project) => project.key));
+      const selected = [...projectGroupUi.selected].filter((key) => projectKeys.has(key));
+      if (selected.length) {
+        for (const key of selected) {
+          pruneProjectOrders(key);
+          layout.assignments[key] = groupId;
+        }
+        setContainerOrder(groupId, selected);
+      }
+    }
+    closeProjectGroupModal();
+    bumpProjectLayout();
+  }
+
+  const confirmUi = {action: null, busy: false, label: '确认删除'};
+
+  function openConfirmDialog({title = '确认', message = '', detail = '', confirmLabel = '确认删除', danger = true, onConfirm = null} = {}) {
+    const modal = $('confirmModal');
+    if (!modal) return;
+    confirmUi.action = onConfirm;
+    confirmUi.busy = false;
+    confirmUi.label = confirmLabel;
+    const titleNode = $('confirmTitle');
+    if (titleNode) titleNode.textContent = title;
+    const messageNode = $('confirmMessage');
+    if (messageNode) messageNode.textContent = message;
+    const detailNode = $('confirmDetail');
+    if (detailNode) {
+      detailNode.textContent = detail || '';
+      detailNode.hidden = !detail;
+    }
+    const errorNode = $('confirmError');
+    if (errorNode) { errorNode.hidden = true; errorNode.textContent = ''; }
+    const submit = $('confirmSubmit');
+    if (submit) {
+      submit.textContent = confirmLabel;
+      submit.className = `cx-btn ${danger ? 'cx-btn-danger' : 'cx-btn-primary'}`;
+      submit.disabled = false;
+    }
+    const cancel = $('confirmCancel');
+    if (cancel) cancel.disabled = false;
+    modal.hidden = false;
+    setTimeout(() => $('confirmCancel')?.focus(), 20);
+  }
+
+  function closeConfirmDialog() {
+    if (confirmUi.busy) return;
+    const modal = $('confirmModal');
+    if (modal) modal.hidden = true;
+    confirmUi.action = null;
+  }
+
+  async function submitConfirmDialog() {
+    if (confirmUi.busy || typeof confirmUi.action !== 'function') return;
+    confirmUi.busy = true;
+    const submit = $('confirmSubmit');
+    const cancel = $('confirmCancel');
+    const errorNode = $('confirmError');
+    if (errorNode) { errorNode.hidden = true; errorNode.textContent = ''; }
+    if (submit) { submit.disabled = true; submit.textContent = '处理中…'; }
+    if (cancel) cancel.disabled = true;
+    try {
+      await confirmUi.action();
+      confirmUi.busy = false;
+      confirmUi.action = null;
+      const modal = $('confirmModal');
+      if (modal) modal.hidden = true;
+    } catch (error) {
+      confirmUi.busy = false;
+      if (errorNode) {
+        errorNode.hidden = false;
+        errorNode.textContent = String(error?.message || error);
+      }
+      if (submit) {
+        submit.disabled = false;
+        submit.textContent = confirmUi.label;
+      }
+      if (cancel) cancel.disabled = false;
+    }
+  }
+
+  function deleteSessionWithConfirm(session, entry) {
+    const sessionId = session?.id;
+    if (!sessionId) return;
+    const title = session.title || '（无标题）';
+    openConfirmDialog({
+      title: '删除会话',
+      message: '确定删除这个会话吗？删除后无法恢复。',
+      detail: `${title}\n${sessionId}`,
+      confirmLabel: '确认删除',
+      danger: true,
+      onConfirm: async () => {
+        const result = await apiJson('api/execution/sessions/delete', {
+          method: 'POST',
+          body: {conversation: sessionId, confirm: true}
+        });
+        removeSessionFromLocalCache(sessionId);
+        const wasCurrent = state.data?.selected === sessionId
+          || state.data?.trace?.conversation?.id === sessionId
+          || state.conversation === sessionId;
+        if (wasCurrent) {
+          state.conversation = '';
+          state.follow = true;
+          const follow = $('followToggle');
+          if (follow) follow.checked = true;
+          state.etag = '';
+          state.selected = '';
+          state.firstRender = true;
+          state.seen.clear();
+          state.folds.clear();
+          state.fileChanges = new Map();
+          state.mdPreview.clear();
+          closeFileViewer();
+          syncUrl();
+        }
+        const warning = result?.agentHostWarning ? `（Grok Build 会话删除警告：${result.agentHostWarning}）` : '';
+        setComposerNote(`会话已删除${warning}`);
+        pollSoon();
+      }
+    });
+  }
+
+  function clearProjectDropMarks() {
+    for (const node of document.querySelectorAll('.is-drop-before, .is-drop-after, .is-drop-inside')) {
+      node.classList.remove('is-drop-before', 'is-drop-after', 'is-drop-inside');
+    }
+  }
+
+  function resolveProjectDrop(sourceKey, clientX, clientY) {
+    const at = document.elementFromPoint(clientX, clientY);
+    if (!at) return null;
+    if (at.closest('#projectDropTail')) return {kind: 'tail', element: $('projectDropTail')};
+    const projectEl = at.closest('.cx-project');
+    if (projectEl && projectEl.dataset.project !== sourceKey) {
+      const rect = (projectEl.querySelector('summary') || projectEl).getBoundingClientRect();
+      return {kind: 'project', key: projectEl.dataset.project, before: clientY < rect.top + rect.height / 2, element: projectEl};
+    }
+    const groupEl = at.closest('.cx-project-group');
+    if (groupEl) return {kind: 'group', groupId: groupEl.dataset.groupId || '', element: groupEl};
+    if (at.closest('#sessionList')) return {kind: 'tail', element: $('projectDropTail')};
+    return null;
+  }
+
+  function bindProjectDragHandle(handle, entry) {
+    const project = entry.project;
+    handle.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    handle.addEventListener('pointerdown', (event) => {
+      if (event.button !== undefined && event.button !== 0) return;
+      if (projectDrag) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const pointerId = event.pointerId;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      let active = false;
+      let ghost = null;
+      let target = null;
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+        clearProjectDropMarks();
+        if (ghost) ghost.remove();
+        ghost = null;
+        document.body.classList.remove('cx-project-dragging');
+        const tail = $('projectDropTail');
+        if (tail) tail.hidden = true;
+        projectDrag = null;
+      };
+      const onMove = (moveEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
+        if (!active && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 5) return;
+        if (!active) {
+          active = true;
+          projectDrag = entry;
+          document.body.classList.add('cx-project-dragging');
+          const tail = $('projectDropTail');
+          if (tail) tail.hidden = false;
+          ghost = el('div', 'cx-project-drag-ghost');
+          ghost.append(svgIcon('folder'), el('span', '', project.name || '未识别项目'));
+          document.body.append(ghost);
+        }
+        moveEvent.preventDefault();
+        if (ghost) {
+          ghost.style.left = `${Math.min(window.innerWidth - 40, moveEvent.clientX + 12)}px`;
+          ghost.style.top = `${Math.min(window.innerHeight - 36, moveEvent.clientY + 12)}px`;
+        }
+        clearProjectDropMarks();
+        target = resolveProjectDrop(project.key, moveEvent.clientX, moveEvent.clientY);
+        if (target?.element) {
+          if (target.kind === 'project') target.element.classList.add(target.before ? 'is-drop-before' : 'is-drop-after');
+          else if (target.kind === 'group') target.element.classList.add('is-drop-inside');
+        }
+      };
+      const finish = (finishEvent) => {
+        if (finishEvent.pointerId !== pointerId) return;
+        const dropTarget = target;
+        const wasActive = active;
+        cleanup();
+        if (!wasActive || !dropTarget) return;
+        if (dropTarget.kind === 'project') {
+          moveProjectLayout(project.key, projectGroupIdFor(dropTarget.key), dropTarget.key, dropTarget.before);
+        } else if (dropTarget.kind === 'group') {
+          moveProjectLayout(project.key, dropTarget.groupId, '', false);
+        } else if (dropTarget.kind === 'tail') {
+          moveProjectLayout(project.key, '', '', false);
+        }
+      };
+      window.addEventListener('pointermove', onMove, {passive: false});
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    });
+  }
+
+  function renderSessionRow(session, selectedMain, nowMs, entry, {pinned = false} = {}) {
+    const item = document.createElement('div');
+    item.className = 'cx-session';
+    item.dataset.selected = session.id === selectedMain ? '1' : '0';
+    item.dataset.id = session.id;
+    if (pinned) item.dataset.pinned = '1';
+    item.title = `${session.title || ''}\n${session.id}`;
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'cx-session-main';
+    const top = el('span', 'cx-session-top');
+    const dot = el('span', 'cx-dot');
+    dot.dataset.state = sessionDotState(session);
+    top.append(dot, el('span', 'cx-session-title', session.title || '（无标题）'));
+    const meta = el('span', 'cx-session-meta');
+    meta.dataset.updated = String(session.updatedAt || 0);
+    meta.dataset.label = statusLabel(session.status, session.running);
+    meta.textContent = `${meta.dataset.label} · ${relativeText(Math.max(0, nowMs - (session.updatedAt || 0)))}`;
+    main.append(top, meta);
+    main.addEventListener('click', () => navigateTo(session.id));
+    const actions = el('div', 'cx-session-actions');
+    const pin = document.createElement('button');
+    pin.type = 'button';
+    pin.className = 'cx-session-pin';
+    pin.dataset.active = pinned ? '1' : '0';
+    pin.title = pinned ? '取消钉住会话' : '钉住会话';
+    pin.setAttribute('aria-label', `${pinned ? '取消钉住' : '钉住'}会话 ${session.title || ''}`.trim());
+    pin.append(svgIcon('pin'));
+    pin.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleSessionPin(session, entry);
+    });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'cx-session-delete';
+    del.title = '删除会话';
+    del.setAttribute('aria-label', `删除会话 ${session.title || ''}`.trim());
+    del.append(svgIcon('trash'));
+    del.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      deleteSessionWithConfirm(session, entry);
+    });
+    actions.append(pin, del);
+    item.append(main, actions);
+    return item;
+  }
+
+  function renderProjectEntry(entry, selectedMain, nowMs) {
+    const {project, extras, sessions, total} = entry;
+    const pinned = (state.projectLayout.pinned || []).includes(project.key);
+    const details = document.createElement('details');
+    details.className = 'cx-project';
+    details.dataset.project = project.key;
+    if (pinned) details.dataset.pinned = '1';
+    details.open = !state.collapsedProjects.has(project.key);
+    details.addEventListener('toggle', () => {
+      if (details.open) state.collapsedProjects.delete(project.key);
+      else state.collapsedProjects.add(project.key);
+      saveProjectLayout();
+      updateCollapseAllButton();
+    });
+    const summary = document.createElement('summary');
+    const chev = el('span', 'cx-project-chevron');
+    chev.append(svgIcon('chevron'));
+    const handle = document.createElement('button');
+    handle.type = 'button';
+    handle.className = 'cx-project-handle';
+    handle.title = '拖动调整顺序或移动到项目组';
+    handle.setAttribute('aria-label', `拖动 ${project.name || '项目'}`);
+    handle.append(svgIcon('grip'));
+    bindProjectDragHandle(handle, entry);
+    const folder = el('span', 'cx-project-icon');
+    folder.append(svgIcon('folder'));
+    summary.append(chev, handle, folder);
+    if (project.running) {
+      const dot = el('span', 'cx-dot');
+      dot.dataset.state = 'running';
+      summary.append(dot);
+    }
+    const name = el('span', 'cx-project-name', project.name || '未识别项目');
+    name.title = project.path || project.name || '';
+    summary.append(name);
+    const pin = document.createElement('button');
+    pin.type = 'button';
+    pin.className = 'cx-project-pin';
+    pin.dataset.active = pinned ? '1' : '0';
+    pin.title = pinned ? '取消钉住' : '钉住到顶部';
+    pin.setAttribute('aria-label', `${pinned ? '取消钉住' : '钉住'}项目 ${project.name || ''}`.trim());
+    pin.append(svgIcon('pin'));
+    pin.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleProjectPin(project.key);
+    });
+    summary.append(pin);
+    const count = el('span', 'cx-project-count', countText(total));
+    count.title = `${countText(total)} 个会话`;
+    summary.append(count);
+    if (project.path) {
+      const add = document.createElement('button');
+      add.type = 'button';
+      add.className = 'cx-project-add';
+      add.title = `在 ${project.name || project.path} 新建会话`;
+      add.setAttribute('aria-label', `在 ${project.name || project.path} 新建会话`);
+      add.append(svgIcon('plus'));
+      add.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openNewSession(project.path);
+      });
+      summary.append(add);
+    }
+    const menu = document.createElement('button');
+    menu.type = 'button';
+    menu.className = 'cx-project-menu-btn';
+    menu.title = '项目操作';
+    menu.setAttribute('aria-label', `${project.name || '项目'} 操作菜单`);
+    menu.append(svgIcon('more'));
+    menu.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openProjectMenu(project, menu);
+    });
+    summary.append(menu);
+    details.append(summary);
+    const box = el('div', 'cx-project-sessions');
+    const pinnedEntries = pinnedSessionsForProject(project.key, entry);
+    const pinnedIds = new Set(pinnedEntries.map((session) => session.id));
+    if (pinnedEntries.length) {
+      const pinnedTree = document.createElement('details');
+      pinnedTree.className = 'cx-pinned-sessions';
+      pinnedTree.open = state.expandedPinnedSessions.has(project.key);
+      pinnedTree.addEventListener('toggle', () => {
+        if (pinnedTree.open) state.expandedPinnedSessions.add(project.key);
+        else state.expandedPinnedSessions.delete(project.key);
+        saveProjectLayout();
+      });
+      const pinnedSummary = document.createElement('summary');
+      pinnedSummary.append(
+        el('span', 'cx-pinned-sessions-title', '钉住的会话'),
+        el('span', 'cx-pinned-sessions-count', countText(pinnedEntries.length))
+      );
+      pinnedTree.append(pinnedSummary);
+      const pinnedList = el('div', 'cx-pinned-session-list');
+      for (const session of pinnedEntries) pinnedList.append(renderSessionRow(session, selectedMain, nowMs, entry, {pinned: true}));
+      pinnedTree.append(pinnedList);
+      box.append(pinnedTree);
+    }
+    for (const session of sessions) {
+      if (pinnedIds.has(session.id)) continue;
+      box.append(renderSessionRow(session, selectedMain, nowMs, entry));
+    }
+    if (extras?.loading || sessions.length < total) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'cx-more-sessions';
+      if (extras?.loading) {
+        more.disabled = true;
+        more.append(spinnerSpan(), el('span', '', '加载中…'));
+      } else {
+        more.append(el('span', '', `加载更多（已显示 ${countText(sessions.length)} / 共 ${countText(total)}）`));
+        more.addEventListener('click', () => loadMoreSessions(project.key));
+      }
+      box.append(more);
+    }
+    if (extras?.error) box.append(el('div', 'cx-project-error', `加载失败：${extras.error}`));
+    details.append(box);
+    return details;
+  }
+
   function renderSessions(data) {
     const projects = data.projects || [];
     $('sessionCount').textContent = projects.length ? String(projects.length) : '';
@@ -2597,15 +4073,20 @@ ${session.projectName}` : ''}`;
       || (nav ? (nav.mode === 'main' ? data.selected : '') : (data.selected || ''))
       || '';
     renderActiveSessions(data, selectedMain);
-    const expanded = projects.map((project) => {
-      const extras = state.projectExtra.get(project.key);
-      const sessions = mergedProjectSessions(project, extras);
-      const total = Math.max(Number(project.total) || 0, Number(extras?.total) || 0, sessions.length);
-      return {project, extras, sessions, total};
-    });
+    const expanded = expandedProjectEntries(data);
+    refreshPinnedSessionSnapshots(expanded);
     const signature = JSON.stringify({
       selectedMain,
       version: state.sessionListVersion,
+      layout: {
+        groups: state.projectLayout?.groups || [],
+        assignments: state.projectLayout?.assignments || {},
+        pinned: state.projectLayout?.pinned || [],
+        orders: state.projectLayout?.orders || {},
+        pinnedSessions: state.projectLayout?.pinnedSessions || {},
+        collapsedProjects: [...state.collapsedProjects],
+        collapsedGroups: [...state.collapsedGroups]
+      },
       projects: expanded.map((entry) => ({
         key: entry.project.key,
         name: entry.project.name,
@@ -2623,72 +4104,62 @@ ${session.projectName}` : ''}`;
     const prevTop = list.scrollTop;
     list.textContent = '';
     const nowMs = Date.now() + state.clockOffset;
+    const groups = state.projectLayout?.groups || [];
+    const grouped = new Map(groups.map((group) => [group.id, []]));
+    const ungrouped = [];
     for (const entry of expanded) {
-      const {project, extras, sessions, total} = entry;
+      const groupId = projectGroupIdFor(entry.project.key);
+      if (groupId && grouped.has(groupId)) grouped.get(groupId).push(entry);
+      else ungrouped.push(entry);
+    }
+    for (const group of groups) {
+      const groupEntries = sortedProjectEntries(grouped.get(group.id) || [], group.id);
+      const sessionsTotal = groupEntries.reduce((sum, entry) => sum + entry.total, 0);
       const details = document.createElement('details');
-      details.className = 'cx-project';
-      details.dataset.project = project.key;
-      details.open = !state.collapsedProjects.has(project.key);
+      details.className = 'cx-project-group';
+      details.dataset.groupId = group.id;
+      details.open = !state.collapsedGroups.has(group.id);
       details.addEventListener('toggle', () => {
-        if (details.open) state.collapsedProjects.delete(project.key);
-        else state.collapsedProjects.add(project.key);
+        if (details.open) state.collapsedGroups.delete(group.id);
+        else state.collapsedGroups.add(group.id);
+        saveProjectLayout();
+        updateCollapseAllButton();
       });
       const summary = document.createElement('summary');
       const chev = el('span', 'cx-project-chevron');
       chev.append(svgIcon('chevron'));
-      const folder = el('span', 'cx-project-icon');
-      folder.append(svgIcon('folder'));
-      summary.append(chev, folder);
-      if (project.running) {
-        const dot = el('span', 'cx-dot');
-        dot.dataset.state = 'running';
-        summary.append(dot);
-      }
-      const name = el('span', 'cx-project-name', project.name || '未识别项目');
-      name.title = project.path || project.name || '';
-      summary.append(name);
-      const count = el('span', 'cx-project-count', countText(total));
-      count.title = `${countText(total)} 个会话`;
-      summary.append(count);
+      const icon = el('span', 'cx-project-group-icon');
+      icon.append(svgIcon('layers'));
+      const name = el('span', 'cx-project-group-name', group.name);
+      name.title = group.name;
+      const count = el('span', 'cx-project-group-count', `${countText(groupEntries.length)} 项${sessionsTotal ? ` · ${countText(sessionsTotal)}` : ''}`);
+      count.title = `${countText(groupEntries.length)} 个项目 · ${countText(sessionsTotal)} 个会话`;
+      const menu = document.createElement('button');
+      menu.type = 'button';
+      menu.className = 'cx-project-group-menu';
+      menu.title = '项目组操作';
+      menu.setAttribute('aria-label', `${group.name} 项目组操作`);
+      menu.append(svgIcon('more'));
+      menu.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openGroupMenu(group, menu);
+      });
+      summary.append(chev, icon, name, count, menu);
       details.append(summary);
-      const box = el('div', 'cx-project-sessions');
-      for (const session of sessions) {
-        const item = document.createElement('button');
-        item.type = 'button';
-        item.className = 'cx-session';
-        item.dataset.selected = session.id === selectedMain ? '1' : '0';
-        item.dataset.id = session.id;
-        const top = el('span', 'cx-session-top');
-        const dot = el('span', 'cx-dot');
-        dot.dataset.state = sessionDotState(session);
-        top.append(dot, el('span', 'cx-session-title', session.title || '（无标题）'));
-        const meta = el('span', 'cx-session-meta');
-        meta.dataset.updated = String(session.updatedAt || 0);
-        meta.dataset.label = statusLabel(session.status, session.running);
-        meta.textContent = `${meta.dataset.label} · ${relativeText(Math.max(0, nowMs - (session.updatedAt || 0)))}`;
-        item.append(top, meta);
-        item.title = `${session.title || ''}\n${session.id}`;
-        item.addEventListener('click', () => navigateTo(session.id));
-        box.append(item);
-      }
-      if (extras?.loading || sessions.length < total) {
-        const more = document.createElement('button');
-        more.type = 'button';
-        more.className = 'cx-more-sessions';
-        if (extras?.loading) {
-          more.disabled = true;
-          more.append(spinnerSpan(), el('span', '', '加载中…'));
-        } else {
-          more.append(el('span', '', `加载更多（已显示 ${countText(sessions.length)} / 共 ${countText(total)}）`));
-          more.addEventListener('click', () => loadMoreSessions(project.key));
-        }
-        box.append(more);
-      }
-      if (extras?.error) box.append(el('div', 'cx-project-error', `加载失败：${extras.error}`));
-      details.append(box);
+      const body = el('div', 'cx-project-group-body');
+      if (!groupEntries.length) body.append(el('div', 'cx-project-group-empty', '暂无项目，可拖动项目到这里或通过项目菜单移入'));
+      else for (const entry of groupEntries) body.append(renderProjectEntry(entry, selectedMain, nowMs));
+      details.append(body);
       list.append(details);
     }
+    for (const entry of sortedProjectEntries(ungrouped, '')) list.append(renderProjectEntry(entry, selectedMain, nowMs));
+    const tail = el('div', 'cx-project-drop-tail', '拖到这里：移出项目组 / 移至未分组末尾');
+    tail.id = 'projectDropTail';
+    tail.hidden = true;
+    list.append(tail);
     list.scrollTop = prevTop;
+    updateCollapseAllButton();
   }
 
   function statusInfo(trace) {
@@ -2950,7 +4421,27 @@ ${session.projectName}` : ''}`;
     return `tool:${round.id}:${call.id || call.index}`;
   }
 
-  function cardSummary({icon, iconTone = '', chip = '', title, sub, meta, metaState = '', chevron = true}) {
+  function actionBar(actions = []) {
+    if (!Array.isArray(actions) || !actions.length) return null;
+    const bar = el('span', 'cx-file-actions');
+    for (const action of actions) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'cx-file-action';
+      button.textContent = action.label;
+      if (action.title) button.title = action.title;
+      if (action.active) button.dataset.active = '1';
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        action.onClick?.(button);
+      });
+      bar.append(button);
+    }
+    return bar;
+  }
+
+  function cardSummary({icon, iconTone = '', chip = '', title, sub, meta, metaState = '', chevron = true, actions = []}) {
     const summary = document.createElement('summary');
     if (icon) summary.append(iconSpan(icon, iconTone));
     if (chip) summary.append(el('span', 'cx-task-chip', chip));
@@ -2961,6 +4452,8 @@ ${session.projectName}` : ''}`;
       if (metaState) node.dataset.state = metaState;
       summary.append(node);
     }
+    const bar = actionBar(actions);
+    if (bar) summary.append(bar);
     if (chevron) {
       const chev = el('span', 'cx-chevron');
       chev.append(svgIcon('chevron'));
@@ -3128,7 +4621,7 @@ ${session.projectName}` : ''}`;
   }
 
   // ---------- render: tool cards (Cursor style) ----------
-  function fileSummary({path, stats = [], meta, metaState = ''}) {
+  function fileSummary({path, stats = [], meta, metaState = '', actions = []}) {
     const summary = document.createElement('summary');
     const {name, dir, full} = splitPath(path);
     summary.title = full;
@@ -3139,10 +4632,557 @@ ${session.projectName}` : ''}`;
       if (metaState) node.dataset.state = metaState;
       summary.append(node);
     }
+    const bar = actionBar(actions);
+    if (bar) summary.append(bar);
     const chev = el('span', 'cx-chevron');
     chev.append(svgIcon('chevron'));
     summary.append(chev);
     return summary;
+  }
+
+  function pathExtension(path) {
+    return (/\.([A-Za-z0-9]+)$/.exec(String(path || ''))?.[1] || '').toLowerCase();
+  }
+
+  function isMarkdownPath(path) {
+    return ['md', 'markdown', 'mdx'].includes(pathExtension(path));
+  }
+
+  function lcsDiffRows(oldLines, newLines, oldOffset = 0, newOffset = 0) {
+    const n = oldLines.length;
+    const m = newLines.length;
+    if (!n) return newLines.map((text, j) => ({type: 'add', text, oldNum: null, newNum: newOffset + j + 1, oldIndex: null, newIndex: newOffset + j}));
+    if (!m) return oldLines.map((text, i) => ({type: 'del', text, oldNum: oldOffset + i + 1, newNum: null, oldIndex: oldOffset + i, newIndex: null}));
+    const table = Array.from({length: n + 1}, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i -= 1) {
+      for (let j = m - 1; j >= 0; j -= 1) {
+        table[i][j] = oldLines[i] === newLines[j]
+          ? table[i + 1][j + 1] + 1
+          : Math.max(table[i + 1][j], table[i][j + 1]);
+      }
+    }
+    const rows = [];
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (oldLines[i] === newLines[j]) {
+        rows.push({type: 'same', text: oldLines[i], oldNum: oldOffset + i + 1, newNum: newOffset + j + 1, oldIndex: oldOffset + i, newIndex: newOffset + j});
+        i += 1;
+        j += 1;
+      } else if (table[i + 1][j] >= table[i][j + 1]) {
+        rows.push({type: 'del', text: oldLines[i], oldNum: oldOffset + i + 1, newNum: null, oldIndex: oldOffset + i, newIndex: null});
+        i += 1;
+      } else {
+        rows.push({type: 'add', text: newLines[j], oldNum: null, newNum: newOffset + j + 1, oldIndex: null, newIndex: newOffset + j});
+        j += 1;
+      }
+    }
+    while (i < n) {
+      rows.push({type: 'del', text: oldLines[i], oldNum: oldOffset + i + 1, newNum: null, oldIndex: oldOffset + i, newIndex: null});
+      i += 1;
+    }
+    while (j < m) {
+      rows.push({type: 'add', text: newLines[j], oldNum: null, newNum: newOffset + j + 1, oldIndex: null, newIndex: newOffset + j});
+      j += 1;
+    }
+    return rows;
+  }
+
+  function computeLineDiffRows(oldText, newText) {
+    const oldLines = splitLines(oldText);
+    const newLines = splitLines(newText);
+    let prefix = 0;
+    while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix += 1;
+    let suffix = 0;
+    while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix
+      && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) suffix += 1;
+    const rows = [];
+    for (let i = 0; i < prefix; i += 1) {
+      rows.push({type: 'same', text: oldLines[i], oldNum: i + 1, newNum: i + 1, oldIndex: i, newIndex: i});
+    }
+    const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
+    const newMid = newLines.slice(prefix, newLines.length - suffix);
+    if (oldMid.length * newMid.length <= 2000000) {
+      rows.push(...lcsDiffRows(oldMid, newMid, prefix, prefix));
+    } else {
+      for (let i = 0; i < oldMid.length; i += 1) {
+        rows.push({type: 'del', text: oldMid[i], oldNum: prefix + i + 1, newNum: null, oldIndex: prefix + i, newIndex: null});
+      }
+      for (let j = 0; j < newMid.length; j += 1) {
+        rows.push({type: 'add', text: newMid[j], oldNum: null, newNum: prefix + j + 1, oldIndex: null, newIndex: prefix + j});
+      }
+    }
+    for (let i = 0; i < suffix; i += 1) {
+      const oldIndex = oldLines.length - suffix + i;
+      const newIndex = newLines.length - suffix + i;
+      rows.push({type: 'same', text: oldLines[oldIndex], oldNum: oldIndex + 1, newNum: newIndex + 1, oldIndex, newIndex});
+    }
+    return rows;
+  }
+
+  function diffStats(rows) {
+    let added = 0;
+    let removed = 0;
+    for (const row of rows || []) {
+      if (row.type === 'add') added += 1;
+      else if (row.type === 'del') removed += 1;
+    }
+    return {added, removed};
+  }
+
+  function applyStringReplacement(text, oldText, newText, replaceAll) {
+    if (!oldText) return null;
+    const index = text.indexOf(oldText);
+    if (index < 0) return null;
+    if (replaceAll) return text.split(oldText).join(newText);
+    return text.slice(0, index) + newText + text.slice(index + oldText.length);
+  }
+
+  function buildFileChanges(trace) {
+    const changes = new Map();
+    const snapshots = new Map();
+    for (const step of trace?.steps || []) {
+      if (step.kind !== 'round') continue;
+      for (const call of step.calls || []) {
+        const key = callKey(step, call);
+        const fields = fieldsOf(call);
+        const path = String(fields.path || '').trim();
+        if (!path) continue;
+        const success = !callIsPending(call) && !callIsError(call);
+        if (call.name === 'Read') {
+          if (success && !fields.offset && !fields.limit && !call.result?.truncated) {
+            snapshots.set(path, {text: call.result?.text || '', truncated: false});
+          }
+          continue;
+        }
+        if (call.name === 'Write') {
+          const after = fields.contents?.text || '';
+          const afterTruncated = Boolean(fields.contents?.truncated);
+          const snapshot = snapshots.get(path);
+          const knownBefore = Boolean(snapshot && !snapshot.truncated);
+          changes.set(key, {
+            kind: 'Write', path, knownBefore,
+            before: knownBefore ? snapshot.text : '',
+            after,
+            oldText: '', newText: '',
+            replaceAll: false,
+            beforeTruncated: false,
+            afterTruncated
+          });
+          if (success && !afterTruncated) snapshots.set(path, {text: after, truncated: false});
+          continue;
+        }
+        if (call.name === 'StrReplace') {
+          const oldText = fields.oldString?.text || '';
+          const newText = fields.newString?.text || '';
+          const replaceAll = Boolean(fields.replaceAll);
+          const snapshot = snapshots.get(path);
+          const knownBefore = Boolean(snapshot && !snapshot.truncated);
+          const beforeFull = knownBefore ? snapshot.text : null;
+          const afterFull = beforeFull !== null ? applyStringReplacement(beforeFull, oldText, newText, replaceAll) : null;
+          changes.set(key, {
+            kind: 'StrReplace', path, knownBefore,
+            before: beforeFull, after: afterFull,
+            oldText, newText, replaceAll,
+            beforeTruncated: Boolean(fields.oldString?.truncated || fields.newString?.truncated),
+            afterTruncated: false
+          });
+          if (success && afterFull !== null && !fields.oldString?.truncated && !fields.newString?.truncated) {
+            snapshots.set(path, {text: afterFull, truncated: false});
+          }
+          continue;
+        }
+        if (call.name === 'Delete') {
+          const snapshot = snapshots.get(path);
+          changes.set(key, {
+            kind: 'Delete', path, knownBefore: Boolean(snapshot),
+            before: snapshot?.text || '', after: '',
+            oldText: '', newText: '', replaceAll: false,
+            beforeTruncated: false, afterTruncated: false
+          });
+          if (success) snapshots.delete(path);
+        }
+      }
+    }
+    return changes;
+  }
+
+  function refreshFoldBody(details) {
+    if (!details || !details.open) return;
+    const body = details.querySelector('[data-body]');
+    const builder = state.folds.get(details.dataset.fold);
+    if (!body || !builder) return;
+    body.textContent = '';
+    builder(body);
+  }
+
+  const CODE_KEYWORDS = {
+    php: 'abstract|and|array|as|break|callable|case|catch|class|clone|const|continue|declare|default|do|echo|else|elseif|empty|enum|extends|final|finally|fn|for|foreach|function|global|goto|if|implements|include|include_once|instanceof|insteadof|interface|isset|list|match|namespace|new|or|print|private|protected|public|readonly|require|require_once|return|static|switch|throw|trait|try|unset|use|var|while|xor|yield|true|false|null|int|float|string|bool|void|mixed|self|parent|this',
+    js: 'async|await|break|case|catch|class|const|continue|debugger|default|delete|do|else|export|extends|finally|for|from|function|get|if|import|in|instanceof|let|new|of|return|set|static|super|switch|this|throw|try|typeof|var|void|while|with|yield|true|false|null|undefined',
+    json: 'true|false|null',
+    sql: 'SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|ALTER|DROP|TABLE|INDEX|PRIMARY|KEY|FOREIGN|REFERENCES|JOIN|LEFT|RIGHT|INNER|OUTER|ON|AND|OR|NOT|NULL|IS|IN|LIKE|BETWEEN|ORDER|BY|GROUP|HAVING|LIMIT|OFFSET|AS|DISTINCT|UNION|ALL|CASE|WHEN|THEN|ELSE|END|DEFAULT|CONSTRAINT|UNIQUE|ENGINE|CHARSET|AUTO_INCREMENT|COMMENT|USE|DATABASE|SHOW|DESCRIBE|EXISTS',
+    py: 'and|as|assert|async|await|break|class|continue|def|elif|else|except|False|finally|for|from|global|if|import|in|is|lambda|None|nonlocal|not|or|pass|raise|return|True|try|while|with|yield',
+    sh: 'if|then|else|elif|fi|for|in|do|done|while|until|case|esac|function|export|local|return|exit|echo|set|unset|readonly|declare|source|eval|exec|shift|trap',
+    c: 'auto|bool|break|case|catch|char|class|const|constexpr|continue|default|delete|do|double|else|enum|explicit|export|extern|false|final|float|for|friend|func|go|goto|if|impl|import|inline|int|interface|let|long|map|match|mod|mut|namespace|new|null|nullptr|operator|override|package|private|protected|pub|public|range|register|return|select|self|short|signed|sizeof|static|struct|switch|template|this|throw|trait|true|try|type|typedef|typename|union|unsigned|use|using|var|virtual|void|volatile|where|while'
+  };
+  const CODE_PATTERN_CACHE = new Map();
+
+  function codePattern(ext) {
+    if (CODE_PATTERN_CACHE.has(ext)) return CODE_PATTERN_CACHE.get(ext);
+    let entries = null;
+    const make = (list, flags = '') => {
+      const kinds = list.map((item) => item.kind);
+      const regex = new RegExp(list.map((item) => `(${item.source})`).join('|'), `${flags}g`);
+      return {regex, kinds};
+    };
+    if (ext === 'php') {
+      entries = make([
+        {kind: 'comment', source: '\\/\\*[\\s\\S]*?\\*\\/'},
+        {kind: 'comment', source: '(?://|#(?!\\[))[^\\n]*'},
+        {kind: 'string', source: "'(?:\\\\.|[^'\\\\])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'variable', source: '\\$[A-Za-z_]\\w*'},
+        {kind: 'number', source: '\\b(?:0x[0-9A-Fa-f]+|\\d+(?:\\.\\d+)?)\\b'},
+        {kind: 'keyword', source: `\\b(?:${CODE_KEYWORDS.php})\\b`}
+      ], 'i');
+    } else if (['js', 'ts', 'jsx', 'tsx', 'mjs', 'cjs'].includes(ext)) {
+      entries = make([
+        {kind: 'comment', source: '\\/\\*[\\s\\S]*?\\*\\/'},
+        {kind: 'comment', source: '//[^\\n]*'},
+        {kind: 'string', source: "'(?:\\\\.|[^'\\\\])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'string', source: '`(?:\\\\.|[^`\\\\])*`'},
+        {kind: 'number', source: '\\b(?:0x[0-9A-Fa-f]+|\\d+(?:\\.\\d+)?)\\b'},
+        {kind: 'keyword', source: `\\b(?:${CODE_KEYWORDS.js})\\b`}
+      ]);
+    } else if (ext === 'json') {
+      entries = make([
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'number', source: '-?\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b'},
+        {kind: 'keyword', source: `\\b(?:${CODE_KEYWORDS.json})\\b`}
+      ]);
+    } else if (ext === 'sql') {
+      entries = make([
+        {kind: 'comment', source: '\\/\\*[\\s\\S]*?\\*\\/'},
+        {kind: 'comment', source: '--[^\\n]*'},
+        {kind: 'string', source: "'(?:''|[^'])*'"},
+        {kind: 'string', source: '"(?:""|[^"])*"'},
+        {kind: 'number', source: '\\b\\d+(?:\\.\\d+)?\\b'},
+        {kind: 'keyword', source: `\\b(?:${CODE_KEYWORDS.sql})\\b`}
+      ], 'i');
+    } else if (ext === 'py') {
+      entries = make([
+        {kind: 'comment', source: '#[^\\n]*'},
+        {kind: 'string', source: "'''[\\s\\S]*?'''"},
+        {kind: 'string', source: '"""[\\s\\S]*?"""'},
+        {kind: 'string', source: "'(?:\\\\.|[^'\\\\])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'number', source: '\\b\\d+(?:\\.\\d+)?\\b'},
+        {kind: 'keyword', source: `\\b(?:${CODE_KEYWORDS.py})\\b`}
+      ]);
+    } else if (['sh', 'bash', 'zsh'].includes(ext)) {
+      entries = make([
+        {kind: 'comment', source: '#[^\\n]*'},
+        {kind: 'string', source: "'(?:\\\\.|[^'\\\\])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'variable', source: '\\$\\{?[A-Za-z_]\\w*\\}?|\\$\\d+'},
+        {kind: 'flag', source: '(?:^|\\s)--?[A-Za-z0-9][\\w-]*'},
+        {kind: 'punct', source: '&&|\\|\\||[|;<>]'},
+        {kind: 'number', source: '\\b\\d+\\b'},
+        {kind: 'keyword', source: `\\b(?:${CODE_KEYWORDS.sh})\\b`}
+      ]);
+    } else if (ext === 'terminal') {
+      entries = make([
+        {kind: 'error', source: '\\b(?:ERROR|Error|error|FAILED|Failed|failed|FATAL|Fatal|fatal|Exception|exception|DENIED|Denied|denied|BLOCKED|Blocked|blocked|not found|NOT FOUND)\\b'},
+        {kind: 'ok', source: '\\b(?:PASSED|Passed|passed|SUCCESS|Success|success|OK|ok|DONE|Done|done)\\b'},
+        {kind: 'warn', source: '\\b(?:WARN|Warn|warn|WARNING|Warning|warning|DEPRECATED|Deprecated|deprecated)\\b'},
+        {kind: 'string', source: "'(?:\\\\.|[^'\\\\\\n])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\\\n])*"'},
+        {kind: 'path', source: '(?:\\.{0,2}\\/)?(?:[\\w.@+-]+\\/)+[\\w.@+-]*|\\b[\\w.-]+\\.(?:php|md|js|ts|json|vue|sql|log|txt|yml|yaml|css|html|sh)\\b'},
+        {kind: 'attr', source: '\\b[A-Za-z_][\\w.-]*(?==)'},
+        {kind: 'number', source: '\\b\\d+(?:\\.\\d+)?(?:%|ms|s|KB|MB|GB|k|M)?\\b'}
+      ]);
+    } else if (['html', 'xml', 'vue', 'svelte'].includes(ext)) {
+      entries = make([
+        {kind: 'comment', source: '<!--[\\s\\S]*?-->'},
+        {kind: 'tag', source: '<\\/?[A-Za-z][\\w:-]*|\\/?>'},
+        {kind: 'attr', source: '[A-Za-z_][\\w:-]*(?=\\s*=)'},
+        {kind: 'string', source: "'(?:\\\\.|[^'\\\\])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'number', source: '\\b\\d+(?:\\.\\d+)?\\b'}
+      ]);
+    } else if (['css', 'scss', 'less'].includes(ext)) {
+      entries = make([
+        {kind: 'comment', source: '\\/\\*[\\s\\S]*?\\*\\/'},
+        {kind: 'comment', source: '//[^\\n]*'},
+        {kind: 'string', source: "'(?:\\\\.|[^'\\\\])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'keyword', source: '@[\\w-]+|!important'},
+        {kind: 'attr', source: '[A-Za-z-]+(?=\\s*:)'},
+        {kind: 'number', source: '#[0-9A-Fa-f]{3,8}|\\b\\d+(?:\\.\\d+)?(?:px|em|rem|%|vh|vw|vmin|vmax|deg|s|ms)?\\b'}
+      ]);
+    } else if (['yml', 'yaml', 'toml'].includes(ext)) {
+      entries = make([
+        {kind: 'comment', source: '#[^\\n]*'},
+        {kind: 'string', source: "'(?:''|[^'])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'attr', source: '[A-Za-z_][\\w.-]*(?=\\s*[:=])'},
+        {kind: 'number', source: '\\b\\d+(?:\\.\\d+)?\\b'},
+        {kind: 'keyword', source: '\\b(?:true|false|null)\\b'}
+      ]);
+    } else if (ext && !['md', 'markdown', 'mdx', 'txt'].includes(ext)) {
+      entries = make([
+        {kind: 'comment', source: '\\/\\*[\\s\\S]*?\\*\\/'},
+        {kind: 'comment', source: '//[^\\n]*'},
+        {kind: 'string', source: "'(?:\\\\.|[^'\\\\])*'"},
+        {kind: 'string', source: '"(?:\\\\.|[^"\\\\])*"'},
+        {kind: 'number', source: '\\b(?:0x[0-9A-Fa-f]+|\\d+(?:\\.\\d+)?)\\b'},
+        {kind: 'keyword', source: `\\b(?:${CODE_KEYWORDS.c})\\b`}
+      ]);
+    }
+    CODE_PATTERN_CACHE.set(ext, entries);
+    return entries;
+  }
+
+  function scanCodeTokens(text, ext) {
+    const source = String(text ?? '').replace(/\r\n?/g, '\n');
+    const pattern = codePattern(String(ext || '').toLowerCase());
+    const tokens = [];
+    if (!pattern) {
+      if (source) tokens.push({kind: 'plain', text: source});
+      return tokens;
+    }
+    let last = 0;
+    for (const match of source.matchAll(pattern.regex)) {
+      if (match.index > last) tokens.push({kind: 'plain', text: source.slice(last, match.index)});
+      let kind = 'plain';
+      for (let i = 0; i < pattern.kinds.length; i += 1) {
+        if (match[i + 1] !== undefined) { kind = pattern.kinds[i]; break; }
+      }
+      tokens.push({kind, text: match[0]});
+      last = match.index + match[0].length;
+    }
+    if (last < source.length) tokens.push({kind: 'plain', text: source.slice(last)});
+    return tokens;
+  }
+
+  function tokenizeCode(text, ext) {
+    const source = String(text ?? '').replace(/\r\n?/g, '\n');
+    const tokens = scanCodeTokens(source, ext);
+    const lines = [[]];
+    for (const token of tokens) {
+      const chunks = token.text.split('\n');
+      chunks.forEach((chunk, index) => {
+        if (index > 0) lines.push([]);
+        if (chunk) lines[lines.length - 1].push({kind: token.kind, text: chunk});
+      });
+    }
+    if (lines.length > 1 && lines[lines.length - 1].length === 0 && source.endsWith('\n')) lines.pop();
+    return lines;
+  }
+
+  function appendTerminalTokens(container, text, mode = 'output') {
+    const tokens = scanCodeTokens(text, mode === 'command' ? 'sh' : 'terminal');
+    appendTokenSpans(container, tokens);
+  }
+
+  function appendTerminalOutput(container, text, {className = 'cx-pre', error = false} = {}) {
+    const pre = el('pre', `${className} cx-terminal-pre${error ? ' is-error' : ''}`);
+    appendTerminalTokens(pre, text, 'output');
+    container.append(pre);
+  }
+
+  function appendTokenSpans(container, tokens) {
+    for (const token of tokens || []) {
+      if (!token.text) continue;
+      if (token.kind && token.kind !== 'plain') container.append(el('span', `cx-tok-${token.kind}`, token.text));
+      else container.append(document.createTextNode(token.text));
+    }
+  }
+
+  function appendHighlightedCode(container, text, ext, {lineStart = 1} = {}) {
+    const lines = tokenizeCode(text, ext);
+    const box = el('div', 'cx-code-body');
+    const start = Number(lineStart) > 0 ? Number(lineStart) : 1;
+    const count = Math.max(lines.length, text ? 1 : 0);
+    for (let i = 0; i < count; i += 1) {
+      const row = el('div', 'cx-code-line');
+      row.append(el('span', 'cx-code-num', String(start + i)));
+      const code = el('span', 'cx-code-text');
+      appendTokenSpans(code, lines[i] || []);
+      row.append(code);
+      box.append(row);
+    }
+    container.append(box);
+  }
+
+  function appendDiffRows(container, rows, {cap = Infinity, onlyChanges = true, highlight = false, beforeTokens = null, afterTokens = null} = {}) {
+    const selected = onlyChanges ? rows.filter((row) => row.type !== 'same') : rows;
+    const shown = Number.isFinite(cap) ? Math.min(selected.length, cap) : selected.length;
+    for (let i = 0; i < shown; i += 1) {
+      const row = selected[i];
+      const sign = row.type === 'add' ? '+' : row.type === 'del' ? '-' : ' ';
+      const node = el('div', `cx-diff-row ${row.type === 'add' ? 'add' : row.type === 'del' ? 'del' : 'same'}`);
+      node.append(el('span', 'cx-diff-sign', sign));
+      node.append(el('span', 'cx-diff-num', String(row.type === 'del' ? (row.oldNum ?? '') : (row.newNum ?? ''))));
+      const code = el('span', 'cx-diff-code');
+      if (highlight) {
+        let tokens = null;
+        if (row.type === 'del' && row.oldIndex !== null && row.oldIndex !== undefined && beforeTokens) tokens = beforeTokens[row.oldIndex];
+        else if (row.type === 'add' && row.newIndex !== null && row.newIndex !== undefined && afterTokens) tokens = afterTokens[row.newIndex];
+        else if (row.type === 'same') {
+          tokens = (afterTokens && row.newIndex !== null && row.newIndex !== undefined ? afterTokens[row.newIndex] : null)
+            || (beforeTokens && row.oldIndex !== null && row.oldIndex !== undefined ? beforeTokens[row.oldIndex] : null);
+        }
+        if (tokens && tokens.length) appendTokenSpans(code, tokens);
+        else code.textContent = row.text;
+      } else {
+        code.textContent = row.text;
+      }
+      node.append(code);
+      container.append(node);
+    }
+    return selected.length > shown ? selected.length : 0;
+  }
+
+  function viewerDiff(beforeText, afterText, path, note = '') {
+    const ext = pathExtension(path);
+    const highlight = !isMarkdownPath(path) && Boolean(ext);
+    return {
+      rows: computeLineDiffRows(beforeText, afterText),
+      highlight,
+      beforeTokens: highlight ? tokenizeCode(beforeText, ext) : null,
+      afterTokens: highlight ? tokenizeCode(afterText, ext) : null,
+      note
+    };
+  }
+
+  function closeFileViewer() {
+    const viewer = $('fileViewer');
+    if (!viewer || viewer.hidden) return;
+    viewer.hidden = true;
+    document.body.classList.remove('cx-file-viewer-open');
+    const body = $('fileViewerBody');
+    if (body) body.textContent = '';
+    state.fileViewer = null;
+  }
+
+  function renderFileViewer() {
+    const view = state.fileViewer;
+    if (!view) return;
+    const {name, dir} = splitPath(view.path);
+    const ext = view.terminal ? 'terminal' : (pathExtension(view.path) || 'file');
+    const badge = $('fileViewerBadge');
+    if (badge) {
+      badge.textContent = view.badge ? view.badge.slice(0, 4).toUpperCase() : ext.slice(0, 4).toUpperCase();
+      badge.dataset.ext = ext;
+    }
+    const title = $('fileViewerTitle');
+    if (title) title.textContent = view.title || name || '文件';
+    const meta = $('fileViewerMeta');
+    if (meta) meta.textContent = [view.terminal ? '' : dir, view.meta].filter(Boolean).join(' · ');
+    const tabs = $('fileViewerTabs');
+    if (tabs) {
+      tabs.textContent = '';
+      tabs.hidden = view.modes.length <= 1;
+      for (const mode of view.modes) {
+        const button = el('button', 'cx-file-viewer-tab', mode.label);
+        button.type = 'button';
+        button.dataset.active = mode.id === view.mode ? '1' : '0';
+        button.setAttribute('role', 'tab');
+        button.setAttribute('aria-selected', mode.id === view.mode ? 'true' : 'false');
+        button.addEventListener('click', () => {
+          view.mode = mode.id;
+          renderFileViewer();
+        });
+        tabs.append(button);
+      }
+    }
+    const body = $('fileViewerBody');
+    if (!body) return;
+    body.textContent = '';
+    body.classList.toggle('is-md', view.mode === 'preview');
+    body.classList.toggle('is-terminal', view.mode === 'terminal');
+    const foot = $('fileViewerFoot');
+    if (foot) foot.textContent = '';
+    if (view.mode === 'terminal') {
+      const term = el('div', 'cx-terminal');
+      const cmd = el('div', 'cx-terminal-cmd');
+      cmd.append(el('span', 'cx-terminal-prompt', '$'));
+      const cmdText = el('span', 'cx-terminal-command-text');
+      appendTerminalTokens(cmdText, view.terminal.command || '', 'command');
+      cmd.append(cmdText);
+      term.append(cmd);
+      const output = el('pre', `cx-terminal-output${view.terminal.error ? ' is-error' : ''}`);
+      if (view.terminal.output) appendTerminalTokens(output, view.terminal.output, 'output');
+      else output.textContent = '（无输出）';
+      term.append(output);
+      body.append(term);
+      if (foot && view.terminal.note) foot.append(el('span', '', view.terminal.note));
+    } else if (view.mode === 'preview') {
+      const md = el('div', 'cx-md');
+      md.append(renderMarkdown(view.sourceText || ''));
+      body.append(md);
+      if (foot && view.sourceNote) foot.append(el('span', '', view.sourceNote));
+    } else if (view.mode === 'source') {
+      if (view.sourceText === null) body.append(el('div', 'cx-empty-body', '（无源码）'));
+      else appendHighlightedCode(body, view.sourceText, pathExtension(view.path), {lineStart: view.lineStart});
+      if (foot && view.sourceNote) foot.append(el('span', '', view.sourceNote));
+    } else if (view.mode === 'diff') {
+      const rows = view.diff?.rows || [];
+      if (rows.length) {
+        const box = el('div', 'cx-diff');
+        appendDiffRows(box, rows, {
+          onlyChanges: false,
+          highlight: Boolean(view.diff?.highlight),
+          beforeTokens: view.diff?.beforeTokens || null,
+          afterTokens: view.diff?.afterTokens || null
+        });
+        body.append(box);
+      } else {
+        body.append(el('div', 'cx-empty-body', '（无内容变化）'));
+      }
+      if (foot) {
+        const stats = diffStats(rows);
+        const note = [`+${countText(stats.added)} -${countText(stats.removed)}`, view.diff?.note].filter(Boolean).join(' · ');
+        foot.append(el('span', '', note));
+      }
+    }
+    if (foot) foot.append(el('span', '', 'Esc 关闭'));
+  }
+
+  function openFileViewer(options) {
+    const viewer = $('fileViewer');
+    if (!viewer) return;
+    const view = {
+      path: String(options.path || ''),
+      title: String(options.title || ''),
+      badge: String(options.badge || ''),
+      meta: String(options.meta || ''),
+      markdown: Boolean(options.markdown),
+      sourceText: options.sourceText === undefined ? null : options.sourceText,
+      sourceNote: String(options.sourceNote || ''),
+      lineStart: Number(options.lineStart) > 0 ? Number(options.lineStart) : 1,
+      diff: options.diff || null,
+      terminal: options.terminal || null,
+      modes: [],
+      mode: ''
+    };
+    if (view.terminal) view.modes.push({id: 'terminal', label: '终端'});
+    if (view.diff) view.modes.push({id: 'diff', label: '变更'});
+    if (view.markdown && view.sourceText !== null) view.modes.push({id: 'preview', label: '预览'});
+    if (view.sourceText !== null) view.modes.push({id: 'source', label: view.markdown ? '源码' : '代码'});
+    if (!view.modes.length) return;
+    view.mode = view.modes.some((mode) => mode.id === options.defaultMode) ? options.defaultMode : view.modes[0].id;
+    state.fileViewer = view;
+    renderFileViewer();
+    viewer.hidden = false;
+    document.body.classList.add('cx-file-viewer-open');
+  }
+
+  function toggleMdPreview(key) {
+    if (state.mdPreview.has(key)) state.mdPreview.delete(key);
+    else state.mdPreview.add(key);
   }
 
   function renderWriteCall(round, call, openKeys) {
@@ -3150,8 +5190,15 @@ ${session.projectName}` : ''}`;
     const args = fieldsOf(call);
     const path = args.path || '';
     const contents = args.contents;
-    const lines = splitLines(contents.text);
+    const afterText = contents.text;
+    const lines = splitLines(afterText);
     const totalLines = Math.max(lines.length, Number(args.contentsLines) || 0);
+    const change = state.fileChanges.get(key) || null;
+    const knownBefore = Boolean(change?.knownBefore);
+    const beforeText = knownBefore ? (change.before || '') : '';
+    const rows = computeLineDiffRows(beforeText, afterText);
+    const counts = diffStats(rows);
+    const markdown = isMarkdownPath(path);
     const pending = callIsPending(call);
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
@@ -3159,24 +5206,69 @@ ${session.projectName}` : ''}`;
     const details = makeFold('cx-card cx-file', key, {open: openKeys.has(key) || (firstTime && error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
+    const stats = [];
+    if (knownBefore) {
+      if (counts.added) stats.push({cls: 'add', text: `+${countText(counts.added)}`});
+      if (counts.removed) stats.push({cls: 'del', text: `-${countText(counts.removed)}`});
+      if (!counts.added && !counts.removed) stats.push({cls: 'muted', text: '无变更'});
+    } else {
+      stats.push({cls: 'add', text: `+${countText(totalLines)}`});
+    }
+    const meta = pending ? '写入中…' : (error ? '写入失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : ''));
+    const actions = [];
+    if (!pending && !error) {
+      if (markdown) {
+        actions.push({
+          label: state.mdPreview.has(key) ? '差异' : '预览',
+          title: '切换 Markdown 预览 / 变更差异',
+          onClick: (button) => {
+            toggleMdPreview(key);
+            button.textContent = state.mdPreview.has(key) ? '差异' : '预览';
+            refreshFoldBody(details);
+          }
+        });
+      }
+      actions.push({
+        label: '全屏',
+        title: '全屏查看（代码高亮 / 前后变更）',
+        onClick: () => openFileViewer({
+          path,
+          meta: `${countText(totalLines)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+          markdown,
+          sourceText: afterText,
+          sourceNote: contents.truncated ? `文件内容较长：显示前 ${countText(afterText.length)} / 共 ${countText(contents.length)} 字符（共 ${countText(totalLines)} 行）` : '',
+          lineStart: 1,
+          defaultMode: knownBefore ? 'diff' : (markdown ? 'preview' : 'source'),
+          diff: viewerDiff(beforeText, afterText, path, knownBefore ? '' : '未找到变更前内容，按新增内容展示')
+        })
+      });
+    }
     details.append(fileSummary({
       path,
-      stats: [{cls: 'add', text: `+${countText(totalLines)}`}],
-      meta: pending ? '写入中…' : (error ? '写入失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : '')),
-      metaState: pending ? 'waiting' : (error ? 'error' : '')
+      stats,
+      meta,
+      metaState: pending ? 'waiting' : (error ? 'error' : ''),
+      actions
     }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (!lines.length) container.append(el('div', 'cx-empty-body', pending ? '等待写入…' : '（空文件）'));
-      else {
+      if (!lines.length) {
+        container.append(el('div', 'cx-empty-body', pending ? '等待写入…' : '（空文件）'));
+      } else if (markdown && state.mdPreview.has(key)) {
+        const preview = el('div', 'cx-md cx-md-doc-preview');
+        preview.append(renderMarkdown(afterText));
+        container.append(preview);
+      } else if (!rows.some((row) => row.type !== 'same')) {
+        container.append(el('div', 'cx-empty-body', '（内容无变化）'));
+      } else {
         const diff = el('div', 'cx-diff');
-        appendDiffLines(diff, lines, '+', 1);
+        const more = appendDiffRows(diff, rows, {onlyChanges: true, cap: LINE_CAP});
         container.append(diff);
-        if (totalLines > LINE_CAP) appendNote(container, `仅预览前 ${countText(LINE_CAP)} 行，共 ${countText(totalLines)} 行`);
+        if (more) appendNote(container, `仅预览前 ${countText(LINE_CAP)} 行变更，共 ${countText(more)} 行变更`);
       }
-      if (contents.truncated) appendNote(container, `文件内容较长：仅显示前 ${countText(contents.text.length)} / 共 ${countText(contents.length)} 字符（共 ${countText(totalLines)} 行）`);
+      if (contents.truncated) appendNote(container, `文件内容较长：仅显示前 ${countText(afterText.length)} / 共 ${countText(contents.length)} 字符（共 ${countText(totalLines)} 行）`);
       if (error && call.result?.text) {
         container.append(el('div', 'cx-section-label', '错误'));
         const err = el('pre', 'cx-error-text');
@@ -3191,9 +5283,13 @@ ${session.projectName}` : ''}`;
     const key = callKey(round, call);
     const args = fieldsOf(call);
     const path = args.path || '';
-    const oldLines = splitLines(args.oldString.text);
-    const newLines = splitLines(args.newString.text);
-    const diff = computeLineDiff(oldLines, newLines);
+    const change = state.fileChanges.get(key) || null;
+    const fullKnown = Boolean(change && change.before !== null && change.after !== null);
+    const beforeText = fullKnown ? change.before : args.oldString.text;
+    const afterText = fullKnown ? change.after : args.newString.text;
+    const rows = computeLineDiffRows(beforeText, afterText);
+    const counts = diffStats(rows);
+    const markdown = isMarkdownPath(path);
     const pending = callIsPending(call);
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
@@ -3202,29 +5298,69 @@ ${session.projectName}` : ''}`;
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const stats = [];
-    if (diff.added.length) stats.push({cls: 'add', text: `+${countText(diff.added.length)}`});
-    if (diff.removed.length) stats.push({cls: 'del', text: `-${countText(diff.removed.length)}`});
+    if (counts.added) stats.push({cls: 'add', text: `+${countText(counts.added)}`});
+    if (counts.removed) stats.push({cls: 'del', text: `-${countText(counts.removed)}`});
     stats.push({cls: 'muted', text: args.replaceAll ? '全部替换' : '替换'});
+    const meta = pending ? '替换中…' : (error ? '替换失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : ''));
+    const actions = [];
+    if (!pending && !error) {
+      if (markdown) {
+        actions.push({
+          label: state.mdPreview.has(key) ? '差异' : '预览',
+          title: '切换 Markdown 预览 / 变更差异',
+          onClick: (button) => {
+            toggleMdPreview(key);
+            button.textContent = state.mdPreview.has(key) ? '差异' : '预览';
+            refreshFoldBody(details);
+          }
+        });
+      }
+      actions.push({
+        label: '全屏',
+        title: '全屏查看（代码高亮 / 前后变更）',
+        onClick: () => openFileViewer({
+          path,
+          meta: `${args.replaceAll ? '全部替换' : '替换'}${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+          markdown,
+          sourceText: afterText,
+          sourceNote: fullKnown ? '' : '未读取到完整文件，源码视图仅显示替换后的新片段',
+          lineStart: 1,
+          defaultMode: 'diff',
+          diff: viewerDiff(beforeText, afterText, path, fullKnown ? '基于已读取的完整文件内容' : '按替换片段展示前后变更')
+        })
+      });
+    }
     details.append(fileSummary({
       path,
       stats,
-      meta: pending ? '替换中…' : (error ? '替换失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : '')),
-      metaState: pending ? 'waiting' : (error ? 'error' : '')
+      meta,
+      metaState: pending ? 'waiting' : (error ? 'error' : ''),
+      actions
     }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (!diff.added.length && !diff.removed.length) {
+      if (markdown && state.mdPreview.has(key)) {
+        const preview = el('div', 'cx-md cx-md-doc-preview');
+        preview.append(renderMarkdown(afterText));
+        container.append(preview);
+        if (!fullKnown) appendNote(container, '未读取到完整文件，仅预览替换后的新片段');
+      } else if (!rows.some((row) => row.type !== 'same')) {
         container.append(el('div', 'cx-empty-body', '（替换前后完全一致）'));
       } else {
         const box = el('div', 'cx-diff');
-        if (diff.removed.length) appendDiffLines(box, diff.removed, '-', diff.prefix + 1);
-        if (diff.added.length) appendDiffLines(box, diff.added, '+', diff.prefix + 1);
+        const more = appendDiffRows(box, rows, {onlyChanges: true, cap: LINE_CAP});
         container.append(box);
+        if (more) appendNote(container, `仅预览前 ${countText(LINE_CAP)} 行变更，共 ${countText(more)} 行变更`);
         const notes = [];
-        if (diff.prefix > 0) notes.push(`第 ${diff.prefix + 1} 行起变更`);
+        const firstChange = rows.find((row) => row.type !== 'same');
+        if (firstChange) {
+          const line = firstChange.type === 'del' ? firstChange.oldNum : firstChange.newNum;
+          if (line && line > 1) notes.push(`第 ${line} 行起变更`);
+        }
         if (args.replaceAll) notes.push('replace_all：全部匹配位置替换');
+        if (!fullKnown) notes.push('未读取到完整文件，按替换片段展示');
         if (notes.length) appendNote(container, notes.join(' · '));
       }
       if (args.oldString.truncated || args.newString.truncated) {
@@ -3275,6 +5411,7 @@ ${session.projectName}` : ''}`;
     const path = args.path || '';
     const text = call.result?.text || '';
     const lines = splitLines(text);
+    const markdown = isMarkdownPath(path);
     const pending = callIsPending(call);
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
@@ -3284,6 +5421,7 @@ ${session.projectName}` : ''}`;
     else if (error) details.dataset.state = 'error';
     const offset = args.offset > 0 ? args.offset : 0;
     const limit = args.limit > 0 ? args.limit : 0;
+    const startLine = offset > 0 ? offset : 1;
     const hints = [];
     if (pending) hints.push('读取中…');
     else if (error) hints.push('读取失败');
@@ -3296,9 +5434,37 @@ ${session.projectName}` : ''}`;
       }
       if (call.durationMs !== null && call.durationMs !== undefined) hints.push(durationText(call.durationMs));
     }
+    const actions = [];
+    if (!pending && !error) {
+      if (markdown && lines.length) {
+        actions.push({
+          label: state.mdPreview.has(key) ? '源码' : '预览',
+          title: '切换 Markdown 预览 / 源码',
+          onClick: (button) => {
+            toggleMdPreview(key);
+            button.textContent = state.mdPreview.has(key) ? '源码' : '预览';
+            refreshFoldBody(details);
+          }
+        });
+      }
+      actions.push({
+        label: '全屏',
+        title: markdown ? '全屏查看（Markdown 预览 / 源码）' : '全屏查看（代码语法高亮）',
+        onClick: () => openFileViewer({
+          path,
+          meta: `${countText(lines.length)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+          markdown,
+          sourceText: text,
+          sourceNote: call.result?.truncated ? `内容较长：显示前 ${countText(text.length)} / 共 ${countText(call.result.length)} 字符` : '',
+          lineStart: startLine,
+          defaultMode: markdown ? 'preview' : 'source'
+        })
+      });
+    }
     details.append(fileSummary({
       path,
-      stats: [{cls: 'muted', text: hints.join(' · ')}]
+      stats: [{cls: 'muted', text: hints.join(' · ')}],
+      actions
     }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
@@ -3314,9 +5480,16 @@ ${session.projectName}` : ''}`;
         container.append(el('div', 'cx-empty-body', pending ? '等待读取结果…' : '（空文件）'));
         return;
       }
+      if (markdown && state.mdPreview.has(key)) {
+        const preview = el('div', 'cx-md cx-md-doc-preview');
+        preview.append(renderMarkdown(text));
+        container.append(preview);
+        if (offset || limit) appendNote(container, `预览仅包含本次读取范围（第 ${countText(startLine)} 行起）`);
+        if (call.result?.truncated) appendNote(container, `内容较长：显示前 ${countText(text.length)} / 共 ${countText(call.result.length)} 字符`);
+        return;
+      }
       const box = el('div', 'cx-code-body');
       const shown = Math.min(lines.length, LINE_CAP);
-      const startLine = offset > 0 ? offset : 1;
       for (let i = 0; i < shown; i += 1) {
         const row = el('div', 'cx-code-line');
         row.append(el('span', 'cx-code-num', String(startLine + i)));
@@ -3336,6 +5509,7 @@ ${session.projectName}` : ''}`;
     const commandField = args.command;
     const command = commandField.text;
     const description = String(args.description ?? '').trim();
+    const resultText = call.result?.text || '';
     const pending = callIsPending(call);
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
@@ -3344,12 +5518,35 @@ ${session.projectName}` : ''}`;
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const status = toolStatusMeta(call);
+    const actions = [];
+    if (command || resultText) {
+      actions.push({
+        label: '全屏',
+        title: '全屏查看终端（命令与输出高亮）',
+        onClick: () => openFileViewer({
+          title: description || firstNonEmptyLine(command) || '终端命令',
+          badge: 'TERM',
+          meta: status.text,
+          defaultMode: 'terminal',
+          terminal: {
+            command,
+            output: resultText,
+            error,
+            note: [
+              commandField.truncated ? `命令较长：显示前 ${countText(command.length)} / 共 ${countText(commandField.length)} 字符` : '',
+              call.result?.truncated ? `输出较长：显示前 ${countText(resultText.length)} / 共 ${countText(call.result.length)} 字符` : ''
+            ].filter(Boolean).join(' · ')
+          }
+        })
+      });
+    }
     details.append(cardSummary({
       icon: 'terminal',
       title: description || firstNonEmptyLine(command) || '命令',
       sub: description ? firstNonEmptyLine(command) : '',
       meta: status.text,
-      metaState: status.state
+      metaState: status.state,
+      actions
     }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
@@ -3357,17 +5554,26 @@ ${session.projectName}` : ''}`;
     state.folds.set(key, (container) => {
       if (command) {
         const cmd = el('div', 'cx-shell-cmd');
-        cmd.textContent = command;
+        cmd.append(el('span', 'cx-shell-prompt', '$'));
+        const cmdText = el('span', 'cx-shell-command');
+        appendTerminalTokens(cmdText, command, 'command');
+        cmd.append(cmdText);
         container.append(cmd);
       }
-      const resultText = call.result?.text || '';
-      if (pending && !resultText) container.append(el('div', 'cx-empty-body', '等待命令输出…'));
-      else if (error) {
-        const err = el('pre', 'cx-error-text');
-        err.textContent = resultText || '（无输出）';
-        container.append(err);
+      if (pending && !resultText) {
+        container.append(el('div', 'cx-empty-body', '等待命令输出…'));
+      } else if (error) {
+        if (resultText) appendTerminalOutput(container, resultText, {className: 'cx-error-text', error: true});
+        else {
+          const err = el('pre', 'cx-error-text');
+          err.textContent = '（无输出）';
+          container.append(err);
+        }
+      } else if (!resultText) {
+        const empty = el('div', 'cx-empty-body', '（无输出）');
+        container.append(empty);
       } else {
-        appendPre(container, resultText || '（无输出）');
+        appendTerminalOutput(container, resultText);
       }
       if (commandField.truncated) appendNote(container, `命令较长：显示前 ${countText(command.length)} / 共 ${countText(commandField.length)} 字符`);
       if (call.result?.truncated) appendNote(container, `输出较长：显示前 ${countText(resultText.length)} / 共 ${countText(call.result.length)} 字符`);
@@ -4021,12 +6227,117 @@ ${session.projectName}` : ''}`;
     card._locateTimer = setTimeout(() => card.classList.remove('is-located'), 1500);
   }
 
-  // Floating shortcuts on the detail page: "回到顶部" when scrolled down and
-  // "回到最新" when away from the bottom (carries the live state on phones).
+  function loadJumpPosition() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(JUMP_POSITION_STORAGE) || 'null');
+      if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+        return {left: Number(saved.left), top: Number(saved.top)};
+      }
+    } catch { /* storage is optional */ }
+    return null;
+  }
+
+  function applyJumpPosition() {
+    const stack = $('jumpStack');
+    if (!stack) return;
+    if (!state.jumpPosition) {
+      stack.style.removeProperty('left');
+      stack.style.removeProperty('top');
+      stack.style.removeProperty('right');
+      stack.style.removeProperty('bottom');
+      return;
+    }
+    const rect = stack.getBoundingClientRect();
+    const width = rect.width || 40;
+    const height = rect.height || 86;
+    const margin = 8;
+    const left = Math.max(margin, Math.min(window.innerWidth - width - margin, state.jumpPosition.left));
+    const top = Math.max(margin, Math.min(window.innerHeight - height - margin, state.jumpPosition.top));
+    state.jumpPosition = {left: Math.round(left), top: Math.round(top)};
+    stack.style.left = `${state.jumpPosition.left}px`;
+    stack.style.top = `${state.jumpPosition.top}px`;
+    stack.style.right = 'auto';
+    stack.style.bottom = 'auto';
+  }
+
+  function setupJumpDrag() {
+    const stack = $('jumpStack');
+    if (!stack) return;
+    let drag = null;
+    let suppressClick = false;
+    const onMove = (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) < 6) return;
+      drag.moved = true;
+      stack.dataset.dragging = '1';
+      event.preventDefault();
+      const margin = 8;
+      const left = Math.max(margin, Math.min(window.innerWidth - drag.width - margin, drag.left + dx));
+      const top = Math.max(margin, Math.min(window.innerHeight - drag.height - margin, drag.top + dy));
+      stack.style.left = `${Math.round(left)}px`;
+      stack.style.top = `${Math.round(top)}px`;
+      stack.style.right = 'auto';
+      stack.style.bottom = 'auto';
+    };
+    const finish = (event) => {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      const moved = drag.moved;
+      drag = null;
+      stack.dataset.dragging = '0';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      try { stack.releasePointerCapture?.(event.pointerId); } catch { /* optional */ }
+      if (!moved) return;
+      const rect = stack.getBoundingClientRect();
+      state.jumpPosition = {left: Math.round(rect.left), top: Math.round(rect.top)};
+      try { localStorage.setItem(JUMP_POSITION_STORAGE, JSON.stringify(state.jumpPosition)); } catch { /* storage is optional */ }
+      suppressClick = true;
+      setTimeout(() => { suppressClick = false; }, 80);
+    };
+    stack.addEventListener('pointerdown', (event) => {
+      if (event.button !== undefined && event.button !== 0) return;
+      const rect = stack.getBoundingClientRect();
+      drag = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        left: rect.left,
+        top: rect.top,
+        width: rect.width || 40,
+        height: rect.height || 86,
+        moved: false
+      };
+      try { stack.setPointerCapture(event.pointerId); } catch { /* optional */ }
+      window.addEventListener('pointermove', onMove, {passive: false});
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    });
+    stack.addEventListener('click', (event) => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      event.preventDefault();
+      event.stopPropagation();
+    }, true);
+    stack.addEventListener('dragstart', (event) => event.preventDefault());
+  }
+
+  // Floating arrow-only shortcuts on the detail page: up when scrolled down,
+  // down when away from the bottom (live state is exposed through data/title).
   function updateJump() {
     const topButton = $('jumpTop');
     const latestButton = $('jumpLatest');
     if (!topButton || !latestButton) return;
+    topButton.textContent = '↑';
+    topButton.dataset.live = '0';
+    topButton.setAttribute('aria-label', '回到顶部');
+    topButton.title = '回到顶部（拖动可移动位置）';
+    latestButton.textContent = '↓';
+    latestButton.dataset.live = '0';
+    latestButton.setAttribute('aria-label', '回到最新');
+    latestButton.title = '回到最新（拖动可移动位置）';
     const trace = state.data?.trace;
     const listPage = isMobileView() && state.pane === 'list';
     if (!trace || listPage) {
@@ -4043,14 +6354,12 @@ ${session.projectName}` : ''}`;
       return;
     }
     latestButton.hidden = false;
-    latestButton.textContent = '';
     const live = trace.live;
     if (live && live.state !== 'idle') {
-      latestButton.append(spinnerSpan());
       const label = live.state === 'model' ? '思考中' : live.state === 'tool' ? '等待工具' : '执行中';
-      latestButton.append(el('span', '', `${label} · 回到最新`));
-    } else {
-      latestButton.append(el('span', '', '↓ 回到最新'));
+      latestButton.dataset.live = '1';
+      latestButton.setAttribute('aria-label', `回到最新（${label}）`);
+      latestButton.title = `回到最新（${label}，拖动可移动位置）`;
     }
   }
 
@@ -4081,6 +6390,7 @@ ${session.projectName}` : ''}`;
     const timeline = $('timeline');
     const openKeys = new Set([...timeline.querySelectorAll('details[data-fold][open]')].map((node) => node.dataset.fold));
     state.folds.clear();
+    state.fileChanges = buildFileChanges(trace);
     const fragment = document.createDocumentFragment();
     for (const step of trace.steps || []) {
       if (step.kind === 'user') fragment.append(renderUserStep(step));
@@ -4099,6 +6409,7 @@ ${session.projectName}` : ''}`;
   }
 
   function hideTrace() {
+    closeFileViewer();
     $('summary').hidden = true;
     $('summary').textContent = '';
     $('subagentBar').hidden = true;
@@ -4127,6 +6438,13 @@ ${session.projectName}` : ''}`;
       state.selected = selected;
       state.seen.clear();
       state.folds.clear();
+      state.mdPreview.clear();
+      state.fileChanges = new Map();
+      state.queueEditing = '';
+      state.queueDrafts.clear();
+      state.queueBusy = '';
+      state.queueError = '';
+      closeFileViewer();
     }
     renderCrumb(data);
     const trace = data.trace;
@@ -4172,6 +6490,7 @@ ${session.projectName}` : ''}`;
       }
     }
     renderAskDock();
+    renderComposerQueue();
     renderTimeline(trace);
     if (askFocus) {
       const formNode = [...document.querySelectorAll('.cx-ask-form, #askDock')].find((node) => (node.dataset.callId || '') === askFocus.callId);
@@ -4230,6 +6549,8 @@ ${session.projectName}` : ''}`;
   // ---------- wiring ----------
   function wire() {
     setupSelectPickers();
+    try { state.composerCollapsed = localStorage.getItem(COMPOSER_COLLAPSED_STORAGE) === '1'; } catch { /* storage is optional */ }
+    applyComposerCollapsed();
     const follow = $('followToggle');
     follow.checked = state.follow;
     follow.addEventListener('change', () => {
@@ -4267,6 +6588,10 @@ ${session.projectName}` : ''}`;
       if (nav?.parent?.conversationId) returnToMain(nav);
     });
     $('sidebarToggle').addEventListener('click', handleSidebarToggle);
+    for (const button of document.querySelectorAll('.cx-theme-toggle')) button.addEventListener('click', toggleTheme);
+    state.jumpPosition = loadJumpPosition();
+    setupJumpDrag();
+    applyJumpPosition();
 
     composerSlash = setupSlashMenu({
       input: $('composerInput'),
@@ -4288,6 +6613,7 @@ ${session.projectName}` : ''}`;
       input: $('composerFullscreenInput'),
       menu: $('composerFullscreenSlash'),
       includeModes: true,
+      allow: () => state.fullscreenMode !== 'queue',
       onMode: (modeId) => {
         if (state.fullscreenMode === 'newSession') {
           state.newSessionMode = modeId;
@@ -4324,7 +6650,34 @@ ${session.projectName}` : ''}`;
       optionsFor: () => loadOptions({workspace: $('newSessionWorkspace')?.value || state.newSessionWorkspace})
     });
 
-    $('newSessionOpen').addEventListener('click', openNewSession);
+    $('newSessionOpen').addEventListener('click', () => openNewSession());
+    $('newProjectGroup').addEventListener('click', () => openProjectGroupModal({mode: 'create'}));
+    $('projectCollapseAll').addEventListener('click', toggleAllProjects);
+    $('projectGroupClose').addEventListener('click', closeProjectGroupModal);
+    $('projectGroupCancel').addEventListener('click', closeProjectGroupModal);
+    $('projectGroupBackdrop').addEventListener('click', closeProjectGroupModal);
+    $('projectGroupSubmit').addEventListener('click', submitProjectGroupModal);
+    $('projectGroupName').addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); submitProjectGroupModal(); }
+      else if (event.key === 'Escape') { event.preventDefault(); closeProjectGroupModal(); }
+    });
+    $('projectGroupModal').addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeProjectGroupModal();
+    });
+    $('confirmClose').addEventListener('click', closeConfirmDialog);
+    $('confirmCancel').addEventListener('click', closeConfirmDialog);
+    $('confirmBackdrop').addEventListener('click', closeConfirmDialog);
+    $('confirmSubmit').addEventListener('click', submitConfirmDialog);
+    $('confirmModal').addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeConfirmDialog();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      if (projectMenuUi.layer && !projectMenuUi.layer.hidden) closeProjectMenu();
+    });
     $('newSessionClose').addEventListener('click', closeNewSession);
     $('newSessionCancel').addEventListener('click', closeNewSession);
     $('newSessionBackdrop').addEventListener('click', closeNewSession);
@@ -4479,6 +6832,8 @@ ${session.projectName}` : ''}`;
     $('composerSend').addEventListener('click', () => sendComposerMessage());
     $('composerStop').addEventListener('click', stopConversation);
     $('composerExpand').addEventListener('click', openFullscreenInput);
+    $('composerFold').addEventListener('click', () => setComposerCollapsed(true));
+    $('composerUnfold').addEventListener('click', () => setComposerCollapsed(false));
     $('composerFullscreenClose').addEventListener('click', () => closeFullscreenInput());
     const fullscreenInput = $('composerFullscreenInput');
     fullscreenInput.addEventListener('input', () => {
@@ -4490,6 +6845,10 @@ ${session.projectName}` : ''}`;
       if (state.fullscreenMode === 'newSession') {
         const source = $('newSessionPrompt');
         if (source) source.value = fullscreenInput.value;
+      } else if (state.fullscreenMode === 'queue') {
+        const turnId = state.fullscreenQueueTurnId;
+        if (turnId) state.queueDrafts.set(turnId, fullscreenInput.value);
+        updateFullscreenAction();
       }
     });
     fullscreenInput.addEventListener('keydown', (event) => {
@@ -4506,11 +6865,22 @@ ${session.projectName}` : ''}`;
       }
     });
     $('composerFullscreenSend').addEventListener('click', sendFullscreenMessage);
+    $('fileViewerClose').addEventListener('click', closeFileViewer);
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !state.fileViewer) return;
+      event.preventDefault();
+      closeFileViewer();
+    });
     syncComposerHeight();
     updateComposer();
 
     setInterval(updateTimers, 250);
-    addEventListener('resize', scheduleJump);
+    addEventListener('resize', () => {
+      applySidebarWidth();
+      updateCloseListButton();
+      applyJumpPosition();
+      scheduleJump();
+    });
   }
 
   initSidebar();

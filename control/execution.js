@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import {createHash} from 'node:crypto';
-import {sqlite, quoteText} from './database.js';
+import {sqlite, quoteText, quoteIdent} from './database.js';
 
 // Live execution trace for the console's standalone 执行过程 page.
 //
@@ -1083,6 +1083,39 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
   };
 }
 
+export async function deleteExecutionConversations(dbPath, conversationIds) {
+  const ids = [...new Set((Array.isArray(conversationIds) ? conversationIds : [])
+    .map((id) => String(id || '').trim())
+    .filter(validConversationId))];
+  if (!ids.length) return {deleted: []};
+  const tableRows = await sqlite(dbPath, "SELECT name FROM sqlite_master WHERE type='table';", {
+    readonly: true, json: true, timeout: 10000, busyTimeout: 5000
+  }).then(parseRows);
+  const tables = new Set(tableRows.map((row) => String(row.name || '')));
+  const list = ids.map(quoteText).join(', ');
+  const runScope = `(SELECT run_id FROM runs WHERE conversation_id IN (${list}))`;
+  const roundScope = `(SELECT round_id FROM tool_rounds WHERE run_id IN ${runScope})`;
+  const statements = ['PRAGMA foreign_keys=ON;', 'PRAGMA defer_foreign_keys=ON;', 'BEGIN IMMEDIATE;'];
+  const del = (table, where) => {
+    if (tables.has(table)) statements.push(`DELETE FROM ${quoteIdent(table)} WHERE ${where};`);
+  };
+  if (tables.has('runs') && tables.has('tool_rounds') && tables.has('tool_round_calls')) {
+    del('tool_round_calls', `round_id IN ${roundScope}`);
+  }
+  if (tables.has('runs') && tables.has('tool_rounds')) {
+    del('tool_rounds', `run_id IN ${runScope}`);
+  }
+  del('runs', `conversation_id IN (${list})`);
+  del('checkpoint_messages', `conversation_id IN (${list})`);
+  del('input_anchors', `conversation_id IN (${list})`);
+  del('conversation_checkpoints', `conversation_id IN (${list})`);
+  del('messages', `conversation_id IN (${list})`);
+  del('conversations', `conversation_id IN (${list})`);
+  statements.push('COMMIT;');
+  await sqlite(dbPath, statements.join('\n'), {timeout: 15000, busyTimeout: 10000});
+  return {deleted: ids};
+}
+
 export async function readExecutionState(dbPath, {conversation = '', now = Date.now(), limit = PROJECT_LIMIT_DEFAULT} = {}) {
   if (!fs.existsSync(dbPath)) return {exists: false, selected: null, projects: [], active: [], trace: null, now};
   let loaded;
@@ -1145,7 +1178,8 @@ export function executionEtag(state) {
     active: state.active,
     trace: state.trace,
     mode: state.mode ?? null,
-    interactions: state.interactions || []
+    interactions: state.interactions || [],
+    queue: state.queue || null
   });
   return createHash('sha1').update(payload).digest('hex').slice(0, 24);
 }

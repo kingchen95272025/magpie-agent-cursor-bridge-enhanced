@@ -19,6 +19,7 @@ import {
   readExecutionTrace,
   readExecutionState,
   executionEtag,
+  deleteExecutionConversations,
   extractUserQuery,
   toolSummary,
   promptsMatch,
@@ -656,12 +657,27 @@ INSERT INTO messages VALUES ('conv-answer', 'cursor-root:dup:1', 'assistant', 'a
   assert.deepEqual(round.calls, []);
 });
 
+test('deleteExecutionConversations removes a conversation and its child rows', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  const result = await deleteExecutionConversations(layout.dbPath, ['conv-run']);
+  assert.deepEqual(result.deleted, ['conv-run']);
+  const state = await readExecutionState(layout.dbPath);
+  const ids = state.projects.flatMap((project) => project.sessions.map((session) => session.id));
+  assert.equal(ids.includes('conv-run'), false);
+  const other = await readExecutionState(layout.dbPath, {conversation: 'conv-model'});
+  assert.equal(other.trace.conversation.id, 'conv-model');
+  assert.deepEqual(await deleteExecutionConversations(layout.dbPath, ['bad id!']), {deleted: []});
+});
+
 test('execution server control endpoints drive Agent Host and merge pending questions', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-control-ws-'));
   t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
   const calls = [];
   let watch = {interactions: [], version: 0, error: ''};
+  let queueState = {turns: [], queueRevision: 0};
+  let queueEdited = true;
   const models = [
     {
       id: 'm1', name: 'Model One',
@@ -699,6 +715,21 @@ test('execution server control endpoints drive Agent Host and merge pending ques
       calls.push({kind: 'respond', args});
       return {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'};
     },
+    listQueuedTurns: async ({sessionId}) => {
+      calls.push({kind: 'queue-list', sessionId});
+      return queueState;
+    },
+    editQueuedTurn: async (args) => { calls.push({kind: 'queue-edit', args}); return {edited: queueEdited}; },
+    cancelQueuedTurn: async (args) => { calls.push({kind: 'queue-cancel', args}); return {cancelled: true}; },
+    reorderQueuedTurns: async (args) => { calls.push({kind: 'queue-reorder', args}); return {ok: true}; },
+    sendQueuedTurnNow: async (args) => {
+      calls.push({kind: 'queue-send-now', args});
+      return {turnId: 'turn-now', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_INTERRUPTED'};
+    },
+    deleteSessions: async ({sessionIds}) => {
+      calls.push({kind: 'delete-sessions', sessionIds});
+      return {results: sessionIds.map((sessionId) => ({sessionId, error: ''}))};
+    },
     interactionsFor: (id) => ({interactions: watch.interactions, version: watch.version, error: watch.error, id}),
     close: () => {}
   };
@@ -719,6 +750,7 @@ test('execution server control endpoints drive Agent Host and merge pending ques
   // bridge.db itself is unchanged.
   const first = JSON.parse((await request(port, {path: '/api/execution/state?conversation=conv-run', headers})).body);
   assert.deepEqual(first.interactions, []);
+  assert.deepEqual(first.queue, {turns: [], queueRevision: 0});
   const interaction = {
     interactionId: 'turn-9:2', turnId: 'turn-9', queryId: 2, toolCallId: 'call_ask',
     kind: 'ask_question', title: '偏好', questions: [{id: 'q1', prompt: '选哪个', allowMultiple: false, options: [{id: 'a', label: '甲'}]}]
@@ -731,6 +763,14 @@ test('execution server control endpoints drive Agent Host and merge pending ques
   assert.deepEqual(changed.interactions, [interaction]);
   const stable = JSON.parse((await request(port, {path: `/api/execution/state?conversation=conv-run&etag=${changed.etag}`, headers})).body);
   assert.equal(stable.unchanged, true);
+  queueState = {
+    turns: [{turnId: 'qt-1', kind: 'user_message', text: '排队消息', messageId: 'msg-q1', mode: 'AGENT_MODE_AGENT', held: false}],
+    queueRevision: 2
+  };
+  const queueChanged = JSON.parse((await request(port, {path: `/api/execution/state?conversation=conv-run&etag=${stable.etag}`, headers})).body);
+  assert.equal(queueChanged.unchanged, undefined);
+  assert.deepEqual(queueChanged.queue, queueState);
+  assert.notEqual(queueChanged.etag, stable.etag);
 
   const badNew = await request(port, {method: 'POST', path: '/api/execution/sessions/new', headers, body: JSON.stringify({workspace, mode: 'ask'})});
   assert.equal(badNew.status, 400);
@@ -774,6 +814,53 @@ test('execution server control endpoints drive Agent Host and merge pending ques
   assert.deepEqual(followSend.args.skills, ['foo']);
   assert.deepEqual(followSend.args.commands, ['cmd']);
 
+  const queueEdit = await request(port, {
+    method: 'POST', path: '/api/execution/queue/edit', headers,
+    body: JSON.stringify({conversation: 'conv-run', turnId: 'qt-1', text: '修改后的排队消息'})
+  });
+  assert.equal(queueEdit.status, 200);
+  assert.equal(JSON.parse(queueEdit.body).edited, true);
+  assert.deepEqual(calls.filter((call) => call.kind === 'queue-edit').at(-1).args, {
+    sessionId: 'conv-run', turnId: 'qt-1', text: '修改后的排队消息'
+  });
+  const badQueueEdit = await request(port, {
+    method: 'POST', path: '/api/execution/queue/edit', headers,
+    body: JSON.stringify({conversation: 'conv-run', turnId: 'qt-1', text: ' '})
+  });
+  assert.equal(badQueueEdit.status, 400);
+  queueEdited = false;
+  const goneQueueEdit = await request(port, {
+    method: 'POST', path: '/api/execution/queue/edit', headers,
+    body: JSON.stringify({conversation: 'conv-run', turnId: 'qt-1', text: '晚了'})
+  });
+  assert.equal(goneQueueEdit.status, 409);
+  queueEdited = true;
+  const queueCancel = await request(port, {
+    method: 'POST', path: '/api/execution/queue/cancel', headers,
+    body: JSON.stringify({conversation: 'conv-run', turnId: 'qt-1'})
+  });
+  assert.equal(queueCancel.status, 200);
+  assert.equal(JSON.parse(queueCancel.body).cancelled, true);
+  assert.deepEqual(calls.filter((call) => call.kind === 'queue-cancel').at(-1).args, {sessionId: 'conv-run', turnId: 'qt-1'});
+  const queueReorder = await request(port, {
+    method: 'POST', path: '/api/execution/queue/reorder', headers,
+    body: JSON.stringify({conversation: 'conv-run', turnIds: ['qt-2', 'qt-1']})
+  });
+  assert.equal(queueReorder.status, 200);
+  assert.deepEqual(calls.filter((call) => call.kind === 'queue-reorder').at(-1).args, {sessionId: 'conv-run', turnIds: ['qt-2', 'qt-1']});
+  const queueNow = await request(port, {
+    method: 'POST', path: '/api/execution/queue/send-now', headers,
+    body: JSON.stringify({conversation: 'conv-run', turnId: 'qt-1'})
+  });
+  assert.equal(queueNow.status, 200);
+  assert.deepEqual(JSON.parse(queueNow.body), {ok: true, turnId: 'turn-now', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_INTERRUPTED'});
+  assert.deepEqual(calls.filter((call) => call.kind === 'queue-send-now').at(-1).args, {sessionId: 'conv-run', turnId: 'qt-1'});
+  const badQueueNow = await request(port, {
+    method: 'POST', path: '/api/execution/queue/send-now', headers,
+    body: JSON.stringify({conversation: 'conv-run', turnId: 'bad id!'})
+  });
+  assert.equal(badQueueNow.status, 400);
+
   const interrupted = await request(port, {
     method: 'POST', path: '/api/execution/interrupt', headers,
     body: JSON.stringify({conversation: 'conv-run'})
@@ -800,6 +887,28 @@ test('execution server control endpoints drive Agent Host and merge pending ques
     sessionId: 'conv-run', interactionId: 'turn-9:2', queryId: 2,
     answers: [{questionId: 'q1', selectedOptionIds: ['a'], freeformText: ''}]
   });
+
+  const noConfirm = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: 'conv-extra'})
+  });
+  assert.equal(noConfirm.status, 400);
+  const runningDelete = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: 'conv-run', confirm: true})
+  });
+  assert.equal(runningDelete.status, 409);
+  const deletedSession = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: 'conv-extra', confirm: true})
+  });
+  assert.equal(deletedSession.status, 200);
+  const deletedBody = JSON.parse(deletedSession.body);
+  assert.equal(deletedBody.ok, true);
+  assert.deepEqual(deletedBody.deleted, ['conv-extra']);
+  assert.deepEqual(calls.filter((call) => call.kind === 'delete-sessions').at(-1).sessionIds, ['conv-extra']);
+  const afterDelete = JSON.parse((await request(port, {path: '/api/execution/state', headers})).body);
+  assert.equal(afterDelete.projects.flatMap((project) => project.sessions.map((session) => session.id)).includes('conv-extra'), false);
 });
 
 test('bridge settings validate the execution port and reserved remote link', () => {
@@ -1167,9 +1276,16 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(server, /supervisor-not-running/);
   const consoleHtml = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
   const consoleJs = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
-  assert.match(consoleHtml, /<button id="executionOpen" class="ghost" type="button"/);
+  assert.match(consoleHtml, /<button id="executionOpen" class="ghost" type="button"[^>]*>远程控制<span class="beta-badge">Beta<\/span><\/button>/);
+  assert.match(consoleHtml, /<h2>远程控制<\/h2><span class="beta-badge">Beta<\/span>/);
+  assert.match(consoleHtml, /Beta 测试版<\/strong>：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。/);
+  assert.match(consoleHtml, /公网远程控制<\/span><span class="hint">后续版本 · 本期未启用<\/span>/);
+  assert.doesNotMatch(consoleHtml, /实时执行/);
   assert.match(consoleHtml, /id="executionCard"/);
   assert.match(consoleHtml, /id="executionPort"/);
+  assert.match(consoleHtml, /id="executionPortWrap"/);
+  assert.match(consoleHtml, /class="execution-port-inline"/);
+  assert.doesNotMatch(consoleHtml, /execution-port-row/);
   assert.match(consoleHtml, /id="executionRemoteUrl"/);
   assert.match(consoleHtml, /id="executionSave"/);
   assert.match(consoleHtml, /id="executionServiceState"/);
@@ -1197,6 +1313,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(consoleJs, /executionServiceAction\('restart'\)/);
   assert.match(consoleJs, /supervisorRunning/);
   assert.match(consoleJs, /lanUrls/);
+  assert.match(consoleJs, /executionPortWrap/);
   assert.match(consoleJs, /function renderExecutionQr/);
   assert.match(consoleJs, /window\.CxQr/);
   assert.match(consoleJs, /executionQrTarget/);
@@ -1233,6 +1350,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.equal(manifest.scripts.execution, 'node control/execution-server.js');
 
   const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  assert.match(page, /Beta 测试版：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。/);
   assert.match(page, /<main class="cx-app" id="app" data-pane="list" data-sidebar="shown">/);
   assert.match(page, /id="followToggle"/);
   assert.match(page, /id="sessionList"/);
@@ -1249,6 +1367,13 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="closeList"/);
   assert.match(page, /id="jumpTop"/);
   assert.match(page, /id="jumpStack"/);
+  assert.match(page, /id="fileViewer"/);
+  assert.match(page, /id="fileViewerTitle"/);
+  assert.match(page, /id="fileViewerTabs"/);
+  assert.match(page, /id="fileViewerBody"/);
+  assert.match(page, /id="fileViewerClose"/);
+  assert.match(page, /id="fileViewerFoot"/);
+  assert.match(page, /id="fileViewerBadge"/);
   assert.match(page, /data-pane="list"/);
   assert.match(page, /每项目默认 5 个/);
   assert.doesNotMatch(page, /backLink/);
@@ -1283,10 +1408,52 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function resumeDetail/);
   assert.match(script, /function showList/);
   assert.match(script, /function toggleSidebar/);
+  assert.match(script, /SIDEBAR_WIDTH_STORAGE/);
+  assert.match(script, /function clampSidebarWidth/);
+  assert.match(script, /function applySidebarWidth/);
+  assert.match(script, /function setupSidebarResize/);
+  assert.match(script, /function closeListTarget/);
+  assert.match(script, /pinnedTree\.open = state\.expandedPinnedSessions\.has\(project\.key\)/);
+  assert.doesNotMatch(script, /pinnedTree\.open = true/);
+  assert.match(page, /id="sidebarResize"/);
+  assert.match(page, /id="themeToggle"/);
+  assert.match(page, /id="sidebarThemeToggle"/);
+  assert.match(script, /THEME_STORAGE/);
+  assert.match(script, /function currentTheme/);
+  assert.match(script, /function toggleTheme/);
+  assert.match(script, /querySelectorAll\('\.cx-theme-toggle'\)/);
   assert.match(script, /function scrollToTop/);
+  assert.match(script, /topButton\.textContent = '↑'/);
+  assert.match(script, /latestButton\.textContent = '↓'/);
+  assert.match(script, /JUMP_POSITION_STORAGE/);
+  assert.match(script, /function setupJumpDrag/);
+  assert.match(script, /function applyJumpPosition/);
+  assert.match(script, /function buildFileChanges/);
+  assert.match(script, /function computeLineDiffRows/);
+  assert.match(script, /function tokenizeCode/);
+  assert.match(script, /function openFileViewer/);
+  assert.match(script, /function renderFileViewer/);
+  assert.match(script, /function toggleMdPreview/);
+  assert.match(script, /function viewerDiff/);
+  assert.match(script, /function appendDiffRows/);
+  assert.match(script, /function scanCodeTokens/);
+  assert.match(script, /function appendTerminalTokens/);
+  assert.match(script, /function appendTerminalOutput/);
+  assert.match(script, /ext === 'terminal'/);
+  assert.match(script, /全屏查看终端/);
   assert.match(script, /dataset\.pane/);
   // Phase 2 controls: new-session modal, slash menu, composer and AskQuestion answers.
   assert.match(page, /id="newSessionOpen"/);
+  assert.match(page, /id="newProjectGroup"/);
+  assert.match(page, /id="projectCollapseAll"/);
+  assert.match(page, /id="projectGroupModal"/);
+  assert.match(page, /id="projectGroupName"/);
+  assert.match(page, /id="projectGroupProjects"/);
+  assert.match(page, /id="projectGroupSubmit"/);
+  assert.match(page, /id="confirmModal"/);
+  assert.match(page, /id="confirmTitle"/);
+  assert.match(page, /id="confirmMessage"/);
+  assert.match(page, /id="confirmSubmit"/);
   assert.match(page, /id="newSessionModal"/);
   assert.match(page, /id="newSessionModes"/);
   assert.match(page, /id="newSessionWorkspace"/);
@@ -1302,6 +1469,14 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="newSessionSlash"/);
   assert.match(page, /id="composerInput"/);
   assert.match(page, /id="composerStop"/);
+  assert.match(page, /id="composerFold"/);
+  assert.match(page, /id="composerQueue"/);
+  assert.match(page, /id="composerQueueMeta"/);
+  assert.match(page, /id="composerQueueList"/);
+  assert.match(page, /id="composerQueueError"/);
+  assert.match(page, /id="composerCollapsedBar"/);
+  assert.match(page, /id="composerUnfold"/);
+  assert.match(page, /id="composerUnfoldIcon"/);
   assert.match(page, /id="composerSlash"/);
   assert.match(page, /id="composerMode"/);
   assert.match(page, /id="composerModel"/);
@@ -1340,6 +1515,28 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /api\/execution\/interactions\/respond/);
   assert.match(script, /function setupSlashMenu/);
   assert.match(script, /function renderWorkspaceMenu/);
+  assert.match(script, /PROJECT_LAYOUT_STORAGE/);
+  assert.match(script, /function loadProjectLayout/);
+  assert.match(script, /function saveProjectLayout/);
+  assert.match(script, /function toggleProjectPin/);
+  assert.match(script, /function moveProjectLayout/);
+  assert.match(script, /function moveProjectToGroup/);
+  assert.match(script, /function deleteProjectGroup/);
+  assert.match(script, /function openProjectMenu/);
+  assert.match(script, /function openGroupMenu/);
+  assert.match(script, /function openProjectGroupModal/);
+  assert.match(script, /function submitProjectGroupModal/);
+  assert.match(script, /function toggleAllProjects/);
+  assert.match(script, /function bindProjectDragHandle/);
+  assert.match(script, /function renderProjectEntry/);
+  assert.match(script, /function renderSessionRow/);
+  assert.match(script, /function toggleSessionPin/);
+  assert.match(script, /pinnedSessionsForProject/);
+  assert.match(script, /function deleteSessionWithConfirm/);
+  assert.match(script, /function openConfirmDialog/);
+  assert.match(script, /function submitConfirmDialog/);
+  assert.match(script, /api\/execution\/sessions\/delete/);
+  assert.match(script, /钉住的会话/);
   assert.match(script, /function applyNewSessionModelParams/);
   assert.match(script, /function applyComposerModel/);
   assert.match(script, /function updateComposerUsage/);
@@ -1359,6 +1556,25 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function updateMobileComposerSummary/);
   assert.match(script, /function renderComposerSettings/);
   assert.match(script, /function openComposerSettings/);
+  assert.match(script, /function applyComposerCollapsed/);
+  assert.match(script, /function setComposerCollapsed/);
+  assert.match(script, /COMPOSER_COLLAPSED_STORAGE/);
+  assert.match(script, /function renderComposerQueue/);
+  assert.match(script, /function beginQueueEdit/);
+  assert.match(script, /function saveQueueEdit/);
+  assert.match(script, /function openQueueFullscreen/);
+  assert.match(script, /fullscreenQueueTurnId/);
+  assert.match(script, /全屏编辑排队消息/);
+  assert.match(script, /全屏编辑这条排队消息/);
+  assert.match(script, /function deleteQueuedTurn/);
+  assert.match(script, /function sendQueuedTurnNow/);
+  assert.match(script, /function moveQueuedTurn/);
+  assert.match(script, /api\/execution\/queue\/edit/);
+  assert.match(script, /api\/execution\/queue\/cancel/);
+  assert.match(script, /api\/execution\/queue\/send-now/);
+  assert.match(script, /api\/execution\/queue\/reorder/);
+  assert.match(script, /\$\('composerFold'\)\.addEventListener\('click'/);
+  assert.match(script, /\$\('composerUnfold'\)\.addEventListener\('click'/);
   assert.match(script, /function parseContextTokens/);
   assert.match(script, /function saveConversationMode/);
   assert.match(script, /function openNewSession/);
@@ -1370,7 +1586,39 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /'multitask'/);
   const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
   assert.match(css, /\.cx-composer \{ position: fixed;/);
+  assert.match(css, /\.cx-jump \{\n  display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px;/);
+  assert.match(css, /\.cx-composer-fold \{/);
+  assert.match(css, /\.cx-queue-panel \{/);
+  assert.match(css, /\.cx-queue-item \{/);
+  assert.match(css, /\.cx-queue-edit \{/);
+  assert.match(css, /body:has\(#composerQueue:not\(\[hidden\]\)\) \.cx-jump-stack \{ display: none; \}/);
+  assert.match(css, /\.cx-composer-collapsed-bar \{/);
+  assert.match(css, /\.cx-jump-stack\[data-dragging="1"\]/);
+  assert.match(css, /\.cx-file-actions \{/);
+  assert.match(css, /\.cx-file-action \{/);
+  assert.match(css, /\.cx-file-viewer \{ position: fixed;/);
+  assert.match(css, /\.cx-tok-keyword \{/);
+  assert.match(css, /\.cx-md-doc-preview \{/);
+  assert.match(css, /\.cx-shell-prompt \{/);
+  assert.match(css, /\.cx-terminal \{/);
+  assert.match(css, /\.cx-terminal-output \{/);
+  assert.match(css, /\.cx-tok-ok \{/);
+  assert.match(css, /\.cx-diff-row\.same \{/);
+  assert.match(css, /\.cx-composer\[data-collapsed="1"\] \.cx-composer-box/);
+  assert.match(css, /\.cx-composer\[data-collapsed="1"\] \.cx-composer-collapsed-bar/);
+  assert.match(css, /body:has\(\.cx-composer\[data-collapsed="1"\]/);
   assert.match(css, /\.cx-workspace-menu \{/);
+  assert.match(css, /background: #16a34a;/);
+  assert.match(css, /\.cx-pinned-sessions \{/);
+  assert.match(css, /\.cx-session-main \{/);
+  assert.match(css, /\.cx-session-pin, \.cx-session-delete \{/);
+  assert.match(css, /\.cx-confirm-card \{/);
+  assert.match(css, /\.cx-project-handle \{/);
+  assert.match(css, /\.cx-project-pin, \.cx-project-add, \.cx-project-menu-btn \{/);
+  assert.match(css, /\.cx-project-group \{/);
+  assert.match(css, /\.cx-project-drop-tail \{/);
+  assert.match(css, /\.cx-project-menu \{/);
+  assert.match(css, /\.cx-collapse-all \{/);
   assert.match(css, /\.cx-composer-tools \{/);
   assert.match(css, /\.cx-composer-summary \{ display: none;/);
   assert.match(css, /\.cx-tool-scroll \{ display: none; \}/);
@@ -1385,6 +1633,11 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /data-pane="list"\] \.cx-main/);
   assert.match(css, /data-pane="detail"\] \.cx-sidebar/);
   assert.match(css, /data-sidebar="hidden"/);
+  assert.match(css, /grid-template-columns: var\(--cx-side-w, 294px\) minmax\(0, 1fr\)/);
+  assert.match(css, /\.cx-side-resize \{ position: absolute;/);
+  assert.match(css, /\.cx-side-resize \{ display: none; \}/);
+  assert.match(css, /body\.cx-sidebar-resizing/);
+  assert.match(css, /\.cx-theme-toggle \{ appearance: none;/);
   assert.match(css, /\.cx-fixed-title \{ display: none; \}/);
   assert.match(css, /\.cx-fixed-title \{ display: block; order: 3;/);
   assert.match(css, /\.cx-topbar-nav, \.cx-topbar-context \{ display: contents; \}/);
@@ -1393,6 +1646,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-switch-main \{ order: 5;/);
   assert.match(css, /\.cx-summary-title \{ display: none; \}/);
   assert.match(css, /\.cx-task\.is-located \{ animation: cx-task-locate/);
+  assert.match(css, /\.cx-task-go \{ padding: 3px 10px; font-size: 11px; line-height: 1\.4; \}/);
+  assert.doesNotMatch(css, /\.cx-task-go \{ padding: 2px 0; \}/);
   assert.match(page, /项目与会话/);
   assert.match(page, /id="sessionList"/);
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {
