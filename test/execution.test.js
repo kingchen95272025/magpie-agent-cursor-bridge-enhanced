@@ -11,7 +11,8 @@ import {createExecutionServer} from '../control/execution-server.js';
 import {createControlServer, executionOpenUrl} from '../control/server.js';
 import {normalize as normalizeBridgeSettings} from '../lib/bridge-settings.js';
 import {
-  readExecutionSessions,
+  readExecutionProjects,
+  readExecutionProjectSessions,
   readExecutionTrace,
   readExecutionState,
   executionEtag,
@@ -120,8 +121,31 @@ CREATE INDEX llm_calls_conversation_created ON llm_calls(conversation_id, create
 
     // A conversation without runs must not show up in the session picker.
     `INSERT INTO conversations VALUES ('conv-norun', NULL, ${T(400000)});`,
-    `INSERT INTO messages VALUES ('conv-norun', 'n-u0', 'user', 'runtime', ${S(parts('<user_query>孤儿会话</user_query>'))}, NULL, ${T(400010)});`
+    `INSERT INTO messages VALUES ('conv-norun', 'n-u0', 'user', 'runtime', ${S(parts('<user_query>孤儿会话</user_query>'))}, NULL, ${T(400010)});`,
+
+    // Another main conversation in the same project (/Users/demo/project),
+    // older and finished.
+    `INSERT INTO conversations VALUES ('conv-extra', NULL, ${T(60000)});`,
+    `INSERT INTO runs VALUES ('run-extra', 'conv-extra', 'completed', ${T(50000)}, ${T(60000)}, NULL, NULL);`,
+    `INSERT INTO messages VALUES ('conv-extra', 'e-p', 'user', 'prompt', ${S(parts('<user_info>\nWorkspace Path: /Users/demo/project\n</user_info>'))}, NULL, ${T(49900)});`,
+    `INSERT INTO messages VALUES ('conv-extra', 'e-u', 'user', 'runtime', ${S(parts('<user_query>整理项目文档</user_query>'))}, NULL, ${T(49950)});`,
+
+    // A different project.
+    `INSERT INTO conversations VALUES ('conv-other', NULL, ${T(40000)});`,
+    `INSERT INTO runs VALUES ('run-other', 'conv-other', 'completed', ${T(38000)}, ${T(40000)}, NULL, NULL);`,
+    `INSERT INTO messages VALUES ('conv-other', 'o-p', 'user', 'prompt', ${S(parts('<user_info>\nWorkspace Path: /Users/demo/second\n</user_info>'))}, NULL, ${T(37900)});`,
+    `INSERT INTO messages VALUES ('conv-other', 'o-u', 'user', 'runtime', ${S(parts('<user_query>第二个项目任务</user_query>'))}, NULL, ${T(37950)});`
   ];
+  for (let i = 0; i < 17; i += 1) {
+    const n = String(i).padStart(2, '0');
+    const t = 1000 + i * 10;
+    rows.push(
+      `INSERT INTO conversations VALUES ('conv-bulk-${n}', NULL, ${T(t)});`,
+      `INSERT INTO runs VALUES ('run-bulk-${n}', 'conv-bulk-${n}', 'completed', ${T(t - 200)}, ${T(t)}, NULL, NULL);`,
+      `INSERT INTO messages VALUES ('conv-bulk-${n}', 'b-${n}-p', 'user', 'prompt', ${S(parts('<user_info>\nWorkspace Path: /Users/demo/bulk\n</user_info>'))}, NULL, ${T(t - 90)});`,
+      `INSERT INTO messages VALUES ('conv-bulk-${n}', 'b-${n}-u', 'user', 'runtime', ${S(parts(`<user_query>批量会话 ${n}</user_query>`))}, NULL, ${T(t - 80)});`
+    );
+  }
   sql(dbPath, `${schema}\n${rows.join('\n')}\n`);
 }
 
@@ -171,20 +195,61 @@ test('extractUserQuery, toolSummary, promptsMatch and subagentIdFromResult', () 
   assert.equal(promptsMatch('', 'abc'), false);
 });
 
-test('execution sessions list only the 20 most recent main conversations, running first', {skip: SKIP}, async (t) => {
+test('execution projects group main conversations and page 15 sessions per project', {skip: SKIP}, async (t) => {
   const layout = fakeRoot(t);
   seedDatabase(layout.dbPath);
-  const {exists, sessions} = await readExecutionSessions(layout.dbPath);
+  const {exists, projects} = await readExecutionProjects(layout.dbPath);
   assert.equal(exists, true);
-  assert.deepEqual(sessions.map((session) => session.id), ['conv-model', 'conv-run']);
-  assert.equal(sessions[0].running, true);
-  assert.equal(sessions[0].title, '继续生成剩余文件');
-  assert.equal(sessions[0].runId, 'run-m');
-  assert.equal(sessions[1].running, true);
-  assert.equal(sessions[1].title, '第一轮需求：实现登录');
-  assert.ok(!sessions.some((session) => session.id === 'conv-sub'));
-  assert.ok(!sessions.some((session) => session.id === 'conv-sub-pending'));
-  assert.ok(!sessions.some((session) => session.id === 'conv-norun'));
+  // Running projects first (newest activity), then recent finished projects.
+  assert.deepEqual(projects.map((project) => project.key), ['__none__', '/Users/demo/project', '/Users/demo/second', '/Users/demo/bulk']);
+
+  const unknown = projects[0];
+  assert.equal(unknown.name, '未识别项目');
+  assert.equal(unknown.path, '');
+  assert.equal(unknown.total, 1);
+  assert.equal(unknown.running, true);
+  assert.equal(unknown.sessions[0].id, 'conv-model');
+  assert.equal(unknown.sessions[0].title, '继续生成剩余文件');
+  assert.equal(unknown.sessions[0].runId, 'run-m');
+
+  const demo = projects[1];
+  assert.equal(demo.name, 'demo/project');
+  assert.equal(demo.path, '/Users/demo/project');
+  assert.equal(demo.total, 2);
+  assert.equal(demo.running, true);
+  assert.deepEqual(demo.sessions.map((session) => session.id), ['conv-run', 'conv-extra']);
+  assert.equal(demo.sessions[0].title, '第一轮需求：实现登录');
+  assert.equal(demo.sessions[1].title, '整理项目文档');
+  assert.equal(demo.sessions[1].running, false);
+
+  const second = projects[2];
+  assert.equal(second.name, 'demo/second');
+  assert.equal(second.total, 1);
+  assert.equal(second.sessions[0].id, 'conv-other');
+
+  // 17 sessions in one project: the first page holds 15, "加载更多" fetches the rest.
+  const bulk = projects[3];
+  assert.equal(bulk.total, 17);
+  assert.equal(bulk.sessions.length, 15);
+  assert.equal(bulk.sessions[0].id, 'conv-bulk-16');
+  assert.equal(bulk.sessions[14].id, 'conv-bulk-02');
+  const more = await readExecutionProjectSessions(layout.dbPath, {project: '/Users/demo/bulk', offset: 15, limit: 15});
+  assert.equal(more.project.total, 17);
+  assert.deepEqual(more.sessions.map((session) => session.id), ['conv-bulk-01', 'conv-bulk-00']);
+  assert.equal(more.hasMore, false);
+  const head = await readExecutionProjectSessions(layout.dbPath, {project: '/Users/demo/bulk', offset: 0, limit: 5});
+  assert.equal(head.sessions.length, 5);
+  assert.equal(head.hasMore, true);
+  const missing = await readExecutionProjectSessions(layout.dbPath, {project: '/nope'});
+  assert.equal(missing.project, null);
+  assert.deepEqual(missing.sessions, []);
+  assert.equal(missing.hasMore, false);
+
+  // Subagent conversations and conversations without runs never become projects.
+  assert.ok(!projects.some((project) => project.sessions.some((session) => session.id.startsWith('conv-sub'))));
+  assert.ok(!projects.some((project) => project.sessions.some((session) => session.id === 'conv-norun')));
+  const limited = await readExecutionProjects(layout.dbPath, {limitPerProject: 1});
+  assert.ok(limited.projects.every((project) => project.sessions.length <= 1));
 });
 
 test('execution trace folds rounds, tool calls, truncation and pending Task state', {skip: SKIP}, async (t) => {
@@ -324,7 +389,10 @@ test('execution state selects the active main session by default and opens subag
   assert.equal(auto.now, 123);
   assert.equal(auto.selected, 'conv-model');
   assert.equal(auto.trace.conversation.id, 'conv-model');
-  assert.deepEqual(auto.sessions.map((session) => session.id), ['conv-model', 'conv-run']);
+  assert.deepEqual(auto.projects.map((project) => project.key), ['__none__', '/Users/demo/project', '/Users/demo/second', '/Users/demo/bulk']);
+  assert.equal(auto.projects[1].total, 2);
+  assert.equal(auto.projects[3].sessions.length, 15);
+  assert.equal(auto.projects[3].total, 17);
 
   const picked = await readExecutionState(layout.dbPath, {conversation: 'conv-run'});
   assert.equal(picked.selected, 'conv-run');
@@ -334,7 +402,8 @@ test('execution state selects the active main session by default and opens subag
   assert.equal(subPick.selected, 'conv-sub');
   assert.equal(subPick.trace.navigation.mode, 'subagent');
   assert.equal(subPick.trace.navigation.parent.conversationId, 'conv-run');
-  assert.deepEqual(subPick.sessions.map((session) => session.id), ['conv-model', 'conv-run'], 'the sidebar stays main-only');
+  assert.equal(subPick.projects.length, 4, 'the sidebar stays grouped by project');
+  assert.ok(subPick.projects.every((project) => project.sessions.every((session) => !session.id.startsWith('conv-sub'))));
 
   const fallback = await readExecutionState(layout.dbPath, {conversation: 'conv-missing'});
   assert.equal(fallback.selected, 'conv-model');
@@ -345,14 +414,14 @@ test('execution state selects the active main session by default and opens subag
 
   const missingDb = await readExecutionState(path.join(layout.dataDir, 'nope.db'));
   assert.equal(missingDb.exists, false);
-  assert.deepEqual(missingDb.sessions, []);
+  assert.deepEqual(missingDb.projects, []);
   assert.equal(missingDb.trace, null);
 
   const emptyDb = path.join(layout.dataDir, 'empty.db');
   sql(emptyDb, 'CREATE TABLE placeholder(x INTEGER);');
   const empty = await readExecutionState(emptyDb);
   assert.equal(empty.exists, true);
-  assert.deepEqual(empty.sessions, []);
+  assert.deepEqual(empty.projects, []);
   assert.equal(empty.trace, null);
 });
 
@@ -420,7 +489,9 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(state.exists, true);
   assert.equal(state.mode, 'default');
   assert.equal(state.selected, 'conv-model');
-  assert.deepEqual(state.sessions.map((session) => session.id), ['conv-model', 'conv-run']);
+  assert.deepEqual(state.projects.map((project) => project.key), ['__none__', '/Users/demo/project', '/Users/demo/second', '/Users/demo/bulk']);
+  assert.equal(state.projects[3].total, 17);
+  assert.equal(state.projects[3].sessions.length, 15);
   assert.equal(state.trace.conversation.id, 'conv-model');
   assert.ok(state.etag);
 
@@ -439,7 +510,19 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(sub.selected, 'conv-sub');
   assert.equal(sub.trace.navigation.mode, 'subagent');
   assert.equal(sub.trace.navigation.parent.conversationId, 'conv-run');
-  assert.deepEqual(sub.sessions.map((session) => session.id), ['conv-model', 'conv-run']);
+  assert.equal(sub.projects.length, 4);
+
+  // Load-more endpoint: next page for one project, same token protection.
+  assert.equal((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent('/Users/demo/bulk')}`})).status, 403);
+  const more = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent('/Users/demo/bulk')}&offset=15&limit=15`, headers})).body);
+  assert.equal(more.ok, true);
+  assert.equal(more.project.total, 17);
+  assert.equal(more.hasMore, false);
+  assert.deepEqual(more.sessions.map((session) => session.id), ['conv-bulk-01', 'conv-bulk-00']);
+  const unknownProject = JSON.parse((await request(port, {path: '/api/execution/sessions?project=nope', headers})).body);
+  assert.equal(unknownProject.ok, true);
+  assert.equal(unknownProject.project, null);
+  assert.deepEqual(unknownProject.sessions, []);
 
   // A lite-mode switch changes the fingerprint even though bridge.db is still.
   fs.writeFileSync(path.join(layout.root, 'status.json'), JSON.stringify({version: '9.9.9', state: 'connected', mode: 'lite'}));
@@ -544,6 +627,10 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   assert.doesNotMatch(script, /backLink|tellSize|postMessage/);
   assert.match(script, /api\/execution\/state/);
+  assert.match(script, /api\/execution\/sessions/);
+  assert.match(script, /loadMoreSessions/);
+  assert.match(page, /项目与会话/);
+  assert.match(page, /id="sessionList"/);
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {
     assert.ok(script.includes(adapter), `missing adapter: ${adapter}`);
   }

@@ -158,6 +158,8 @@
       add('path', {d: 'M5.5 13.5h5M8 11v2.5'});
     } else if (name === 'wrench') {
       add('path', {d: 'M10.4 2.4a3.1 3.1 0 0 0-3.9 3.9L2.9 9.9a1.5 1.5 0 0 0 2.1 2.1l3.6-3.6a3.1 3.1 0 0 0 3.9-3.9L10.7 6.3 9.7 5.3z'});
+    } else if (name === 'folder') {
+      add('path', {d: 'M2.2 4.4c0-.7.5-1.2 1.2-1.2h2.8l1.3 1.5h5.1c.7 0 1.2.5 1.2 1.2v5.7c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2z'});
     } else {
       add('circle', {cx: '8', cy: '8', r: '4.5'});
     }
@@ -384,6 +386,9 @@
     etag: '',
     data: null,
     sessionsKey: '',
+    projectExtra: new Map(),
+    collapsedProjects: new Set(),
+    sessionListVersion: 0,
     folds: new Map(),
     seen: new Set(),
     moreOpen: new Set(),
@@ -535,21 +540,119 @@
     return {completed: 'done', failed: 'error', cancelled: 'cancelled', running: 'running'}[sub.status] || 'idle';
   }
 
+  function mergedProjectSessions(project, extras) {
+    const seen = new Set();
+    const merged = [];
+    for (const session of project.sessions || []) {
+      if (session?.id && !seen.has(session.id)) { seen.add(session.id); merged.push(session); }
+    }
+    for (const session of extras?.sessions || []) {
+      if (session?.id && !seen.has(session.id)) { seen.add(session.id); merged.push(session); }
+    }
+    return merged;
+  }
+
+  // "加载更多": fetch the next 15 sessions for one project and append them to
+  // the client-side extras kept beside the state response.
+  async function loadMoreSessions(projectKey) {
+    const project = (state.data?.projects || []).find((entry) => entry.key === projectKey);
+    if (!project) return;
+    const extras = state.projectExtra.get(projectKey) || {sessions: [], loading: false, error: '', total: 0};
+    if (extras.loading) return;
+    const visible = mergedProjectSessions(project, extras);
+    const total = Math.max(Number(project.total) || 0, Number(extras.total) || 0, visible.length);
+    if (visible.length >= total) return;
+    extras.loading = true;
+    extras.error = '';
+    state.projectExtra.set(projectKey, extras);
+    state.sessionListVersion += 1;
+    renderSessions(state.data);
+    try {
+      const response = await fetch(apiPath(`api/execution/sessions?project=${encodeURIComponent(projectKey)}&offset=${visible.length}&limit=15`), {
+        headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+        cache: 'no-store'
+      });
+      let result = null;
+      try { result = await response.json(); } catch { /* handled below */ }
+      if (response.status === 403) throw new Error('控制口令已过期：请重新加载页面');
+      if (!response.ok || !result || result.ok === false) throw new Error(result?.error || `HTTP ${response.status}`);
+      const known = new Set(visible.map((session) => session.id));
+      for (const session of result.sessions || []) {
+        if (session?.id && !known.has(session.id)) extras.sessions.push(session);
+      }
+      if (result.project?.total) extras.total = Number(result.project.total) || 0;
+      extras.loading = false;
+    } catch (error) {
+      extras.loading = false;
+      extras.error = String(error?.message || error);
+    }
+    state.sessionListVersion += 1;
+    renderSessions(state.data);
+  }
+
   function renderSessions(data) {
-    const sessions = data.sessions || [];
-    $('sessionCount').textContent = sessions.length ? String(sessions.length) : '';
-    $('sessionEmpty').hidden = sessions.length > 0 || !data.exists;
+    const projects = data.projects || [];
+    $('sessionCount').textContent = projects.length ? String(projects.length) : '';
+    $('sessionEmpty').hidden = projects.length > 0 || !data.exists;
     const nav = data.trace?.navigation;
     const selectedMain = nav?.parent?.conversationId
       || (nav ? (nav.mode === 'main' ? data.selected : '') : (data.selected || ''))
       || '';
-    const key = JSON.stringify(sessions.map((session) => [session.id, session.title, session.running, session.status, session.updatedAt]));
-    if (key !== state.sessionsKey || selectedMain !== state.selectedMain) {
-      state.sessionsKey = key;
-      state.selectedMain = selectedMain;
-      const list = $('sessionList');
-      list.textContent = '';
-      const nowMs = Date.now() + state.clockOffset;
+    const expanded = projects.map((project) => {
+      const extras = state.projectExtra.get(project.key);
+      const sessions = mergedProjectSessions(project, extras);
+      const total = Math.max(Number(project.total) || 0, Number(extras?.total) || 0, sessions.length);
+      return {project, extras, sessions, total};
+    });
+    const signature = JSON.stringify({
+      selectedMain,
+      version: state.sessionListVersion,
+      projects: expanded.map((entry) => ({
+        key: entry.project.key,
+        name: entry.project.name,
+        path: entry.project.path,
+        total: entry.total,
+        running: entry.project.running,
+        sessions: entry.sessions.map((session) => [session.id, session.title, session.running, session.status, session.updatedAt]),
+        loading: Boolean(entry.extras?.loading),
+        error: entry.extras?.error || ''
+      }))
+    });
+    if (signature === state.sessionsKey) return;
+    state.sessionsKey = signature;
+    const list = $('sessionList');
+    const prevTop = list.scrollTop;
+    list.textContent = '';
+    const nowMs = Date.now() + state.clockOffset;
+    for (const entry of expanded) {
+      const {project, extras, sessions, total} = entry;
+      const details = document.createElement('details');
+      details.className = 'cx-project';
+      details.dataset.project = project.key;
+      details.open = !state.collapsedProjects.has(project.key);
+      details.addEventListener('toggle', () => {
+        if (details.open) state.collapsedProjects.delete(project.key);
+        else state.collapsedProjects.add(project.key);
+      });
+      const summary = document.createElement('summary');
+      const chev = el('span', 'cx-project-chevron');
+      chev.append(svgIcon('chevron'));
+      const folder = el('span', 'cx-project-icon');
+      folder.append(svgIcon('folder'));
+      summary.append(chev, folder);
+      if (project.running) {
+        const dot = el('span', 'cx-dot');
+        dot.dataset.state = 'running';
+        summary.append(dot);
+      }
+      const name = el('span', 'cx-project-name', project.name || '未识别项目');
+      name.title = project.path || project.name || '';
+      summary.append(name);
+      const count = el('span', 'cx-project-count', countText(total));
+      count.title = `${countText(total)} 个会话`;
+      summary.append(count);
+      details.append(summary);
+      const box = el('div', 'cx-project-sessions');
       for (const session of sessions) {
         const item = document.createElement('button');
         item.type = 'button';
@@ -567,9 +670,26 @@
         item.append(top, meta);
         item.title = `${session.title || ''}\n${session.id}`;
         item.addEventListener('click', () => navigateTo(session.id));
-        list.append(item);
+        box.append(item);
       }
+      if (extras?.loading || sessions.length < total) {
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'cx-more-sessions';
+        if (extras?.loading) {
+          more.disabled = true;
+          more.append(spinnerSpan(), el('span', '', '加载中…'));
+        } else {
+          more.append(el('span', '', `加载更多（已显示 ${countText(sessions.length)} / 共 ${countText(total)}）`));
+          more.addEventListener('click', () => loadMoreSessions(project.key));
+        }
+        box.append(more);
+      }
+      if (extras?.error) box.append(el('div', 'cx-project-error', `加载失败：${extras.error}`));
+      details.append(box);
+      list.append(details);
     }
+    list.scrollTop = prevTop;
   }
 
   function statusInfo(trace) {

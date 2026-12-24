@@ -8,7 +8,7 @@ import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform from '../lib/platform.js';
 import {read as readBridgeSettings} from '../lib/bridge-settings.js';
-import {readExecutionState, executionEtag} from './execution.js';
+import {readExecutionState, readExecutionProjectSessions, executionEtag} from './execution.js';
 
 // Standalone local HTTP service for the 执行过程（实时） page.
 //
@@ -149,6 +149,20 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           return sendJson(res, 200, {ok: true, etag, mode, ...state});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取执行过程失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/sessions') {
+        const project = String(url.searchParams.get('project') ?? '');
+        const rawOffset = Number(url.searchParams.get('offset'));
+        const rawLimit = Number(url.searchParams.get('limit'));
+        const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : undefined;
+        try {
+          const result = await readExecutionProjectSessions(database, {project, offset, limit});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取执行会话失败：${error.message}`});
         }
       }
 

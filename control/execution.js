@@ -16,8 +16,10 @@ import {sqlite, quoteText} from './database.js';
 // JSON blob itself, which would corrupt it) and reports the original length so
 // the page can say what was cut.
 
-const SESSION_LIMIT_DEFAULT = 20;
-const SESSION_LIMIT_MAX = 50;
+const PROJECT_LIMIT_DEFAULT = 15;
+const PROJECT_LIMIT_MAX = 100;
+const NO_PROJECT_KEY = '__none__';
+const PROJECT_QUERY_CHUNK = 200;
 const FIELD_CAP = 32768;
 const QUERY_CAP = 16384;
 const TITLE_CAP = 96;
@@ -276,14 +278,76 @@ function summarySource(name, argsText, fields) {
   return JSON.stringify(args);
 }
 
-export async function readExecutionSessions(dbPath, {limit = SESSION_LIMIT_DEFAULT} = {}) {
-  const cap = Math.min(SESSION_LIMIT_MAX, Math.max(1, Number(limit) || SESSION_LIMIT_DEFAULT));
-  if (!fs.existsSync(dbPath)) return {exists: false, sessions: []};
-  // Only main conversations are listed: a Task subagent session is reached by
-  // opening its parent conversation and clicking the Task that spawned it.
-  // Running main conversations come first so one waiting on an approval is
-  // never pushed out of the 20-row window by newer finished ones.
-  const convRows = await query(dbPath, `SELECT c.conversation_id, c.active_run_id, c.updated_at_ms
+// Project -> conversation grouping. A conversation's project is the
+// "Workspace Path: ..." line of its first user prompt. The raw payload is cut
+// with SQLite substr + instr (no JSON parse: parsing 40 × 380K prompt bodies
+// costs ~450ms, while the raw scan takes ~24ms) and the JSON string prefix is
+// decoded here.
+function decodeJsonStringPrefix(raw) {
+  const text = String(raw || '');
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    const next = text[i + 1];
+    if (next === undefined) break;
+    if (next === 'n' || next === 'r' || next === 't' || next === '"' || next === 'b' || next === 'f') break;
+    if (next === '\\') { out += '\\'; i += 1; continue; }
+    if (next === '/') { out += '/'; i += 1; continue; }
+    if (next === 'u') {
+      const code = Number.parseInt(text.slice(i + 2, i + 6), 16);
+      if (Number.isFinite(code)) {
+        out += String.fromCharCode(code);
+        i += 5;
+        continue;
+      }
+    }
+    out += next;
+    i += 1;
+  }
+  return out.trim();
+}
+
+function cleanWorkspace(raw) {
+  return decodeJsonStringPrefix(raw);
+}
+
+function projectKeyFor(workspace) {
+  return workspace || NO_PROJECT_KEY;
+}
+
+function projectNameFor(workspace) {
+  if (!workspace) return '未识别项目';
+  const parts = String(workspace).split(/[\\/]+/).filter(Boolean);
+  if (!parts.length) return workspace;
+  return parts.slice(-2).join('/');
+}
+
+function publicSession(session) {
+  return {
+    id: session.id,
+    title: session.title,
+    running: session.running,
+    status: session.status,
+    activeRunId: session.activeRunId,
+    runId: session.runId,
+    updatedAt: session.updatedAt
+  };
+}
+
+// Every main conversation, grouped by project. Each project carries all of its
+// sessions sorted running-first then newest-first; callers decide how many to
+// return and page the rest on demand.
+async function loadMainProjects(dbPath) {
+  const convRows = await query(dbPath, `SELECT c.conversation_id, c.active_run_id, c.updated_at_ms,
+      (SELECT substr(m.payload_json, instr(m.payload_json,'Workspace Path: ')+16, 300)
+        FROM messages m
+        WHERE m.conversation_id = c.conversation_id AND m.role='user' AND m.origin='prompt'
+          AND instr(m.payload_json,'Workspace Path: ')>0
+        ORDER BY m.created_at_ms, m.message_id LIMIT 1) AS workspace_raw
     FROM conversations c
     WHERE EXISTS (SELECT 1 FROM runs r WHERE r.conversation_id = c.conversation_id)
       AND NOT EXISTS (
@@ -291,49 +355,53 @@ export async function readExecutionSessions(dbPath, {limit = SESSION_LIMIT_DEFAU
         WHERE m.conversation_id = c.conversation_id AND m.role='user' AND m.origin='runtime'
           AND instr(m.payload_json,'Task subagent')>0
       )
-    ORDER BY EXISTS (
-      SELECT 1 FROM runs r2 WHERE r2.conversation_id = c.conversation_id AND r2.status='running'
-    ) DESC, c.updated_at_ms DESC
-    LIMIT ${cap};`);
+    ORDER BY c.updated_at_ms DESC;`);
   const ids = convRows.map((row) => String(row.conversation_id || '')).filter(Boolean);
-  if (!ids.length) return {exists: true, sessions: []};
-  const list = ids.map(quoteText).join(', ');
-  const [runRows, queryRows, promptRows] = await Promise.all([
-    query(dbPath, `SELECT run_id, conversation_id, status, created_at_ms, updated_at_ms FROM runs WHERE conversation_id IN (${list}) ORDER BY created_at_ms, run_id;`),
-    query(dbPath, runtimeQuerySql(list, 512)),
-    query(dbPath, promptQuerySql(list, 512))
-  ]);
+  if (!ids.length) return [];
   const runsByConversation = new Map();
-  for (const row of runRows) {
-    const id = String(row.conversation_id || '');
-    if (!runsByConversation.has(id)) runsByConversation.set(id, []);
-    runsByConversation.get(id).push({
-      id: String(row.run_id || ''),
-      status: String(row.status || 'unknown'),
-      createdAt: Number(row.created_at_ms) || 0,
-      updatedAt: Number(row.updated_at_ms) || 0
-    });
-  }
   const titleByConversation = new Map();
-  for (const row of queryRows) {
-    const id = String(row.conversation_id || '');
-    if (titleByConversation.has(id)) continue;
-    const text = extractUserQuery(row.query_raw);
-    if (text) titleByConversation.set(id, snippet(text));
+  for (let start = 0; start < ids.length; start += PROJECT_QUERY_CHUNK) {
+    const list = ids.slice(start, start + PROJECT_QUERY_CHUNK).map(quoteText).join(', ');
+    const [runRows, queryRows, promptRows] = await Promise.all([
+      query(dbPath, `SELECT run_id, conversation_id, status, created_at_ms, updated_at_ms FROM runs WHERE conversation_id IN (${list}) ORDER BY created_at_ms, run_id;`),
+      query(dbPath, runtimeQuerySql(list, 512)),
+      query(dbPath, promptQuerySql(list, 512))
+    ]);
+    for (const row of runRows) {
+      const id = String(row.conversation_id || '');
+      if (!runsByConversation.has(id)) runsByConversation.set(id, []);
+      runsByConversation.get(id).push({
+        id: String(row.run_id || ''),
+        status: String(row.status || 'unknown'),
+        createdAt: Number(row.created_at_ms) || 0,
+        updatedAt: Number(row.updated_at_ms) || 0
+      });
+    }
+    for (const row of queryRows) {
+      const id = String(row.conversation_id || '');
+      if (titleByConversation.has(id)) continue;
+      const text = extractUserQuery(row.query_raw);
+      if (text) titleByConversation.set(id, snippet(text));
+    }
+    for (const row of promptRows) {
+      const id = String(row.conversation_id || '');
+      if (titleByConversation.has(id)) continue;
+      const text = String(row.text_raw || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+      titleByConversation.set(id, snippet(text) || '（无用户输入）');
+    }
   }
-  for (const row of promptRows) {
-    const id = String(row.conversation_id || '');
-    if (titleByConversation.has(id)) continue;
-    const text = String(row.text_raw || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-    titleByConversation.set(id, snippet(text) || '（无用户输入）');
-  }
-  const sessions = convRows.map((row) => {
+  const groups = new Map();
+  for (const row of convRows) {
     const id = String(row.conversation_id || '');
     const runs = runsByConversation.get(id) || [];
     const latest = runs[runs.length - 1] || null;
     const running = runs.some((run) => run.status === 'running');
     const updatedAt = Math.max(Number(row.updated_at_ms) || 0, ...runs.map((run) => run.updatedAt));
-    return {
+    const workspace = cleanWorkspace(row.workspace_raw);
+    const key = projectKeyFor(workspace);
+    if (!groups.has(key)) groups.set(key, {key, path: workspace, name: projectNameFor(workspace), sessions: []});
+    groups.get(key).sessions.push({
+      workspace,
       id,
       title: titleByConversation.get(id) || '（无用户输入）',
       running,
@@ -341,12 +409,77 @@ export async function readExecutionSessions(dbPath, {limit = SESSION_LIMIT_DEFAU
       activeRunId: row.active_run_id ? String(row.active_run_id) : null,
       runId: row.active_run_id ? String(row.active_run_id) : (latest?.id || ''),
       updatedAt
-    };
-  });
-  // Running conversations lead (they can sit idle for minutes waiting for an
-  // approval while newer completed ones keep arriving), then most recent first.
-  sessions.sort((a, b) => Number(b.running) - Number(a.running) || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
-  return {exists: true, sessions};
+    });
+  }
+  const projects = [];
+  for (const group of groups.values()) {
+    group.sessions.sort((a, b) => Number(b.running) - Number(a.running) || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    projects.push({
+      key: group.key,
+      name: group.name,
+      path: group.path,
+      total: group.sessions.length,
+      running: group.sessions.some((session) => session.running),
+      updatedAt: group.sessions.reduce((max, session) => Math.max(max, session.updatedAt), 0),
+      sessions: group.sessions.map(publicSession)
+    });
+  }
+  projects.sort((a, b) => Number(b.running) - Number(a.running) || b.updatedAt - a.updatedAt || a.key.localeCompare(b.key));
+  return projects;
+}
+
+function pickDefaultMain(projects) {
+  let best = null;
+  for (const project of projects) {
+    for (const session of project.sessions) {
+      if (!best
+        || Number(session.running) > Number(best.running)
+        || (session.running === best.running && session.updatedAt > best.updatedAt)
+        || (session.running === best.running && session.updatedAt === best.updatedAt && session.id < best.id)) {
+        best = session;
+      }
+    }
+  }
+  return best?.id || '';
+}
+
+function clampProjectLimit(value) {
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n) || n < 1) return PROJECT_LIMIT_DEFAULT;
+  return Math.min(PROJECT_LIMIT_MAX, n);
+}
+
+// First page of every project (default 15 sessions per project). Ordering is
+// running projects first, then newest activity; sessions inside a project keep
+// running-first then newest-first so the active conversation stays on top.
+export async function readExecutionProjects(dbPath, {limitPerProject = PROJECT_LIMIT_DEFAULT} = {}) {
+  if (!fs.existsSync(dbPath)) return {exists: false, projects: []};
+  const cap = clampProjectLimit(limitPerProject);
+  const projects = await loadMainProjects(dbPath);
+  return {
+    exists: true,
+    projects: projects.map((project) => ({...project, sessions: project.sessions.slice(0, cap)}))
+  };
+}
+
+// Next page for one project ("加载更多"). Offset is the number of sessions the
+// page already shows for that project; total stays in the project summary.
+export async function readExecutionProjectSessions(dbPath, {project = '', offset = 0, limit = PROJECT_LIMIT_DEFAULT} = {}) {
+  const off = Math.max(0, Math.floor(Number(offset)) || 0);
+  const cap = clampProjectLimit(limit);
+  if (!fs.existsSync(dbPath)) return {project: null, sessions: [], offset: off, limit: cap, hasMore: false};
+  const projects = await loadMainProjects(dbPath);
+  const found = projects.find((entry) => entry.key === String(project || ''));
+  if (!found) return {project: null, sessions: [], offset: off, limit: cap, hasMore: false};
+  const sessions = found.sessions.slice(off, off + cap);
+  const {sessions: _all, ...summary} = found;
+  return {
+    project: summary,
+    sessions,
+    offset: off,
+    limit: cap,
+    hasMore: off + sessions.length < found.total
+  };
 }
 
 // ---------- main <-> subagent linking ----------
@@ -886,15 +1019,17 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
   };
 }
 
-export async function readExecutionState(dbPath, {conversation = '', now = Date.now(), limit = SESSION_LIMIT_DEFAULT} = {}) {
-  if (!fs.existsSync(dbPath)) return {exists: false, selected: null, sessions: [], trace: null, now};
-  let sessions;
+export async function readExecutionState(dbPath, {conversation = '', now = Date.now(), limit = PROJECT_LIMIT_DEFAULT} = {}) {
+  if (!fs.existsSync(dbPath)) return {exists: false, selected: null, projects: [], trace: null, now};
+  let loaded;
   try {
-    sessions = (await readExecutionSessions(dbPath, {limit})).sessions;
+    loaded = await loadMainProjects(dbPath);
   } catch (error) {
-    if (isMissingSchema(error)) return {exists: true, selected: null, sessions: [], trace: null, now};
+    if (isMissingSchema(error)) return {exists: true, selected: null, projects: [], trace: null, now};
     throw error;
   }
+  const cap = clampProjectLimit(limit);
+  const projects = loaded.map((project) => ({...project, sessions: project.sessions.slice(0, cap)}));
   let selected = '';
   let trace = null;
   if (conversation && validConversationId(conversation)) {
@@ -907,18 +1042,22 @@ export async function readExecutionState(dbPath, {conversation = '', now = Date.
     if (trace) selected = conversation;
   }
   if (!trace) {
-    for (const session of sessions) {
-      if (!session.id) continue;
+    const fallback = [pickDefaultMain(loaded)];
+    for (const project of loaded) for (const session of project.sessions) fallback.push(session.id);
+    const tried = new Set();
+    for (const id of fallback) {
+      if (!id || tried.has(id)) continue;
+      tried.add(id);
       try {
-        trace = await readExecutionTrace(dbPath, {conversationId: session.id});
+        trace = await readExecutionTrace(dbPath, {conversationId: id});
       } catch (error) {
         if (!isMissingSchema(error)) throw error;
         trace = null;
       }
-      if (trace) { selected = session.id; break; }
+      if (trace) { selected = id; break; }
     }
   }
-  return {exists: true, selected: selected || null, sessions, trace, now};
+  return {exists: true, selected: selected || null, projects, trace, now};
 }
 
 // Short, stable fingerprint of everything the page renders. Mode is included
@@ -928,7 +1067,7 @@ export function executionEtag(state) {
   const payload = JSON.stringify({
     exists: state.exists,
     selected: state.selected,
-    sessions: state.sessions,
+    projects: state.projects,
     trace: state.trace,
     mode: state.mode ?? null
   });
