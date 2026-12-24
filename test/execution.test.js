@@ -1,0 +1,454 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import platform from '../lib/platform.js';
+import {createControlServer} from '../control/server.js';
+import {
+  readExecutionSessions,
+  readExecutionTrace,
+  readExecutionState,
+  executionEtag,
+  extractUserQuery,
+  toolSummary,
+  promptsMatch,
+  subagentIdFromResult
+} from '../control/execution.js';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SQLITE = platform.current.sqlite3();
+const SKIP = SQLITE ? false : '需要 sqlite3 可执行文件';
+
+const BASE = 1800000000000;
+const T = (offset) => BASE + offset;
+const PENDING_PROMPT = '做一件事：请认真完成这个较长的子代理任务描述，包含步骤与交付物。';
+
+function sql(dbPath, statement) {
+  return execFileSync(SQLITE, [dbPath], {input: statement, encoding: 'utf8'});
+}
+
+function S(value) {
+  return `'${String(value).replaceAll("'", "''")}'`;
+}
+
+function parts(text) {
+  return JSON.stringify({role: 'user', content: {kind: 'parts', parts: [{type: 'text', text}]}});
+}
+
+// Same temporary-home layout as database.test.js: pathsFor() reads the
+// platform env (APPDATA on Windows, XDG on Unix), so both are redirected.
+function fakeRoot(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-exec-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const env = {};
+  for (const key of ['APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME']) env[key] = process.env[key];
+  if (process.platform === 'win32') {
+    process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+    process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+  } else {
+    process.env.XDG_CONFIG_HOME = path.join(home, 'xdg-config');
+    process.env.XDG_DATA_HOME = path.join(home, 'xdg-data');
+  }
+  t.after(() => {
+    for (const key of Object.keys(env)) {
+      if (env[key] === undefined) delete process.env[key];
+      else process.env[key] = env[key];
+    }
+  });
+  const root = platform.pathsFor(home).config;
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(dataDir, {recursive: true});
+  return {home, root, dataDir, dbPath: path.join(dataDir, 'bridge.db')};
+}
+
+function seedDatabase(dbPath) {
+  const schema = `
+CREATE TABLE conversations(conversation_id TEXT PRIMARY KEY, active_run_id TEXT, updated_at_ms INTEGER NOT NULL);
+CREATE TABLE messages(conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, role TEXT NOT NULL, origin TEXT NOT NULL, payload_json TEXT NOT NULL, runtime_event_id TEXT, created_at_ms INTEGER NOT NULL, PRIMARY KEY(conversation_id, message_id));
+CREATE TABLE runs(run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, failure_category TEXT, failure_summary TEXT);
+CREATE TABLE tool_rounds(round_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, status TEXT NOT NULL, assistant_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+CREATE TABLE tool_round_calls(round_id TEXT NOT NULL, call_index INTEGER NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, arguments_json TEXT NOT NULL, status TEXT NOT NULL, result_content TEXT, result_is_error INTEGER, completed_at_ms INTEGER, PRIMARY KEY(round_id, call_index));
+CREATE TABLE llm_calls(call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, conversation_id TEXT NOT NULL, model_id TEXT, display_name TEXT, status TEXT NOT NULL, duration_ms INTEGER, ttft_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, reasoning_tokens INTEGER, created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, finish_reason TEXT, error_kind TEXT, error_message TEXT);
+CREATE INDEX llm_calls_conversation_created ON llm_calls(conversation_id, created_at_ms DESC);
+`;
+  const rows = [
+    // conv-run: main conversation, two user turns (two runs). First run
+    // settled with shell/read/error calls plus a completed Task whose result
+    // carries the subagent conversation id; second run is waiting on a Task
+    // whose subagent started but has no result yet (linked by prompt).
+    `INSERT INTO conversations VALUES ('conv-run', 'run-b', ${T(100000)});`,
+    `INSERT INTO runs VALUES ('run-a', 'conv-run', 'completed', ${T(0)}, ${T(30000)}, NULL, NULL);`,
+    `INSERT INTO runs VALUES ('run-b', 'conv-run', 'running', ${T(90000)}, ${T(100000)}, NULL, NULL);`,
+    `INSERT INTO messages VALUES ('conv-run', 'p-0', 'user', 'prompt', ${S(parts('<user_info>\nWorkspace Path: /Users/demo/project\nIs directory a git repo: Yes\n</user_info>\n\n<user_query>第一轮需求：实现登录</user_query>'))}, NULL, ${T(0)});`,
+    `INSERT INTO messages VALUES ('conv-run', 'u-0', 'user', 'runtime', ${S(parts('<system_reminder>环境提示</system_reminder>\n<user_query>第一轮需求：实现登录</user_query>'))}, NULL, ${T(10)});`,
+    `INSERT INTO messages VALUES ('conv-run', 'u-1', 'user', 'runtime', ${S(parts('<user_query>第二轮需求：加单测</user_query>'))}, NULL, ${T(90010)});`,
+    `INSERT INTO tool_rounds VALUES ('run-a:round:0', 'run-a', 'settled', ${S(JSON.stringify({text: '开始实现登录', thinking: '先看目录结构', model_call_id: 'call-a0'}))}, ${T(5000)}, ${T(6000)});`,
+    `INSERT INTO tool_round_calls VALUES ('run-a:round:0', 0, 'call_shell', 'Shell', ${S(JSON.stringify({command: 'ls -la\npwd'}))}, 'completed', 'file1\\nfile2', 0, ${T(5500)});`,
+    `INSERT INTO tool_round_calls VALUES ('run-a:round:0', 1, 'call_read', 'Read', ${S(JSON.stringify({path: '/Users/demo/project/src/app.js', limit: 200}))}, 'completed', ${S('x'.repeat(40000))}, 0, ${T(5600)});`,
+    `INSERT INTO tool_round_calls VALUES ('run-a:round:0', 2, 'call_fail', 'Shell', ${S(JSON.stringify({command: 'false'}))}, 'completed', 'boom', 1, ${T(5700)});`,
+    `INSERT INTO tool_round_calls VALUES ('run-a:round:0', 3, 'call_task_done', 'Task', ${S(JSON.stringify({description: '调研子任务', prompt: '你是子代理：做一个调研，输出结论'}))}, 'completed', ${S('Subagent name: 调研子任务\nSubagent ID: conv-sub\n\n完成')}, 0, ${T(5800)});`,
+    `INSERT INTO tool_round_calls VALUES ('run-a:round:0', 4, 'call_write', 'Write', ${S(JSON.stringify({contents: '0123456789\n'.repeat(4000), path: '/Users/demo/project/src/big.php'}))}, 'completed', 'write success path=/Users/demo/project/src/big.php lines=4000', 0, ${T(5900)});`,
+    `INSERT INTO llm_calls VALUES ('call-a0', 'run-a', 'conv-run', 'group/opus', 'Opus', 'completed', 4800, 900, 120000, 300, 1000, 0, ${T(5200)}, ${T(10000)}, 'stop', NULL, NULL);`,
+    `INSERT INTO tool_rounds VALUES ('run-b:round:0', 'run-b', 'pending', ${S(JSON.stringify({text: '', thinking: '等待工具返回', model_call_id: 'call-b0'}))}, ${T(95000)}, ${T(96000)});`,
+    `INSERT INTO tool_round_calls VALUES ('run-b:round:0', 0, 'call_task', 'Task', ${S(JSON.stringify({description: '子任务', prompt: PENDING_PROMPT}))}, 'pending', NULL, NULL, NULL);`,
+    `INSERT INTO llm_calls VALUES ('call-b0', 'run-b', 'conv-run', 'group/opus', 'Opus', 'completed', 3000, 500, 80000, 200, 500, 0, ${T(92000)}, ${T(95000)}, 'stop', NULL, NULL);`,
+
+    // conv-sub: Task subagent linked to conv-run by the Subagent ID line.
+    `INSERT INTO conversations VALUES ('conv-sub', NULL, ${T(300000)});`,
+    `INSERT INTO runs VALUES ('run-s', 'conv-sub', 'completed', ${T(5000)}, ${T(5900)}, NULL, NULL);`,
+    `INSERT INTO messages VALUES ('conv-sub', 's-u0', 'user', 'runtime', ${S(parts('<system_reminder>You are currently working inside a Task subagent.</system_reminder>\n<user_query>你是子代理：做一个调研</user_query>'))}, NULL, ${T(5010)});`,
+    `INSERT INTO tool_rounds VALUES ('run-s:round:0', 'run-s', 'settled', ${S(JSON.stringify({text: '子代理完成', thinking: '思考中', model_call_id: 'call-s0'}))}, ${T(5500)}, ${T(5600)});`,
+    `INSERT INTO llm_calls VALUES ('call-s0', 'run-s', 'conv-sub', 'group/opus', 'Opus', 'completed', 2000, 400, 5000, 100, 0, 0, ${T(5200)}, ${T(5500)}, 'stop', NULL, NULL);`,
+
+    // conv-sub-pending: still running subagent linked by the pending Task prompt.
+    `INSERT INTO conversations VALUES ('conv-sub-pending', 'run-p', ${T(120000)});`,
+    `INSERT INTO runs VALUES ('run-p', 'conv-sub-pending', 'running', ${T(95100)}, ${T(120000)}, NULL, NULL);`,
+    `INSERT INTO messages VALUES ('conv-sub-pending', 'sp-u0', 'user', 'runtime', ${S(parts(`<system_reminder>You are currently working inside a Task subagent.</system_reminder>\n<user_query>${PENDING_PROMPT}</user_query>`))}, NULL, ${T(95200)});`,
+    `INSERT INTO llm_calls VALUES ('call-p0', 'run-p', 'conv-sub-pending', 'group/opus', 'Opus', 'running', NULL, NULL, NULL, NULL, NULL, NULL, ${T(96000)}, NULL, NULL, NULL, NULL);`,
+
+    // conv-model: main conversation whose first model call is still streaming.
+    `INSERT INTO conversations VALUES ('conv-model', 'run-m', ${T(200000)});`,
+    `INSERT INTO runs VALUES ('run-m', 'conv-model', 'running', ${T(190000)}, ${T(200000)}, NULL, NULL);`,
+    `INSERT INTO messages VALUES ('conv-model', 'm-u0', 'user', 'runtime', ${S(parts('<user_query>继续生成剩余文件</user_query>'))}, NULL, ${T(190010)});`,
+    `INSERT INTO llm_calls VALUES ('call-m0', 'run-m', 'conv-model', 'group/opus', 'Opus', 'running', NULL, NULL, NULL, NULL, NULL, NULL, ${T(195000)}, NULL, NULL, NULL, NULL);`,
+
+    // A conversation without runs must not show up in the session picker.
+    `INSERT INTO conversations VALUES ('conv-norun', NULL, ${T(400000)});`,
+    `INSERT INTO messages VALUES ('conv-norun', 'n-u0', 'user', 'runtime', ${S(parts('<user_query>孤儿会话</user_query>'))}, NULL, ${T(400010)});`
+  ];
+  sql(dbPath, `${schema}\n${rows.join('\n')}\n`);
+}
+
+function fakeServer(t) {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  fs.writeFileSync(path.join(layout.root, 'status.json'), JSON.stringify({version: '9.9.9', state: 'connected', mode: 'default'}));
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = layout.home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  return layout;
+}
+
+function request(port, {method = 'GET', path: pathname = '/', headers = {}} = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({host: '127.0.0.1', port, path: pathname, method, headers}, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { data += chunk; });
+      res.on('end', () => resolve({status: res.statusCode, headers: res.headers, body: data}));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('extractUserQuery, toolSummary, promptsMatch and subagentIdFromResult', () => {
+  assert.equal(extractUserQuery('prefix <user_query> 做点事 \n</user_query> tail'), '做点事');
+  assert.equal(extractUserQuery('<user_query>没有闭合'), '没有闭合');
+  assert.equal(extractUserQuery('no tag'), '');
+  assert.equal(toolSummary('Shell', JSON.stringify({command: 'cd /tmp\npwd'})), 'cd /tmp');
+  assert.equal(toolSummary('Read', JSON.stringify({path: '/Users/demo/project/src/app.js'})), '…/project/src/app.js');
+  assert.equal(toolSummary('StrReplace', JSON.stringify({path: '/a/d.txt'})), '/a/d.txt');
+  assert.equal(toolSummary('Task', JSON.stringify({description: '调研', prompt: '很长的提示'})), '调研');
+  assert.equal(toolSummary('Grep', JSON.stringify({pattern: '菜单权限', path: '/a/b/dir'})), '菜单权限 · /a/b/dir');
+  assert.equal(toolSummary('UnknownTool', JSON.stringify({foo: 'bar'})), 'bar');
+
+  assert.equal(subagentIdFromResult('Subagent name: x\nSubagent ID: 737a04ca-f44e-4e24-a037-9e787f45eb07\n\nbody'), '737a04ca-f44e-4e24-a037-9e787f45eb07');
+  assert.equal(subagentIdFromResult('Tool execution was cancelled before it completed.'), '');
+  assert.equal(promptsMatch(`<user_query>\n${PENDING_PROMPT}</user_query>`, PENDING_PROMPT), true);
+  assert.equal(promptsMatch('完全不同的子代理任务描述，长度也足够长的内容'.repeat(3), '另一个完全不同的任务'.repeat(5)), false);
+  assert.equal(promptsMatch('短', '短'), true);
+  assert.equal(promptsMatch('', 'abc'), false);
+});
+
+test('execution sessions list only the 20 most recent main conversations, running first', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  const {exists, sessions} = await readExecutionSessions(layout.dbPath);
+  assert.equal(exists, true);
+  assert.deepEqual(sessions.map((session) => session.id), ['conv-model', 'conv-run']);
+  assert.equal(sessions[0].running, true);
+  assert.equal(sessions[0].title, '继续生成剩余文件');
+  assert.equal(sessions[0].runId, 'run-m');
+  assert.equal(sessions[1].running, true);
+  assert.equal(sessions[1].title, '第一轮需求：实现登录');
+  assert.ok(!sessions.some((session) => session.id === 'conv-sub'));
+  assert.ok(!sessions.some((session) => session.id === 'conv-sub-pending'));
+  assert.ok(!sessions.some((session) => session.id === 'conv-norun'));
+});
+
+test('execution trace folds rounds, tool calls, truncation and pending Task state', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  const trace = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-run'});
+  assert.ok(trace);
+  assert.equal(trace.conversation.workspace, '/Users/demo/project');
+  assert.equal(trace.conversation.subagent, false);
+  assert.equal(trace.conversation.title, '第一轮需求：实现登录');
+  assert.equal(trace.conversation.rounds, 2);
+  assert.equal(trace.conversation.runs.length, 2);
+  assert.deepEqual(trace.conversation.models, ['Opus']);
+  assert.equal(trace.conversation.usage.inputTokens, 200000);
+  assert.equal(trace.conversation.usage.outputTokens, 500);
+  assert.equal(trace.conversation.usage.cacheReadTokens, 1500);
+  assert.equal(trace.conversation.status, 'running');
+
+  assert.deepEqual(trace.steps.map((step) => step.kind), ['user', 'round', 'user', 'round']);
+  assert.equal(trace.steps[0].text.text, '第一轮需求：实现登录');
+  assert.equal(trace.steps[0].text.truncated, false);
+  assert.equal(trace.steps[2].text.text, '第二轮需求：加单测');
+
+  const first = trace.steps[1];
+  assert.equal(first.index, 0);
+  assert.equal(first.status, 'settled');
+  assert.equal(first.thinking.text, '先看目录结构');
+  assert.equal(first.text.text, '开始实现登录');
+  assert.equal(first.llm.model, 'Opus');
+  assert.equal(first.llm.durationMs, 4800);
+  assert.equal(first.llm.ttftMs, 900);
+  assert.equal(first.llm.inputTokens, 120000);
+  assert.equal(first.calls.length, 5);
+
+  const [shell, read, failed, taskDone, writeCall] = first.calls;
+  assert.equal(shell.name, 'Shell');
+  assert.equal(shell.summary, 'ls -la');
+  assert.equal(shell.status, 'completed');
+  assert.equal(shell.durationMs, 500);
+  assert.equal(shell.result.text, 'file1\\nfile2');
+  assert.equal(shell.result.isError, false);
+  assert.equal(shell.args.text, JSON.stringify({command: 'ls -la\npwd'}));
+
+  assert.equal(read.summary, '…/project/src/app.js');
+  assert.equal(read.durationMs, 600);
+  assert.equal(read.result.text.length, 32768);
+  assert.equal(read.result.length, 40000);
+  assert.equal(read.result.truncated, true);
+
+  assert.equal(failed.result.isError, true);
+  assert.equal(failed.durationMs, 700);
+
+  assert.equal(taskDone.name, 'Task');
+  assert.equal(taskDone.subagent.conversationId, 'conv-sub');
+  assert.equal(taskDone.subagent.title, '调研子任务');
+  assert.equal(taskDone.subagent.running, false);
+  assert.equal(taskDone.subagent.status, 'completed');
+  assert.equal(taskDone.subagent.durationMs, 800);
+
+  // Large Write arguments exceed the 32K raw cap; the structured fields must
+  // survive so the file card still knows its path and contents.
+  assert.equal(writeCall.name, 'Write');
+  assert.equal(writeCall.args.truncated, true);
+  assert.equal(writeCall.args.text.length, 32768);
+  assert.equal(writeCall.fields.path, '/Users/demo/project/src/big.php');
+  assert.equal(writeCall.fields.contents.text.length, 32768);
+  assert.equal(writeCall.fields.contents.length, 44000);
+  assert.equal(writeCall.fields.contents.truncated, true);
+  assert.equal(writeCall.fields.contentsLines, 4000);
+  assert.equal(writeCall.summary, '…/project/src/big.php');
+  assert.equal(shell.fields.command.text, 'ls -la\npwd');
+  assert.equal(read.fields.path, '/Users/demo/project/src/app.js');
+  assert.equal(read.fields.limit, 200);
+
+  const pending = trace.steps[3];
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.calls.length, 1);
+  assert.equal(pending.calls[0].name, 'Task');
+  assert.equal(pending.calls[0].status, 'pending');
+  assert.equal(pending.calls[0].result.text, '');
+  assert.equal(pending.calls[0].subagent.conversationId, 'conv-sub-pending');
+  assert.equal(pending.calls[0].subagent.running, true);
+  assert.equal(pending.calls[0].subagent.status, 'running');
+  assert.equal(trace.live.state, 'tool');
+  assert.deepEqual(trace.live.names, ['Task']);
+  assert.equal(trace.live.startedAt, T(95000));
+
+  assert.equal(trace.navigation.mode, 'main');
+  assert.equal(trace.navigation.currentId, 'conv-run');
+  assert.equal(trace.navigation.parent, null);
+  assert.deepEqual(trace.navigation.subagents.map((sub) => sub.conversationId), ['conv-sub', 'conv-sub-pending']);
+  assert.equal(trace.navigation.subagents[0].title, '调研子任务');
+  assert.equal(trace.navigation.subagents[1].running, true);
+});
+
+test('execution trace reports running model calls, idle runs and subagent navigation', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  const live = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-model'});
+  assert.equal(live.live.state, 'model');
+  assert.equal(live.live.model, 'Opus');
+  assert.equal(live.live.startedAt, T(195000));
+  assert.equal(live.steps.length, 1);
+  assert.equal(live.navigation.mode, 'main');
+  assert.deepEqual(live.navigation.subagents, []);
+
+  const sub = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-sub'});
+  assert.equal(sub.conversation.subagent, true);
+  assert.equal(sub.conversation.title, '调研子任务', 'subagent view uses the Task description as its title');
+  assert.equal(sub.live.state, 'idle');
+  assert.equal(sub.steps.length, 2);
+  assert.equal(sub.steps[1].text.text, '子代理完成');
+  assert.equal(sub.steps[1].thinking.text, '思考中');
+  assert.equal(sub.navigation.mode, 'subagent');
+  assert.equal(sub.navigation.currentId, 'conv-sub');
+  assert.equal(sub.navigation.parent.conversationId, 'conv-run');
+  assert.equal(sub.navigation.parent.title, '第一轮需求：实现登录');
+  assert.equal(sub.navigation.parent.taskCallId, 'call_task_done');
+  assert.deepEqual(sub.navigation.subagents.map((entry) => entry.conversationId), ['conv-sub', 'conv-sub-pending']);
+
+  const pendingSub = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-sub-pending'});
+  assert.equal(pendingSub.navigation.mode, 'subagent');
+  assert.equal(pendingSub.navigation.parent.conversationId, 'conv-run', 'pending Task links through the prompt');
+  assert.equal(pendingSub.navigation.parent.taskCallId, 'call_task');
+  assert.equal(pendingSub.live.state, 'model');
+
+  assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: 'conv-missing'}), null);
+  assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: "x'; DROP TABLE runs; --"}), null);
+  assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: ''}), null);
+});
+
+test('execution state selects the active main session by default and opens subagents on demand', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  const auto = await readExecutionState(layout.dbPath, {now: 123});
+  assert.equal(auto.exists, true);
+  assert.equal(auto.now, 123);
+  assert.equal(auto.selected, 'conv-model');
+  assert.equal(auto.trace.conversation.id, 'conv-model');
+  assert.deepEqual(auto.sessions.map((session) => session.id), ['conv-model', 'conv-run']);
+
+  const picked = await readExecutionState(layout.dbPath, {conversation: 'conv-run'});
+  assert.equal(picked.selected, 'conv-run');
+  assert.equal(picked.trace.conversation.id, 'conv-run');
+
+  const subPick = await readExecutionState(layout.dbPath, {conversation: 'conv-sub'});
+  assert.equal(subPick.selected, 'conv-sub');
+  assert.equal(subPick.trace.navigation.mode, 'subagent');
+  assert.equal(subPick.trace.navigation.parent.conversationId, 'conv-run');
+  assert.deepEqual(subPick.sessions.map((session) => session.id), ['conv-model', 'conv-run'], 'the sidebar stays main-only');
+
+  const fallback = await readExecutionState(layout.dbPath, {conversation: 'conv-missing'});
+  assert.equal(fallback.selected, 'conv-model');
+
+  const injected = await readExecutionState(layout.dbPath, {conversation: "conv-run' OR '1'='1"});
+  assert.equal(injected.selected, 'conv-model');
+  assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: 'conv-run'}).then((trace) => trace.conversation.rounds), 2);
+
+  const missingDb = await readExecutionState(path.join(layout.dataDir, 'nope.db'));
+  assert.equal(missingDb.exists, false);
+  assert.deepEqual(missingDb.sessions, []);
+  assert.equal(missingDb.trace, null);
+
+  const emptyDb = path.join(layout.dataDir, 'empty.db');
+  sql(emptyDb, 'CREATE TABLE placeholder(x INTEGER);');
+  const empty = await readExecutionState(emptyDb);
+  assert.equal(empty.exists, true);
+  assert.deepEqual(empty.sessions, []);
+  assert.equal(empty.trace, null);
+});
+
+test('executionEtag is stable for identical state and changes with mode or selection', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  const state = await readExecutionState(layout.dbPath, {now: 1});
+  const a = executionEtag({...state, mode: 'default'});
+  const b = executionEtag({...state, now: 2, mode: 'default'});
+  const lite = executionEtag({...state, mode: 'lite'});
+  const other = executionEtag({...state, mode: 'default', selected: 'conv-run'});
+  assert.equal(typeof a, 'string');
+  assert.equal(a, b);
+  assert.notEqual(a, lite);
+  assert.notEqual(a, other);
+});
+
+test('control server serves the execution page and state API behind the token', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const page = await request(port, {path: '/execution.html'});
+  assert.equal(page.status, 200);
+  assert.match(page.headers['content-security-policy'], /script-src 'self' http:\/\/127\.0\.0\.1:/);
+  assert.match(page.headers['content-security-policy'], /connect-src 'self' http:\/\/127\.0\.0\.1:/);
+  assert.doesNotMatch(page.body, /__CONTROL_TOKEN__|__CONTROL_PORT__/);
+  assert.match(page.body, /window\.__BRIDGE_TOKEN__="[0-9a-f]{64}"/);
+  assert.match(page.body, /src="execution-ui\.js"/);
+  const alias = await request(port, {path: '/execution'});
+  assert.equal(alias.status, 200);
+
+  const script = await request(port, {path: '/execution-ui.js'});
+  assert.equal(script.status, 200);
+  assert.match(script.headers['content-type'], /javascript/);
+  const css = await request(port, {path: '/execution.css'});
+  assert.equal(css.status, 200);
+  assert.match(css.headers['content-type'], /text\/css/);
+
+  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+
+  const refused = await request(port, {path: '/api/execution/state'});
+  assert.equal(refused.status, 403);
+
+  const first = await request(port, {path: '/api/execution/state', headers});
+  assert.equal(first.status, 200);
+  const state = JSON.parse(first.body);
+  assert.equal(state.ok, true);
+  assert.equal(state.exists, true);
+  assert.equal(state.mode, 'default');
+  assert.equal(state.selected, 'conv-model');
+  assert.deepEqual(state.sessions.map((session) => session.id), ['conv-model', 'conv-run']);
+  assert.equal(state.trace.conversation.id, 'conv-model');
+  assert.ok(state.etag);
+
+  const unchanged = JSON.parse((await request(port, {path: `/api/execution/state?etag=${state.etag}`, headers})).body);
+  assert.equal(unchanged.ok, true);
+  assert.equal(unchanged.unchanged, true);
+  assert.equal(unchanged.etag, state.etag);
+  assert.equal(unchanged.trace, undefined);
+
+  const picked = JSON.parse((await request(port, {path: '/api/execution/state?conversation=conv-run', headers})).body);
+  assert.equal(picked.selected, 'conv-run');
+  assert.equal(picked.trace.conversation.id, 'conv-run');
+  assert.equal(picked.trace.navigation.subagents.length, 2);
+
+  const sub = JSON.parse((await request(port, {path: '/api/execution/state?conversation=conv-sub', headers})).body);
+  assert.equal(sub.selected, 'conv-sub');
+  assert.equal(sub.trace.navigation.mode, 'subagent');
+  assert.equal(sub.trace.navigation.parent.conversationId, 'conv-run');
+  assert.deepEqual(sub.sessions.map((session) => session.id), ['conv-model', 'conv-run']);
+
+  // A lite-mode switch changes the fingerprint even though bridge.db is still.
+  fs.writeFileSync(path.join(layout.root, 'status.json'), JSON.stringify({version: '9.9.9', state: 'connected', mode: 'lite'}));
+  const lite = JSON.parse((await request(port, {path: `/api/execution/state?etag=${picked.etag}`, headers})).body);
+  assert.equal(lite.mode, 'lite');
+  assert.equal(lite.unchanged, undefined);
+  assert.notEqual(lite.etag, picked.etag);
+});
+
+test('console exposes the execution entry without adding un-styled classes', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  assert.match(html, /<button id="executionOpen" class="ghost" type="button"/);
+  assert.match(ui, /\$\('executionOpen'\)\.addEventListener\('click'/);
+  assert.match(ui, /apiPath\('execution\.html'\)/);
+  const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  assert.match(page, /id="followToggle"/);
+  assert.match(page, /id="sessionList"/);
+  assert.match(page, /id="subagentBar"/);
+  assert.match(page, /id="timeline"/);
+  assert.match(page, /id="jumpLatest"/);
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // Every database string must go through textContent/DOM nodes; innerHTML
+  // would execute HTML/Markdown copied from tool output.
+  assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+  assert.match(script, /\/_magpie\/service\//);
+  for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {
+    assert.ok(script.includes(adapter), `missing adapter: ${adapter}`);
+  }
+});

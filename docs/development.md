@@ -233,6 +233,7 @@ node test/manual-lifecycle.mjs
 | 看桥接诊断 | macOS/Linux：`~/.config/magpie-cursor-bridge/engine.log`；Windows：`%APPDATA%\magpie-cursor-bridge\engine.log`；控制台「日志与诊断」可直接读取尾部、查看错误归类，并把脱敏诊断包写入 `data/diagnostics/` |
 | 运行分层自检 | 控制台「日志与诊断」→「运行自检」；覆盖插件版本、Magpie 连接、引擎、代理端口、MITM 证书、网关目录与可选模型请求 |
 | 看最近调用 | `GET /api/calls?limit=25&errors=1`；来自 `llm_calls` 的模型、耗时、token 与脱敏错误摘要 |
+| 看实时执行过程 | 控制台页头「实时执行」进入 `/execution.html`，或 `GET /api/execution/state?conversation=<id>`；只读 `bridge.db` 的 runs / tool_rounds / tool_round_calls / llm_calls；左侧最近 20 个主会话，子代理经 Task 卡片/标签切换；支持移动端阅读与「回到最新」浮钮 |
 | 检查更新 | 控制台顶部「检查更新」（强制刷新，结果显示在弹窗）；源码安装可直接「立即升级并重启」，失败原因显示在弹窗内 |
 | 看 Linux 服务日志 | `journalctl --user -u local.magpie.cursor-bridge -f`，或 `~/.local/share/magpie-cursor-bridge/releases/<version>/supervisor.log` |
 | 看最近模型调用 | `sqlite3 data/bridge.db "SELECT ... FROM llm_calls ORDER BY created_at_ms DESC LIMIT 10"` |
