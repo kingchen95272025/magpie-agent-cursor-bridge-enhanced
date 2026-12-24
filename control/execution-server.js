@@ -7,6 +7,7 @@ import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform from '../lib/platform.js';
+import {read as readBridgeSettings} from '../lib/bridge-settings.js';
 import {readExecutionState, executionEtag} from './execution.js';
 
 // Standalone local HTTP service for the 执行过程（实时） page.
@@ -186,11 +187,20 @@ async function main() {
   const portAt = args.indexOf('--port');
   const rawPort = portAt >= 0 ? args[portAt + 1] : process.env.CURSOR_BRIDGE_EXECUTION_PORT;
   const parsed = parsePort(rawPort);
-  const port = Number.isInteger(parsed) ? parsed : DEFAULT_PORT;
+  let port = Number.isInteger(parsed) ? parsed : DEFAULT_PORT;
   if (Number.isNaN(parsed)) {
     console.error(`无效端口：${rawPort}（需为 1024–65535 的整数）`);
     process.exitCode = 1;
     return;
+  }
+  if (!Number.isInteger(parsed)) {
+    // No explicit --port/env: reuse the port saved from the console card.
+    try {
+      const homeDir = process.env.CURSOR_BRIDGE_HOME || os.homedir();
+      const root = platform.current.paths(homeDir).config;
+      const saved = Number(readBridgeSettings(root)?.executionPort);
+      if (Number.isInteger(saved) && saved >= 1024 && saved <= 65535) port = saved;
+    } catch { /* fall back to DEFAULT_PORT */ }
   }
   try {
     const {url} = await createExecutionServer({port, log: (line) => console.log(line)});

@@ -146,6 +146,7 @@ Rules:
   let serviceSupported = true;
   let settingsFilled = false;
   let httpProtocolDirty = false;
+  let executionDirty = false;
   let modelNamesFilled = false;
   let modelNamesLoading = false;
   let modelNamesRetryAt = 0;
@@ -840,6 +841,7 @@ Rules:
       if (select && select.value !== savedSettings.httpProtocol) select.value = savedSettings.httpProtocol;
     }
     renderSettingsState();
+    applyExecutionSettings(savedSettings);
     // The card is collapsed by default; only load the catalogue once opened.
     if ($('modelNamesCard')?.open && !modelNamesFilled) loadModelNames(overview);
   }
@@ -854,6 +856,68 @@ Rules:
     fillAutoReview(values?.autoReview);
     for (const key of ['refreshSeconds', 'gatewayGraceSeconds', 'logLimitMB', 'tracesRetentionDays', 'sessionsRetentionDays']) {
       if (values?.[key] !== undefined) $(key).value = values[key];
+    }
+  }
+
+  // 实时执行 card: the page itself runs on a separate loopback service
+  // (control/execution-server.js); the console only stores the local port and
+  // the reserved remote link and opens the configured target in a browser.
+  function executionValues(values) {
+    const rawPort = Number(values?.executionPort);
+    const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 3590;
+    const remote = typeof values?.executionRemoteUrl === 'string' ? values.executionRemoteUrl.trim() : '';
+    return {port, remote};
+  }
+
+  function applyExecutionSettings(values, {force = false} = {}) {
+    const {port, remote} = executionValues(values);
+    const card = $('executionCard');
+    const state = $('executionState');
+    if (card && state) {
+      const label = `端口 ${port}${remote ? ' · 远程链接' : ''}`;
+      state.textContent = card.open ? label : `${label} · 展开编辑`;
+    }
+    const openButton = $('executionOpen');
+    if (openButton) {
+      openButton.title = remote
+        ? `在浏览器打开远程控制链接：${remote}`
+        : `在浏览器打开实时执行页：http://127.0.0.1:${port}/（独立本机服务，可在「实时执行」卡片配置端口）`;
+    }
+    const localHint = $('executionLocalHint');
+    if (localHint) localHint.textContent = `本机地址：http://127.0.0.1:${port}/ · 服务未启动时运行：node control/execution-server.js --port ${port}`;
+    if (force || !executionDirty) {
+      const portInput = $('executionPort');
+      if (portInput && (force || document.activeElement !== portInput)) portInput.value = String(port);
+      const remoteInput = $('executionRemoteUrl');
+      if (remoteInput && (force || document.activeElement !== remoteInput)) remoteInput.value = remote;
+    }
+  }
+
+  async function saveExecutionSettings() {
+    const hint = $('executionHint');
+    const port = Number($('executionPort')?.value);
+    const remote = $('executionRemoteUrl')?.value.trim() || '';
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      if (hint) hint.textContent = '服务端口需为 1024–65535 的整数';
+      return;
+    }
+    if (remote && (!/^https?:\/\/\S+$/i.test(remote) || remote.length > 500)) {
+      if (hint) hint.textContent = '远程控制链接需为 http:// 或 https:// 开头的地址（≤500 字符）';
+      return;
+    }
+    const button = $('executionSave');
+    if (button) button.disabled = true;
+    try {
+      const result = await api('/api/settings', {method: 'POST', body: {executionPort: port, executionRemoteUrl: remote}});
+      if (lastOverview?.settings) lastOverview.settings.values = result.settings;
+      executionDirty = false;
+      applyExecutionSettings(result.settings, {force: true});
+      if (hint) hint.textContent = '已保存；「实时执行」按钮将打开新目标';
+      loadStatus({quiet: true});
+    } catch (error) {
+      if (hint) hint.textContent = `保存失败：${error.message}`;
+    } finally {
+      if (button) button.disabled = false;
     }
   }
 
@@ -4037,6 +4101,37 @@ Rules:
       });
     }
     $('refresh').addEventListener('click', () => loadStatus());
+    $('executionOpen').addEventListener('click', async () => {
+      const button = $('executionOpen');
+      button.disabled = true;
+      try {
+        await api('/api/open', {method: 'POST', body: {target: 'execution'}});
+      } catch (error) {
+        notice(`打开实时执行页失败：${error.message}`, 'error');
+      } finally {
+        button.disabled = false;
+      }
+    });
+    $('executionCard')?.addEventListener('toggle', () => {
+      executionDirty = false;
+      applyExecutionSettings(lastOverview?.settings?.values, {force: true});
+    });
+    for (const id of ['executionPort', 'executionRemoteUrl']) {
+      $(id)?.addEventListener('input', () => {
+        executionDirty = true;
+        if ($('executionHint')) $('executionHint').textContent = '有未保存改动';
+      });
+    }
+    $('executionSave')?.addEventListener('click', saveExecutionSettings);
+    $('executionForm')?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      saveExecutionSettings();
+    });
+    $('executionForm')?.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      saveExecutionSettings();
+    });
     $('updateCheck').addEventListener('click', checkUpdate);
     $('updateRun').addEventListener('click', runUpdate);
     $('updateLater').addEventListener('click', () => $('updateDialog').close());

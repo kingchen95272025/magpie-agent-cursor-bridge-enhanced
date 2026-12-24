@@ -19,6 +19,7 @@
 11. [分层自检](#分层自检)
 12. [Grok Build 版本](#grok-build-版本)
 13. [账号](#账号)
+14. [实时执行（独立页入口与配置）](#实时执行独立页入口与配置)
 
 ## 启动、停止、状态与重启
 
@@ -124,3 +125,13 @@
 - **切回真实账号**：从备份恢复原值并删除备份；没有备份时按钮为「退出虚拟账号（去登录真实账号）」，会移除虚拟账号字段，重新启动 Grok Build（Cursor）后可登录真实账号。
 - **二次确认与自动重启**：点击切换后弹窗提示「需要重启 Grok Build（Cursor）」；点「确认并重启」后控制台自动退出 Grok Build（Cursor）→ 切换账号 → 自动重新启动 Grok Build（Cursor）（若当前未运行则直接启动）。未保存的编辑会先被关闭，请先保存；Grok Build 状态行会提示「运行中（切换时将自动重启）」。若自动退出失败（超时）切换会中止并提示手动退出。
 - **实现**：前端弹窗确认 → `POST /api/account/switch` → 服务端 `quitCursor()`（`lib/platform.js` 的 `cursorQuitFor` / `cursorForceQuitFor`；优雅退出超时后强制结束）→ 引擎 `POST /__byok-api__/account/switch` → `launchCursor()`（`cursorLaunchFor`）；状态读取 `GET /api/account` → 引擎 `GET /__byok-api__/account`。
+
+## 实时执行（独立页入口与配置）
+
+实时执行页本身由独立的本机服务（`control/execution-server.js`，默认 `127.0.0.1:3590`）提供，**不在控制台内渲染**；控制台只保留入口按钮与配置。
+
+- **页头「实时执行」按钮**：调用 `POST /api/open`（`target: execution`）用系统默认浏览器打开执行页。目标规则：配置了「远程控制链接」时优先打开该链接；否则打开本机 `http://127.0.0.1:<服务端口>/`。打开失败（如无可用打开命令）会在顶部提示。
+- **折叠卡片「实时执行」**：
+  - **服务端口**：默认 `3590`，范围 1024–65535；写入 `bridge-settings.json` 的 `executionPort`。执行服务以 `node control/execution-server.js` 启动且未显式指定 `--port`（或环境变量 `CURSOR_BRIDGE_EXECUTION_PORT`）时读取此端口；修改端口后需重启执行服务才会在新端口监听。
+  - **远程控制链接（预留）**：`executionRemoteUrl`，可为空；非空时必须是 `http://` 或 `https://` 地址（≤500 字符）。填写后页头按钮优先打开该链接，留空打开本机地址；远程访问与控制能力将在后续版本接入。
+  - 保存通过 `POST /api/settings` 即时写入，不需要重启桥接；卡片标题右侧显示当前保存的 `端口 N` 与是否已配置远程链接，卡片内显示本机地址与启动命令提示。

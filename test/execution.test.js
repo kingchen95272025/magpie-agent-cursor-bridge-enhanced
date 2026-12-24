@@ -8,6 +8,8 @@ import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform from '../lib/platform.js';
 import {createExecutionServer} from '../control/execution-server.js';
+import {createControlServer, executionOpenUrl} from '../control/server.js';
+import {normalize as normalizeBridgeSettings} from '../lib/bridge-settings.js';
 import {
   readExecutionSessions,
   readExecutionTrace,
@@ -136,7 +138,7 @@ function fakeServer(t) {
   return layout;
 }
 
-function request(port, {method = 'GET', path: pathname = '/', headers = {}} = {}) {
+function request(port, {method = 'GET', path: pathname = '/', headers = {}, body} = {}) {
   return new Promise((resolve, reject) => {
     const req = http.request({host: '127.0.0.1', port, path: pathname, method, headers}, (res) => {
       let data = '';
@@ -145,6 +147,7 @@ function request(port, {method = 'GET', path: pathname = '/', headers = {}} = {}
       res.on('end', () => resolve({status: res.statusCode, headers: res.headers, body: data}));
     });
     req.on('error', reject);
+    if (body !== undefined) req.write(body);
     req.end();
   });
 }
@@ -446,14 +449,74 @@ test('standalone execution server serves the page and state API on its own port'
   assert.notEqual(lite.etag, picked.etag);
 });
 
-test('execution view is decoupled from the bridge console and stays DOM-only', () => {
-  // The console must not mount or link the execution view any more.
+test('bridge settings validate the execution port and reserved remote link', () => {
+  const defaults = normalizeBridgeSettings({});
+  assert.equal(defaults.executionPort, 3590);
+  assert.equal(defaults.executionRemoteUrl, '');
+  const saved = normalizeBridgeSettings({executionPort: 3655, executionRemoteUrl: ' https://remote.example/exec '}, {strict: true});
+  assert.equal(saved.executionPort, 3655);
+  assert.equal(saved.executionRemoteUrl, 'https://remote.example/exec');
+  assert.throws(() => normalizeBridgeSettings({executionPort: 70000}, {strict: true}), /实时执行端口/);
+  assert.throws(() => normalizeBridgeSettings({executionRemoteUrl: 'ftp://example'}, {strict: true}), /远程控制链接/);
+  const relaxed = normalizeBridgeSettings({executionPort: 1, executionRemoteUrl: 'javascript:alert(1)'});
+  assert.equal(relaxed.executionPort, 3590);
+  assert.equal(relaxed.executionRemoteUrl, '');
+});
+
+test('executionOpenUrl prefers the remote link and falls back to the local port', () => {
+  assert.equal(executionOpenUrl({executionPort: 3655, executionRemoteUrl: ''}), 'http://127.0.0.1:3655/');
+  assert.equal(executionOpenUrl({executionPort: 3590, executionRemoteUrl: 'https://remote.example/exec'}), 'https://remote.example/exec');
+  assert.equal(executionOpenUrl({executionPort: 70000, executionRemoteUrl: ''}), 'http://127.0.0.1:3590/');
+  assert.equal(executionOpenUrl({executionPort: 3590, executionRemoteUrl: 'ftp://x'}), 'http://127.0.0.1:3590/');
+  assert.equal(executionOpenUrl({executionPort: 3590, executionRemoteUrl: 'not a url'}), 'http://127.0.0.1:3590/');
+  assert.equal(executionOpenUrl({}), 'http://127.0.0.1:3590/');
+});
+
+test('console stores the execution port and remote link through the settings API', {skip: SKIP}, async (t) => {
+  fakeServer(t);
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  assert.equal(page.status, 200);
+  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const saved = await request(port, {
+    method: 'POST',
+    path: '/api/settings',
+    headers,
+    body: JSON.stringify({executionPort: 3655, executionRemoteUrl: 'https://remote.example/exec'})
+  });
+  assert.equal(saved.status, 200);
+  const savedData = JSON.parse(saved.body);
+  assert.equal(savedData.settings.executionPort, 3655);
+  assert.equal(savedData.settings.executionRemoteUrl, 'https://remote.example/exec');
+  const current = JSON.parse((await request(port, {path: '/api/settings', headers})).body);
+  assert.equal(current.settings.executionPort, 3655);
+  assert.equal(current.settings.executionRemoteUrl, 'https://remote.example/exec');
+  const badPort = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({executionPort: 80})});
+  assert.equal(badPort.status, 400);
+  const badUrl = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({executionRemoteUrl: 'ftp://example'})});
+  assert.equal(badUrl.status, 400);
+});
+
+test('console keeps an execution entry and settings card while the page stays standalone', () => {
+  // The console never renders or serves the execution page: it only stores the
+  // port / remote link and opens the target through /api/open.
   const server = fs.readFileSync(path.join(repoRoot, 'control/server.js'), 'utf8');
   assert.doesNotMatch(server, /execution\.html|\/api\/execution|readExecutionState|execution-ui/);
+  assert.match(server, /export function executionOpenUrl/);
+  assert.match(server, /body\.target === 'execution'/);
   const consoleHtml = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
   const consoleJs = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
-  assert.doesNotMatch(consoleHtml, /executionOpen|execution\.html/);
-  assert.doesNotMatch(consoleJs, /executionOpen|execution\.html/);
+  assert.match(consoleHtml, /<button id="executionOpen" class="ghost" type="button"/);
+  assert.match(consoleHtml, /id="executionCard"/);
+  assert.match(consoleHtml, /id="executionPort"/);
+  assert.match(consoleHtml, /id="executionRemoteUrl"/);
+  assert.match(consoleHtml, /id="executionSave"/);
+  assert.doesNotMatch(consoleHtml, /execution\.html/);
+  assert.match(consoleJs, /\$\('executionOpen'\)\.addEventListener\('click'/);
+  assert.match(consoleJs, /target: 'execution'/);
+  assert.match(consoleJs, /saveExecutionSettings/);
 
   // Standalone service entry: own loopback port, CLI, token-checked API.
   const entry = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
@@ -462,6 +525,7 @@ test('execution view is decoupled from the bridge console and stays DOM-only', (
   assert.match(entry, /\/api\/execution\/state/);
   assert.match(entry, /--port/);
   assert.match(entry, /--open/);
+  assert.match(entry, /readBridgeSettings/);
   const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   assert.equal(manifest.scripts.execution, 'node control/execution-server.js');
 
@@ -478,7 +542,7 @@ test('execution view is decoupled from the bridge console and stays DOM-only', (
   // Every database string must go through textContent/DOM nodes; innerHTML
   // would execute HTML/Markdown copied from tool output.
   assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
-  assert.doesNotMatch(script, /backLink|tellSize|postMessage\(\{\s*magpie/);
+  assert.doesNotMatch(script, /backLink|tellSize|postMessage/);
   assert.match(script, /api\/execution\/state/);
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {
     assert.ok(script.includes(adapter), `missing adapter: ${adapter}`);

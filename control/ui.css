@@ -278,6 +278,9 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 :is(.model-names-state, .db-state, .settings-state) { flex-shrink: 0; margin-left: auto; white-space: nowrap; font-family: var(--magpie-code, var(--code)); }
 .settings-card > form { padding: 4px 16px 16px; }
 .settings-intro { margin: 0; }
+/* 实时执行卡片：URL 输入占满一行可用宽度，端口输入保持紧凑 */
+.execution-settings .execution-url { width: min(520px, 72vw); }
+.execution-settings .settings-intro code { font-size: 11px; }
 
 /* ---------- 组件层：模型 ---------- */
 .model-names-body { display: flex; flex-direction: column; gap: 10px; padding: 4px 16px 16px; }

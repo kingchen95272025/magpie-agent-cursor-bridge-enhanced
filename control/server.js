@@ -1490,6 +1490,22 @@ export function remoteSshOverview(p) {
   };
 }
 
+// Target of the console's 实时执行 button. The execution page lives in its own
+// loopback service (control/execution-server.js); a saved remote link wins
+// (reserved for remote access/control), otherwise the configured local port.
+export function executionOpenUrl(settings = {}) {
+  const remote = typeof settings?.executionRemoteUrl === 'string' ? settings.executionRemoteUrl.trim() : '';
+  if (remote && !/\s/.test(remote)) {
+    try {
+      const url = new URL(remote);
+      if (url.protocol === 'http:' || url.protocol === 'https:') return remote;
+    } catch { /* malformed remote link falls back to the local port */ }
+  }
+  const rawPort = Number(settings?.executionPort);
+  const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 3590;
+  return `http://127.0.0.1:${port}/`;
+}
+
 export function createControlServer({
   repoRoot,
   port,
@@ -2968,6 +2984,10 @@ export function createControlServer({
             return sendJson(res, 400, {ok: false, error: '无效的 Release 地址'});
           }
           target = urlText;
+        } else if (body.target === 'execution') {
+          // The saved port / remote link resolves here so the console button
+          // never builds an arbitrary URL itself.
+          target = executionOpenUrl(readBridgeSettings(p.root));
         } else {
           target = targets[String(body.target || '')];
         }
@@ -2977,7 +2997,7 @@ export function createControlServer({
             error: body.target === 'github' ? 'package.json 未配置 GitHub 仓库地址' : '未知的打开目标'
           });
         }
-        const external = /^https:\/\//i.test(target);
+        const external = /^https?:\/\//i.test(target);
         const opener = platform.current.openCommand(target);
         if (!opener) return sendJson(res, 400, {ok: false, error: `当前平台（${platform.platform}）没有可用的打开命令`});
         // The diagnostics folder only appears after the first export; opening it

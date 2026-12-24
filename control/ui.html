@@ -19,6 +19,7 @@
     <div class="head-actions">
       <span class="port">127.0.0.1:<span id="port">…</span></span>
       <button id="refresh" class="ghost" type="button" title="重新读取运行状态，不重新加载页面">刷新状态</button>
+      <button id="executionOpen" class="ghost" type="button" title="在浏览器打开实时执行页（独立本机服务，可在下方「实时执行」卡片配置端口与远程链接）">实时执行</button>
       <button id="updateCheck" class="ghost" type="button" title="检查 GitHub 最新版本">检查更新</button>
       <button id="reload" class="ghost" type="button" title="重新加载控制台页面，获取当前控制口令">刷新页面</button>
       <a id="github" class="link-button" href="#" target="_blank" rel="noreferrer" title="在浏览器中打开项目 GitHub 仓库" hidden>GitHub</a>
@@ -198,6 +199,40 @@
         <button id="saveSettings" class="primary" type="button">保存</button>
         <button id="resetSettings" class="ghost" type="button">填入默认值</button>
         <span id="settingsHint" class="hint"></span>
+      </div>
+    </form>
+  </details>
+
+  <details id="executionCard" class="card settings-card">
+    <summary>
+      <span class="settings-title"><h2>实时执行</h2><span class="hint">独立本机服务 · 端口与远程控制链接</span></span>
+      <span id="executionState" class="hint settings-state">展开后编辑</span>
+    </summary>
+    <form id="executionForm" class="settings settings-grouped execution-settings">
+      <p class="hint settings-intro">实时执行页是独立的本机服务（不在控制台内展示），页头「实时执行」按钮会在浏览器打开它。服务需单独启动，可用 <code>node control/execution-server.js</code>（或 <code>npm run execution</code>）；不带 <code>--port</code> 时默认使用这里保存的端口，启动后可用 <code>--port</code> 临时覆盖。</p>
+      <div class="settings-group">
+        <div class="settings-group-head"><span>本机服务</span><span class="hint">默认 3590</span></div>
+        <div class="settings-row">
+          <div class="setting">
+            <span class="label">服务端口<span class="tip" role="button" tabindex="0" aria-label="实时执行服务端口说明" data-tip="独立执行服务（control/execution-server.js）监听的本机回环端口，默认 3590；页头「实时执行」按钮在未配置远程链接时打开 http://127.0.0.1:该端口/。端口范围 1024–65535。保存后需重启执行服务（或按其默认端口启动）才会在新端口监听。">?</span></span>
+            <label class="field" for="executionPort"><input id="executionPort" type="number" min="1024" max="65535" step="1" inputmode="numeric" aria-label="实时执行服务端口"><span class="unit">端口</span></label>
+          </div>
+        </div>
+        <p class="hint" id="executionLocalHint"></p>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-head"><span>远程控制</span><span class="hint">预留</span></div>
+        <div class="settings-row">
+          <div class="setting">
+            <span class="label">远程控制链接<span class="tip" role="button" tabindex="0" aria-label="远程控制链接说明" data-tip="预留的远程访问/控制地址（http:// 或 https:// 开头）。填写后，页头「实时执行」按钮优先在浏览器打开该链接；留空则打开本机 http://127.0.0.1:<服务端口>/。当前仅保存与用于打开链接，远程控制能力将在后续版本接入。">?</span></span>
+            <label class="field" for="executionRemoteUrl"><input id="executionRemoteUrl" class="execution-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…（留空则打开本机端口）" aria-label="远程控制链接"></label>
+          </div>
+        </div>
+        <p class="hint">预留远程访问/控制地址：填写后按钮优先打开该链接；留空则打开本机服务地址。保存即时生效，不需要重启桥接。</p>
+      </div>
+      <div class="form-actions">
+        <button id="executionSave" class="primary" type="button">保存</button>
+        <span id="executionHint" class="hint"></span>
       </div>
     </form>
   </details>
