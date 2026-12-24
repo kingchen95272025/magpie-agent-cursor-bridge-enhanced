@@ -163,6 +163,8 @@
       add('path', {d: 'M2.2 4.4c0-.7.5-1.2 1.2-1.2h2.8l1.3 1.5h5.1c.7 0 1.2.5 1.2 1.2v5.7c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2z'});
     } else if (name === 'menu') {
       add('path', {d: 'M2.5 4h11M2.5 8h11M2.5 12h11'});
+    } else if (name === 'close') {
+      add('path', {d: 'M4 4l8 8M12 4l-8 8'});
     } else {
       add('circle', {cx: '8', cy: '8', r: '4.5'});
     }
@@ -385,6 +387,7 @@
     follow: true,
     conversation: '',
     pane: 'detail',
+    detailScroll: 0,
     sidebarVisible: true,
     selected: '',
     selectedMain: undefined,
@@ -403,6 +406,7 @@
     queued: false,
     pollTimer: null,
     firstRender: true,
+    focusReturn: null,
     error: '',
     tokenStale: false
   };
@@ -472,12 +476,35 @@
     try { return window.matchMedia('(max-width: 860px)').matches; } catch { return false; }
   }
 
+  function updateCloseListButton() {
+    const button = $('closeList');
+    if (button) {
+      const visible = isMobileView() && state.pane === 'list' && Boolean(state.conversation);
+      button.hidden = !visible;
+      if (visible) {
+        const title = state.data?.trace?.conversation?.title || '';
+        button.title = title ? `关闭侧栏并返回会话：${title}` : '关闭侧栏并返回刚才查看的会话';
+      }
+    }
+    const toggle = $('sidebarToggle');
+    if (toggle) {
+      const label = isMobileView() ? '打开项目与会话列表' : (state.sidebarVisible ? '隐藏项目会话栏' : '显示项目会话栏');
+      toggle.title = label;
+      toggle.setAttribute('aria-label', label);
+    }
+  }
+
   function applyPane() {
     const app = $('app');
     if (app) app.dataset.pane = state.pane;
+    updateCloseListButton();
   }
 
   function showList() {
+    // Remember where the reader was in the detail page so "返回会话" restores it.
+    if (state.pane === 'detail') {
+      try { state.detailScroll = window.scrollY || document.documentElement.scrollTop || 0; } catch { state.detailScroll = 0; }
+    }
     state.pane = 'list';
     applyPane();
     syncUrl();
@@ -485,7 +512,22 @@
     scheduleJump();
   }
 
-  function navigateTo(conversationId) {
+  function resumeDetail() {
+    const conversationId = state.conversation || state.data?.selected || '';
+    if (!conversationId) return;
+    state.conversation = conversationId;
+    state.pane = 'detail';
+    applyPane();
+    syncUrl();
+    const top = Number(state.detailScroll) || 0;
+    requestAnimationFrame(() => {
+      try { window.scrollTo({top, behavior: 'auto'}); } catch { window.scrollTo(0, top); }
+      scheduleJump();
+    });
+    pollSoon();
+  }
+
+  function navigateTo(conversationId, focus = null) {
     if (!conversationId) return;
     const current = state.data?.selected;
     const enteringDetail = state.pane !== 'detail';
@@ -494,6 +536,14 @@
     state.conversation = conversationId;
     state.etag = '';
     state.firstRender = true;
+    state.detailScroll = 0;
+    state.focusReturn = focus && (focus.taskCallId || focus.subagentId)
+      ? {
+          conversationId,
+          taskCallId: String(focus.taskCallId || ''),
+          subagentId: String(focus.subagentId || '')
+        }
+      : null;
     state.pane = 'detail';
     applyPane();
     const follow = $('followToggle');
@@ -503,6 +553,18 @@
     if (isMobileView()) {
       try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
     }
+  }
+
+  // From a subagent, returning to its main conversation should land on the
+  // Task card that opened this subagent instead of the top/bottom of the trace.
+  function returnToMain(nav) {
+    const parent = nav?.parent;
+    if (!parent?.conversationId) return;
+    const subagentId = nav.currentId || state.data?.trace?.conversation?.id || state.conversation;
+    navigateTo(parent.conversationId, {
+      taskCallId: parent.taskCallId || '',
+      subagentId
+    });
   }
 
   function syncUrl() {
@@ -535,8 +597,7 @@
   function applySidebar() {
     const app = $('app');
     if (app) app.dataset.sidebar = state.sidebarVisible ? 'shown' : 'hidden';
-    const button = $('sidebarToggle');
-    if (button) button.title = state.sidebarVisible ? '隐藏项目会话栏' : '显示项目会话栏';
+    updateCloseListButton();
   }
 
   function initSidebar() {
@@ -546,7 +607,18 @@
     } catch { /* storage is optional */ }
     const button = $('sidebarToggle');
     if (button && !button.firstChild) button.append(svgIcon('menu'));
+    const close = $('closeList');
+    if (close && !close.firstChild) close.append(svgIcon('close'));
     applySidebar();
+  }
+
+  function handleSidebarToggle() {
+    if (isMobileView()) {
+      if (state.pane === 'list') resumeDetail();
+      else showList();
+      return;
+    }
+    toggleSidebar();
   }
 
   function toggleSidebar() {
@@ -807,29 +879,42 @@ ${session.projectName}` : ''}`;
 
   function renderCrumb(data) {
     const crumb = $('crumb');
+    const badge = $('crumbMode');
+    const switchMain = $('switchMain');
+    const fixedTitle = $('fixedTitle');
     crumb.textContent = '';
     const trace = data.trace;
     if (!trace) {
+      if (badge) badge.hidden = true;
+      if (switchMain) switchMain.hidden = true;
+      if (fixedTitle) {
+        fixedTitle.hidden = true;
+        fixedTitle.textContent = '';
+        fixedTitle.removeAttribute('title');
+      }
       crumb.append(el('span', 'cx-crumb-label', '执行过程'));
       return;
     }
     const nav = trace.navigation || {mode: trace.conversation.subagent ? 'subagent' : 'main', parent: null, subagents: []};
-    if (nav.mode === 'subagent' && nav.parent) {
-      const back = document.createElement('button');
-      back.type = 'button';
-      back.className = 'cx-crumb-btn';
-      back.title = `返回主会话：${nav.parent.title}`;
-      back.append(el('span', '', '←'));
-      back.append(el('span', 'cx-crumb-parent', nav.parent.title || '主会话'));
-      back.addEventListener('click', () => navigateTo(nav.parent.conversationId));
-      crumb.append(back);
-      crumb.append(el('span', 'cx-crumb-sep', '/'));
-      crumb.append(el('span', 'cx-crumb-label', '子代理'));
-      crumb.append(el('span', 'cx-crumb-current', trace.conversation.title || '（无标题）'));
-    } else {
-      crumb.append(el('span', 'cx-crumb-label', '主会话'));
-      crumb.append(el('span', 'cx-crumb-sep', '/'));
-      crumb.append(el('span', 'cx-crumb-current', trace.conversation.title || '（无标题）'));
+    const subagent = nav.mode === 'subagent' || Boolean(trace.conversation.subagent);
+    if (badge) {
+      badge.hidden = false;
+      badge.textContent = subagent ? '子代理' : '主代理';
+      badge.dataset.mode = subagent ? 'subagent' : 'main';
+    }
+    const title = trace.conversation.title || '（无标题）';
+    crumb.append(el('span', 'cx-crumb-current', title));
+    // 移动端顶栏固定显示一行当前会话标题（主代理与子代理一致），
+    // 滚动长会话时始终知道当前查看的会话是什么。
+    if (fixedTitle) {
+      fixedTitle.hidden = false;
+      fixedTitle.textContent = title;
+      fixedTitle.title = title;
+    }
+    const parent = nav.parent && nav.parent.conversationId ? nav.parent : null;
+    if (switchMain) {
+      switchMain.hidden = !(subagent && parent);
+      switchMain.title = parent ? `切换到主代理：${parent.title || parent.conversationId}` : '';
     }
   }
 
@@ -838,7 +923,9 @@ ${session.projectName}` : ''}`;
     const conv = trace.conversation;
     box.hidden = false;
     box.textContent = '';
-    box.append(el('div', 'cx-summary-title', conv.title || '（无标题）'));
+    const titleNode = el('div', 'cx-summary-title', conv.title || '（无标题）');
+    titleNode.title = conv.title || '';
+    box.append(titleNode);
     const meta = el('div', 'cx-summary-meta');
     const info = statusInfo(trace);
     const badge = el('span', 'cx-badge', info.label);
@@ -857,7 +944,7 @@ ${session.projectName}` : ''}`;
     if (conv.rounds) meta.append(el('span', 'cx-mono', `${countText(conv.rounds)} 轮`));
     if (conv.runs.length > 1) meta.append(el('span', 'cx-mono', `${countText(conv.runs.length)} 次对话`));
     if (conv.models.length) meta.append(el('span', 'cx-mono', conv.models.join(' / ')));
-    meta.append(el('span', 'cx-mono', `↑ ${tokenText(conv.usage.inputTokens)} ↓ ${tokenText(conv.usage.outputTokens)}${conv.usage.cacheReadTokens ? ` · 缓存 ${tokenText(conv.usage.cacheReadTokens)}` : ''}`));
+    meta.append(el('span', 'cx-mono cx-summary-usage', `↑ ${tokenText(conv.usage.inputTokens)} ↓ ${tokenText(conv.usage.outputTokens)}${conv.usage.cacheReadTokens ? ` · 缓存 ${tokenText(conv.usage.cacheReadTokens)}` : ''}`));
     const last = el('span', 'cx-mono', '最后活动 —');
     last.id = 'lastActivity';
     meta.append(last);
@@ -886,7 +973,7 @@ ${session.projectName}` : ''}`;
     if (mainActive) mainTab.title = '当前：主会话';
     else if (nav.parent) {
       mainTab.title = `返回主会话：${nav.parent.title}`;
-      mainTab.addEventListener('click', () => navigateTo(nav.parent.conversationId));
+      mainTab.addEventListener('click', () => returnToMain(nav));
     }
     bar.append(mainTab);
     for (const sub of subs) {
@@ -1533,6 +1620,8 @@ ${session.projectName}` : ''}`;
     if (sub) {
       const card = el('div', 'cx-task');
       card.dataset.state = sub.running ? 'running' : (error ? 'error' : (pending ? 'waiting' : 'done'));
+      if (call.id) card.dataset.taskCallId = String(call.id);
+      if (sub.conversationId) card.dataset.subagentId = String(sub.conversationId);
       const main = document.createElement('button');
       main.type = 'button';
       main.className = 'cx-task-main';
@@ -1567,7 +1656,6 @@ ${session.projectName}` : ''}`;
     else if (error) card.dataset.state = 'error';
     card.append(cardSummary({
       icon: 'sparkle',
-      iconTone: 'cx-icon-tone',
       chip: '子代理',
       title: description,
       meta: pending ? '等待子代理' : cancelled ? '已取消' : error ? '失败' : '已完成',
@@ -2045,6 +2133,41 @@ ${session.projectName}` : ''}`;
     view.to(0, smooth && distance < 2400);
   }
 
+  function findTaskCard(focus) {
+    const cards = document.querySelectorAll('#timeline .cx-task');
+    if (focus.taskCallId) {
+      for (const card of cards) if (card.dataset.taskCallId === focus.taskCallId) return card;
+    }
+    if (focus.subagentId) {
+      for (const card of cards) if (card.dataset.subagentId === focus.subagentId) return card;
+    }
+    return null;
+  }
+
+  function scrollToTaskCard(card) {
+    const scroller = $('scroll');
+    const rect = card.getBoundingClientRect();
+    if (scroller && scroller.scrollHeight > scroller.clientHeight + 8) {
+      const box = scroller.getBoundingClientRect();
+      const target = scroller.scrollTop + rect.top - box.top - 12;
+      scroller.scrollTop = Math.max(0, target);
+      return;
+    }
+    const topbar = document.querySelector('.cx-topbar');
+    const headerBottom = topbar ? Math.max(0, topbar.getBoundingClientRect().bottom) : 0;
+    const target = (window.scrollY || document.documentElement.scrollTop || 0) + rect.top - headerBottom - 12;
+    try { window.scrollTo({top: Math.max(0, target), behavior: 'auto'}); } catch { window.scrollTo(0, Math.max(0, target)); }
+  }
+
+  function markTaskCardLocated(card) {
+    if (!card) return;
+    clearTimeout(card._locateTimer);
+    card.classList.remove('is-located');
+    void card.offsetWidth;
+    card.classList.add('is-located');
+    card._locateTimer = setTimeout(() => card.classList.remove('is-located'), 1500);
+  }
+
   // Floating shortcuts on the detail page: "回到顶部" when scrolled down and
   // "回到最新" when away from the bottom (carries the live state on phones).
   function updateJump() {
@@ -2139,6 +2262,7 @@ ${session.projectName}` : ''}`;
   function render(data) {
     renderNotice(data);
     renderSessions(data);
+    updateCloseListButton();
     const selected = data.selected || '';
     if (selected !== state.selected) {
       // A different conversation re-applies default folds and user clamps.
@@ -2166,11 +2290,26 @@ ${session.projectName}` : ''}`;
     renderSummary(trace);
     renderSubagentBar(trace);
     const hiddenDetail = isMobileView() && state.pane === 'list';
-    const nearBottom = !hiddenDetail && (state.firstRender || isNearBottom(160));
+    const focus = state.focusReturn && selected === state.focusReturn.conversationId && !hiddenDetail
+      ? state.focusReturn
+      : null;
+    const nearBottom = !hiddenDetail && !focus && (state.firstRender || isNearBottom(160));
     const view = scrollView();
     const prevTop = view.top();
     renderTimeline(trace);
-    if (nearBottom) {
+    if (focus) {
+      state.focusReturn = null;
+      const card = findTaskCard(focus);
+      requestAnimationFrame(() => {
+        if (card) {
+          scrollToTaskCard(card);
+          markTaskCardLocated(card);
+        } else {
+          scrollToLatest(false);
+        }
+        updateJump();
+      });
+    } else if (nearBottom) {
       requestAnimationFrame(() => { scrollToLatest(false); updateJump(); });
     } else if (!hiddenDetail) {
       view.setTop(prevTop);
@@ -2213,6 +2352,7 @@ ${session.projectName}` : ''}`;
       }
       state.etag = '';
       syncUrl();
+      updateCloseListButton();
       pollSoon();
     });
     document.addEventListener('visibilitychange', () => {
@@ -2231,8 +2371,12 @@ ${session.projectName}` : ''}`;
       scheduleJump();
       setTimeout(scheduleJump, 380);
     });
-    $('backToList').addEventListener('click', showList);
-    $('sidebarToggle').addEventListener('click', toggleSidebar);
+    $('closeList').addEventListener('click', resumeDetail);
+    $('switchMain').addEventListener('click', () => {
+      const nav = state.data?.trace?.navigation;
+      if (nav?.parent?.conversationId) returnToMain(nav);
+    });
+    $('sidebarToggle').addEventListener('click', handleSidebarToggle);
     setInterval(updateTimers, 250);
     addEventListener('resize', scheduleJump);
   }
