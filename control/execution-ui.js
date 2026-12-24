@@ -21,6 +21,7 @@
   const POLL_MS = 1200;
   const HIDDEN_POLL_MS = 5000;
   const LINE_CAP = 400;
+  const PROJECT_PAGE_SIZE = 5;
   const USER_CLAMP = 900;
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
 
@@ -386,6 +387,7 @@
     etag: '',
     data: null,
     sessionsKey: '',
+    activeKey: '',
     projectExtra: new Map(),
     collapsedProjects: new Set(),
     sessionListVersion: 0,
@@ -568,7 +570,7 @@
     state.sessionListVersion += 1;
     renderSessions(state.data);
     try {
-      const response = await fetch(apiPath(`api/execution/sessions?project=${encodeURIComponent(projectKey)}&offset=${visible.length}&limit=15`), {
+      const response = await fetch(apiPath(`api/execution/sessions?project=${encodeURIComponent(projectKey)}&offset=${visible.length}&limit=${PROJECT_PAGE_SIZE}`), {
         headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
         cache: 'no-store'
       });
@@ -590,6 +592,44 @@
     renderSessions(state.data);
   }
 
+  function renderActiveSessions(data, selectedMain) {
+    const active = data.active || [];
+    $('activeCount').textContent = active.length ? String(active.length) : '';
+    const list = $('activeList');
+    const key = JSON.stringify({
+      selectedMain,
+      active: active.map((session) => [session.id, session.title, session.updatedAt, session.projectName, session.status])
+    });
+    if (key === state.activeKey) return;
+    state.activeKey = key;
+    list.textContent = '';
+    if (!active.length) {
+      list.append(el('p', 'cx-active-empty', '暂无正在工作的会话'));
+      return;
+    }
+    const nowMs = Date.now() + state.clockOffset;
+    for (const session of active) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'cx-active-item';
+      item.dataset.selected = session.id === selectedMain ? '1' : '0';
+      item.dataset.id = session.id;
+      const top = el('span', 'cx-active-top');
+      const dot = el('span', 'cx-dot');
+      dot.dataset.state = 'running';
+      top.append(dot, el('span', 'cx-active-name', session.title || '（无标题）'));
+      const meta = el('span', 'cx-active-meta');
+      meta.dataset.updated = String(session.updatedAt || 0);
+      meta.dataset.label = `${session.projectName ? `${session.projectName} · ` : ''}运行中`;
+      meta.textContent = `${meta.dataset.label} · ${relativeText(Math.max(0, nowMs - (session.updatedAt || 0)))}`;
+      item.append(top, meta);
+      item.title = `${session.title || ''}${session.projectName ? `
+${session.projectName}` : ''}`;
+      item.addEventListener('click', () => navigateTo(session.id));
+      list.append(item);
+    }
+  }
+
   function renderSessions(data) {
     const projects = data.projects || [];
     $('sessionCount').textContent = projects.length ? String(projects.length) : '';
@@ -598,6 +638,7 @@
     const selectedMain = nav?.parent?.conversationId
       || (nav ? (nav.mode === 'main' ? data.selected : '') : (data.selected || ''))
       || '';
+    renderActiveSessions(data, selectedMain);
     const expanded = projects.map((project) => {
       const extras = state.projectExtra.get(project.key);
       const sessions = mergedProjectSessions(project, extras);
@@ -2074,7 +2115,7 @@
       const at = trace.conversation.lastActivityAt || trace.conversation.updatedAt;
       last.textContent = at ? `最后活动 ${relativeText(Math.max(0, nowMs - at))}` : '最后活动 —';
     }
-    for (const meta of document.querySelectorAll('.cx-session-meta[data-updated]')) {
+    for (const meta of document.querySelectorAll('.cx-session-meta[data-updated], .cx-active-meta[data-updated]')) {
       const updated = Number(meta.dataset.updated) || 0;
       meta.textContent = `${meta.dataset.label || ''} · ${relativeText(Math.max(0, nowMs - updated))}`;
     }

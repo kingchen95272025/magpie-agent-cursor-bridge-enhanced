@@ -207,7 +207,7 @@ test('extractUserQuery, toolSummary, promptsMatch and subagentIdFromResult', () 
   assert.equal(promptsMatch('', 'abc'), false);
 });
 
-test('execution projects group main conversations and page 15 sessions per project', {skip: SKIP}, async (t) => {
+test('execution projects group main conversations and page 5 sessions per project', {skip: SKIP}, async (t) => {
   const layout = fakeRoot(t);
   seedDatabase(layout.dbPath);
   const {exists, projects} = await readExecutionProjects(layout.dbPath);
@@ -239,18 +239,21 @@ test('execution projects group main conversations and page 15 sessions per proje
   assert.equal(second.total, 1);
   assert.equal(second.sessions[0].id, 'conv-other');
 
-  // 17 sessions in one project: the first page holds 15, "加载更多" fetches the rest.
+  // 17 sessions in one project: the first page holds 5, "加载更多" fetches the rest in 5-row pages.
   const bulk = projects[3];
   assert.equal(bulk.total, 17);
-  assert.equal(bulk.sessions.length, 15);
-  assert.equal(bulk.sessions[0].id, 'conv-bulk-16');
-  assert.equal(bulk.sessions[14].id, 'conv-bulk-02');
-  const more = await readExecutionProjectSessions(layout.dbPath, {project: '/Users/demo/bulk', offset: 15, limit: 15});
+  assert.equal(bulk.sessions.length, 5);
+  assert.deepEqual(bulk.sessions.map((session) => session.id), ['conv-bulk-16', 'conv-bulk-15', 'conv-bulk-14', 'conv-bulk-13', 'conv-bulk-12']);
+  const more = await readExecutionProjectSessions(layout.dbPath, {project: '/Users/demo/bulk', offset: 5, limit: 5});
   assert.equal(more.project.total, 17);
-  assert.deepEqual(more.sessions.map((session) => session.id), ['conv-bulk-01', 'conv-bulk-00']);
-  assert.equal(more.hasMore, false);
-  const head = await readExecutionProjectSessions(layout.dbPath, {project: '/Users/demo/bulk', offset: 0, limit: 5});
-  assert.equal(head.sessions.length, 5);
+  assert.deepEqual(more.sessions.map((session) => session.id), ['conv-bulk-11', 'conv-bulk-10', 'conv-bulk-09', 'conv-bulk-08', 'conv-bulk-07']);
+  assert.equal(more.hasMore, true);
+  const tail = await readExecutionProjectSessions(layout.dbPath, {project: '/Users/demo/bulk', offset: 15, limit: 5});
+  assert.equal(tail.project.total, 17);
+  assert.deepEqual(tail.sessions.map((session) => session.id), ['conv-bulk-01', 'conv-bulk-00']);
+  assert.equal(tail.hasMore, false);
+  const head = await readExecutionProjectSessions(layout.dbPath, {project: '/Users/demo/bulk', offset: 0, limit: 2});
+  assert.equal(head.sessions.length, 2);
   assert.equal(head.hasMore, true);
   const missing = await readExecutionProjectSessions(layout.dbPath, {project: '/nope'});
   assert.equal(missing.project, null);
@@ -403,8 +406,11 @@ test('execution state selects the active main session by default and opens subag
   assert.equal(auto.trace.conversation.id, 'conv-model');
   assert.deepEqual(auto.projects.map((project) => project.key), ['__none__', '/Users/demo/project', '/Users/demo/second', '/Users/demo/bulk']);
   assert.equal(auto.projects[1].total, 2);
-  assert.equal(auto.projects[3].sessions.length, 15);
+  assert.equal(auto.projects[3].sessions.length, 5);
   assert.equal(auto.projects[3].total, 17);
+  assert.deepEqual(auto.active.map((session) => session.id), ['conv-model', 'conv-run']);
+  assert.equal(auto.active[0].projectName, '未识别项目');
+  assert.equal(auto.active[1].projectName, 'demo/project');
 
   const picked = await readExecutionState(layout.dbPath, {conversation: 'conv-run'});
   assert.equal(picked.selected, 'conv-run');
@@ -427,6 +433,7 @@ test('execution state selects the active main session by default and opens subag
   const missingDb = await readExecutionState(path.join(layout.dataDir, 'nope.db'));
   assert.equal(missingDb.exists, false);
   assert.deepEqual(missingDb.projects, []);
+  assert.deepEqual(missingDb.active, []);
   assert.equal(missingDb.trace, null);
 
   const emptyDb = path.join(layout.dataDir, 'empty.db');
@@ -434,6 +441,7 @@ test('execution state selects the active main session by default and opens subag
   const empty = await readExecutionState(emptyDb);
   assert.equal(empty.exists, true);
   assert.deepEqual(empty.projects, []);
+  assert.deepEqual(empty.active, []);
   assert.equal(empty.trace, null);
 });
 
@@ -503,7 +511,8 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(state.selected, 'conv-model');
   assert.deepEqual(state.projects.map((project) => project.key), ['__none__', '/Users/demo/project', '/Users/demo/second', '/Users/demo/bulk']);
   assert.equal(state.projects[3].total, 17);
-  assert.equal(state.projects[3].sessions.length, 15);
+  assert.equal(state.projects[3].sessions.length, 5);
+  assert.deepEqual(state.active.map((session) => session.id), ['conv-model', 'conv-run']);
   assert.equal(state.trace.conversation.id, 'conv-model');
   assert.ok(state.etag);
 
@@ -526,11 +535,14 @@ test('standalone execution server serves the page and state API on its own port'
 
   // Load-more endpoint: next page for one project, same token protection.
   assert.equal((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent('/Users/demo/bulk')}`})).status, 403);
-  const more = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent('/Users/demo/bulk')}&offset=15&limit=15`, headers})).body);
+  const more = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent('/Users/demo/bulk')}&offset=5&limit=5`, headers})).body);
   assert.equal(more.ok, true);
   assert.equal(more.project.total, 17);
-  assert.equal(more.hasMore, false);
-  assert.deepEqual(more.sessions.map((session) => session.id), ['conv-bulk-01', 'conv-bulk-00']);
+  assert.equal(more.hasMore, true);
+  assert.deepEqual(more.sessions.map((session) => session.id), ['conv-bulk-11', 'conv-bulk-10', 'conv-bulk-09', 'conv-bulk-08', 'conv-bulk-07']);
+  const tail = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent('/Users/demo/bulk')}&offset=15&limit=5`, headers})).body);
+  assert.equal(tail.hasMore, false);
+  assert.deepEqual(tail.sessions.map((session) => session.id), ['conv-bulk-01', 'conv-bulk-00']);
   const unknownProject = JSON.parse((await request(port, {path: '/api/execution/sessions?project=nope', headers})).body);
   assert.equal(unknownProject.ok, true);
   assert.equal(unknownProject.project, null);
@@ -693,6 +705,9 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="subagentBar"/);
   assert.match(page, /id="timeline"/);
   assert.match(page, /id="jumpLatest"/);
+  assert.match(page, /id="activeList"/);
+  assert.match(page, /id="activeCount"/);
+  assert.match(page, /每项目默认 5 个/);
   assert.doesNotMatch(page, /backLink/);
   assert.match(page, /__CONTROL_TOKEN__/);
   const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
@@ -703,6 +718,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /api\/execution\/state/);
   assert.match(script, /api\/execution\/sessions/);
   assert.match(script, /loadMoreSessions/);
+  assert.match(script, /renderActiveSessions/);
+  assert.match(script, /const PROJECT_PAGE_SIZE = 5;/);
   assert.match(page, /项目与会话/);
   assert.match(page, /id="sessionList"/);
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {

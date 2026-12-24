@@ -16,7 +16,7 @@ import {sqlite, quoteText} from './database.js';
 // JSON blob itself, which would corrupt it) and reports the original length so
 // the page can say what was cut.
 
-const PROJECT_LIMIT_DEFAULT = 15;
+const PROJECT_LIMIT_DEFAULT = 5;
 const PROJECT_LIMIT_MAX = 100;
 const NO_PROJECT_KEY = '__none__';
 const PROJECT_QUERY_CHUNK = 200;
@@ -1020,16 +1020,26 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
 }
 
 export async function readExecutionState(dbPath, {conversation = '', now = Date.now(), limit = PROJECT_LIMIT_DEFAULT} = {}) {
-  if (!fs.existsSync(dbPath)) return {exists: false, selected: null, projects: [], trace: null, now};
+  if (!fs.existsSync(dbPath)) return {exists: false, selected: null, projects: [], active: [], trace: null, now};
   let loaded;
   try {
     loaded = await loadMainProjects(dbPath);
   } catch (error) {
-    if (isMissingSchema(error)) return {exists: true, selected: null, projects: [], trace: null, now};
+    if (isMissingSchema(error)) return {exists: true, selected: null, projects: [], active: [], trace: null, now};
     throw error;
   }
   const cap = clampProjectLimit(limit);
   const projects = loaded.map((project) => ({...project, sessions: project.sessions.slice(0, cap)}));
+  // Quick-access list of every main conversation currently working, across
+  // projects, ordered by recent activity.
+  const active = [];
+  for (const project of loaded) {
+    for (const session of project.sessions) {
+      if (!session.running) continue;
+      active.push({...session, projectKey: project.key, projectName: project.name});
+    }
+  }
+  active.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
   let selected = '';
   let trace = null;
   if (conversation && validConversationId(conversation)) {
@@ -1057,7 +1067,7 @@ export async function readExecutionState(dbPath, {conversation = '', now = Date.
       if (trace) { selected = id; break; }
     }
   }
-  return {exists: true, selected: selected || null, projects, trace, now};
+  return {exists: true, selected: selected || null, projects, active, trace, now};
 }
 
 // Short, stable fingerprint of everything the page renders. Mode is included
@@ -1068,6 +1078,7 @@ export function executionEtag(state) {
     exists: state.exists,
     selected: state.selected,
     projects: state.projects,
+    active: state.active,
     trace: state.trace,
     mode: state.mode ?? null
   });
