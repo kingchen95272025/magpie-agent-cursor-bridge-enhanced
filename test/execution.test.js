@@ -79,10 +79,13 @@ CREATE TABLE messages(conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, r
 CREATE TABLE runs(run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, failure_category TEXT, failure_summary TEXT);
 CREATE TABLE tool_rounds(round_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, status TEXT NOT NULL, assistant_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
 CREATE TABLE tool_round_calls(round_id TEXT NOT NULL, call_index INTEGER NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, arguments_json TEXT NOT NULL, status TEXT NOT NULL, result_content TEXT, result_is_error INTEGER, completed_at_ms INTEGER, PRIMARY KEY(round_id, call_index));
-CREATE TABLE llm_calls(call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, conversation_id TEXT NOT NULL, model_id TEXT, display_name TEXT, status TEXT NOT NULL, duration_ms INTEGER, ttft_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, reasoning_tokens INTEGER, created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, finish_reason TEXT, error_kind TEXT, error_message TEXT);
+CREATE TABLE llm_calls(call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, conversation_id TEXT NOT NULL, model_id TEXT, display_name TEXT, status TEXT NOT NULL, duration_ms INTEGER, ttft_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, reasoning_tokens INTEGER, created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, finish_reason TEXT, error_kind TEXT, error_message TEXT, reasoning_effort TEXT, fast INTEGER);
+CREATE TABLE model_configs(model_hash TEXT, model_id TEXT, display_name TEXT, context_window_tokens INTEGER, preset_context TEXT, preset_effort TEXT, preset_fast TEXT);
 CREATE INDEX llm_calls_conversation_created ON llm_calls(conversation_id, created_at_ms DESC);
 `;
   const rows = [
+    `INSERT INTO model_configs VALUES ('hash-opus', 'group/opus', 'Opus', 200000, '200k', 'max', 'true');`,
+    `INSERT INTO model_configs VALUES ('hash-ds', 'group/ds', 'DeepSeek-Flash', 1000000, '1m', 'max', 'false');`,
     // conv-run: main conversation, two user turns (two runs). First run
     // settled with shell/read/error calls plus a completed Task whose result
     // carries the subagent conversation id; second run is waiting on a Task
@@ -99,29 +102,29 @@ CREATE INDEX llm_calls_conversation_created ON llm_calls(conversation_id, create
     `INSERT INTO tool_round_calls VALUES ('run-a:round:0', 2, 'call_fail', 'Shell', ${S(JSON.stringify({command: 'false'}))}, 'completed', 'boom', 1, ${T(5700)});`,
     `INSERT INTO tool_round_calls VALUES ('run-a:round:0', 3, 'call_task_done', 'Task', ${S(JSON.stringify({description: '调研子任务', prompt: '你是子代理：做一个调研，输出结论'}))}, 'completed', ${S('Subagent name: 调研子任务\nSubagent ID: conv-sub\n\n完成')}, 0, ${T(5800)});`,
     `INSERT INTO tool_round_calls VALUES ('run-a:round:0', 4, 'call_write', 'Write', ${S(JSON.stringify({contents: '0123456789\n'.repeat(4000), path: '/Users/demo/project/src/big.php'}))}, 'completed', 'write success path=/Users/demo/project/src/big.php lines=4000', 0, ${T(5900)});`,
-    `INSERT INTO llm_calls VALUES ('call-a0', 'run-a', 'conv-run', 'group/opus', 'Opus', 'completed', 4800, 900, 120000, 300, 1000, 0, ${T(5200)}, ${T(10000)}, 'stop', NULL, NULL);`,
+    `INSERT INTO llm_calls VALUES ('call-a0', 'run-a', 'conv-run', 'group/opus', 'Opus', 'completed', 4800, 900, 120000, 300, 1000, 0, ${T(5200)}, ${T(10000)}, 'stop', NULL, NULL, 'high', 0);`,
     `INSERT INTO tool_rounds VALUES ('run-b:round:0', 'run-b', 'pending', ${S(JSON.stringify({text: '', thinking: '等待工具返回', model_call_id: 'call-b0'}))}, ${T(95000)}, ${T(96000)});`,
     `INSERT INTO tool_round_calls VALUES ('run-b:round:0', 0, 'call_task', 'Task', ${S(JSON.stringify({description: '子任务', prompt: PENDING_PROMPT}))}, 'pending', NULL, NULL, NULL);`,
-    `INSERT INTO llm_calls VALUES ('call-b0', 'run-b', 'conv-run', 'group/opus', 'Opus', 'completed', 3000, 500, 80000, 200, 500, 0, ${T(92000)}, ${T(95000)}, 'stop', NULL, NULL);`,
+    `INSERT INTO llm_calls VALUES ('call-b0', 'run-b', 'conv-run', 'group/opus', 'Opus', 'completed', 3000, 500, 80000, 200, 500, 0, ${T(92000)}, ${T(95000)}, 'stop', NULL, NULL, 'max', 1);`,
 
     // conv-sub: Task subagent linked to conv-run by the Subagent ID line.
     `INSERT INTO conversations VALUES ('conv-sub', NULL, ${T(300000)});`,
     `INSERT INTO runs VALUES ('run-s', 'conv-sub', 'completed', ${T(5000)}, ${T(5900)}, NULL, NULL);`,
     `INSERT INTO messages VALUES ('conv-sub', 's-u0', 'user', 'runtime', ${S(parts('<system_reminder>You are currently working inside a Task subagent.</system_reminder>\n<user_query>你是子代理：做一个调研</user_query>'))}, NULL, ${T(5010)});`,
     `INSERT INTO tool_rounds VALUES ('run-s:round:0', 'run-s', 'settled', ${S(JSON.stringify({text: '子代理完成', thinking: '思考中', model_call_id: 'call-s0'}))}, ${T(5500)}, ${T(5600)});`,
-    `INSERT INTO llm_calls VALUES ('call-s0', 'run-s', 'conv-sub', 'group/opus', 'Opus', 'completed', 2000, 400, 5000, 100, 0, 0, ${T(5200)}, ${T(5500)}, 'stop', NULL, NULL);`,
+    `INSERT INTO llm_calls VALUES ('call-s0', 'run-s', 'conv-sub', 'group/opus', 'Opus', 'completed', 2000, 400, 5000, 100, 0, 0, ${T(5200)}, ${T(5500)}, 'stop', NULL, NULL, 'high', 0);`,
 
     // conv-sub-pending: still running subagent linked by the pending Task prompt.
     `INSERT INTO conversations VALUES ('conv-sub-pending', 'run-p', ${T(120000)});`,
     `INSERT INTO runs VALUES ('run-p', 'conv-sub-pending', 'running', ${T(95100)}, ${T(120000)}, NULL, NULL);`,
     `INSERT INTO messages VALUES ('conv-sub-pending', 'sp-u0', 'user', 'runtime', ${S(parts(`<system_reminder>You are currently working inside a Task subagent.</system_reminder>\n<user_query>${PENDING_PROMPT}</user_query>`))}, NULL, ${T(95200)});`,
-    `INSERT INTO llm_calls VALUES ('call-p0', 'run-p', 'conv-sub-pending', 'group/opus', 'Opus', 'running', NULL, NULL, NULL, NULL, NULL, NULL, ${T(96000)}, NULL, NULL, NULL, NULL);`,
+    `INSERT INTO llm_calls VALUES ('call-p0', 'run-p', 'conv-sub-pending', 'group/opus', 'Opus', 'running', NULL, NULL, NULL, NULL, NULL, NULL, ${T(96000)}, NULL, NULL, NULL, NULL, NULL, NULL);`,
 
     // conv-model: main conversation whose first model call is still streaming.
     `INSERT INTO conversations VALUES ('conv-model', 'run-m', ${T(200000)});`,
     `INSERT INTO runs VALUES ('run-m', 'conv-model', 'running', ${T(190000)}, ${T(200000)}, NULL, NULL);`,
     `INSERT INTO messages VALUES ('conv-model', 'm-u0', 'user', 'runtime', ${S(parts('<user_query>继续生成剩余文件</user_query>'))}, NULL, ${T(190010)});`,
-    `INSERT INTO llm_calls VALUES ('call-m0', 'run-m', 'conv-model', 'group/opus', 'Opus', 'running', NULL, NULL, NULL, NULL, NULL, NULL, ${T(195000)}, NULL, NULL, NULL, NULL);`,
+    `INSERT INTO llm_calls VALUES ('call-m0', 'run-m', 'conv-model', 'group/opus', 'Opus', 'running', NULL, NULL, NULL, NULL, NULL, NULL, ${T(195000)}, NULL, NULL, NULL, NULL, NULL, NULL);`,
 
     // A conversation without runs must not show up in the session picker.
     `INSERT INTO conversations VALUES ('conv-norun', NULL, ${T(400000)});`,
@@ -295,6 +298,15 @@ test('execution trace folds rounds, tool calls, truncation and pending Task stat
   assert.equal(trace.conversation.usage.outputTokens, 500);
   assert.equal(trace.conversation.usage.cacheReadTokens, 1500);
   assert.equal(trace.conversation.status, 'running');
+  assert.equal(trace.conversation.startedAt, T(0));
+  assert.equal(trace.conversation.durationMs, 40000);
+  assert.equal(trace.conversation.completedDurationMs, 30000);
+  assert.equal(trace.conversation.runningSince, T(90000));
+  assert.equal(trace.conversation.contextTokens, 80000);
+  assert.equal(trace.conversation.contextWindowTokens, 200000);
+  assert.equal(trace.conversation.reasoningEffort, 'max');
+  assert.deepEqual(trace.conversation.reasoningEfforts, ['high', 'max']);
+  assert.equal(trace.conversation.fast, true);
 
   assert.deepEqual(trace.steps.map((step) => step.kind), ['user', 'round', 'user', 'round']);
   assert.equal(trace.steps[0].text.text, '第一轮需求：实现登录');
@@ -387,6 +399,14 @@ test('execution trace reports running model calls, idle runs and subagent naviga
   const sub = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-sub'});
   assert.equal(sub.conversation.subagent, true);
   assert.equal(sub.conversation.title, '调研子任务', 'subagent view uses the Task description as its title');
+  assert.equal(sub.conversation.startedAt, T(5000));
+  assert.equal(sub.conversation.durationMs, 900);
+  assert.equal(sub.conversation.completedDurationMs, 900);
+  assert.equal(sub.conversation.runningSince, null);
+  assert.equal(sub.conversation.contextTokens, 5000);
+  assert.equal(sub.conversation.contextWindowTokens, 200000);
+  assert.equal(sub.conversation.reasoningEffort, 'high');
+  assert.equal(sub.conversation.fast, false);
   assert.equal(sub.live.state, 'idle');
   assert.equal(sub.steps.length, 2);
   assert.equal(sub.steps[1].text.text, '子代理完成');
@@ -403,10 +423,45 @@ test('execution trace reports running model calls, idle runs and subagent naviga
   assert.equal(pendingSub.navigation.parent.conversationId, 'conv-run', 'pending Task links through the prompt');
   assert.equal(pendingSub.navigation.parent.taskCallId, 'call_task');
   assert.equal(pendingSub.live.state, 'model');
+  assert.equal(pendingSub.conversation.startedAt, T(95100));
+  assert.equal(pendingSub.conversation.runningSince, T(95100));
+  assert.equal(pendingSub.conversation.durationMs, 24900);
+  assert.equal(pendingSub.conversation.completedDurationMs, 0);
+  assert.equal(pendingSub.conversation.contextTokens, 0);
+  assert.equal(pendingSub.conversation.contextWindowTokens, 200000);
+  assert.equal(pendingSub.conversation.reasoningEffort, 'max', 'preset effort fills in before the running call reports one');
+  assert.equal(pendingSub.conversation.fast, true);
 
   assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: 'conv-missing'}), null);
   assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: "x'; DROP TABLE runs; --"}), null);
   assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: ''}), null);
+});
+
+test('execution trace tolerates legacy llm_calls schemas and missing model_configs', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  const schema = `
+CREATE TABLE conversations(conversation_id TEXT PRIMARY KEY, active_run_id TEXT, updated_at_ms INTEGER NOT NULL);
+CREATE TABLE messages(conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, role TEXT NOT NULL, origin TEXT NOT NULL, payload_json TEXT NOT NULL, runtime_event_id TEXT, created_at_ms INTEGER NOT NULL, PRIMARY KEY(conversation_id, message_id));
+CREATE TABLE runs(run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, failure_category TEXT, failure_summary TEXT);
+CREATE TABLE tool_rounds(round_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, status TEXT NOT NULL, assistant_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+CREATE TABLE tool_round_calls(round_id TEXT NOT NULL, call_index INTEGER NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, arguments_json TEXT NOT NULL, status TEXT NOT NULL, result_content TEXT, result_is_error INTEGER, completed_at_ms INTEGER, PRIMARY KEY(round_id, call_index));
+CREATE TABLE llm_calls(call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, conversation_id TEXT NOT NULL, model_id TEXT, display_name TEXT, status TEXT NOT NULL, duration_ms INTEGER, ttft_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, reasoning_tokens INTEGER, created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, finish_reason TEXT, error_kind TEXT, error_message TEXT);
+`;
+  sql(layout.dbPath, `${schema}
+INSERT INTO conversations VALUES ('conv-legacy', NULL, ${T(3000)});
+INSERT INTO runs VALUES ('run-legacy', 'conv-legacy', 'completed', ${T(600)}, ${T(3000)}, NULL, NULL);
+INSERT INTO messages VALUES ('conv-legacy', 'l-u0', 'user', 'runtime', ${S(parts('<user_query>旧数据库会话</user_query>'))}, NULL, ${T(1000)});
+INSERT INTO llm_calls VALUES ('call-legacy', 'run-legacy', 'conv-legacy', 'group/opus', 'Opus', 'completed', 1000, 100, 1200, 50, 0, 0, ${T(800)}, ${T(1500)}, 'stop', NULL, NULL);
+`);
+  const trace = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-legacy'});
+  assert.ok(trace);
+  assert.equal(trace.conversation.startedAt, T(600));
+  assert.equal(trace.conversation.durationMs, 2400);
+  assert.equal(trace.conversation.contextTokens, 1200);
+  assert.equal(trace.conversation.contextWindowTokens, 0);
+  assert.equal(trace.conversation.reasoningEffort, '');
+  assert.deepEqual(trace.conversation.reasoningEfforts, []);
+  assert.equal(trace.conversation.fast, null);
 });
 
 test('execution state selects the active main session by default and opens subagents on demand', {skip: SKIP}, async (t) => {
@@ -639,7 +694,7 @@ test('execution trace includes final assistant answers stored as messages', {ski
 INSERT INTO conversations VALUES ('conv-answer', NULL, ${T(700100)});
 INSERT INTO runs VALUES ('run-answer', 'conv-answer', 'completed', ${T(700000)}, ${T(700100)}, NULL, NULL);
 INSERT INTO messages VALUES ('conv-answer', 'a-u0', 'user', 'runtime', ${S(parts('<user_query>简单问题</user_query>'))}, NULL, ${T(700010)});
-INSERT INTO llm_calls VALUES ('run-answer:0', 'run-answer', 'conv-answer', 'group/ds', 'DeepSeek-Flash', 'completed', 1200, 300, 100, 20, 0, 0, ${T(700020)}, ${T(700090)}, 'stop', NULL, NULL);
+INSERT INTO llm_calls VALUES ('run-answer:0', 'run-answer', 'conv-answer', 'group/ds', 'DeepSeek-Flash', 'completed', 1200, 300, 100, 20, 0, 0, ${T(700020)}, ${T(700090)}, 'stop', NULL, NULL, 'high', 0);
 INSERT INTO messages VALUES ('conv-answer', 'run-answer:assistant:0', 'assistant', 'assistant', ${S(payload)}, NULL, ${T(700100)});
 INSERT INTO messages VALUES ('conv-answer', 'cursor-root:dup:1', 'assistant', 'assistant', ${S(JSON.stringify({...JSON.parse(payload), message_id: 'cursor-root:dup:1'}))}, NULL, ${T(700050)});
 `);
@@ -1390,6 +1445,15 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /const PROJECT_PAGE_SIZE = 5;/);
   assert.match(script, /function initLocationState/);
   assert.match(script, /badge\.textContent = subagent \? '子代理' : '主代理'/);
+  assert.match(script, /function summaryDurationText/);
+  assert.match(script, /function summaryContextText/);
+  assert.match(script, /function reasoningLabel/);
+  assert.match(script, /addStat\('开始执行'/);
+  assert.match(script, /addStat\('执行时间'/);
+  assert.match(script, /addStat\('上下文'/);
+  assert.match(script, /addStat\('推理深度'/);
+  assert.match(script, /value\.id = 'summaryDuration'/);
+  assert.match(script, /summaryDuration\.textContent = summaryDurationText\(trace, nowMs\)/);
   assert.match(script, /fixedTitle\.hidden = false/);
   assert.match(script, /fixedTitle\.textContent = title/);
   assert.match(script, /fixedTitle\.title = title/);
@@ -1611,6 +1675,10 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-new-session-btn \{[^}]*border: 1px solid var\(--cx-accent-line\);/);
   assert.match(css, /\.cx-new-session-btn \{[^}]*background: var\(--cx-accent-wash\);/);
   assert.doesNotMatch(css, /\.cx-new-session-btn \{[^}]*#16a34a/);
+  assert.match(css, /\.cx-summary-stats \{/);
+  assert.match(css, /\.cx-stat \{/);
+  assert.match(css, /\.cx-stat-label \{/);
+  assert.match(css, /\.cx-stat-value \{/);
   assert.match(css, /\.cx-pinned-sessions \{/);
   assert.match(css, /\.cx-session-main \{/);
   assert.match(css, /\.cx-session-pin, \.cx-session-delete \{/);

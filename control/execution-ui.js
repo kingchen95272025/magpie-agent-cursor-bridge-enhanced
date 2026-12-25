@@ -111,6 +111,13 @@
     return sameDay ? hm : `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hm}`;
   }
 
+  function dateTimeText(ms) {
+    if (!ms) return '—';
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return '—';
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+  }
+
   function durationText(ms) {
     if (ms === null || ms === undefined) return '—';
     const value = Number(ms);
@@ -1542,6 +1549,37 @@
     if (pct < 1) return `${pct.toFixed(pct < 0.1 ? 2 : 1)}%`;
     if (pct < 10) return `${pct.toFixed(1)}%`;
     return `${Math.round(pct)}%`;
+  }
+
+  function reasoningLabel(value) {
+    const text = String(value || '').trim();
+    if (!text) return '';
+    return parameterOptionLabel('reasoning', {value: text, label: text});
+  }
+
+  function summaryDurationMs(trace, nowMs = Date.now() + state.clockOffset) {
+    const conv = trace?.conversation || {};
+    if (traceIsRunning(trace) && Number(conv.runningSince) > 0) {
+      return Math.max(0, Number(conv.completedDurationMs) || 0) + Math.max(0, nowMs - Number(conv.runningSince));
+    }
+    return Math.max(0, Number(conv.durationMs) || 0);
+  }
+
+  function summaryDurationText(trace, nowMs = Date.now() + state.clockOffset) {
+    const conv = trace?.conversation;
+    if (!conv) return '—';
+    if (!(Number(conv.startedAt) > 0) && !(Number(conv.durationMs) > 0) && !(Number(conv.runningSince) > 0)) return '—';
+    return durationText(summaryDurationMs(trace, nowMs));
+  }
+
+  function summaryContextText(trace) {
+    const conv = trace?.conversation || {};
+    const used = Number(conv.contextTokens) || 0;
+    const limit = Number(conv.contextWindowTokens) || 0;
+    if (used > 0 && limit > 0) return `${tokenText(used)} / ${tokenText(limit)} · ${contextPctText((used / limit) * 100)}`;
+    if (used > 0) return tokenText(used);
+    if (limit > 0) return tokenText(limit);
+    return '—';
   }
 
   function composerUsageSummary(trace = null) {
@@ -4250,6 +4288,40 @@ ${session.projectName}` : ''}`;
     last.id = 'lastActivity';
     meta.append(last);
     box.append(meta);
+    const stats = el('div', 'cx-summary-stats');
+    const addStat = (label, value, title = '') => {
+      const item = el('span', 'cx-stat');
+      item.append(el('span', 'cx-stat-label', label), el('span', 'cx-stat-value', String(value ?? '—')));
+      if (title) item.title = title;
+      stats.append(item);
+      return item;
+    };
+    if (Number(conv.startedAt) > 0) {
+      addStat('开始执行', clockText(conv.startedAt), `开始执行时间：${dateTimeText(conv.startedAt)}`);
+    }
+    if (Number(conv.startedAt) > 0 || Number(conv.durationMs) > 0 || Number(conv.runningSince) > 0) {
+      const item = addStat('执行时间', summaryDurationText(trace), '本会话累计执行时间');
+      const value = item.lastElementChild;
+      if (value) value.id = 'summaryDuration';
+    }
+    const contextText = summaryContextText(trace);
+    if (contextText !== '—') {
+      const contextTitle = [
+        Number(conv.contextTokens) > 0 ? `最近一次请求输入 ${countText(conv.contextTokens)} tokens` : '最近一次请求输入 —',
+        Number(conv.contextWindowTokens) > 0 ? `模型上下文窗口 ${countText(conv.contextWindowTokens)} tokens` : ''
+      ].filter(Boolean).join(' · ');
+      addStat('上下文', contextText, contextTitle);
+    }
+    if (conv.reasoningEffort) {
+      const effortLabel = reasoningLabel(conv.reasoningEffort) || conv.reasoningEffort;
+      const efforts = Array.isArray(conv.reasoningEfforts) ? conv.reasoningEfforts.filter(Boolean) : [];
+      const variants = efforts.length > 1 ? `；本会话使用过：${efforts.map(reasoningLabel).join(' / ')}` : '';
+      addStat('推理深度', effortLabel, `推理深度：${effortLabel}${variants}`);
+    }
+    if (conv.fast !== null && conv.fast !== undefined) {
+      addStat('Fast', conv.fast ? '开' : '关', `Fast 模式：${conv.fast ? '开启' : '关闭'}`);
+    }
+    if (stats.children.length) box.append(stats);
     const failure = (conv.runs || []).map((run) => run.failure).filter(Boolean).pop();
     if (failure) box.append(el('div', 'cx-summary-failure', `失败信息：${failure}`));
   }
@@ -6539,6 +6611,10 @@ ${session.projectName}` : ''}`;
     if (last && trace) {
       const at = trace.conversation.lastActivityAt || trace.conversation.updatedAt;
       last.textContent = at ? `最后活动 ${relativeText(Math.max(0, nowMs - at))}` : '最后活动 —';
+    }
+    const summaryDuration = $('summaryDuration');
+    if (summaryDuration && trace) {
+      summaryDuration.textContent = summaryDurationText(trace, nowMs);
     }
     for (const meta of document.querySelectorAll('.cx-session-meta[data-updated], .cx-active-meta[data-updated]')) {
       const updated = Number(meta.dataset.updated) || 0;

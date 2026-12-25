@@ -54,6 +54,48 @@ function numberOrNull(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+function parseTokenCount(value) {
+  const match = /^(\d+(?:\.\d+)?)\s*([kmg])?$/i.exec(String(value ?? '').trim());
+  if (!match) return 0;
+  const unit = String(match[2] || '').toLowerCase();
+  const multiplier = unit === 'g' ? 1e9 : unit === 'm' ? 1e6 : unit === 'k' ? 1e3 : 1;
+  return Math.round(Number(match[1]) * multiplier);
+}
+
+function booleanOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  const text = String(value).trim().toLowerCase();
+  if (['1', 'true', 'on', 'yes'].includes(text)) return true;
+  if (['0', 'false', 'off', 'no'].includes(text)) return false;
+  return null;
+}
+
+// Model presets (context window / default effort / fast) live in model_configs
+// on newer engines; older databases may not have the table or preset columns,
+// so every probe degrades to an empty list instead of breaking the trace.
+async function readModelConfigs(dbPath) {
+  try {
+    return await query(dbPath, `SELECT model_id, display_name, context_window_tokens, preset_context, preset_effort, preset_fast FROM model_configs;`);
+  } catch (error) {
+    if (!isMissingSchema(error)) return [];
+    try {
+      return await query(dbPath, `SELECT model_id, display_name, context_window_tokens FROM model_configs;`);
+    } catch { return []; }
+  }
+}
+
+function modelConfigFor(rows, {modelId = '', modelName = ''} = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const id = String(modelId || '').trim();
+  const name = String(modelName || '').trim();
+  return list.find((row) => id && String(row.model_id || '') === id)
+    || list.find((row) => name && String(row.display_name || '') === name)
+    || list.find((row) => name && row.display_name && (name.startsWith(`${row.display_name} ·`) || name.startsWith(`${row.display_name}·`)))
+    || null;
+}
+
 function validConversationId(id) {
   return CONVERSATION_ID.test(String(id || ''));
 }
@@ -753,7 +795,7 @@ function navigationEntry(link) {
 export async function readExecutionTrace(dbPath, {conversationId} = {}) {
   if (!validConversationId(conversationId)) return null;
   const q = quoteText(conversationId);
-  const [metaRows, workspaceRows, runRows, userRows, roundRows, assistantRows, callRows, llmRows] = await Promise.all([
+  const [metaRows, workspaceRows, runRows, userRows, roundRows, assistantRows, callRows, llmRows, modelConfigRows] = await Promise.all([
     query(dbPath, `SELECT c.conversation_id, c.active_run_id, c.updated_at_ms,
       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.conversation_id AND m.role='user' AND m.origin='runtime' AND instr(m.payload_json,'Task subagent')>0) AS subagent_hits
       FROM conversations c WHERE c.conversation_id = ${q};`),
@@ -798,12 +840,22 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
       FROM tool_round_calls rc JOIN tool_rounds tr ON tr.round_id = rc.round_id
       WHERE tr.run_id IN (SELECT run_id FROM runs WHERE conversation_id = ${q})
       ORDER BY tr.created_at_ms, tr.round_id, rc.call_index;`),
-    query(dbPath, `SELECT call_id, run_id, model_id, display_name, status, duration_ms, ttft_ms,
+    (async () => {
+      const select = (prefs) => `SELECT call_id, run_id, model_id, display_name, status, duration_ms, ttft_ms,
         input_tokens, output_tokens, cache_read_tokens, reasoning_tokens,
+        ${prefs ? 'reasoning_effort, fast,' : ''}
         created_at_ms, finished_at_ms, finish_reason,
         substr(COALESCE(error_kind,''), 1, 120) AS error_kind,
         substr(COALESCE(error_message,''), 1, ${ERROR_CAP}) AS error_message
-      FROM llm_calls WHERE conversation_id = ${q} ORDER BY created_at_ms, call_id;`)
+      FROM llm_calls WHERE conversation_id = ${q} ORDER BY created_at_ms, call_id;`;
+      try {
+        return await query(dbPath, select(true));
+      } catch (error) {
+        if (!isMissingSchema(error)) throw error;
+        return await query(dbPath, select(false));
+      }
+    })(),
+    readModelConfigs(dbPath)
   ]);
   const meta = metaRows[0];
   if (!meta) return null;
@@ -836,6 +888,8 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
       createdAt: Number(row.created_at_ms) || 0,
       finishedAt: numberOrNull(row.finished_at_ms),
       finishReason: String(row.finish_reason || ''),
+      reasoningEffort: String(row.reasoning_effort ?? '').trim().toLowerCase(),
+      fast: booleanOrNull(row.fast),
       error: error.slice(0, ERROR_CAP)
     };
   });
@@ -989,6 +1043,62 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     if (call.model && !models.includes(call.model)) models.push(call.model);
   }
 
+  // Overall execution stats for the conversation summary (started time,
+  // execution duration, context usage and model settings). Durations stay
+  // deterministic from DB rows so polling etags do not churn while a run is
+  // live; the page adds the live elapsed time from runningSince + its clock.
+  const stepTimes = steps.map((step) => step.at).filter((at) => at > 0);
+  const runSpans = runs
+    .filter((run) => run.createdAt > 0)
+    .map((run) => ({
+      createdAt: run.createdAt,
+      updatedAt: Math.max(run.createdAt, run.updatedAt || run.createdAt),
+      running: run.status === 'running'
+    }));
+  const startedAt = runSpans.length
+    ? Math.min(...runSpans.map((span) => span.createdAt))
+    : (stepTimes.length ? Math.min(...stepTimes) : 0);
+  const completedDurationMs = runSpans
+    .filter((span) => !span.running)
+    .reduce((sum, span) => sum + Math.max(0, span.updatedAt - span.createdAt), 0);
+  let durationMs = runSpans.reduce((sum, span) => sum + Math.max(0, span.updatedAt - span.createdAt), 0);
+  if (!runSpans.length && startedAt) {
+    const stepEnds = steps.map((step) => step.updatedAt || step.at || 0).filter((at) => at > 0);
+    durationMs = stepEnds.length ? Math.max(0, Math.max(...stepEnds) - startedAt) : 0;
+  }
+  const runningRun = runs
+    .filter((run) => run.status === 'running' && run.createdAt > 0)
+    .sort((a, b) => b.createdAt - a.createdAt)[0] || null;
+  const runningSince = runningRun ? runningRun.createdAt : null;
+  const lastLlmWithTokens = [...llmCalls].reverse().find((call) => call.inputTokens > 0) || null;
+  const contextTokens = lastLlmWithTokens ? lastLlmWithTokens.inputTokens : 0;
+  const latestModelCall = [...llmCalls].reverse().find((call) => call.modelId || call.model) || null;
+  const modelConfig = modelConfigFor(modelConfigRows, {
+    modelId: latestModelCall?.modelId || '',
+    modelName: latestModelCall?.model || ''
+  });
+  const contextWindowTokens = (Number(modelConfig?.context_window_tokens) > 0 ? Number(modelConfig.context_window_tokens) : 0)
+    || parseTokenCount(modelConfig?.preset_context)
+    || 0;
+  let reasoningEffort = '';
+  const reasoningEfforts = [];
+  let fast = null;
+  for (const call of llmCalls) {
+    if (call.reasoningEffort) {
+      reasoningEffort = call.reasoningEffort;
+      if (!reasoningEfforts.includes(call.reasoningEffort)) reasoningEfforts.push(call.reasoningEffort);
+    }
+    if (call.fast !== null) fast = call.fast;
+  }
+  if (!reasoningEffort && modelConfig?.preset_effort) {
+    const preset = String(modelConfig.preset_effort ?? '').trim().toLowerCase();
+    if (preset) {
+      reasoningEffort = preset;
+      if (!reasoningEfforts.includes(preset)) reasoningEfforts.push(preset);
+    }
+  }
+  if (fast === null) fast = booleanOrNull(modelConfig?.preset_fast);
+
   const pendingRounds = steps
     .filter((step) => step.kind === 'round' && step.status === 'pending')
     .sort((a, b) => b.at - a.at);
@@ -1072,6 +1182,15 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
       status: running ? 'running' : (latestRun?.status || 'unknown'),
       updatedAt: Number(meta.updated_at_ms) || 0,
       lastActivityAt,
+      startedAt,
+      durationMs,
+      completedDurationMs,
+      runningSince,
+      contextTokens,
+      contextWindowTokens,
+      reasoningEffort,
+      reasoningEfforts,
+      fast,
       rounds: steps.filter((step) => step.kind === 'round').length,
       models,
       usage,
