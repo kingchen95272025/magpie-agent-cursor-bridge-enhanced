@@ -724,10 +724,15 @@ C6 行为记录：真实引擎中 RunSSE 传输断开触发 `TransportCommand::D
 
 - 桥接：`node --test test/*.test.js` **566 项：537 通过、29 平台跳过、0 失败**（批次 4 为 561 项）；新增单测 5 项（损坏 journal 隔离、supervisor rc home、supervisor 停止定时器、进程内服务器句柄回收、探索动作池清单）。
 - 本地多轮探索（darwin-arm64，引擎 0.2.67）：F2 随机操作 25 种子 × 60 步与 40 种子 × 50 步全部通过；修复后 12 种子 × 40 步连续 3 次通过。
-- 本地夜间场景（12 个）：全绿，约 2.4 分钟（见发布记录中的耗时）。
-- 夜间流水线：CI 结果见下方发布记录。
-- 发布：v0.3.34（插件-only，引擎 0.2.67 与 `engineAssets` v0.3.32 不变）——见发布记录。
-- issue #62：统一回帖汇总批次 1–5（见发布记录）。
+- 本地夜间场景（12 个）：全绿（darwin-arm64，约 2.5 分钟）；双平台夜间流水线同样 12/12（见下）。
+
+### 发布与远端验证
+
+- **发布**：v0.3.34（插件-only，0 资产；引擎 0.2.67 与 `engineAssets` v0.3.32 不变）——桥接 commit `f867880` / tag `v0.3.34` / Release `497578319`（https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/tag/v0.3.34 ）。
+- **本机升级验证**：`bash setup.command` → 0.3.34（release `0.3.34-nKOmOT`）、`connected` / 6 models、引擎 `--version` 0.2.67、`/__byok-api__/runs` 200、`node bridge.js run-report <run>` 正常输出。
+- **夜间远端**：run `51825159187`（commit `f867880`）**darwin-x64 与 linux-x64 双平台 success**（各 12/12 场景，0 失败；linux 总 3m02s、darwin 总 3m42s）。新场景耗时：linux `install-journey` 20.5s / `boundary` 4.4s / `accumulation` 20.0s / `random-ops` 7.2s；darwin `install-journey` 21.6s / `boundary` 5.5s / `accumulation` 21.9s / `random-ops` 8.9s。
+- **推送 CI**（`test.yml` run `51825123602`）：ubuntu-latest、macos-15-intel、windows-latest 三平台 Node 作业全部 success。
+- **issue #62**：已统一回帖汇总批次 1–5（交付、夜间验证、探索发现与盲区）。
 
 ### 未测项 / 后续
 
