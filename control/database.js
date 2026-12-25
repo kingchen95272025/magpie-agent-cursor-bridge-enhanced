@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {execFile} from 'node:child_process';
@@ -1000,4 +1001,293 @@ export async function pruneDatabase(dbPath, {tracesDays = 0, sessionsDays = 0, b
   if (check) result.check = await quickCheck(dbPath);
   result.durationMs = Date.now() - started;
   return result;
+}
+
+// Occupancy report for issue #62: a file-level breakdown next to the
+// table-level database overview, so logs, diagnostics, backups, old releases
+// and temp dumps can be budgeted instead of only pruned by age. Read-only:
+// every entry is a stat/readdir; nothing is created or deleted.
+function directorySummary(directory, {maxEntries = 20000} = {}) {
+  let bytes = 0;
+  let files = 0;
+  let newest = null;
+  let partial = false;
+  const stack = [directory];
+  while (stack.length) {
+    const current = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(current, {withFileTypes: true}); } catch { continue; }
+    for (const entry of entries) {
+      if (files >= maxEntries) {
+        partial = true;
+        stack.length = 0;
+        break;
+      }
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      try {
+        const info = fs.statSync(full);
+        bytes += info.size;
+        files += 1;
+        if (newest === null || info.mtimeMs > newest) newest = info.mtimeMs;
+      } catch { /* raced with a pruner */ }
+    }
+  }
+  return {bytes, files, newest, partial};
+}
+
+function fileOccupancy(name, file) {
+  try {
+    const info = fs.statSync(file);
+    if (info.isFile()) return {name, path: file, exists: true, bytes: info.size, files: 1, updated: info.mtimeMs};
+    if (info.isDirectory()) {
+      const value = directorySummary(file);
+      return {name, path: file, exists: true, bytes: value.bytes, files: value.files, updated: value.newest, partial: value.partial};
+    }
+  } catch { /* missing entries are reported as zero */ }
+  return {name, path: file, exists: false, bytes: 0, files: 0, updated: null};
+}
+
+export function readOccupancy(p, {tmpDir = os.tmpdir()} = {}) {
+  const groups = [
+    ['database', '数据库（bridge.db 与 WAL/SHM）', 'manual', [
+      ['bridge.db', p.database],
+      ['bridge.db-wal', p.databaseWal],
+      ['bridge.db-shm', p.databaseShm]
+    ]],
+    ['engine-log', '引擎日志', 'rotate', [
+      ['engine.log', p.engineLog],
+      ['engine.log.1', `${p.engineLog}.1`]
+    ]],
+    ['supervisor-log', '后台日志', 'manual', [
+      ['supervisor.log', p.supervisorLog],
+      ['supervisor-error.log', p.supervisorError]
+    ]],
+    ['execution-service-log', '执行服务日志', 'manual', [
+      ['execution-service.log', path.join(p.root, 'execution-service.log')]
+    ]],
+    ['diagnostics', '诊断包', 'manual', [
+      ['data/diagnostics', path.join(p.data, 'diagnostics')]
+    ]],
+    ['backups', '清理备份', 'manual', [
+      ['data/backups', path.join(p.data, 'backups')]
+    ]],
+    ['ca', '本机证书', 'keep', [
+      ['data/ca', path.join(p.data, 'ca')]
+    ]],
+    ['releases', '已安装版本', 'prune', [
+      ['releases', path.join(p.share, 'releases')]
+    ]],
+    ['engine-cache', '引擎下载缓存', 'prune', [
+      ['engine-cache', path.join(p.share, 'engine-cache')]
+    ]]
+  ];
+  const items = [];
+  for (const [id, label, cleanup, paths] of groups) {
+    const details = paths.map(([name, file]) => fileOccupancy(name, file));
+    const present = details.filter((entry) => entry.exists);
+    const updated = present.map((entry) => entry.updated).filter((value) => Number.isFinite(value));
+    items.push({
+      id,
+      label,
+      cleanup,
+      bytes: present.reduce((sum, entry) => sum + entry.bytes, 0),
+      files: present.reduce((sum, entry) => sum + entry.files, 0),
+      oldest: updated.length ? new Date(Math.min(...updated)).toISOString() : null,
+      newest: updated.length ? new Date(Math.max(...updated)).toISOString() : null,
+      partial: present.some((entry) => entry.partial),
+      details: details.map(({name, path: itemPath, exists, bytes, files}) => ({
+        name, path: itemPath, exists, bytes, files
+      }))
+    });
+  }
+  // Protocol decode dumps land in the system temp directory and nothing prunes
+  // them today; surface them so they can be budgeted.
+  const dumps = [];
+  try {
+    for (const name of fs.readdirSync(tmpDir)) {
+      if (!/^bidi-dump-\d+\.bin$/.test(name)) continue;
+      dumps.push(fileOccupancy(name, path.join(tmpDir, name)));
+      if (dumps.length >= 5000) break;
+    }
+  } catch { /* no temp directory access */ }
+  items.push({
+    id: 'temp-dumps',
+    label: '协议解码临时文件',
+    cleanup: 'manual',
+    bytes: dumps.reduce((sum, entry) => sum + entry.bytes, 0),
+    files: dumps.length,
+    oldest: null,
+    newest: null,
+    partial: dumps.length >= 5000,
+    details: dumps.slice(0, 50).map(({name, path: itemPath, bytes}) => ({
+      name, path: itemPath, exists: true, bytes, files: 1
+    }))
+  });
+  return {
+    generated: new Date().toISOString(),
+    root: p.root,
+    totalBytes: items.reduce((sum, item) => sum + item.bytes, 0),
+    items
+  };
+}
+
+async function countPreviewRows(dbPath, table, where = '', tables = null) {
+  if (tables && !tables.has(table)) return 0;
+  const rows = parseJson(await sqlite(dbPath,
+    `SELECT COUNT(*) AS n FROM ${quoteIdent(table)}${where ? ` WHERE ${where}` : ''};`,
+    {readonly: true, json: true, timeout: QUERY_TIMEOUT}));
+  return Number(rows[0]?.n) || 0;
+}
+
+// Approximate content bytes per UTC day for the selected scope; used only to
+// suggest how many days a targetBytes budget would need to drop.
+async function dailyDeleteBytes(dbPath, scope, tables) {
+  const days = new Map();
+  const add = (rows) => {
+    for (const row of rows) {
+      const day = Number(row.day);
+      if (!Number.isFinite(day)) continue;
+      days.set(day, (days.get(day) || 0) + (Number(row.bytes) || 0));
+    }
+  };
+  if ((scope === 'traces' || scope === 'all') && tables.has('llm_calls')) {
+    add(parseJson(await sqlite(dbPath,
+      `SELECT (created_at_ms / 86400000) AS day,
+              SUM(COALESCE(request_bytes, 0) + response_bytes) AS bytes
+       FROM llm_calls GROUP BY day;`,
+      {readonly: true, json: true, timeout: QUERY_TIMEOUT})));
+  }
+  if ((scope === 'traces' || scope === 'all') && tables.has('cursor_run_traces')) {
+    add(parseJson(await sqlite(dbPath,
+      `SELECT (received_at_ms / 86400000) AS day,
+              SUM(request_bytes + response_bytes) AS bytes
+       FROM cursor_run_traces GROUP BY day;`,
+      {readonly: true, json: true, timeout: QUERY_TIMEOUT})));
+  }
+  if ((scope === 'sessions' || scope === 'all') && tables.has('conversations') && tables.has('messages')) {
+    add(parseJson(await sqlite(dbPath,
+      `SELECT (c.updated_at_ms / 86400000) AS day, ${TABLES.messages.size} AS bytes
+       FROM conversations c JOIN messages m ON m.conversation_id = c.conversation_id
+       GROUP BY day;`,
+      {readonly: true, json: true, timeout: QUERY_TIMEOUT})));
+  }
+  return [...days.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([day, bytes]) => ({dayStart: day * 86400000, bytes}));
+}
+
+// Read-only preview of a manual cleanup: counts the rows a scope would delete
+// and estimates reclaimable space without touching the database. Callers show
+// it before the destructive POST /api/database/cleanup confirmation.
+export async function previewCleanup(dbPath, {
+  scope = 'traces',
+  olderThanDays = 3,
+  targetBytes = 0,
+  vacuum = true,
+  now = Date.now()
+} = {}) {
+  if (!['traces', 'sessions', 'all', 'vacuum'].includes(scope)) {
+    throw new Error(`未知的清理范围：${scope || '空'}`);
+  }
+  const requestedDays = Number(olderThanDays);
+  if (scope === 'sessions' && (!Number.isInteger(requestedDays) || requestedDays < 1 || requestedDays > 3650)) {
+    throw new Error('保留天数需为 1–3650 的整数');
+  }
+  const days = scope === 'sessions'
+    ? requestedDays
+    : (Number.isFinite(requestedDays) && requestedDays > 0 ? requestedDays : 3);
+  const target = targetBytes === undefined || targetBytes === null || targetBytes === '' ? 0 : Number(targetBytes);
+  if (!Number.isFinite(target) || target < 0) throw new Error('targetBytes 必须是非负数字');
+  const effectiveVacuum = scope === 'vacuum' ? true : vacuum !== false;
+  const backupRecommended = ['sessions', 'all'].includes(scope);
+  if (!fs.existsSync(dbPath)) {
+    return {
+      exists: false,
+      scope,
+      olderThanDays: days,
+      vacuum: effectiveVacuum,
+      willDelete: {},
+      rowsToDelete: 0,
+      databaseBytes: 0,
+      freelistBytes: 0,
+      estimatedReclaimBytes: 0,
+      backupRecommended,
+      targetBytes: target || null,
+      suggestedOlderThanDays: null,
+      notes: ['数据库尚不存在（轻量模式不落盘，或尚未产生会话）']
+    };
+  }
+  const tables = new Set(await listTables(dbPath));
+  const cutoff = now - days * 86400000;
+  const willDelete = {};
+  if (scope === 'sessions') {
+    if (!tables.has('conversations')) throw new Error('数据库缺少会话表，无法按天清理');
+    const doomed = `(SELECT conversation_id FROM conversations WHERE updated_at_ms < ${cutoff})`;
+    willDelete.conversations = await countPreviewRows(dbPath, 'conversations', `updated_at_ms < ${cutoff}`, tables);
+    for (const table of ['messages', 'conversation_checkpoints', 'checkpoint_messages', 'input_anchors', 'runs']) {
+      willDelete[table] = await countPreviewRows(dbPath, table, `conversation_id IN ${doomed}`, tables);
+    }
+    const runScope = `(SELECT run_id FROM runs WHERE conversation_id IN ${doomed})`;
+    willDelete.tool_rounds = await countPreviewRows(dbPath, 'tool_rounds', `run_id IN ${runScope}`, tables);
+    const roundScope = `(SELECT round_id FROM tool_rounds WHERE run_id IN ${runScope})`;
+    willDelete.tool_round_calls = await countPreviewRows(dbPath, 'tool_round_calls', `round_id IN ${roundScope}`, tables);
+  } else if (scope === 'traces') {
+    const callsWhere = `created_at_ms < ${cutoff}`;
+    const tracesWhere = `received_at_ms < ${cutoff}`;
+    willDelete.llm_calls = await countPreviewRows(dbPath, 'llm_calls', callsWhere, tables);
+    willDelete.cursor_run_traces = await countPreviewRows(dbPath, 'cursor_run_traces', tracesWhere, tables);
+    willDelete.llm_call_requests = await countPreviewRows(dbPath, 'llm_call_requests', `call_id IN (SELECT call_id FROM llm_calls WHERE ${callsWhere})`, tables);
+    willDelete.llm_call_response_chunks = await countPreviewRows(dbPath, 'llm_call_response_chunks', `call_id IN (SELECT call_id FROM llm_calls WHERE ${callsWhere})`, tables);
+    willDelete.cursor_run_trace_artifacts = await countPreviewRows(dbPath, 'cursor_run_trace_artifacts', `request_id IN (SELECT request_id FROM cursor_run_traces WHERE ${tracesWhere})`, tables);
+  } else if (scope === 'all') {
+    for (const table of CLEANUP_ALL_ORDER) {
+      if (tables.has(table)) willDelete[table] = await countPreviewRows(dbPath, table, '', tables);
+    }
+  }
+  const page = await pageInfo(dbPath);
+  const file = fileSummary(dbPath);
+  const freelistBytes = (Number(page.freelistCount) || 0) * (Number(page.pageSize) || 0);
+  const rowsToDelete = Object.values(willDelete).reduce((sum, value) => sum + value, 0);
+  let suggestedOlderThanDays = null;
+  if (target > 0) {
+    const needed = Math.max(0, target - freelistBytes);
+    if (scope === 'vacuum' || needed === 0) {
+      suggestedOlderThanDays = 0;
+    } else {
+      let accumulated = 0;
+      for (const entry of await dailyDeleteBytes(dbPath, scope, tables)) {
+        accumulated += entry.bytes;
+        if (accumulated >= needed) {
+          suggestedOlderThanDays = Math.max(1, Math.ceil((now - entry.dayStart) / 86400000));
+          break;
+        }
+      }
+    }
+  }
+  const notes = [];
+  if (!effectiveVacuum) notes.push('未选择 VACUUM：删除后的空闲页会被后续写入复用，文件不会立即缩小');
+  if (freelistBytes > 0) notes.push(`当前空闲页约 ${freelistBytes} 字节，VACUUM 可回收这部分空间`);
+  if (target > 0) notes.push('targetBytes 估算按内容字节与 UTC 日边界近似，实际释放取决于页利用率与是否执行 VACUUM');
+  return {
+    exists: true,
+    scope,
+    olderThanDays: days,
+    cutoff: scope === 'sessions' || scope === 'traces' ? cutoff : null,
+    vacuum: effectiveVacuum,
+    willDelete,
+    rowsToDelete,
+    databaseBytes: file.total,
+    page,
+    freelistBytes,
+    estimatedReclaimBytes: effectiveVacuum ? freelistBytes : 0,
+    backupRecommended,
+    targetBytes: target || null,
+    suggestedOlderThanDays,
+    notes
+  };
 }

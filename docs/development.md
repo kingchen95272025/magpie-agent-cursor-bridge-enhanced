@@ -67,8 +67,8 @@
 `scripts/build-native.sh`：
 
 ```text
-1. 准备固定标签源码：复用或浅克隆 engine-0.2.64 到 ~/.cache/cursor-bridge-engine/sources/<tag>
-2. 校验 HEAD == d52fcf59d6d33befbd87461a7122b22372ec0ae7
+1. 准备固定标签源码：复用或浅克隆 engine-0.2.65 到 ~/.cache/cursor-bridge-engine/sources/<tag>
+2. 校验 HEAD == ce1af41fc692e5c52c216a452894760009d0da71
 3. cargo build --release --locked -p cursor-server --bin cursor-magpie-bridge
    （target 位于 ~/.cache/cursor-bridge-engine/target/<platform>，依赖跨发版复用）
 4. 复制到 bin/，校验 --version 与 integrity.json 的 engineVersion 一致
@@ -181,8 +181,8 @@ cargo fmt --all && cargo clippy -p cursor-server --all-targets -- -D warnings
 cargo test -p cursor-server
 
 # 2. 提交、提升引擎版本并打标签
-git tag -a engine-0.2.64 -m "cursor-byok-enhanced engine 0.2.64"
-git push origin main engine-0.2.64
+git tag -a engine-0.2.65 -m "cursor-byok-enhanced engine 0.2.65"
+git push origin main engine-0.2.65
 
 # 3. 回到本仓库更新四个构建脚本与 CI 的固定标签/commit
 #    scripts/build-native*.sh、.github/workflows/test.yml
@@ -225,6 +225,12 @@ docker run --rm --platform linux/amd64 -v "$PWD:/work" -w /work rust:1-bookworm 
 node test/manual-lifecycle.mjs
 ```
 
+共享测试夹具与随机操作骨架位于 `test/harness/`（issue #62 批次 1）：`env.mjs` 隔离环境、`mock-gateway.mjs` 模拟 Magpie 网关、`fake-engine.mjs` 假子进程、`write-counter.mjs` 唯一编号写入计数、`random-ops.mjs` 种子回放与失败最小化。用法见 [`test/harness/README.md`](../test/harness/README.md)：
+
+```sh
+node test/harness/random-ops.mjs --seed=7 --steps=50 --out=/tmp/random-ops
+```
+
 ## 调试
 
 | 目标 | 方法 |
@@ -238,6 +244,8 @@ node test/manual-lifecycle.mjs
 | 看 Linux 服务日志 | `journalctl --user -u local.magpie.cursor-bridge -f`，或 `~/.local/share/magpie-cursor-bridge/releases/<version>/supervisor.log` |
 | 看最近模型调用 | `sqlite3 data/bridge.db "SELECT ... FROM llm_calls ORDER BY created_at_ms DESC LIMIT 10"` |
 | 看 Agent 运行 | `data/bridge.db` 的 `runs`、`cursor_run_traces` |
+| 按 Run 导出脱敏时间线 | `GET /api/diagnostics?run=<run_id>`（返回单 Run 报告）；`POST /api/diagnostics` 带 `{"run":"<run_id>"}` 写入 `data/diagnostics/run-<id>-<stamp>.json`；CLI：`node bridge.js run-report <run_id> [--backend=URL] [--out=file]`（引擎需提供 `GET /__byok-api__/runs/{run_id}`，即 0.2.65+） |
+| 看磁盘占用与清理预览 | `GET /api/database` 的 `occupancy` 字段（数据库/WAL、日志、诊断包、备份、CA、releases、engine-cache、`bidi-dump`）；`GET /api/database/cleanup/preview?scope=traces|sessions|all|vacuum&olderThanDays=&targetBytes=&vacuum=0` 只读预览（不执行清理） |
 | 协议解码失败 | 桥接会把原始报文写到 `$TMPDIR/bidi-dump-<seqno>.bin` |
 | 验证 `data_binary` | 通过代理发送带 `data_binary` 字段的 `BidiAppend`，应返回业务错误而非 `not part of the captured protocol` |
 

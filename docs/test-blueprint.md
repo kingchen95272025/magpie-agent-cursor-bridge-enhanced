@@ -71,7 +71,7 @@
 | 语言/运行时 | Node >= 20（本机 v24.18.0），`type: module` | Rust workspace（`server`、`apps/desktop`、`crates/semble-core`、`support/benchmarks/semble`） |
 | 测试入口 | `node --test test/*.test.js` | `cargo test --workspace --all-targets` |
 | 数据库落点 | `<config>/data/bridge.db`（经 `CURSOR_BYOK_DATA_DIR=<root>/data` 传给引擎） | `server/src/bin/cursor-magpie-bridge.rs` 连接 `root.join("bridge.db")` |
-| 版本契约 | `version.js`、`package.json`、`integrity.json` 三者一致；引擎 pin `engineVersion`、`engineAssets` 与 `platforms` 各平台摘要 | 引擎标签 `engine-0.2.64`，由桥接 `integrity.json` 与 CI 校验 |
+| 版本契约 | `version.js`、`package.json`、`integrity.json` 三者一致；引擎 pin `engineVersion`、`engineAssets` 与 `platforms` 各平台摘要 | 引擎标签 `engine-0.2.65`，由桥接 `integrity.json` 与 CI 校验 |
 
 ### 3.2 桥接层测试资产
 
@@ -421,7 +421,7 @@
 
 | 批次 | 内容 | 覆盖矩阵 | 主要产出 | 验收标准 |
 |---|---|---|---|---|
-| **批次 1 · 测试与诊断基座** | 按 Run ID 导出脱敏时间线（引擎接口 + 桥接入口/CLI）；占用明细与清理预览接口设计/实现；共享测试夹具（隔离环境、mock 上游、假引擎、唯一编号写入夹具）；随机操作骨架与探索记录模板；修复 `manual-lifecycle.mjs` 过时断言 | 交付要求（Run ID）、E4、F2 基础、A1/A6 夹具 | 新接口与脚本、夹具模块、模板 | 样例 Run 可导出合规 JSON；预览不执行；种子回放可用 |
+| **批次 1 · 测试与诊断基座** ✅ | 按 Run ID 导出脱敏时间线（引擎接口 + 桥接入口/CLI）；占用明细与清理预览接口设计/实现；共享测试夹具（隔离环境、mock 上游、假引擎、唯一编号写入夹具）；随机操作骨架与探索记录模板；修复 `manual-lifecycle.mjs` 过时断言（2026-12-25 已完成，见[§12 实施记录](#12-批次-1-实施记录)） | 交付要求（Run ID）、E4、F2 基础、A1/A6 夹具 | 新接口与脚本、夹具模块、模板 | 样例 Run 可导出合规 JSON；预览不执行；种子回放可用 |
 | **批次 2 · P0 跨层回归进 PR CI** | 补齐 A/B/C 缺口中的确定性用例：唯一编号模拟写入、审批等待 Stop、压缩后续聊、Fork 纯文本、升级中断恢复、历史完整性巡检、目录失效模型隔离；桥接侧 C7/C8/C9/E6/E7 单元；P0 最小集纳入 Tier 0；引擎 CI 增夜间平台扩展 | A1–A4、A6、B1–B5、B7、B8、C2、C3、C4、C7、C8、C9、E6、E7 | P0 最小回归集、CI 更新 | Tier 0 全绿且时长在预算内；P0 最小集可重复通过 |
 | **批次 3 · 故障注入与夜间长稳** | 三对照脚本（C1）、429/5xx/无首包/仅心跳/半途断流注入矩阵（C3/C4）、HTTP 版本与工具可用性（C5）、SSH 模拟断连（C6）、多窗口并发（A5/A8）、长会话/含图/重启恢复/升级中断长版（B1/B2/B3/B5/B6/B8）、新增夜间 workflow 与报告产物 | C1–C6、A5、A8、B 长版 | 夜间流水线、注入脚本、报告 artifacts | 夜间连续跑通；失败可定位并附最小复现 |
 | **批次 4 · 流畅度与磁盘基线** | D1–D6 采样与报告脚本；E1–E8 固定负载与时间断点；容量预算与日志/诊断/临时文件上限实现；清理预览接入控制台；跨版本对比报告 | D1–D6、E1–E8 | 基线报告（JSON+MD）、容量预算实现 | 报告字段齐全（含未测项）；清理释放与预测一致；无界增长项清零 |
@@ -479,3 +479,31 @@
 ---
 
 **复核与推进**：本蓝图需经维护者复核后再进入批次 1；各批次实施前按对应范围单独确认，完成后回写本蓝图状态并在 issue #62 记录进度。
+
+## 12. 批次 1 实施记录
+
+**完成日期**：2026-12-25。范围按批准方案执行（控制台 UI 入口留给批次 4）。
+
+| 交付项 | 引擎层（`cursor-byok-enhanced`） | 桥接层（本仓库） |
+|---|---|---|
+| 按 Run ID 导出脱敏时间线 | `Store::run_report`（`server/src/store/runs.rs`：run 元数据、invalidated、`llm_calls` 最多 500 条、`tool_rounds` + 调用摘要最多 200 条、按 `cursor_request_id` 的 `cursor_trace`；**不含**请求/响应正文、工具参数与结果、assistant 正文）；路由 `GET /__byok-api__/runs/{run_id}`（`server/src/api/cursor/handlers.rs`，未知 Run 404 `not_found`；lite 内存库同样可用）；集成测试 `server/tests/run_report.rs` 3 项 | `control/run-report.js`（`buildRunReport`：调用引擎接口、按 Run 时间窗 ±60s 过滤 `timeline.json`、按 `request_id`/`conversation_id` 过滤 `engine.log` 关联、`classify` hints、递归 `redact` + 400 字符截断）；`GET /api/diagnostics?run=<id>`、`POST /api/diagnostics {run}` 写入 `data/diagnostics/run-<id>-<stamp>.json`；`bridge.js run-report <run_id> [--backend=URL] [--out=file]`；测试 `test/run-report.test.js` 4 项 |
+| 占用明细与清理预览 | —（只读桥接数据库） | `control/database.js`：`readOccupancy(paths)`（数据库 + WAL/SHM、引擎/后台/执行服务日志、诊断包、备份、CA、releases、engine-cache、`bidi-dump-*.bin` 文件级明细）；`previewCleanup(dbPath, {scope, olderThanDays, targetBytes, vacuum})` 只读计数与释放估算（VACUUM 空闲页、`targetBytes` 按日建议天数），不写库；`GET /api/database` 附带 `occupancy`；新增 `GET /api/database/cleanup/preview`；测试 `test/storage-report.test.js` 4 项 |
+| 共享测试夹具与随机操作骨架 | `server/tests/support/fake_provider.rs` 增 `push_delayed` / `push_paced`；新增 `server/tests/support/write_counter.rs`；冒烟测试 `server/tests/harness_support.rs` 3 项（当前离线/延迟/写入计数） | `test/harness/`：`env.mjs`（隔离环境）、`mock-gateway.mjs`（模拟 Magpie 网关）、`fake-engine.mjs`（假子进程）、`write-counter.mjs`（唯一编号写入计数）、`random-ops.mjs`（种子 PRNG、`runScenario`、`replayEvents`、`minimizeFailure`、CLI 与示例动作池）、`README.md`（用法 + 探索记录模板）；测试 `test/harness.test.js` 6 项 |
+| 修复 `manual-lifecycle.mjs` 过时断言 | — | 网关不可达时断言保持 `connected` + `warning` 含 `Magpie gateway unavailable`、代理未被还原；恢复后断言 warning 清除；`until` 轮询上限放宽到 60 秒。行为已由 `test/supervisor.test.js`（`a transient gateway failure keeps the engine and recovers on the next refresh`、`a sustained catalogue outage keeps the running engine and the proxy`）覆盖 |
+
+**验证结果**
+
+- 桥接：`node --test test/*.test.js` **538 项：509 通过、29 平台跳过、0 失败**（原 524 项 + 新增 14 项）。
+- 引擎：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings` 通过；`cargo test -p cursor-server` **489 项全部通过**（新增 6 项）。
+- 隔离环境真实引擎验证（debug 构建的 `cursor-magpie-bridge` + 临时 `CURSOR_BYOK_DATA_DIR`，复用本机已信任 CA，跑完删除临时目录）：
+  - `GET /__byok-api__/runs/{id}` 对真实 Run 返回 200 并省略正文；未知 Run 返回 404 `not_found`；
+  - `bridge.js run-report run-1` 对真实引擎输出脱敏报告（Bearer/URL 查询串替换为 `[redacted]`，不含工具参数/结果/assistant 正文），时间线与日志关联过滤正确；
+  - `previewCleanup`（sessions/traces/all）与 `readOccupancy` 在真实引擎 14 个迁移后的库上只读正确，预览前后库文件字节一致。
+- `manual-lifecycle.mjs` 未在本机真实运行：脚本会触发全局 Agents Window 检测（可能重开正在使用的 Grok Build），其断言逻辑与 `supervisor.test.js` 的既有自动化用例一致，且 `node --check` 语法检查通过。
+
+**未做 / 后续**
+
+- 控制台 UI 入口（按 Run 导出、占用明细与预览展示）留在批次 4 与数据库/诊断卡片一起实现。
+- 容量预算与日志/诊断/临时文件上限实现、固定负载与 24h 磁盘基线属于批次 4。
+- 未回帖 issue #62（按用户选择，后续批次统一回复）。
+- 版本号/CHANGELOG/引擎 pin 未改动，待发版门禁确认后按发版流程统一更新（预计引擎 0.2.65 / 插件 0.3.30）。

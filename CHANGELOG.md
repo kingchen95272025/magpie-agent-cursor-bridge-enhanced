@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.30（引擎 0.2.65：按 Run 导出诊断接口与测试夹具；桥接侧新增按 Run ID 导出脱敏时间线、占用明细与清理预览、测试夹具与随机操作骨架、issue #62 测试蓝图）
+
+- **引擎 0.2.65（五平台重建）**：
+  - 新增只读接口 `GET /__byok-api__/runs/{run_id}`（issue #62 批次 1）：`Store::run_report`（`server/src/store/runs.rs`）返回 run 元数据、失效记录（`invalidated_generations`）、按 `provider_call_index` 排序的 `llm_calls`（最多 500 条，超出标 `llm_calls_truncated`）、`tool_rounds` 与调用摘要（最多 200 条，仅名称/状态/是否有结果/是否有参数错误/完成时间，不含 `arguments_json`/`result_content`/`assistant_json`）、按 `cursor_request_id` 关联的 `cursor_trace`；未知 Run 返回 404 `not_found`；不返回请求/响应正文；默认文件库与轻量内存库共用同一查询。
+  - 测试夹具：`FakeProvider` 新增 `push_delayed` / `push_paced`（延迟与事件间隔，用于性能基线与故障注入）；新增 `write_counter` 唯一编号写入计数（`assert_once` / `assert_all_once`）；新增 `tests/run_report.rs`（3 项）与 `tests/harness_support.rs`（3 项）。
+- **桥接侧：按 Run ID 导出脱敏时间线**：
+  - 新增 `control/run-report.js`：`buildRunReport` 调引擎 `GET /__byok-api__/runs/{run_id}`，按 Run 时间窗（±60s）过滤 `timeline.json`，按 `runId` / `cursor_request_id`（无匹配时回退 `conversation_id`）过滤 `engine.log` 关联，附带 `classify` 提示，递归脱敏（Bearer/sk-/URL 查询串 → `[redacted]`）并截断 400 字符；不包含请求/响应正文与工具参数/结果。
+  - 入口：`GET /api/diagnostics?run=<run_id>` 返回单 Run 报告（无参行为不变）；`POST /api/diagnostics` 带 `{"run":"<id>"}` 写入 `data/diagnostics/run-<id>-<stamp>.json`；CLI `node bridge.js run-report <run_id> [--backend=URL] [--out=file]`（默认读 `status.json` 的 backend；未知 Run 或旧引擎返回明确提示）。
+- **桥接侧：占用明细与清理预览（只读）**：
+  - `control/database.js` 新增 `readOccupancy`：数据库（`bridge.db` 与 WAL/SHM）、`engine.log`/`engine.log.1`、`supervisor*.log`、`execution-service.log`、`data/diagnostics`、`data/backups`、`data/ca`、`releases`、`engine-cache`、`$TMPDIR/bidi-dump-*.bin` 的文件级占用；`GET /api/database` 响应附带 `occupancy`（已有字段不变）。
+  - 新增 `previewCleanup` 与 `GET /api/database/cleanup/preview?scope=traces|sessions|all|vacuum&olderThanDays=&targetBytes=&vacuum=0`：只读统计将删除行数、空闲页 / VACUUM 释放估算与 `targetBytes` 按日建议清理天数，不执行任何写操作。
+- **测试夹具与随机操作骨架**：
+  - 新增 `test/harness/`：`env.mjs` 隔离环境、`mock-gateway.mjs` 模拟 Magpie 网关、`fake-engine.mjs` 假子进程、`write-counter.mjs` 唯一编号写入计数、`random-ops.mjs`（种子 PRNG、`runScenario`、`replayEvents`、`minimizeFailure`、CLI 与示例动作池）、`README.md`（用法与探索记录模板）。
+  - `test/manual-lifecycle.mjs` 网关不可达断言对齐 supervisor 行为：保持 `connected` + `warning` 且不还原代理，恢复后清除 warning。
+  - 文档：新增 `docs/test-blueprint.md`（issue #62 测试蓝图：现状盘点、A–F 测试矩阵 43 条、性能/磁盘基线方案、CI 三层档位与 5 批路线）并挂入 `docs/README.md` 索引；`docs/development.md` 补充新接口/CLI/夹具说明。
+- **测试**：桥接 `node --test test/*.test.js` 538 项（509 通过、29 平台跳过、0 失败；新增 14 项）；引擎 `cargo fmt --check` / `cargo clippy` / `cargo test` 全绿（489 项）；隔离真实引擎验证 `GET /__byok-api__/runs/{id}`（200/404、正文省略）、`bridge.js run-report`（脱敏/时间线/关联）、`previewCleanup` + `readOccupancy`（真实 14 迁移 schema、只读）。
+- **版本**：插件 0.3.30；引擎 0.2.65（五平台重建，`integrity.json` `engineVersion` 0.2.65、资产指向 `v0.3.30`）。
+- 版本号升至 0.3.30。
+
 ## 0.3.29（引擎 0.2.64：BootstrapStatsig 回退保留 Molten 门控与上游异常容错、后台 Shell 完成提示语条件化；桥接侧新增「daemon 未走代理」自动检测与空闲修复）
 
 - **引擎 0.2.64（五平台重建）**：

@@ -1,0 +1,66 @@
+# 测试夹具与随机操作骨架（issue #62 批次 1）
+
+本目录是 issue #62 测试蓝图「批次 1 · 测试与诊断基座」落地的共享测试夹具，供后续批次（P0 回归、故障注入、探索性测试）复用。它不改变既有测试；新测试按需引入。
+
+## 文件
+
+| 文件 | 用途 |
+|---|---|
+| `env.mjs` | `createIsolatedEnvironment(t)`：临时 home/root/settings，设置 `CURSOR_BRIDGE_ROOT` / `CURSOR_BRIDGE_HOME` / `CURSOR_BRIDGE_SETTINGS` 与平台变量（Windows `APPDATA`/`LOCALAPPDATA`、XDG），结束时自动恢复并清理；`writeSettings(env, settings)` 写入临时 `bridge-settings` 夹具 |
+| `mock-gateway.mjs` | `createMockGateway({models, delayMs, status, failFirst})`：模拟 Magpie 网关（`GET /v1/models`），用于跨层与随机操作测试 |
+| `fake-engine.mjs` | `fakeEngine(options)`：与 `lib/supervisor.js` 契约一致的假子进程（ready 行、stderr、kill、退出行为） |
+| `write-counter.mjs` | `createWriteCounter()`：带唯一编号的模拟写入计数（`record` / `count` / `assertOnce` / `assertAllOnce`），用于消息不丢、不重复执行断言 |
+| `random-ops.mjs` | 随机操作测试骨架：种子 PRNG、`runScenario`（记录 opIndex + roll 事件序列）、`replayEvents`（确定性回放）、`minimizeFailure`（失败序列自动收缩为最小复现）、CLI 与示例动作池 |
+
+## 用法
+
+```js
+import {createIsolatedEnvironment} from './harness/env.mjs';
+import {createMockGateway} from './harness/mock-gateway.mjs';
+import {createWriteCounter} from './harness/write-counter.mjs';
+
+test('scenario', async (t) => {
+  const env = createIsolatedEnvironment(t);        // 隔离 root/home/settings
+  const gateway = await createMockGateway({models: ['group/opus']});
+  t.after(() => gateway.close());
+  const writes = createWriteCounter();
+  writes.record('shell', 'u-001');
+  writes.assertOnce('shell', 'u-001');
+});
+```
+
+随机操作骨架（CLI）：
+
+```sh
+node test/harness/random-ops.mjs --seed=7 --steps=50 --out=/tmp/random-ops
+# 输出 events.jsonl；失败时同时输出 minimal.json（最小复现操作序列），退出码 1
+```
+
+代码中复用：
+
+```js
+import {runScenario, minimizeFailure, basicActions} from './harness/random-ops.mjs';
+
+const result = await runScenario({seed: 7, steps: 50, actions, setup});
+if (!result.ok) {
+  const minimal = await minimizeFailure(result.events, actions, {setup});
+}
+```
+
+约束：
+
+- 动作池中的每个动作以 `(context, roll)` 为参数，`roll ∈ [0, 1)` 由种子派生并记录在事件里，回放与最小化只依赖事件序列（`opIndex` + `roll`）。
+- 夹具只读/只写临时目录；不得触碰真实 `~/.config/magpie-cursor-bridge` 或用户配置。
+- 目前示例动作池覆盖设置、时间线、连接文件；后续批次在 `basicActions()` 之外扩展真实跨进程动作（supervisor、控制台、执行服务）。
+
+## 探索记录模板（每轮探索填一次）
+
+```text
+探索轮次：YYYY-MM-DD / 插件版本 0.3.x / 引擎 0.2.x
+覆盖场景：
+新发现问题（每个附最小复现；必要时单独开单并回挂 #62）：
+已修复并加入自动化：
+盲区（本轮未覆盖及原因）：
+```
+
+完整矩阵、基线与批次计划见 [`docs/test-blueprint.md`](../../docs/test-blueprint.md)。

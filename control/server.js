@@ -15,7 +15,8 @@ import {grokCliStatus, installGrokConfig, removeGrokConfig} from '../lib/grok-cl
 import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryStatus, grokBuildVersionFor} from '../lib/windows-launch.js';
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
-import {readDatabase, readRecentCalls} from './database.js';
+import {readDatabase, readRecentCalls, readOccupancy, previewCleanup} from './database.js';
+import {buildRunReport} from './run-report.js';
 import {readExecutionServiceStatus, setExecutionServiceDesired, findPortPid} from '../lib/execution-service.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
@@ -2309,7 +2310,7 @@ export function createControlServer({
           && Date.now() - databaseCache.at < DATABASE_CACHE_MS
           && (databaseCache.deep || !deep);
         if (!fresh && usable()) {
-          return sendJson(res, 200, {ok: true, database: databaseCache.data, cached: true});
+          return sendJson(res, 200, {ok: true, database: databaseCache.data, cached: true, occupancy: readOccupancy(p)});
         }
         try {
           // A scan already in flight is shared; wait for it and reuse the
@@ -2317,7 +2318,7 @@ export function createControlServer({
           if (databasePending) {
             await databasePending.promise.catch(() => {});
             if (usable()) {
-              return sendJson(res, 200, {ok: true, database: databaseCache.data, cached: true});
+              return sendJson(res, 200, {ok: true, database: databaseCache.data, cached: true, occupancy: readOccupancy(p)});
             }
           }
           if (!databasePending) {
@@ -2333,9 +2334,26 @@ export function createControlServer({
             databasePending = {deep, promise};
           }
           const data = await databasePending.promise;
-          return sendJson(res, 200, {ok: true, database: data, cached: false,depth: deep ? 'deep' : 'fast'});
+          return sendJson(res, 200, {ok: true, database: data, cached: false,depth: deep ? 'deep' : 'fast', occupancy: readOccupancy(p)});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取数据库失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/database/cleanup/preview') {
+        if (busyActive()) return busyReply(res);
+        const p = paths(repoRoot);
+        const scope = url.searchParams.get('scope') || 'traces';
+        const rawDays = url.searchParams.get('olderThanDays');
+        const olderThanDays = rawDays === null || rawDays === '' ? 3 : Number(rawDays);
+        const rawTarget = url.searchParams.get('targetBytes');
+        const targetBytes = rawTarget === null || rawTarget === '' ? 0 : Number(rawTarget);
+        const vacuum = url.searchParams.get('vacuum') !== '0';
+        try {
+          const preview = await previewCleanup(p.database, {scope, olderThanDays, targetBytes, vacuum});
+          return sendJson(res, 200, {ok: true, preview});
+        } catch (error) {
+          return sendJson(res, 400, {ok: false, error: String(error?.message || error)});
         }
       }
 
@@ -2570,6 +2588,15 @@ export function createControlServer({
       }
 
       if (req.method === 'GET' && url.pathname === '/api/diagnostics') {
+        const runId = String(url.searchParams.get('run') || '').trim();
+        if (runId) {
+          const p = paths(repoRoot);
+          try {
+            return sendJson(res, 200, await buildRunReport({root: p.root, repoRoot: p.repo, runId}));
+          } catch (error) {
+            return sendJson(res, Number(error?.statusCode) === 404 ? 404 : 502, {ok: false, error: String(error?.message || error)});
+          }
+        }
         return sendJson(res, 200, await buildDiagnostics());
       }
 
@@ -2577,9 +2604,22 @@ export function createControlServer({
         // The control page runs in a WebView where a Blob download may not be
         // wired up; writing the bundle locally and returning its path works on
         // every platform and keeps the text out of the browser.
-        const data = await buildDiagnostics();
+        let runId = '';
+        try { runId = String((await readBody(req))?.run || '').trim(); } catch { /* no body: full bundle */ }
         const p = paths(repoRoot);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        if (runId) {
+          try {
+            const data = await buildRunReport({root: p.root, repoRoot: p.repo, runId});
+            const safe = runId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'run';
+            const file = path.join(p.diagnostics, `run-${safe}-${stamp}.json`);
+            atomic(file, JSON.stringify(data, null, 2) + '\n');
+            return sendJson(res, 200, {ok: true, file, generated: data.generated, hints: data.hints});
+          } catch (error) {
+            return sendJson(res, Number(error?.statusCode) === 404 ? 404 : 502, {ok: false, error: String(error?.message || error)});
+          }
+        }
+        const data = await buildDiagnostics();
         const file = path.join(p.diagnostics, `diagnostics-${stamp}.json`);
         atomic(file, JSON.stringify(data, null, 2) + '\n');
         return sendJson(res, 200, {ok: true, file, generated: data.generated, hints: data.hints});

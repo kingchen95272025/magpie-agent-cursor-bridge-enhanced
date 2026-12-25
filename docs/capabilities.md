@@ -122,6 +122,9 @@
 | Remote-SSH 窗口的 Agent 经本机 Magpie 推理 | ✅ 0.2.73（命名档案写入本机路由；Private Inference 除外） |
 | Agents Window daemon 未走代理自动检测与空闲修复：macOS 环境段读取兜底（`pgrep -fl`）、`GET /__byok-api__/runs` 活跃检查、空闲时优雅退出并带桥接环境重开 Grok Build、宽限期与冷却 | ✅ 0.3.29（引擎 0.2.64） |
 | BootstrapStatsig 回退保留 Molten 门控与上游响应解压/重试/诊断；后台 Shell 完成提示语条件化（issue #64 / #63） | ✅ 0.3.29（引擎 0.2.64） |
+| 按 Run ID 导出脱敏时间线：`GET /__byok-api__/runs/{run_id}`、`GET/POST /api/diagnostics` 带 `run`、`bridge.js run-report <run_id>`（引擎 0.2.65；正文与工具参数/结果不外带） | ✅ 0.3.30（引擎 0.2.65） |
+| 磁盘占用明细与清理预览：`readOccupancy`（数据库/日志/诊断/备份/缓存/旧引擎/临时文件）+ 只读 `GET /api/database/cleanup/preview`（删除行数、VACUUM 估算、targetBytes 建议） | ✅ 0.3.30（引擎 0.2.65） |
+| 测试夹具与随机操作骨架：`test/harness/`（隔离环境、模拟网关、假引擎、唯一编号写入计数、种子回放与失败最小化）；issue #62 测试蓝图 `docs/test-blueprint.md` | ✅ 0.3.30（引擎 0.2.65） |
 
 ## 运行模式、安装与升级
 

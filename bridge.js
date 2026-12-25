@@ -11,6 +11,7 @@ import platform from './lib/platform.js';
 import {createSupervisor} from './lib/supervisor.js';
 import {acquireSupervisorLock} from './lib/supervisor-lock.js';
 import {pruneDatabase} from './control/database.js';
+import {buildRunReport} from './control/run-report.js';
 import {runRetentionWorker} from './lib/retention.js';
 import {writeAgentEnv,removeAgentEnv,installEnvHook,reconcileDaemonProtocol} from './lib/cursor-agent.js';
 import {createAgentsWindowProxyRepair} from './lib/agents-window-repair.js';
@@ -289,6 +290,30 @@ if(command==='status') {
   const sessionsDays=Number(process.argv[5])||0;
   const result=await pruneDatabase(path.join(target,'data/bridge.db'),{tracesDays,sessionsDays,check:false});
   process.stdout.write(JSON.stringify(result));
+} else if(command==='run-report') {
+  // Per-Run diagnostics export (issue #62): prints one redacted JSON document
+  // for a Run id. Reads the engine backend from status.json unless overridden.
+  const args=process.argv.slice(3);
+  const runId=args.find(arg=>!arg.startsWith('--'))||'';
+  const option=name=>{
+    const hit=args.find(arg=>arg.startsWith(`--${name}=`));
+    return hit?hit.slice(name.length+3):null;
+  };
+  if(!runId) {
+    console.error('usage: node bridge.js run-report <run_id> [--backend=URL] [--out=file]');
+    process.exitCode=1;
+  } else {
+    try {
+      const report=await buildRunReport({root,repoRoot:packageDir,runId,backend:option('backend')});
+      const text=JSON.stringify(report,null,2)+'\n';
+      const out=option('out');
+      if(out) { fs.writeFileSync(out,text); console.log(out); }
+      else process.stdout.write(text);
+    } catch(error) {
+      console.error(`run report failed: ${error?.message||error}`);
+      process.exitCode=1;
+    }
+  }
 } else if(command==='supervise') {
   fs.mkdirSync(root,{recursive:true,mode:0o700});
   if(!platform.IS_WIN) process.umask(0o077);
@@ -454,4 +479,4 @@ if(command==='status') {
     remoteSsh.shutdown();
     lockHandle.release();
   }
-} else {throw new Error('usage: node bridge.js status|supervise|restore|retain');}
+} else {throw new Error('usage: node bridge.js status|supervise|restore|retain|run-report');}

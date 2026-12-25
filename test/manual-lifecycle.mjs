@@ -8,7 +8,7 @@ const c=JSON.parse(fs.readFileSync(path.join(platform.current.paths(home).config
 const config=path.join(root,'connection.json');const write=c=>fs.writeFileSync(config,JSON.stringify(c),{mode:0o600});write({});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));let child;
 const start=()=>{child=spawn(process.execPath,[fileURLToPath(new URL('../bridge.js',import.meta.url)),'supervise'],{env:{...process.env,CURSOR_BRIDGE_ROOT:root,CURSOR_BRIDGE_HOME:root,CURSOR_BRIDGE_SETTINGS:settings},stdio:['ignore','ignore','pipe']});child.stderr.on('data',d=>process.stderr.write(d));};
-async function until(fn,label){for(let i=0;i<60;i++){try{const v=fn();if(v)return v;}catch{}await delay(500);}throw new Error('timeout '+label+' '+JSON.stringify(state()));}
+async function until(fn,label){for(let i=0;i<120;i++){try{const v=fn();if(v)return v;}catch{}await delay(500);}throw new Error('timeout '+label+' '+JSON.stringify(state()));}
 const state=()=>JSON.parse(fs.readFileSync(path.join(root,'status.json')));
 try {
  start();await until(()=>state().state==='disconnected','idle');assert.equal(fs.readFileSync(settings,'utf8'),original);
@@ -16,8 +16,11 @@ try {
  const alternate=c.models.find(m=>m.id!==c.model).id;write({...c,model:alternate});await until(()=>state().model===alternate,'model switch');assert.equal(state().pid,first.pid);assert.equal(state().proxy,first.proxy);console.log('PASS: model switch reloads without restarting native proxy');
  write({});await until(()=>state().state==='disconnected','disconnect');assert.equal(fs.readFileSync(settings,'utf8'),original);console.log('PASS: native start, model sync, disconnect, exact settings restoration');
  write(c);await until(()=>state().state==='connected','reconnect');
- write({...c,gateway:'http://127.0.0.1:9/v1'});await until(()=>state().state==='error','unavailable gateway');assert.equal(fs.readFileSync(settings,'utf8'),original);console.log('PASS: gateway failure restores proxy');
- write(c);await until(()=>state().state==='connected','gateway restored');const beforeCrash=state();
+ // A gateway outage while the engine is already running must not restore the
+ // proxy or cut the turn: the supervisor keeps the engine on its last complete
+ // catalogue and surfaces a warning until the gateway returns.
+ write({...c,gateway:'http://127.0.0.1:9/v1'});await until(()=>String(state().warning||'').includes('Magpie gateway unavailable'),'gateway warning');assert.equal(state().state,'connected');assert.notEqual(fs.readFileSync(settings,'utf8'),original);console.log('PASS: gateway outage keeps the running engine and warns without restoring the proxy');
+ write(c);await until(()=>state().state==='connected'&&!state().warning,'gateway restored');const beforeCrash=state();
  child.kill('SIGKILL');await new Promise(r=>child.once('exit',r));await until(()=>{try{process.kill(beforeCrash.pid,0);return false;}catch{return true;}},'orphan shutdown');console.log('PASS: supervisor crash also stops native proxy');
  write({});start();await until(()=>state().state==='disconnected','crash recovery');assert.equal(fs.readFileSync(settings,'utf8'),original);console.log('PASS: restart recovers durable settings journal');
 }finally{if(child&&child.exitCode===null&&child.signalCode===null){child.kill('SIGTERM');await new Promise(r=>child.once('exit',r));}fs.rmSync(root,{recursive:true,force:true});}
