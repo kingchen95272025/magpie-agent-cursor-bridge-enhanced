@@ -15,6 +15,7 @@
 | 查某个版本有哪些能力 | [当前能力清单](capabilities.md) |
 | 理解协议原理与上游差异 | [与原版的升级点](upgrade-from-upstream.md) |
 | 参与开发、构建、发布与调试 | [开发指南](development.md) |
+| 查看测试蓝图与发版回归计划（issue #62） | [测试蓝图](test-blueprint.md) |
 | 查看调研与历史报告 | [cursor-agent 接管调研](cursor-agent-takeover.md)、[复核报告（2026-12-03）](review-2026-12-03.md) |
 | 查看版本变更 | [CHANGELOG](../CHANGELOG.md) |
 | 查阅推广短文 | [推广文章](promo-article.md) |
