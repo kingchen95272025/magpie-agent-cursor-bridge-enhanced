@@ -609,7 +609,7 @@ C6 行为记录：真实引擎中 RunSSE 传输断开触发 `TransportCommand::D
 - 桥接：`node --test test/*.test.js` **551 项：522 通过、29 平台跳过、0 失败**（原 545 项 + `nightly.test.js` 6 项）。
 - 引擎：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings` 通过；`cargo test -p cursor-server` **512 项通过**；`cargo test -p cursor-server -- --ignored` **7 项通过**（本机运行需 `NO_PROXY=127.0.0.1,localhost,::1`：系统代理开启时既有 `provider::attempt` 传输用例会走系统代理，属于本机环境差异；CI 无系统代理）。
 - 夜间场景本机全绿（真实引擎 0.2.67，7/7，约 36 秒）：`real-engine-injection` 21.2s、`three-way` 2.5s、`real-engine-restart` 6.7s、`ssh-reconnect` 3.3s、`control-concurrency` 0.1s、`cleanup-soak` 2.8s、`random-ops` 0.3s。
-- 发布：v0.3.32（引擎 0.2.67 五平台资产 5/5，本机升级验证通过，见发版记录）。
+- 发布：v0.3.32（引擎 0.2.67 五平台资产 5/5，本机升级验证通过）——桥接 commit `e99d12f` / tag `v0.3.32` / Release `497455679`；引擎 commit `f29af4b` / tag `engine-0.2.67`。
 
 ### 未测项 / 后续
 
