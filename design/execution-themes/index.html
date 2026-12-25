@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>远程控制 · 卡片化主题选型对比</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #eceef3; color: #1d2433; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+  button, select { font-family: inherit; }
+  .bar {
+    position: sticky; top: 0; z-index: 50; background: rgba(252,253,255,.94); backdrop-filter: blur(14px);
+    border-bottom: 1px solid #d8dde8; padding: 10px 20px;
+  }
+  .bar-top { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px; background: #232a3b; color: #fff;
+    display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 15px;
+  }
+  .title-wrap { margin-right: 8px; }
+  .title { font-size: 15.5px; font-weight: 700; letter-spacing: -.01em; }
+  .sub { font-size: 11.5px; color: #687186; margin-top: 1px; }
+  .seg { display: inline-flex; background: #e9ecf2; border-radius: 9px; padding: 2px; gap: 2px; }
+  .seg button {
+    border: 0; background: transparent; color: #4d566a; font-size: 12px; font-weight: 500;
+    padding: 6px 11px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+  }
+  .seg button.on { background: #fff; color: #151c2c; font-weight: 600; box-shadow: 0 1px 3px rgba(16,24,40,.12); }
+  .lbl { font-size: 12px; color: #687186; display: inline-flex; align-items: center; gap: 6px; }
+  select.ctl {
+    height: 32px; border-radius: 8px; border: 1px solid #d5dbe6; background: #fff; color: #1d2433;
+    font-size: 12px; padding: 0 8px; outline: none;
+  }
+  .btn {
+    height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid #d5dbe6; background: #fff;
+    color: #2a3346; font-size: 12px; font-weight: 600; cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .btn:hover { background: #f3f5f9; }
+  .btn.primary { background: #232a3b; border-color: #232a3b; color: #fff; }
+  .spacer { flex: 1; }
+
+  .main { padding: 18px 20px 40px; }
+  .notice-strip {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 16px; padding: 9px 14px; border-radius: 10px; background: #fff;
+    border: 1px solid #dde2ec; font-size: 12px; color: #525c70;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: #16a36b; }
+
+  /* 手机三版并排模式 */
+  .phone-compare { display: flex; gap: 20px; align-items: flex-start; justify-content: flex-start; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 12px; }
+  .phone-compare.centered { justify-content: center; }
+  .col-card {
+    background: #fff; border-radius: 18px; border: 1px solid #dce1ec; overflow: hidden;
+    box-shadow: 0 8px 24px -12px rgba(24,32,56,.12); width: 420px; flex-shrink: 0;
+  }
+  .col-head { padding: 14px 16px 12px; border-bottom: 1px solid #edf0f6; }
+  .col-head-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .col-name { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .col-badge { font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 6px; background: #eef1f8; color: #4d5872; }
+  .col-desc { font-size: 12px; color: #646e82; margin-top: 6px; line-height: 1.5; min-height: 36px; }
+  .col-links { display: flex; gap: 8px; margin-top: 10px; }
+  .phone-stage { padding: 14px; background: #f3f5f9; display: flex; justify-content: center; }
+  .phone-box {
+    width: 390px; height: 844px; border-radius: 34px; overflow: hidden; position: relative;
+    background: #fff; box-shadow: 0 0 0 8px #1d222e, 0 0 0 9px #3a4152, 0 18px 36px -12px rgba(15,20,35,.35);
+  }
+  .phone-box iframe { width: 390px; height: 844px; border: 0; display: block; }
+  .phone-box.native { width: 100%; max-width: 420px; height: calc(100dvh - 230px); min-height: 460px; border-radius: 16px; box-shadow: 0 0 0 1px #d5dbe6; }
+  .phone-box.native iframe { width: 100%; height: 100%; }
+
+  /* 桌面模式 */
+  .desk-grid { display: flex; flex-direction: column; gap: 22px; max-width: 1560px; margin: 0 auto; }
+  .desk-grid.single .desk-card:not(.active-card) { display: none; }
+  .desk-card {
+    background: #fff; border-radius: 16px; border: 1px solid #dce1ec; overflow: hidden;
+    box-shadow: 0 8px 24px -12px rgba(24,32,56,.1);
+  }
+  .desk-card .col-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; flex-wrap: wrap; }
+  .desk-card .col-desc { min-height: 0; margin-top: 3px; }
+  .desk-frame-wrap { height: max(680px, calc(100vh - 210px)); background: #f6f7fa; position: relative; }
+  .desk-frame-wrap iframe { width: 100%; height: 100%; border: 0; display: block; }
+
+  .pending-box {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 12px; background: repeating-linear-gradient(-45deg, #f6f7fa, #f6f7fa 14px, #f1f3f8 14px, #f1f3f8 28px);
+    color: #59647a; text-align: center; padding: 24px;
+  }
+  .pending-title { font-size: 16px; font-weight: 700; color: #2d364a; }
+  .pending-desc { font-size: 12.5px; max-width: 300px; line-height: 1.6; }
+  .spinner { width: 26px; height: 26px; border-radius: 50%; border: 2.5px solid #cfd6e4; border-top-color: #2b5bff; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .phone-stage { position: relative; }
+  .phone-stage .pending-box { border-radius: 34px; margin: 14px; inset: 14px; }
+
+  @media (max-width: 760px) {
+    .bar { padding: 8px 10px; }
+    .sub, .lbl-text { display: none; }
+    .main { padding: 10px 8px 28px; }
+    .col-card { width: 100%; max-width: 414px; }
+    .phone-stage { overflow-x: auto; justify-content: flex-start; }
+    .desk-frame-wrap { height: 78dvh; }
+  }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-top">
+    <div class="title-wrap">
+      <div class="title">远程控制 · 卡片化主题选型对比</div>
+      <div class="sub">Grok Build（Cursor）· Magpie Bridge —— 所有卡片、按钮与弹层均可点击交互</div>
+    </div>
+    <span class="lbl"><span class="lbl-text">设备视图</span><span class="seg" id="segDevice">
+      <button type="button" data-mode="phone" class="on">手机三版并排</button>
+      <button type="button" data-mode="desktop">桌面大图对比</button>
+    </span></span>
+    <span class="lbl" id="deskSegWrap" style="display:none"><span class="seg" id="segDeskFilter">
+      <button type="button" data-df="all" class="on">三版纵向排列</button>
+      <button type="button" data-df="a">只看 A</button>
+      <button type="button" data-df="b">只看 B</button>
+      <button type="button" data-df="c">只看 C</button>
+    </span></span>
+    <span class="lbl"><span class="lbl-text">主题</span><span class="seg" id="segTheme">
+      <button type="button" data-theme="light" class="on">明亮</button>
+      <button type="button" data-theme="dark">暗黑</button>
+    </span></span>
+    <span class="lbl"><span class="lbl-text">场景</span><select class="ctl" id="selScene">
+      <option value="running">详情 · 运行中</option>
+      <option value="ask">详情 · 等待提问</option>
+      <option value="list">会话列表 / 项目总览</option>
+      <option value="new">新建会话弹层</option>
+      <option value="settings">会话设置弹层</option>
+      <option value="viewer-diff">查看器 · 变更 Diff</option>
+      <option value="viewer-md">查看器 · Markdown 预览</option>
+      <option value="viewer-term">查看器 · 全屏终端</option>
+    </select></span>
+    <div class="spacer"></div>
+    <button type="button" class="btn" id="btnReload">重新加载三版</button>
+  </div>
+</header>
+
+<main class="main">
+  <div class="notice-strip">
+    <span class="dot"></span>
+    <span>提示：每个预览窗都是独立的完整原型，内部按钮、折叠、子代理切换、弹层都可以直接点击。想看更多交互细节（如手机三屏平铺、全屏体验、设计 Token 说明），点击卡片右上「独立打开 ↗」。</span>
+  </div>
+  <div id="root"></div>
+</main>
+
+<script>
+const THEMES = [
+  {key: 'a', file: 'theme-a-paper.html', badge: 'A', name: '暖纸书室 · Editorial Paper', desc: '暖米纸画布 + 陶土赭点缀 + 宋体衬线标题，无边框纸卡与内凹纸槽，杂志阅读流。'},
+  {key: 'b', file: 'theme-b-precision.html', badge: 'B', name: '精密工坊 · Precision Ops', desc: '石墨冷灰 + 琥珀信号色 + 等宽元标签，桌面三栏驾驶舱（常驻态势右栏），高信息密度。'},
+  {key: 'c', file: 'theme-c-bento.html', badge: 'C', name: '通透浮岛 · Soft Bento', desc: '清透钴蓝 + 大圆角浮起 Bento 卡，悬浮输入岛，手机左滑手势与圆润 Bottom Sheet。'}
+];
+
+const state = {mode: 'phone', phoneView: window.innerWidth >= 1340 ? 'triple' : 'single', phonePick: 'c', theme: 'light', scene: 'running', deskFilter: 'all'};
+const loaded = {}; // key -> 已成功挂载的 iframe 标记
+const root = document.getElementById('root');
+
+function cardHtml(t, isPhone) {
+  return `<section class="${isPhone ? 'col-card' : 'desk-card'}${!isPhone && (state.deskFilter === 'all' || state.deskFilter === t.key) ? ' active-card' : ''}" data-card="${t.key}">
+    <div class="col-head">
+      <div style="flex:1;min-width:0">
+        <div class="col-name">${t.name}</div>
+        <div class="col-desc">${t.desc}</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-shrink:0">
+        ${t.key === 'c' ? '<a class="btn primary" href="c-complete.html" target="_blank" rel="noopener">C 全页面设计全集 ↗</a>' : ''}
+        <a class="btn" href="${t.file}?theme=${state.theme}&scene=${state.scene}${isPhone ? '&device=phone' : ''}" target="_blank" rel="noopener">独立打开 ↗</a>
+      </div>
+    </div>
+    ${isPhone ? `<div class="phone-stage" style="${window.innerWidth < 600 ? 'padding:0;background:#fff' : ''}"><div class="phone-box ${window.innerWidth < 600 ? 'native' : ''}" data-box="${t.key}" style="position:relative"></div></div>` : `<div class="desk-frame-wrap" data-box="${t.key}"></div>`}
+  </section>`;
+}
+
+function mountIframe(key) {
+  const t = THEMES.find((x) => x.key === key);
+  const box = document.querySelector(`[data-box="${key}"]`);
+  if (!box) return;
+  box.innerHTML = `<iframe title="${t.name}" src="${t.file}?embed=1&theme=${state.theme}&scene=${state.scene}" data-frame="${key}"></iframe>`;
+  loaded[key] = true;
+}
+
+function showPending(key) {
+  const box = document.querySelector(`[data-box="${key}"]`);
+  if (!box) return;
+  box.innerHTML = `<div class="pending-box"><div class="spinner"></div><div class="pending-title">${THEMES.find(x => x.key === key).name}</div><div class="pending-desc">该风格原型正在生成中，完成后本页面会自动加载，无需手动刷新。</div></div>`;
+  loaded[key] = false;
+}
+
+async function ensureAll(force) {
+  for (const t of THEMES) {
+    if (!force && loaded[t.key]) continue;
+    if (location.protocol === 'file:') {
+      mountIframe(t.key);
+      continue;
+    }
+    try {
+      const res = await fetch(`${t.file}?t=${Date.now()}`, {method: 'HEAD', cache: 'no-store'});
+      if (res.ok) mountIframe(t.key);
+      else if (!force) showPending(t.key);
+    } catch {
+      if (!force) showPending(t.key);
+    }
+  }
+}
+
+function render() {
+  if (state.mode === 'phone') {
+    if (state.phoneView === 'single') {
+      const list = THEMES.filter((t) => t.key === state.phonePick);
+      root.innerHTML = `<div style="display:flex;justify-content:center;gap:8px;margin-bottom:14px;flex-wrap:wrap">
+        ${THEMES.map((t) => `<button type="button" class="btn ${state.phonePick === t.key ? 'primary' : ''}" data-pick="${t.key}" style="height:36px;padding:0 16px;font-size:13px">${t.name}</button>`).join('')}
+        <button type="button" class="btn" id="btnTriple" style="height:36px">三版横向并排 →</button>
+      </div><div class="phone-compare centered">${list.map((t) => cardHtml(t, true)).join('')}</div>`;
+    } else {
+      root.innerHTML = `<div style="margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px"><span style="font-size:12px;color:#687186">三版横向并排（窄屏可左右滑动对比）</span><button type="button" class="btn" id="btnSingle">返回单版大图</button></div><div class="phone-compare">${THEMES.map((t) => cardHtml(t, true)).join('')}</div>`;
+    }
+  } else {
+    root.innerHTML = `<div class="desk-grid ${state.deskFilter === 'all' ? '' : 'single'}">${THEMES.map((t) => cardHtml(t, false)).join('')}</div>`;
+  }
+  loaded.a = loaded.b = loaded.c = false;
+  ensureAll(false);
+}
+
+function broadcast(msg) {
+  document.querySelectorAll('iframe[data-frame]').forEach((f) => {
+    try { f.contentWindow.postMessage({type: 'pv-set', ...msg}, '*'); } catch (e) { /* ignore */ }
+  });
+}
+
+document.getElementById('segDevice').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-mode]');
+  if (!b) return;
+  state.mode = b.dataset.mode;
+  document.querySelectorAll('#segDevice button').forEach((x) => x.classList.toggle('on', x === b));
+  document.getElementById('deskSegWrap').style.display = state.mode === 'desktop' ? '' : 'none';
+  render();
+});
+
+document.getElementById('segDeskFilter').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-df]');
+  if (!b) return;
+  state.deskFilter = b.dataset.df;
+  document.querySelectorAll('#segDeskFilter button').forEach((x) => x.classList.toggle('on', x === b));
+  render();
+});
+
+document.getElementById('segTheme').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-theme]');
+  if (!b) return;
+  state.theme = b.dataset.theme;
+  document.querySelectorAll('#segTheme button').forEach((x) => x.classList.toggle('on', x === b));
+  broadcast({theme: state.theme});
+  document.querySelectorAll('a.btn').forEach((a) => {
+    const url = new URL(a.href, location.href);
+    url.searchParams.set('theme', state.theme);
+    a.href = url.href;
+  });
+});
+
+document.getElementById('selScene').addEventListener('change', (e) => {
+  state.scene = e.target.value;
+  broadcast({scene: state.scene});
+  document.querySelectorAll('a.btn').forEach((a) => {
+    const url = new URL(a.href, location.href);
+    url.searchParams.set('scene', state.scene);
+    a.href = url.href;
+  });
+});
+
+document.getElementById('btnReload').addEventListener('click', () => {
+  ensureAll(true);
+});
+
+root.addEventListener('click', (e) => {
+  const pick = e.target.closest('[data-pick]');
+  if (pick) { state.phonePick = pick.dataset.pick; render(); return; }
+  if (e.target.id === 'btnTriple') { state.phoneView = 'triple'; render(); return; }
+  if (e.target.id === 'btnSingle') { state.phoneView = 'single'; render(); }
+});
+
+render();
+setInterval(() => {
+  if (Object.values(loaded).some((v) => !v)) ensureAll(false);
+}, 6000);
+</script>
+</body>
+</html>

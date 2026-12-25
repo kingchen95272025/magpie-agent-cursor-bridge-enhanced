@@ -234,6 +234,10 @@
       add('path', {d: 'M2.2 4.4c0-.7.5-1.2 1.2-1.2h2.8l1.3 1.5h5.1c.7 0 1.2.5 1.2 1.2v5.7c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2z'});
     } else if (name === 'menu') {
       add('path', {d: 'M2.5 4h11M2.5 8h11M2.5 12h11'});
+    } else if (name === 'back') {
+      add('path', {d: 'M10.5 3L5.5 8l5 5'});
+    } else if (name === 'stop') {
+      add('rect', {x: '4', y: '4', width: '8', height: '8', rx: '1.4', fill: 'currentColor', stroke: 'none'});
     } else if (name === 'close') {
       add('path', {d: 'M4 4l8 8M12 4l-8 8'});
     } else if (name === 'expand') {
@@ -586,6 +590,10 @@
     etag: '',
     data: null,
     sessionsKey: '',
+    sessionSearch: '',
+    sessionStatusFilter: 'all',
+    filterCollapsedProjects: new Set(),
+    filterCollapsedGroups: new Set(),
     activeKey: '',
     projectExtra: new Map(),
     collapsedProjects: new Set(),
@@ -731,7 +739,14 @@
     }
     const toggle = $('sidebarToggle');
     if (toggle) {
-      const label = isMobileView() ? '打开项目与会话列表' : (state.sidebarVisible ? '隐藏项目会话栏' : '显示项目会话栏');
+      const mobile = isMobileView();
+      const wanted = mobile ? 'back' : 'menu';
+      if (toggle.dataset.icon !== wanted) {
+        toggle.textContent = '';
+        toggle.append(svgIcon(wanted));
+        toggle.dataset.icon = wanted;
+      }
+      const label = mobile ? '返回项目与会话列表' : (state.sidebarVisible ? '隐藏项目会话栏' : '显示项目会话栏');
       toggle.title = label;
       toggle.setAttribute('aria-label', label);
     }
@@ -965,6 +980,8 @@
     if (modalClose && !modalClose.firstChild) modalClose.append(svgIcon('close'));
     const composerSettingsClose = $('composerSettingsClose');
     if (composerSettingsClose && !composerSettingsClose.firstChild) composerSettingsClose.append(svgIcon('close'));
+    const composerPlus = $('composerPlus');
+    if (composerPlus && !composerPlus.firstChild) composerPlus.append(svgIcon('plus'));
     const composerExpand = $('composerExpand');
     if (composerExpand && !composerExpand.firstChild) composerExpand.append(svgIcon('expand'));
     const composerFold = $('composerFold');
@@ -2285,7 +2302,7 @@
     if (!hasData) arc.style.opacity = '0';
     svg.append(track, arc);
     button.append(svg);
-    const ringPct = !hasData ? '—' : pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`;
+    const ringPct = !hasData ? '' : pct > 0 && pct < 1 ? '<1%' : `${Math.round(pct)}%`;
     button.append(el('span', 'cx-context-ring-text', ringPct));
     button.setAttribute('aria-label', hasData ? `上下文占用 ${contextPctText(pct)}，点击查看详情` : '上下文占用，点击查看详情');
   }
@@ -2745,9 +2762,70 @@
   function syncComposerHeight() {
     const input = $('composerInput');
     if (!input) return;
+    input.placeholder = isMobileView() ? '输入消息…' : '输入消息；/ 选择命令或技能，@ 引用文件或文件夹';
     input.style.height = 'auto';
-    const max = isMobileView() ? 108 : 132;
+    const max = isMobileView() ? 120 : 132;
     input.style.height = `${Math.min(Math.max(input.scrollHeight, 24), max)}px`;
+    input.style.overflowY = 'hidden';
+  }
+
+  // C 主题输入岛增强：实测 composer（含提问面板/队列）总高度写入 CSS 变量，替代 60dvh 魔数留白
+  let composerOffsetObserver = null;
+  function syncComposerOffset() {
+    const box = $('composer');
+    if (!box) return;
+    const h = box.hidden ? 0 : Math.ceil(box.getBoundingClientRect().height || box.offsetHeight || 0);
+    document.documentElement.style.setProperty('--cx-composer-h', `${h}px`);
+    if (typeof scheduleJump === 'function') scheduleJump();
+  }
+
+  // Ask 提问面板最小化：收起为待回答胶囊，方便查看上方代码后再展开作答
+  let askDockMinimized = false;
+  let lastAskDockKey = '';
+  function ensureAskMinButton() {
+    const dock = $('askDock');
+    const head = dock?.querySelector('.cx-ask-dock-head');
+    if (!dock || !head) return null;
+    let btn = $('askDockMinBtn');
+    if (!btn) {
+      btn = el('button', 'cx-ask-min-btn');
+      btn.type = 'button';
+      btn.id = 'askDockMinBtn';
+      btn.setAttribute('aria-controls', 'askDockBody');
+      btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        setAskDockMinimized(!askDockMinimized);
+      });
+      const meta = $('askDockMeta');
+      if (meta && meta.nextSibling) head.insertBefore(btn, meta.nextSibling);
+      else head.append(btn);
+      head.addEventListener('click', (event) => {
+        if (!askDockMinimized) return;
+        if (event.target.closest && event.target.closest('button') && event.target !== btn) return;
+        setAskDockMinimized(false);
+      });
+    }
+    return btn;
+  }
+
+  function setAskDockMinimized(min) {
+    askDockMinimized = Boolean(min);
+    const dock = $('askDock');
+    if (dock) dock.dataset.min = askDockMinimized ? '1' : '0';
+    updateAskMinButton();
+    syncComposerOffset();
+  }
+
+  function updateAskMinButton() {
+    const btn = ensureAskMinButton();
+    const dock = $('askDock');
+    if (!dock) return;
+    dock.dataset.min = askDockMinimized ? '1' : '0';
+    if (!btn) return;
+    btn.textContent = askDockMinimized ? '展开作答' : '收起';
+    btn.setAttribute('aria-expanded', askDockMinimized ? 'false' : 'true');
+    btn.title = askDockMinimized ? '展开提问面板继续作答' : '收起为胶囊，方便查看上方代码';
   }
 
   function applyComposerCollapsed() {
@@ -2789,6 +2867,26 @@
     }
   }
 
+  function updateComposerPrimaryAction() {
+    const context = state.pendingConversation ? null : composerContext();
+    const running = Boolean(context && !context.subagent && traceIsRunning(context.trace));
+    const hasDraft = Boolean(String($('composerInput')?.value || '').trim());
+    const stop = $('composerStop');
+    if (stop) {
+      stop.hidden = !(running && !hasDraft);
+      stop.disabled = state.interrupting;
+      stop.classList.toggle('is-busy', Boolean(state.interrupting));
+      stop.textContent = state.interrupting ? '停止中…' : '';
+      stop.setAttribute('aria-label', state.interrupting ? '停止中…' : '停止当前执行');
+      stop.title = state.interrupting ? '停止中…' : '停止当前执行';
+    }
+    const send = $('composerSend');
+    if (send) {
+      send.disabled = state.composerSending;
+      send.hidden = running && !hasDraft;
+    }
+  }
+
   function updateComposer() {
     const box = $('composer');
     if (!box) return;
@@ -2805,15 +2903,7 @@
       return;
     }
     ensureComposerControls(context);
-    const running = traceIsRunning(context.trace);
-    const stop = $('composerStop');
-    if (stop) {
-      stop.hidden = !running;
-      stop.disabled = state.interrupting;
-      stop.textContent = state.interrupting ? '停止中…' : '■ 停止';
-    }
-    const send = $('composerSend');
-    if (send) send.disabled = state.composerSending;
+    updateComposerPrimaryAction();
     updateFullscreenAction();
     const note = $('composerNote');
     if (note) {
@@ -2933,11 +3023,15 @@
     if (!list.some((mode) => mode.id === state.newSessionMode)) state.newSessionMode = list[0].id;
     box.textContent = '';
     for (const mode of list) {
-      const button = el('button', 'cx-mode-pick', mode.label);
+      const button = el('button', 'cx-mode-pick');
       button.type = 'button';
       button.dataset.mode = mode.id;
       button.dataset.active = state.newSessionMode === mode.id ? '1' : '0';
       button.title = mode.hint || '';
+      const hintFull = mode.hint || FALLBACK_MODES.find((m) => m.id === mode.id)?.hint || '';
+      const hintShort = hintFull.replace(/^[^：:]+[：:]/, '').trim();
+      button.append(el('strong', 'cx-mode-pick-name', mode.label));
+      if (hintShort) button.append(el('span', 'cx-mode-pick-hint', hintShort));
       button.addEventListener('click', () => {
         state.newSessionMode = mode.id;
         for (const child of box.children) child.dataset.active = child.dataset.mode === mode.id ? '1' : '0';
@@ -3622,11 +3716,21 @@
     if (!interaction) {
       dock.hidden = true;
       dock.dataset.callId = '';
+      dock.dataset.min = '0';
+      askDockMinimized = false;
+      lastAskDockKey = '';
+      syncComposerOffset();
       if (body) body.textContent = '';
       if (foot) foot.textContent = '';
       return;
     }
+    const askKey = `${context?.id || state.conversation || ''}:${interaction.interactionId}`;
+    if (askKey !== lastAskDockKey) {
+      lastAskDockKey = askKey;
+      askDockMinimized = false;
+    }
     dock.hidden = false;
+    dock.dataset.min = askDockMinimized ? '1' : '0';
     dock.dataset.callId = interaction.interactionId;
     const firstQuestion = interaction.questions?.[0]?.prompt || '';
     if (title) title.textContent = `向用户提问${interaction.title ? ` · ${interaction.title}` : firstQuestion ? ` · ${firstQuestion}` : ''}`;
@@ -3635,6 +3739,13 @@
     if (meta) {
       meta.textContent = answered ? '已提交' : busy ? '提交中…' : '等待回答';
       meta.dataset.state = answered || busy ? 'done' : 'waiting';
+    }
+    updateAskMinButton();
+    if (askDockMinimized) {
+      if (body) body.textContent = '';
+      if (foot) foot.textContent = '';
+      syncComposerOffset();
+      return;
     }
     if (!body || !foot) return;
     body.textContent = '';
@@ -3723,6 +3834,7 @@
     });
     row.append(submit);
     foot.append(row);
+    syncComposerOffset();
   }
 
   async function submitAskAnswer(interaction, answers, draft, nodes) {
@@ -3860,12 +3972,72 @@
     renderSessions(state.data);
   }
 
+  function isSessionFiltering() {
+    return Boolean(String(state.sessionSearch || '').trim()) || (state.sessionStatusFilter && state.sessionStatusFilter !== 'all');
+  }
+
+  function sessionMatchesView(session, entry) {
+    if (!session) return false;
+    const filter = state.sessionStatusFilter || 'all';
+    const running = Boolean(session.running || session.status === 'running');
+    if (filter === 'running' && !running) return false;
+    if (filter === 'completed' && (running || session.status !== 'completed')) return false;
+    const q = String(state.sessionSearch || '').trim().toLowerCase();
+    if (!q) return true;
+    const haystack = [
+      session.title || '',
+      session.id || '',
+      entry?.project?.name || '',
+      entry?.project?.path || '',
+      session.projectName || ''
+    ].join(' ').toLowerCase();
+    return haystack.includes(q);
+  }
+
+  function filteredProjectEntries(entries) {
+    if (!isSessionFiltering()) return entries;
+    return entries.map((entry) => ({
+      ...entry,
+      sessions: (entry.sessions || []).filter((session) => sessionMatchesView(session, entry)),
+      filtering: true
+    })).filter((entry) => entry.sessions.length > 0);
+  }
+
+  function clearSessionFilter() {
+    state.sessionSearch = '';
+    state.sessionStatusFilter = 'all';
+    state.filterCollapsedProjects.clear();
+    state.filterCollapsedGroups.clear();
+    updateSideFilterUi();
+    state.sessionsKey = '';
+    state.activeKey = '';
+    if (state.data) renderSessions(state.data);
+  }
+
+  function updateSideFilterUi() {
+    const input = $('sessionSearchInput');
+    const clear = $('sessionSearchClear');
+    if (input && input.value !== (state.sessionSearch || '')) input.value = state.sessionSearch || '';
+    if (clear) clear.hidden = !String(state.sessionSearch || '');
+    const currentFilter = state.sessionStatusFilter || 'all';
+    for (const btn of document.querySelectorAll('.cx-filter-pill')) {
+      const on = btn.dataset.filter === currentFilter;
+      btn.dataset.active = on ? '1' : '0';
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
+  }
+
   function renderActiveSessions(data, selectedMain) {
-    const active = data.active || [];
+    const activeAll = data.active || [];
+    const active = isSessionFiltering() ? activeAll.filter((s) => sessionMatchesView(s, {project: {name: s.projectName || '', path: ''}})) : activeAll;
+    const activeSection = $('activeList')?.closest('.cx-active');
+    if (activeSection) activeSection.hidden = state.sessionStatusFilter === 'completed' || (isSessionFiltering() && !active.length);
     $('activeCount').textContent = active.length ? String(active.length) : '';
     const list = $('activeList');
     const key = JSON.stringify({
       selectedMain,
+      filter: state.sessionStatusFilter || 'all',
+      q: state.sessionSearch || '',
       active: active.map((session) => [session.id, session.title, session.updatedAt, session.projectName, session.status])
     });
     if (key === state.activeKey) return;
@@ -4198,18 +4370,32 @@ ${session.projectName}` : ''}`;
   function updateCollapseAllButton() {
     const button = $('projectCollapseAll');
     if (!button) return;
-    const projects = state.data?.projects || [];
+    const filtering = isSessionFiltering();
+    const view = filtering ? filteredProjectEntries(expandedProjectEntries()) : [];
+    const projects = filtering ? view.map((entry) => ({key: entry.project.key})) : (state.data?.projects || []);
     const groups = state.projectLayout?.groups || [];
-    const hasItems = projects.length > 0 || groups.length > 0;
+    const hasItems = filtering ? view.length > 0 : (projects.length > 0 || groups.length > 0);
     const allCollapsed = hasItems
-      && projects.every((project) => state.collapsedProjects.has(project.key))
-      && groups.every((group) => state.collapsedGroups.has(group.id));
+      && (filtering
+        ? projects.every((project) => state.filterCollapsedProjects.has(project.key))
+        : (projects.every((project) => state.collapsedProjects.has(project.key))
+          && groups.every((group) => state.collapsedGroups.has(group.id))));
     button.textContent = allCollapsed ? '全部展开' : '全部收起';
     button.disabled = !hasItems;
     button.title = allCollapsed ? '展开所有项目与会话分组' : '收起所有项目与会话分组';
   }
 
   function toggleAllProjects() {
+    if (isSessionFiltering()) {
+      const view = filteredProjectEntries(expandedProjectEntries());
+      const allCollapsed = view.length > 0 && view.every((entry) => state.filterCollapsedProjects.has(entry.project.key));
+      if (allCollapsed) { state.filterCollapsedProjects.clear(); state.filterCollapsedGroups.clear(); }
+      else { view.forEach((entry) => state.filterCollapsedProjects.add(entry.project.key)); state.filterCollapsedGroups.clear(); }
+      state.sessionsKey = '';
+      if (state.data) renderSessions(state.data);
+      updateCollapseAllButton();
+      return;
+    }
     const projects = state.data?.projects || [];
     const groups = state.projectLayout?.groups || [];
     const hasItems = projects.length > 0 || groups.length > 0;
@@ -4643,7 +4829,18 @@ ${session.projectName}` : ''}`;
     meta.dataset.label = statusLabel(session.status, session.running);
     meta.textContent = `${meta.dataset.label} · ${relativeText(Math.max(0, nowMs - (session.updatedAt || 0)))}`;
     main.append(top, meta);
-    main.addEventListener('click', () => navigateTo(session.id));
+    main.addEventListener('click', (event) => {
+      if (Date.now() < swipeUi.suppressClickUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (item.classList.contains('is-swiped')) {
+        item.classList.remove('is-swiped');
+        return;
+      }
+      navigateTo(session.id);
+    });
     const actions = el('div', 'cx-session-actions');
     const pin = document.createElement('button');
     pin.type = 'button';
@@ -4669,8 +4866,115 @@ ${session.projectName}` : ''}`;
       deleteSessionWithConfirm(session, entry);
     });
     actions.append(pin, del);
-    item.append(main, actions);
+    const swipeActions = el('div', 'cx-swipe-actions');
+    const swipePin = document.createElement('button');
+    swipePin.type = 'button';
+    swipePin.className = 'cx-swipe-pin';
+    swipePin.append(svgIcon('pin'), el('span', '', pinned ? '取消钉住' : '钉住'));
+    swipePin.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      item.classList.remove('is-swiped');
+      toggleSessionPin(session, entry);
+    });
+    const swipeDel = document.createElement('button');
+    swipeDel.type = 'button';
+    swipeDel.className = 'cx-swipe-del';
+    swipeDel.append(svgIcon('trash'), el('span', '', '删除'));
+    swipeDel.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      item.classList.remove('is-swiped');
+      deleteSessionWithConfirm(session, entry);
+    });
+    swipeActions.append(swipePin, swipeDel);
+    const track = el('div', 'cx-swipe-track');
+    track.append(main, actions);
+    item.append(swipeActions, track);
     return item;
+  }
+
+  // 手机左滑会话卡露出「钉住 / 删除」大按钮（与设计稿 C 手势一致）
+  const swipeUi = {row: null, track: null, startX: 0, startY: 0, dx: 0, axis: '', wasSwiped: false, pos: 0, suppressClickUntil: 0};
+
+  function closeSwipedSessions(except = null) {
+    for (const row of document.querySelectorAll('.cx-session.is-swiped')) {
+      if (row !== except) row.classList.remove('is-swiped');
+    }
+  }
+
+  function bindSessionSwipe() {
+    const list = $('sessionList');
+    if (!list) return;
+    list.addEventListener('pointerdown', (event) => {
+      if (!isMobileView() || (event.pointerType === 'mouse' && event.button !== 0)) return;
+      const row = event.target.closest('.cx-session');
+      if (!row || event.target.closest('.cx-swipe-actions')) return;
+      if (!row.classList.contains('is-swiped')) closeSwipedSessions(row);
+      swipeUi.row = row;
+      swipeUi.track = row.querySelector('.cx-swipe-track');
+      swipeUi.startX = event.clientX;
+      swipeUi.startY = event.clientY;
+      swipeUi.dx = 0;
+      swipeUi.axis = '';
+      swipeUi.wasSwiped = row.classList.contains('is-swiped');
+      swipeUi.pos = swipeUi.wasSwiped ? -136 : 0;
+    });
+    list.addEventListener('pointermove', (event) => {
+      if (!swipeUi.row || !swipeUi.track) return;
+      const dx = event.clientX - swipeUi.startX;
+      const dy = event.clientY - swipeUi.startY;
+      if (!swipeUi.axis) {
+        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          swipeUi.axis = 'x';
+          swipeUi.track.style.transition = 'none';
+          swipeUi.row.classList.add('is-swiping');
+        } else if (Math.abs(dy) > 10) {
+          swipeUi.axis = 'y';
+          return;
+        }
+      }
+      if (swipeUi.axis !== 'x') return;
+      if (event.cancelable) event.preventDefault();
+      const base = swipeUi.wasSwiped ? -136 : 0;
+      swipeUi.dx = dx;
+      swipeUi.pos = Math.max(-148, Math.min(0, base + dx));
+      swipeUi.track.style.transform = `translateX(${swipeUi.pos}px)`;
+    });
+    const endSwipe = () => {
+      if (!swipeUi.row) return;
+      const row = swipeUi.row;
+      const track = swipeUi.track;
+      if (swipeUi.axis === 'x' && track) {
+        track.style.transition = '';
+        track.style.transform = '';
+        row.classList.remove('is-swiping');
+        const open = swipeUi.wasSwiped ? !(swipeUi.dx > 36) : swipeUi.dx < -48;
+        if (open) {
+          closeSwipedSessions(row);
+          row.classList.add('is-swiped');
+        } else {
+          row.classList.remove('is-swiped');
+        }
+        swipeUi.suppressClickUntil = Date.now() + 260;
+      }
+      swipeUi.row = null;
+      swipeUi.track = null;
+      swipeUi.axis = '';
+    };
+    list.addEventListener('pointerup', endSwipe);
+    list.addEventListener('pointercancel', endSwipe);
+  }
+
+  function applyStatusFilter(value) {
+    state.sessionStatusFilter = value === 'running' || value === 'completed' ? value : 'all';
+    state.filterCollapsedProjects.clear();
+    state.filterCollapsedGroups.clear();
+    updateSideFilterUi();
+    state.sessionsKey = '';
+    state.activeKey = '';
+    if (state.data) renderSessions(state.data);
+    updateCollapseAllButton();
   }
 
   function isSubagentRunning(sub) {
@@ -4744,12 +5048,19 @@ ${session.projectName}` : ''}`;
   function renderProjectEntry(entry, selectedMain, nowMs, subagentInfo = null) {
     const {project, extras, sessions, total} = entry;
     const pinned = (state.projectLayout.pinned || []).includes(project.key);
+    const filtering = isSessionFiltering();
     const details = document.createElement('details');
     details.className = 'cx-project';
     details.dataset.project = project.key;
+    details.dataset.filtering = filtering ? '1' : '0';
     if (pinned) details.dataset.pinned = '1';
-    details.open = !state.collapsedProjects.has(project.key);
+    details.open = filtering ? !state.filterCollapsedProjects.has(project.key) : !state.collapsedProjects.has(project.key);
     details.addEventListener('toggle', () => {
+      if (details.dataset.filtering === '1') {
+        if (details.open) state.filterCollapsedProjects.delete(project.key);
+        else state.filterCollapsedProjects.add(project.key);
+        return;
+      }
       if (details.open === !state.collapsedProjects.has(project.key)) return;
       if (details.open) state.collapsedProjects.delete(project.key);
       else state.collapsedProjects.add(project.key);
@@ -4765,7 +5076,8 @@ ${session.projectName}` : ''}`;
     handle.title = '拖动调整顺序或移动到项目组';
     handle.setAttribute('aria-label', `拖动 ${project.name || '项目'}`);
     handle.append(svgIcon('grip'));
-    bindProjectDragHandle(handle, entry);
+    if (!filtering) bindProjectDragHandle(handle, entry);
+    else handle.style.display = 'none';
     const folder = el('span', 'cx-project-icon');
     folder.append(svgIcon('folder'));
     summary.append(chev, handle, folder);
@@ -4790,7 +5102,7 @@ ${session.projectName}` : ''}`;
       toggleProjectPin(project.key);
     });
     summary.append(pin);
-    const count = el('span', 'cx-project-count', countText(total));
+    const count = el('span', 'cx-project-count', filtering ? `${countText(sessions.length)}/${countText(total)}` : countText(total));
     count.title = `${countText(total)} 个会话`;
     summary.append(count);
     if (project.path) {
@@ -4821,9 +5133,18 @@ ${session.projectName}` : ''}`;
     summary.append(menu);
     details.append(summary);
     const box = el('div', 'cx-project-sessions');
-    const pinnedEntries = pinnedSessionsForProject(project.key, entry);
+    const pinnedEntries = pinnedSessionsForProject(project.key, entry).filter((s) => !filtering || sessionMatchesView(s, entry));
     const pinnedIds = new Set(pinnedEntries.map((session) => session.id));
-    if (pinnedEntries.length) {
+    if (filtering && pinnedEntries.length) {
+      for (const session of pinnedEntries) {
+        box.append(renderSessionRow(session, selectedMain, nowMs, entry, {pinned: true}));
+        if (subagentInfo && session.id === subagentInfo.mainId) {
+          const tree = renderSessionSubagents(subagentInfo);
+          if (tree) box.append(tree);
+        }
+      }
+    }
+    if (pinnedEntries.length && !filtering) {
       const pinnedTree = document.createElement('details');
       pinnedTree.className = 'cx-pinned-sessions';
       pinnedTree.open = state.expandedPinnedSessions.has(project.key);
@@ -4858,7 +5179,7 @@ ${session.projectName}` : ''}`;
         if (tree) box.append(tree);
       }
     }
-    if (extras?.loading || sessions.length < total) {
+    if (!filtering && (extras?.loading || sessions.length < total)) {
       const more = document.createElement('button');
       more.type = 'button';
       more.className = 'cx-more-sessions';
@@ -4887,9 +5208,12 @@ ${session.projectName}` : ''}`;
     renderActiveSessions(data, selectedMain);
     const subagentInfo = sessionSubagentInfo(data, selectedMain);
     const expanded = expandedProjectEntries(data);
+    const filtering = isSessionFiltering();
+    const viewExpanded = filteredProjectEntries(expanded);
     refreshPinnedSessionSnapshots(expanded);
     const signature = JSON.stringify({
       selectedMain,
+      viewFilter: filtering ? {q: state.sessionSearch || '', f: state.sessionStatusFilter || 'all'} : null,
       version: state.sessionListVersion,
       subagents: subagentInfo ? {
         mainId: subagentInfo.mainId,
@@ -4905,7 +5229,7 @@ ${session.projectName}` : ''}`;
         collapsedProjects: [...state.collapsedProjects],
         collapsedGroups: [...state.collapsedGroups]
       },
-      projects: expanded.map((entry) => ({
+      projects: viewExpanded.map((entry) => ({
         key: entry.project.key,
         name: entry.project.name,
         path: entry.project.path,
@@ -4925,19 +5249,26 @@ ${session.projectName}` : ''}`;
     const groups = state.projectLayout?.groups || [];
     const grouped = new Map(groups.map((group) => [group.id, []]));
     const ungrouped = [];
-    for (const entry of expanded) {
+    for (const entry of viewExpanded) {
       const groupId = projectGroupIdFor(entry.project.key);
       if (groupId && grouped.has(groupId)) grouped.get(groupId).push(entry);
       else ungrouped.push(entry);
     }
     for (const group of groups) {
       const groupEntries = sortedProjectEntries(grouped.get(group.id) || [], group.id);
-      const sessionsTotal = groupEntries.reduce((sum, entry) => sum + entry.total, 0);
+      if (filtering && !groupEntries.length) continue;
+      const sessionsTotal = groupEntries.reduce((sum, entry) => sum + (filtering ? entry.sessions.length : entry.total), 0);
       const details = document.createElement('details');
       details.className = 'cx-project-group';
       details.dataset.groupId = group.id;
-      details.open = !state.collapsedGroups.has(group.id);
+      details.dataset.filtering = filtering ? '1' : '0';
+      details.open = filtering ? !state.filterCollapsedGroups.has(group.id) : !state.collapsedGroups.has(group.id);
       details.addEventListener('toggle', () => {
+        if (details.dataset.filtering === '1') {
+          if (details.open) state.filterCollapsedGroups.delete(group.id);
+          else state.filterCollapsedGroups.add(group.id);
+          return;
+        }
         if (details.open === !state.collapsedGroups.has(group.id)) return;
         if (details.open) state.collapsedGroups.delete(group.id);
         else state.collapsedGroups.add(group.id);
@@ -4967,7 +5298,7 @@ ${session.projectName}` : ''}`;
       summary.append(chev, icon, name, count, menu);
       details.append(summary);
       const body = el('div', 'cx-project-group-body');
-      if (!groupEntries.length) body.append(el('div', 'cx-project-group-empty', '暂无项目，可拖动项目到这里或通过项目菜单移入'));
+      if (!groupEntries.length && !filtering) body.append(el('div', 'cx-project-group-empty', '暂无项目，可拖动项目到这里或通过项目菜单移入'));
       else for (const entry of groupEntries) body.append(renderProjectEntry(entry, selectedMain, nowMs, subagentInfo));
       details.append(body);
       list.append(details);
@@ -4976,7 +5307,17 @@ ${session.projectName}` : ''}`;
     const tail = el('div', 'cx-project-drop-tail', '拖到这里：移出项目组 / 移至未分组末尾');
     tail.id = 'projectDropTail';
     tail.hidden = true;
-    list.append(tail);
+    if (!filtering) list.append(tail);
+    if (filtering && !viewExpanded.length) {
+      const empty = el('div', 'cx-filter-empty');
+      empty.append(el('div', 'cx-filter-empty-title', '没有匹配的会话'));
+      empty.append(el('div', 'cx-filter-empty-desc', '换个关键词，或调整状态筛选后再试试'));
+      const reset = el('button', 'cx-btn cx-btn-primary cx-filter-reset', '清除搜索与筛选');
+      reset.type = 'button';
+      reset.addEventListener('click', () => clearSessionFilter());
+      empty.append(reset);
+      list.append(empty);
+    }
     list.scrollTop = prevTop;
     updateCollapseAllButton();
   }
@@ -5023,6 +5364,10 @@ ${session.projectName}` : ''}`;
       badge.dataset.mode = subagent ? 'subagent' : 'main';
     }
     const title = trace.conversation.title || '（无标题）';
+    const wsRaw = String(trace.conversation.workspace || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const wsSegs = wsRaw.split('/').filter(Boolean);
+    const wsTail = wsSegs.slice(-2).join(' › ');
+    crumb.append(el('span', 'cx-crumb-path', wsTail ? `${wsTail} · Grok Build（Cursor）` : 'Grok Build（Cursor）'));
     crumb.append(el('span', 'cx-crumb-current', title));
     // 移动端顶栏固定显示一行当前会话标题（主代理与子代理一致），
     // 滚动长会话时始终知道当前查看的会话是什么。
@@ -5056,7 +5401,10 @@ ${session.projectName}` : ''}`;
       tag.dataset.state = 'subagent';
       meta.append(tag);
     }
-    meta.append(el('span', 'cx-summary-ws', conv.workspace || '工作区未知'));
+    const wsNode = el('span', 'cx-summary-ws');
+    wsNode.append(iconSpan('folder'));
+    wsNode.append(document.createTextNode(conv.workspace || '工作区未知'));
+    meta.append(wsNode);
     const id = el('span', 'cx-session-id', conv.id);
     id.title = `会话 ID：${conv.id}（点击复制）`;
     id.addEventListener('click', () => { try { navigator.clipboard?.writeText(conv.id); } catch { /* clipboard optional */ } });
@@ -5414,7 +5762,7 @@ ${session.projectName}` : ''}`;
     const details = makeFold('cx-thought', key, {open: openKeys.has(key)});
     const summary = document.createElement('summary');
     const icon = el('span', 'cx-thought-icon');
-    icon.append(svgIcon('chevron'));
+    icon.append(svgIcon('sparkle'));
     summary.append(icon);
     summary.append(el('span', 'cx-thought-label', '思考'));
     const bits = [];
@@ -6907,6 +7255,11 @@ ${session.projectName}` : ''}`;
         row.append(mark, el('span', 'cx-todo-text', String(item?.content || item?.title || '')));
         list.append(row);
       }
+      const progress = el('div', 'cx-todo-progress');
+      const fill = el('span', 'cx-todo-progress-fill');
+      fill.style.width = `${todos.length ? Math.round((completed / todos.length) * 100) : 0}%`;
+      progress.append(fill);
+      container.append(progress);
       container.append(list);
       if (args.merge) appendNote(container, 'merge：合并更新现有清单');
     });
@@ -7671,6 +8024,33 @@ ${session.projectName}` : ''}`;
     $('newSessionOpen').addEventListener('click', () => openNewSession());
     $('newProjectGroup').addEventListener('click', () => openProjectGroupModal({mode: 'create'}));
     $('projectCollapseAll').addEventListener('click', toggleAllProjects);
+    const searchIcon = $('sideSearchIcon');
+    if (searchIcon && !searchIcon.firstChild) searchIcon.append(svgIcon('search'));
+    const searchInput = $('sessionSearchInput');
+    if (searchInput) {
+      searchInput.addEventListener('input', () => {
+        state.sessionSearch = searchInput.value;
+        state.filterCollapsedProjects.clear();
+        state.filterCollapsedGroups.clear();
+        updateSideFilterUi();
+        state.sessionsKey = '';
+        state.activeKey = '';
+        if (state.data) renderSessions(state.data);
+        updateCollapseAllButton();
+      });
+      searchInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); clearSessionFilter(); }
+      });
+    }
+    $('sessionSearchClear')?.addEventListener('click', () => {
+      clearSessionFilter();
+      $('sessionSearchInput')?.focus();
+    });
+    for (const btn of document.querySelectorAll('.cx-filter-pill')) {
+      btn.addEventListener('click', () => applyStatusFilter(btn.dataset.filter || 'all'));
+    }
+    bindSessionSwipe();
+    updateSideFilterUi();
     $('projectGroupClose').addEventListener('click', closeProjectGroupModal);
     $('projectGroupCancel').addEventListener('click', closeProjectGroupModal);
     $('projectGroupBackdrop').addEventListener('click', closeProjectGroupModal);
@@ -7839,6 +8219,7 @@ ${session.projectName}` : ''}`;
         state.composerNote = '';
         updateComposer();
       }
+      updateComposerPrimaryAction();
       syncComposerHeight();
       composerMention?.reposition();
     });
@@ -7854,6 +8235,19 @@ ${session.projectName}` : ''}`;
     $('composerSend').addEventListener('click', () => sendComposerMessage());
     $('composerStop').addEventListener('click', stopConversation);
     $('composerExpand').addEventListener('click', openFullscreenInput);
+    $('composerPlus')?.addEventListener('click', () => {
+      const el = $('composerInput');
+      if (!el || el.disabled) return;
+      el.focus();
+      const start = el.selectionStart == null ? el.value.length : el.selectionStart;
+      const end = el.selectionEnd == null ? start : el.selectionEnd;
+      const before = el.value.slice(0, start);
+      const prefix = before && !/\s$/.test(before) ? ' ' : '';
+      el.value = `${before}${prefix}@${el.value.slice(end)}`;
+      const pos = before.length + prefix.length + 1;
+      try { el.setSelectionRange(pos, pos); } catch { /* ignore */ }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     $('composerFold').addEventListener('click', () => setComposerCollapsed(true));
     $('composerUnfold').addEventListener('click', () => setComposerCollapsed(false));
     $('composerFullscreenClose').addEventListener('click', () => closeFullscreenInput());
@@ -7896,12 +8290,20 @@ ${session.projectName}` : ''}`;
     });
     syncComposerHeight();
     updateComposer();
+    ensureAskMinButton();
+    syncComposerOffset();
+    if (typeof ResizeObserver === 'function' && $('composer')) {
+      composerOffsetObserver = new ResizeObserver(() => syncComposerOffset());
+      composerOffsetObserver.observe($('composer'));
+    }
 
     setInterval(updateTimers, 250);
     addEventListener('resize', () => {
       applySidebarWidth();
+      syncComposerHeight();
       updateCloseListButton();
       applyJumpPosition();
+      syncComposerOffset();
       scheduleJump();
     });
   }

@@ -2008,7 +2008,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /'multitask'/);
   const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(css, /\.cx-composer \{ position: fixed;/);
-  assert.match(css, /\.cx-jump \{\n  display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px;/);
+  assert.match(css, /\.cx-jump \{\n  display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px;/);
   assert.match(css, /\.cx-composer-fold \{/);
   assert.match(css, /\.cx-queue-panel \{/);
   assert.match(css, /\.cx-queue-item \{/);
@@ -2030,8 +2030,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-composer\[data-collapsed="1"\] \.cx-composer-collapsed-bar/);
   assert.match(css, /body:has\(\.cx-composer\[data-collapsed="1"\]/);
   assert.match(css, /\.cx-workspace-menu \{/);
-  assert.match(css, /\.cx-new-session-btn \{[^}]*border: 1px solid var\(--cx-accent-line\);/);
-  assert.match(css, /\.cx-new-session-btn \{[^}]*background: var\(--cx-accent-wash\);/);
+  assert.match(css, /\.cx-new-session-btn \{[^}]*background: var\(--accent-solid\);/);
+  assert.match(css, /\.cx-new-session-btn \{[^}]*color: #fff;/);
   assert.doesNotMatch(css, /\.cx-new-session-btn \{[^}]*#16a34a/);
   assert.match(css, /\.cx-summary-stats \{/);
   assert.match(css, /\.cx-session-subagents-head::after \{/);
@@ -2068,7 +2068,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-picker-block \.cx-picker-trigger/);
   assert.match(css, /\.cx-prompt-expand \{/);
   assert.match(css, /\.cx-ask-dock \{/);
-  assert.match(css, /\.cx-ask-dock \{ height: 60dvh;/);
+  assert.match(css, /\.cx-ask-dock \{ max-height: 46dvh;/);
   assert.match(css, /data-pane="list"\] \.cx-main/);
   assert.match(css, /data-pane="detail"\] \.cx-sidebar/);
   assert.match(css, /data-sidebar="hidden"/);
@@ -2080,13 +2080,64 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-fixed-title \{ display: none; \}/);
   assert.match(css, /\.cx-fixed-title \{ display: block; order: 3;/);
   assert.match(css, /\.cx-topbar-nav, \.cx-topbar-context \{ display: contents; \}/);
-  assert.match(css, /\.cx-top-right \{ order: 2; margin-left: 0;/);
+  assert.match(css, /\.cx-top-right \{ order: 6; margin-left: auto;/);
   assert.match(css, /\.cx-mode-badge \{ order: 4;/);
   assert.match(css, /\.cx-switch-main \{ order: 5;/);
   assert.match(css, /\.cx-summary-title \{ display: none; \}/);
   assert.match(css, /\.cx-task\.is-located \{ animation: cx-task-locate/);
-  assert.match(css, /\.cx-task-go \{ padding: 3px 10px; font-size: 11px; line-height: 1\.4; \}/);
+  assert.match(css, /\.cx-task-go \{ padding: 5px 12px; font-size: 12px; line-height: 1\.3; \}/);
   assert.doesNotMatch(css, /\.cx-task-go \{ padding: 2px 0; \}/);
+
+  // C「通透浮岛」设计契约断言（防旧魔数与旧布局回归）
+  assert.match(css, /--bg: #F1F4F9;/);
+  assert.match(css, /--bg: #101217;/);
+  assert.match(css, /--accent-solid: #2B5BFF;/);
+  assert.match(css, /--cx-composer-h/);
+  assert.doesNotMatch(css, /60dvh \+ 312px/);
+  assert.doesNotMatch(css, /60dvh \+ 148px/);
+  assert.match(css, /\.cx-ask-dock\[data-min="1"\]/);
+  assert.match(css, /\.cx-context-ring \{[^}]*width: 44px; height: 44px;/);
+  assert.match(css, /\.cx-send-btn \{[^}]*width: 44px; height: 44px;/);
+  assert.match(css, /\.cx-composer-input \{[^}]*scrollbar-width: none/);
+  assert.ok(page.indexOf('id="composerInput"') < page.indexOf('id="composerExpand"') && page.indexOf('id="composerExpand"') < page.indexOf('id="composerUsage"'), 'input row order: textarea -> transparent expand -> context ring');
+  assert.match(script, /function setAskDockMinimized/);
+  assert.match(script, /function syncComposerOffset/);
+  assert.match(script, /input\.placeholder = isMobileView\(\) \? '输入消息…'/);
+  assert.match(page, /id="sessionSearchInput"/);
+  assert.match(page, /id="sessionSearchClear"/);
+  assert.match(page, /data-filter="all"[^>]*data-active="1"/);
+  assert.match(page, /data-filter="running"/);
+  assert.match(page, /data-filter="completed"/);
+  assert.match(css, /\.cx-filter-pill\[data-active="1"\]/);
+  assert.match(css, /\.cx-side-search-input\s*\{[^}]*font-size: 16px/);
+  assert.match(script, /function sessionMatchesView/);
+  assert.match(script, /function isSessionFiltering/);
+  assert.match(script, /name === 'back'/);
+  assert.match(script, /name === 'stop'/);
+  // 设计稿补齐：左滑手势 / 模式网格卡（底部 Tab 栏已按反馈移除）
+  assert.doesNotMatch(page, /id="mobileTabbar"/);
+  assert.match(script, /function bindSessionSwipe/);
+  assert.match(script, /function applyStatusFilter/);
+  assert.match(script, /cx-mode-pick-hint/);
+  assert.match(script, /classList\.add\('is-swiped'\)/);
+  assert.match(css, /\.cx-swipe-actions \{/);
+  assert.match(css, /\.cx-session\.is-swiped \.cx-swipe-track \{ transform: translateX\(-136px\); \}/);
+  assert.match(css, /#newSessionModal \.cx-mode-picks \{ display: grid;/);
+  assert.match(css, /#newSessionModal \.cx-mode-pick \.cx-mode-pick-hint \{/);
+  // 还原度升级断言（对照 C 设计稿）
+  assert.match(page, /class="cx-brand-name">远程控制</);
+  assert.match(page, /class="cx-brand-sub">Grok Build（Cursor）· Magpie Bridge</);
+  assert.match(page, /id="composerPlus"/);
+  assert.match(script, /function updateComposerPrimaryAction/);
+  assert.match(script, /stop\.classList\.toggle\('is-busy'/);
+  assert.match(script, /function renderCrumb[\s\S]*?cx-crumb-path/);
+  assert.match(script, /function renderThought[\s\S]*?svgIcon\('sparkle'\)/);
+  assert.match(css, /\.cx-brand-name \{/);
+  assert.match(css, /\.cx-composer-plus \{/);
+  assert.match(css, /\.cx-stop-btn::before \{/);
+  assert.match(css, /\.cx-shell > summary \.cx-icon[,{][^{]*\{ background: #1B2334; color: #7EE2B8; \}/);
+  assert.match(css, /\.cx-card \{ border-radius: 18px; \}/);
+  assert.match(css, /\.cx-crumb-path \{/);
   assert.match(page, /项目与会话/);
   assert.match(page, /id="sessionList"/);
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {

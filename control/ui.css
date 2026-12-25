@@ -646,3 +646,13 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .install-log-card > summary::after { content: ""; width: 7px; height: 7px; margin-left: 2px; border-right: 1.5px solid var(--magpie-muted, var(--muted)); border-bottom: 1.5px solid var(--magpie-muted, var(--muted)); transform: rotate(45deg); transition: transform .15s var(--ease); flex-shrink: 0; }
 .install-log-card[open] > summary::after { transform: rotate(-135deg); }
 .install-log-card > pre { margin: 0; padding: 0 16px 14px; max-height: 260px; overflow: auto; }
+
+/* ---------- 远程控制入口配置卡 · 对齐 C「通透浮岛」圆角语言 ---------- */
+#executionCard.settings-card { border-radius: 18px; }
+.execution-settings .execution-service-group { border-radius: 16px; background: var(--surface-2); border: 1px solid var(--magpie-line, var(--line)); }
+.execution-status { border-radius: 14px; padding: 15px 16px; box-shadow: none; }
+.execution-status-dot { width: 9px; height: 9px; }
+.execution-url-value { border-radius: 9px; padding: 6px 10px; }
+.execution-qr-code { border-radius: 14px; padding: 5px; box-shadow: var(--shadow-1); }
+.execution-actions button { height: 34px; padding: 0 14px; border-radius: 999px; font-weight: 600; }
+.execution-port-inline input { border-radius: 9px; }

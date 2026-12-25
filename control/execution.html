@@ -10,7 +10,13 @@
 <main class="cx-app" id="app" data-pane="list" data-sidebar="shown">
   <aside class="cx-sidebar" aria-label="项目与会话">
     <div class="cx-side-head">
-      <div class="cx-side-title">项目与会话<span class="cx-side-count" id="sessionCount"></span></div>
+      <div class="cx-side-brand">
+        <div class="cx-side-brand-line">
+          <span class="cx-brand-name">远程控制</span>
+          <span class="cx-beta-tag">BETA</span>
+        </div>
+        <div class="cx-brand-sub">Grok Build（Cursor）· Magpie Bridge</div>
+      </div>
       <div class="cx-side-head-actions">
         <button id="projectCollapseAll" class="cx-collapse-all" type="button" title="收起所有项目与会话分组">全部收起</button>
         <label class="cx-follow" title="自动跟随最近活跃的主会话；点选主会话或子代理后暂停跟随"><input id="followToggle" type="checkbox" checked> 跟随活跃</label>
@@ -18,14 +24,29 @@
         <button id="closeList" class="cx-close-list" type="button" hidden aria-label="关闭侧栏并返回会话"></button>
       </div>
     </div>
+    <div class="cx-side-search-wrap">
+      <div class="cx-side-search">
+        <span class="cx-side-search-icon" id="sideSearchIcon" aria-hidden="true"></span>
+        <input id="sessionSearchInput" class="cx-side-search-input" type="search" placeholder="搜索会话或项目…" autocomplete="off" aria-label="搜索会话或项目">
+        <button id="sessionSearchClear" class="cx-side-search-clear" type="button" aria-label="清空搜索" title="清空搜索" hidden>✕</button>
+      </div>
+    </div>
     <div class="cx-new-session-wrap">
       <button id="newSessionOpen" class="cx-new-session-btn" type="button">＋ 新建会话</button>
       <button id="newProjectGroup" class="cx-new-group-btn" type="button" title="新建项目组并归组项目">＋ 项目组</button>
+    </div>
+    <div class="cx-side-filter" id="sideFilterBar">
+      <div class="cx-filter-pills" role="group" aria-label="会话状态筛选">
+        <button type="button" class="cx-filter-pill" data-filter="all" data-active="1" aria-pressed="true">全部</button>
+        <button type="button" class="cx-filter-pill" data-filter="running" data-active="0" aria-pressed="false">运行中</button>
+        <button type="button" class="cx-filter-pill" data-filter="completed" data-active="0" aria-pressed="false">已完成</button>
+      </div>
     </div>
     <section class="cx-active" aria-label="活跃会话">
       <div class="cx-active-head"><span class="cx-active-heading">活跃会话</span><span class="cx-active-count" id="activeCount"></span></div>
       <div class="cx-active-list" id="activeList"></div>
     </section>
+    <div class="cx-side-section-row"><span class="cx-side-title">项目与会话<span class="cx-side-count" id="sessionCount"></span></span></div>
     <nav class="cx-session-list" id="sessionList" aria-label="按项目分组的主会话"></nav>
     <p class="cx-side-empty" id="sessionEmpty" hidden>暂无会话</p>
     <div class="cx-side-foot">活跃会话置顶 · 项目可钉住/拖动/分组 · 每项目默认 5 个会话 · 点击「加载更多」取更多 · 只读 bridge.db</div>
@@ -83,16 +104,17 @@
             <div class="cx-tool"><span>推理</span><select id="composerEffort" class="cx-tool-select" aria-label="推理深度"></select></div>
             <div class="cx-tool"><span>Fast</span><select id="composerFast" class="cx-tool-select" aria-label="Fast 模式"></select></div>
           </div>
-          <button id="composerUsage" class="cx-context-ring" type="button" aria-label="查看上下文占用"></button>
           <button id="composerFold" class="cx-composer-fold" type="button" aria-label="收起输入框" title="收起输入框" aria-controls="composerBox"></button>
         </div>
         <div class="cx-composer-main">
+          <button id="composerPlus" class="cx-composer-plus" type="button" aria-label="引用文件（@）" title="引用文件（@）"></button>
           <textarea id="composerInput" class="cx-composer-input" rows="1" placeholder="输入消息；/ 选择命令或技能，@ 引用文件或文件夹" title="Enter 发送，Shift+Enter 换行；输入 / 选择命令或技能，输入 @ 引用文件或文件夹"></textarea>
           <div class="cx-slash-menu cx-slash-up" id="composerSlash" hidden></div>
           <div class="cx-slash-menu" id="composerMention" hidden></div>
+          <button id="composerExpand" class="cx-expand-btn" type="button" aria-label="全屏输入" title="全屏输入"></button>
           <div class="cx-composer-side">
+            <button id="composerUsage" class="cx-context-ring" type="button" aria-label="查看上下文占用"></button>
             <button id="composerStop" class="cx-stop-btn" type="button" hidden>■ 停止</button>
-            <button id="composerExpand" class="cx-expand-btn" type="button" aria-label="全屏输入" title="全屏输入"></button>
             <button id="composerSend" class="cx-send-btn" type="button" aria-label="发送消息">↑</button>
           </div>
         </div>
