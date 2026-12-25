@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.35（引擎 0.2.68：issue #66 历史会话多条 reasoning 签名恢复解码兼容、issue #65 MCP 工具归一化重名去重）
+
+- **引擎 0.2.68（五平台重建，issue #66）**：
+  - **根因**：Cursor 官方 Anthropic 模型（如 `claude-opus-5-5-high-fast`）的单条 assistant 历史消息可能包含多个带独立不透明 `signature` 的 `reasoning` 块（`thinking` + `narration`）；`checkpoint/messages/decode.rs` 的 `decode_assistant` 假设单条消息最多一个签名，遇到第二个直接返回协议错误 `Cursor assistant has multiple reasoning signatures`，旧会话切换到任意桥接模型后在 checkpoint 恢复准备阶段 `decode_failed`（上游模型一次都不会被调用，客户端重试 4 次后报 `The server failed 4 times`）。
+  - **修复**：新增 `merge_replay_signature`：多个官方不透明（`cursor_opaque`）签名保留首个并跳过其余（`thinking` 仍拼接全部 reasoning 文本）；单个 BYOK replay envelope（`cursor-byok:v1:`）替换此前的不透明签名；同一消息出现多个 BYOK envelope 仍返回协议错误。
+- **引擎 0.2.68（issue #65）**：
+  - **根因**：Cursor CLI 会把同一批 MCP 工具同时发送在 `AgentRunRequest.mcp_tools` 与 `RequestContext.tools`；`compile/context.rs` 的 `dynamic_mcp` 对 `direct.chain(contextual)` 逐项插入，第二次遇到同一归一化名称（或不同原始名归一化碰撞，如 `.`/`/` 转为 `_`）时返回 `duplicate MCP tool name after normalization`，整个 Run 在编译 prompt 前失败，MCP 与 Kettu 工具整轮不可用。
+  - **修复**：按归一化名称先去重，保留先出现的定义（`request.mcp_tools` 优先，重复项在解析 schema 前跳过）；原始名称不同但归一化碰撞时 `warn` 并保留第一个；空名称与缺失 `input_schema` 校验保持不变。
+- **引擎测试**：`cursor/checkpoint/messages/tests.rs` 新增 4 项（issue #66 双签名 + tool-call 解码、双签名拼接 thinking 并往返编码、多个 BYOK envelope 仍拒绝、BYOK envelope 优先于 opaque）；`cursor/compile/context.rs` 新增 4 项（request/context 重复工具去重、归一化碰撞保留首个、重复项缺 schema 不报错、唯一工具缺 schema 仍拒绝）；引擎 CI（`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --all-targets`）**570 项通过 / 0 失败 / 7 ignored**。
+- **构建与资产**：四个构建脚本与 CI 固定 `engine-0.2.68`（commit `effc5ff0da1463c2e63cba181743c83a26c71435`），五平台引擎重建；`integrity.json` `engineVersion` 0.2.68、各平台摘要与 `engineAssets` 更新指向 `v0.3.35`。
+- **测试**：桥接 `node --test test/*.test.js` **566 项：483 通过、83 平台跳过（Windows 本机）、0 失败**。
+- 版本号升至 0.3.35。
+
 ## 0.3.34（引擎 0.2.67 不变：issue #62 批次 5 探索性测试轮——F1 安装/迁移/卸载旅程、F2 进程级随机操作、F3 边界条件、F4 长期累积；修复 rc 钩子隔离、损坏 journal 隔离与停止后 12 秒退出延迟）
 
 - **F1 安装 → 首次配置 → 迁移 → 卸载 → 重装（`test/nightly/scenarios/install-journey.mjs`，nightly 场景 `install-journey`）**：

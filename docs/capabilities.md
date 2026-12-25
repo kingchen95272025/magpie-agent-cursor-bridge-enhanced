@@ -143,6 +143,9 @@
 | F4 长期累积场景：4 轮真实 supervisor/引擎对话 + 控制台/执行服务启停，采样进程/fd/活动资源/RSS/临时文件/诊断包并断言空闲回落；进程内服务器句柄回收单测 | ✅ 0.3.34（引擎 0.2.67） |
 | 探索修复：`CURSOR_BRIDGE_HOME` 隔离下的 agents-window rc 钩子写入隔离 home（不再改写真实 `~/.zshrc`）；损坏 `settings-journal.json` 自动隔离为 `.corrupt-<epoch>`；supervisor 停止后不再因未清除定时器多存活约 12 秒（SIGTERM→退出 14.0s → 2.0s） | ✅ 0.3.34（引擎 0.2.67） |
 
+| 历史会话多条 reasoning 签名兼容：官方 Claude 单条 assistant 消息含多个 `reasoning.signature`（thinking + narration）时保留首个并跳过其余，BYOK envelope 优先、多个 envelope 仍报冲突；修复旧会话切到桥接模型后恢复解码失败（issue #66） | ✅ 0.3.35（引擎 0.2.68） |
+| MCP 工具归一化去重：`request.mcp_tools` 与 `RequestContext.tools` 重复或归一化碰撞时保留首个（`request.mcp_tools` 优先）并 warn，修复 `duplicate MCP tool name after normalization` 导致 MCP/Kettu 工具整轮不可用（issue #65） | ✅ 0.3.35（引擎 0.2.68） |
+
 ## 运行模式、安装与升级
 
 | 能力 | 状态 |
