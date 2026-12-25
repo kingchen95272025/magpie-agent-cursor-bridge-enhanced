@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.26（执行页「新建会话」按钮改为低饱和鼠尾草绿强调样式；引擎 0.2.63 不变）
+
+- **界面（远程控制/实时执行页）**：侧栏「＋ 新建会话」按钮由高饱和绿色主按钮（`#16a34a`）改为与页面暖灰纸感 + 低饱和鼠尾草绿一致的强调样式：`--cx-accent-wash` 底色 + `--cx-accent-line` 描边，文字使用正文色，悬停时描边转为 `--cx-accent` 并加深底色，扁平无阴影；亮/暗主题均自动适配，与侧栏选中态、运行模式选择保持同一视觉语言。
+- **测试**：`test/execution.test.js` 更新执行页 CSS 断言，校验新建会话按钮使用 accent-wash/line 且不再包含硬编码 `#16a34a`；插件 `node --test test/*.test.js` 510 项（438 通过、72 平台跳过、0 失败）。
+- **文档**：`docs/console.md`、`docs/development.md`、`docs/capabilities.md` 同步按钮样式说明。
+- **版本**：0.3.26；引擎 0.2.63 与五平台引擎资产不变，`engineAssets` 继续指向 `v0.3.23`，无需重新构建或上传引擎资产。
+- 版本号升至 0.3.26。
+
 ## 0.3.25（Windows 远程控制页面无法检测 Cursor Agent Host 修复；引擎 0.2.63 不变）
 
 - **修复（Windows 平台远程控制页面新建会话提示「未检测到 Cursor Agent Host（请先打开 Grok Build / Cursor）」）**：

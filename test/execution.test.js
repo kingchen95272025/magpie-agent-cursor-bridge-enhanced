@@ -1608,7 +1608,9 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-composer\[data-collapsed="1"\] \.cx-composer-collapsed-bar/);
   assert.match(css, /body:has\(\.cx-composer\[data-collapsed="1"\]/);
   assert.match(css, /\.cx-workspace-menu \{/);
-  assert.match(css, /background: #16a34a;/);
+  assert.match(css, /\.cx-new-session-btn \{[^}]*border: 1px solid var\(--cx-accent-line\);/);
+  assert.match(css, /\.cx-new-session-btn \{[^}]*background: var\(--cx-accent-wash\);/);
+  assert.doesNotMatch(css, /\.cx-new-session-btn \{[^}]*#16a34a/);
   assert.match(css, /\.cx-pinned-sessions \{/);
   assert.match(css, /\.cx-session-main \{/);
   assert.match(css, /\.cx-session-pin, \.cx-session-delete \{/);
