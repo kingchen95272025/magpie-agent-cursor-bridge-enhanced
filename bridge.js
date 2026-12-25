@@ -13,6 +13,7 @@ import {acquireSupervisorLock} from './lib/supervisor-lock.js';
 import {pruneDatabase} from './control/database.js';
 import {runRetentionWorker} from './lib/retention.js';
 import {writeAgentEnv,removeAgentEnv,installEnvHook,reconcileDaemonProtocol} from './lib/cursor-agent.js';
+import {createAgentsWindowProxyRepair} from './lib/agents-window-repair.js';
 import {withLoopbackNoProxy} from './lib/engine-env.js';
 import {syncGrokConfig} from './lib/grok-cli.js';
 import {createWindowsLaunchSync} from './lib/windows-launch.js';
@@ -333,6 +334,17 @@ if(command==='status') {
     errorLog:message=>console.error(`[bridge] ${message}`),
     manageExit:true
   });
+  // A grok-agents daemon launched without the bridge proxy talks to Cursor's
+  // upstream directly and every BYOK model fails. Repair on an idle client
+  // (no active generation) by relaunching Grok Build with the proxy env.
+  const agentsWindowRepair=createAgentsWindowProxyRepair({
+    root,
+    home:homeDir(),
+    environment:process.env,
+    plat:platform.platform,
+    log:message=>console.log(`[bridge] ${message}`),
+    warn:message=>console.error(`[bridge] ${message}`)
+  });
   const supervisor=createSupervisor({
     initialProxyPort:preferredProxyPort,
     readSettings:()=>{
@@ -406,6 +418,7 @@ if(command==='status') {
     onPrune:result=>atomic(file('retention.json'),JSON.stringify(result,null,2)),
     reconcileOrca:({takeover})=>applyOrcaTakeover(takeover),
     reconcileRemoteSsh:state=>remoteSsh.reconcile(state),
+    reconcileAgentsWindow:({proxy,backend})=>agentsWindowRepair.tick({proxy,backend}),
     reconcileExecutionService:state=>executionService.reconcile(state.settings),
     // The engine stays in follow-client mode so switching protocols never
     // restarts it; explicit choices are enforced through Cursor's settings

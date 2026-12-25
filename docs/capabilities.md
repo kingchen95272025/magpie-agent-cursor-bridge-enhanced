@@ -120,6 +120,8 @@
 | Statsig gate 键与客户端哈希一致（`h*31+c` 十进制） | ✅ 0.2.46 |
 | Agent Review（bugbot；官方模型或指定 Magpie 模型） | ✅ 0.2.77（引擎 0.2.31；本地 review、预算档位、自定义提示词与三协议入口） |
 | Remote-SSH 窗口的 Agent 经本机 Magpie 推理 | ✅ 0.2.73（命名档案写入本机路由；Private Inference 除外） |
+| Agents Window daemon 未走代理自动检测与空闲修复：macOS 环境段读取兜底（`pgrep -fl`）、`GET /__byok-api__/runs` 活跃检查、空闲时优雅退出并带桥接环境重开 Grok Build、宽限期与冷却 | ✅ 0.3.29（引擎 0.2.64） |
+| BootstrapStatsig 回退保留 Molten 门控与上游响应解压/重试/诊断；后台 Shell 完成提示语条件化（issue #64 / #63） | ✅ 0.3.29（引擎 0.2.64） |
 
 ## 运行模式、安装与升级
 

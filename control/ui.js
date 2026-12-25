@@ -3500,7 +3500,7 @@ Rules:
       case 'entry-missing':
         return {text: '启动入口未安装 · 需修复', tone: 'warn', title: '点「安装/修复 Windows 启动入口」后完全退出 Grok Build，从开始菜单该入口启动'};
       case 'proxy-missing':
-        return {text: 'daemon 未走代理', tone: 'warn', title: `${pid} 的环境没有 HTTPS_PROXY；完全退出（Cmd+Q）并重开 Grok Build，仅关闭窗口不够`};
+        return {text: 'daemon 未走代理', tone: 'warn', title: `${pid} 的环境没有 HTTPS_PROXY；桥接会在没有执行中的任务时自动带代理环境重开 Grok Build，也可手动完全退出（Cmd+Q）并重开，仅关闭窗口不够`};
       case 'local-loop-on':
         return {text: 'local-loop 未关闭 · 需修复', tone: 'warn', title: `${pid} 启动参数含 --local-loop；点「修复 local-loop」后完全退出并重开 Grok Build`};
       case 'connection-unverified': {

@@ -227,3 +227,5 @@ lsof -p <daemon pid> -a -iTCP -sTCP:ESTABLISHED
 - 控制台「Cursor CLI 接管」卡片的「Agents Window」一行直接读取 `grok-agents` 进程与 Statsig 缓存，状态分为 `未注入`、`等待 Agents Window`、`daemon 未走代理`、`local-loop 未关闭`、`已生效`；只有直连但没有桥接连接时只作提示（仅 Cursor API 域名经 MITM）；
 - 「重新注入 Agents Window 环境」与「修复 local-loop」是两个显式按钮：后者写入上面的 `feature-flag-overrides.json`，原文件备份为 `.cursor-bridge.bak`，卸载时自动恢复；
 - 任何环境或 gate 变更后都必须完全退出（Cmd+Q）并重开 Grok Build，daemon 才会用新环境重建。
+
+0.3.29 起还会自动检测并修复「daemon 未走代理」：macOS 通过 `pgrep -fl grok-agents` 读取 Node 重写标题后残留的环境段（`ps eww` 只显示标题），确实读到环境但缺 `HTTPS_PROXY` 时判为 `daemon 未走代理`；监管器每 15 秒检查，状态持续 10 秒且引擎 `GET /__byok-api__/runs` 为 0（无执行中的 Run）时，优雅退出 Grok Build 并以桥接环境（`open -na <app> --env HTTPS_PROXY=… NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=… NO_PROXY=127.0.0.1,localhost,::1`）重开，随后确认新 daemon 已走代理；有活跃 Run 时等待空闲后再修，重启尝试有 10 分钟冷却，退出超时或启动失败不强杀、不重开。

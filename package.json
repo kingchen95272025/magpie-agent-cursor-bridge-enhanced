@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-cursor-bridge",
-  "version": "0.3.28",
+  "version": "0.3.29",
   "type": "module",
   "description": "No Grok Build (Cursor) subscription needed — Magpie models inside Grok Build",
   "license": "MIT",

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.29（引擎 0.2.64：BootstrapStatsig 回退保留 Molten 门控与上游异常容错、后台 Shell 完成提示语条件化；桥接侧新增「daemon 未走代理」自动检测与空闲修复）
+
+- **引擎 0.2.64（五平台重建）**：
+  - issue #64：BootstrapStatsig 上游响应按 `Content-Encoding` / `Connect-Content-Encoding` 解压（gzip/x-gzip/deflate/br/zstd）后再解码，2xx 解码失败重试上游一次，失败日志带状态/编码/前 24 字节 hex 摘要；local 回退保留最近一次上游的 `molten_agents_window` / `molten_agents_window_open_beta` 门控（`statsig-gate-memory.json`），避免回退时客户端被踢回旧 Agents Window。
+  - issue #63：后台 Shell 完成提示语条件化（仅结果改变结论、解除阻塞或需要用户操作时通知；`status=error` 仍须告知失败），新增 A + 两次 Steer 追问 + 后台完成时序/上下文/turn 归属回归测试。
+  - 新增 `GET /__byok-api__/runs` 返回活跃 generation 数（供桥接判断客户端空闲后再修复 daemon 代理环境）。
+- **桥接侧防护：Agents Window daemon 未走代理**：
+  - 检测增强（`lib/cursor-agent.js`）：macOS `ps eww` 只显示被 Node 重写的进程标题，新增 `pgrep -fl grok-agents` 兜底（`daemonEnvironmentFromListing` / `hasEnvironmentTokens`），从标题后残留的环境段读取 `HTTPS_PROXY` / `NODE_USE_ENV_PROXY` / `NODE_EXTRA_CA_CERTS`；读到环境但缺少代理时状态判为 `proxy-missing`（控制台显示「daemon 未走代理」），不再停在 `connection-unverified`。
+  - 自动修复（`lib/agents-window-repair.js`，经 `lib/supervisor.js` 周期回调接入 `bridge.js`）：监管器每 15 秒检查一次 `proxy-missing`；持续超过 10 秒宽限期且 `GET /__byok-api__/runs` 为 0（无执行中的 Run）时，优雅退出 Grok Build（仅 `osascript quit`，不强杀）后以 `open -na <app> --env HTTPS_PROXY=… NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=… NO_PROXY=127.0.0.1,localhost,::1` 重开，随后确认新 daemon 已走代理；有活跃 Run 时只记录一次日志并等待空闲；未知活跃状态视为忙碌；重启尝试 10 分钟冷却（冷却期仍继续探测以便确认恢复）；退出超时或启动失败不强杀、不重开。
+  - 控制台：「daemon 未走代理」提示补充「桥接会在没有执行中的任务时自动带代理环境重开 Grok Build」；`docs/integrations.md` 与 `docs/cursor-agent-takeover.md` 同步说明。
+- **测试**：新增 `test/agents-window-repair.test.js` 8 项（代理环境变量、宽限期后重启、活跃 Run 阻断与等待空闲、未知活跃视为忙碌、健康/断连/非 macOS 不动作、恢复清除 episode、失败冷却重试、`/runs` 接口与不可达处理）；`test/cursor-agent.test.js` 新增 macOS 环境列表解析用例；`node --test test/*.test.js` 524 项（495 通过、29 平台跳过、0 失败）。
+- **版本**：插件 0.3.29；引擎 0.2.64（五平台重建，`integrity.json` `engineVersion` 0.2.64、资产指向 `v0.3.29`）。
+- 版本号升至 0.3.29。
+
 ## 0.3.28（远程控制页 C 方案「通透浮岛」卡片化重设计：双主题视觉、搜索与筛选、左滑手势、Ask 最小化、动态底部留白、模式网格卡；引擎 0.2.63 不变）
 
 - **视觉重设计（方案 C「通透浮岛 · Soft Bento」）**：

@@ -87,6 +87,7 @@ fi
 
 - **无需手动重跑 setup**：`magpie plugin update` 只替换插件文件，不会执行 `setup.command`；0.2.84 起插件宿主检测到首次安装或版本变化会自动执行初始化并重启后台；supervisor 每次启动也会幂等补齐 Agents Window 钩子（内容相同则不重写 rc 文件）。控制台「重新注入 Agents Window 环境」可手动触发，与「接管 Cursor CLI」开关互不影响。
 - **运行态诊断**：「Agents Window」一行读取 `grok-agents` 进程（新版本没有独立 daemon 时回退到 Grok Build 自身进程），显示是否运行、是否带 `--local-loop`、环境中是否有 `HTTPS_PROXY` / `NODE_EXTRA_CA_CERTS`，以及 Statsig 缓存中的 `agent_host_local_loop`。状态为「daemon 未走代理」「local-loop 未关闭」时，按提示修复后完全退出并重开 Grok Build；只有直连、没有桥接连接时显示提示（仅 Cursor API 域名经 MITM，其他 443 直连属正常）。
+- **daemon 未走代理的自动修复（0.3.29）**：Grok Build 应用内重启/自动更新后，主进程环境可能缺少代理变量，新起的 daemon 会直连 Cursor 上游，所有 BYOK 模型报 `AI Model Not Found`。macOS 上 `ps eww` 只显示被 Node 重写的进程标题，0.3.29 补 `pgrep -fl grok-agents` 兜底读取标题后残留的环境段，从而把这种情况判为「daemon 未走代理」（此前只能显示「未见代理连接」）。监管器每 15 秒检查一次：状态持续超过 10 秒且引擎 `GET /__byok-api__/runs` 报告没有执行中的 Run 时，优雅退出 Grok Build（仅发起退出请求，不强杀）并以桥接环境（`HTTPS_PROXY` / `NODE_USE_ENV_PROXY=1` / `NODE_EXTRA_CA_CERTS` / `NO_PROXY=127.0.0.1,localhost,::1`）重新打开；有活跃 Run 时只记录一次并等待空闲后再修；重启尝试有 10 分钟冷却，退出超时或启动失败不会强杀也不会重开。
 - **旧缓存兜底**：若 3.32.x Beta 的 Statsig 缓存仍为 `true`，点「修复 local-loop」写入 `feature-flag-overrides.json`（原文件备份为 `.cursor-bridge.bak`，卸载时自动恢复或移除桥接创建的文件）。这是显式操作，桥接不会静默修改 Grok Build 数据目录。
 - 修复后必须**完全退出（Cmd+Q）并重开 Grok Build**；仅关闭窗口或重载窗口不会让 daemon 重建环境。
 

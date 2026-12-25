@@ -32,6 +32,8 @@ import {
   activeStatsigBootstrap,
   parseDaemonCommand,
   parseDaemonEnv,
+  hasEnvironmentTokens,
+  daemonEnvironmentFromListing,
   daemonConnections,
   agentsWindowHealth,
   agentsWindowStatus,
@@ -944,6 +946,34 @@ test('Agents Window health names the layer that is actually wrong', () => {
   // Direct 443 sockets belong to non-MITM domains and must not turn a healthy
   // daemon into a failure state.
   assert.equal(agentsWindowHealth({hookInstalled: true, pid: 1, env: {HTTPS_PROXY: 'http://127.0.0.1:58160'}}), 'ok');
+});
+
+test('macOS daemon environment listing exposes the proxy variables Node left behind', () => {
+  // ps eww only shows the rewritten title on macOS; pgrep -f also prints the
+  // startup environment that sits behind it, which is what told a proxied
+  // daemon (59995) apart from one launched without the bridge env (18923).
+  const listing = [
+    '59995 grok-agents https_proxy=http://127.0.0.1:58160 NODE_USE_ENV_PROXY=1 NODE_EXTRA_CA_CERTS=/tmp/ca.crt PATH=/usr/bin:/bin',
+    '18923 grok-agents NODE_COMPILE_CACHE=/tmp/cache ELECTRON_RUN_AS_NODE=1 XPC_SERVICE_NAME=com.example.agent PATH=/usr/bin:/bin'
+  ].join('\n');
+  const healthy = daemonEnvironmentFromListing(59995, listing);
+  assert.equal(healthy.read, true);
+  const parsed = parseDaemonEnv(healthy.text);
+  assert.equal(parsed.https_proxy, 'http://127.0.0.1:58160');
+  assert.equal(parsed.NODE_USE_ENV_PROXY, '1');
+  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 59995, env: parsed, envRead: true, connections: null}), 'ok');
+
+  const missing = daemonEnvironmentFromListing(18923, listing);
+  assert.equal(missing.read, true);
+  const missingEnv = parseDaemonEnv(missing.text);
+  assert.equal(missingEnv.HTTPS_PROXY, undefined);
+  assert.equal(missingEnv.https_proxy, undefined);
+  assert.equal(agentsWindowHealth({hookInstalled: true, pid: 18923, env: missingEnv, envRead: missing.read, connections: {viaProxy: 0, direct: 2}}), 'proxy-missing');
+
+  // A title or path containing "=" is not an environment.
+  assert.equal(daemonEnvironmentFromListing(7, '7 grok-agents --some-flag=/tmp/foo'), null);
+  assert.equal(hasEnvironmentTokens('grok-agents'), false);
+  assert.equal(hasEnvironmentTokens('grok-agents --flag=/x --other=/y'), false);
 });
 
 test('Agents Window health treats an unreadable environment as unverified', () => {
