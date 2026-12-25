@@ -4,7 +4,7 @@
 >
 > 本文盘点**桥接层**（本仓库，插件 0.3.29 / 引擎 0.2.64）与**引擎层**（`cursor-byok-enhanced` 0.2.64）的测试现状，给出测试矩阵、性能/磁盘基线方案、CI 落地计划与分批实施路线。
 >
-> **状态**：方案待复核（2026-12-25）。本轮只产出测试蓝图，不改测试、CI 与产品代码；各批次实施前按门禁单独确认。
+> **状态**：批次 1–3 已实施（详见 §12–§14）；批次 4–5 待复核。原蓝图（2026-12-25）先产出方案，各批次实施前按门禁单独确认。
 
 ## 目录
 
@@ -423,7 +423,7 @@
 |---|---|---|---|---|
 | **批次 1 · 测试与诊断基座** ✅ | 按 Run ID 导出脱敏时间线（引擎接口 + 桥接入口/CLI）；占用明细与清理预览接口设计/实现；共享测试夹具（隔离环境、mock 上游、假引擎、唯一编号写入夹具）；随机操作骨架与探索记录模板；修复 `manual-lifecycle.mjs` 过时断言（2026-12-25 已完成，见[§12 实施记录](#12-批次-1-实施记录)） | 交付要求（Run ID）、E4、F2 基础、A1/A6 夹具 | 新接口与脚本、夹具模块、模板 | 样例 Run 可导出合规 JSON；预览不执行；种子回放可用 |
 | **批次 2 · P0 跨层回归进 PR CI** ✅ | 补齐 A/B/C 缺口中的确定性用例：唯一编号模拟写入、审批等待 Stop、压缩后续聊、Fork 纯文本、升级中断恢复、历史完整性巡检、目录失效模型隔离；桥接侧 C7/C8/C9/E6/E7 单元；P0 最小集纳入 Tier 0；引擎 CI 增夜间平台扩展（2026-12-25 已完成，见[§13 批次 2 实施记录](#13-批次-2-实施记录)） | A1–A4、A6、B1–B5、B7、B8、C2、C3、C4、C7、C8、C9、E6、E7 | P0 最小回归集、CI 更新 | Tier 0 全绿且时长在预算内；P0 最小集可重复通过 |
-| **批次 3 · 故障注入与夜间长稳** | 三对照脚本（C1）、429/5xx/无首包/仅心跳/半途断流注入矩阵（C3/C4）、HTTP 版本与工具可用性（C5）、SSH 模拟断连（C6）、多窗口并发（A5/A8）、长会话/含图/重启恢复/升级中断长版（B1/B2/B3/B5/B6/B8）、新增夜间 workflow 与报告产物 | C1–C6、A5、A8、B 长版 | 夜间流水线、注入脚本、报告 artifacts | 夜间连续跑通；失败可定位并附最小复现 |
+| **批次 3 · 故障注入与夜间长稳** ✅ | 三对照脚本（C1）、429/5xx/无首包/仅心跳/半途断流注入矩阵（C3/C4）、HTTP 版本与工具可用性（C5）、SSH 模拟断连（C6）、多窗口并发（A5/A8）、长会话/含图/重启恢复/升级中断长版（B1/B2/B3/B5/B6/B8）、新增夜间 workflow 与报告产物（2026-12-25 已完成，见[§14 批次 3 实施记录](#14-批次-3-实施记录)） | C1–C6、A5、A8、B 长版 | 夜间流水线、注入脚本、报告 artifacts | 夜间连续跑通；失败可定位并附最小复现 |
 | **批次 4 · 流畅度与磁盘基线** | D1–D6 采样与报告脚本；E1–E8 固定负载与时间断点；容量预算与日志/诊断/临时文件上限实现；清理预览接入控制台；跨版本对比报告 | D1–D6、E1–E8 | 基线报告（JSON+MD）、容量预算实现 | 报告字段齐全（含未测项）；清理释放与预测一致；无界增长项清零 |
 | **批次 5 · 探索性测试轮** | 按 F1–F4 逐方向开展：安装/首次配置/迁移/卸载端到端；随机操作多轮（随机种子）；边界条件清单；长期累积回落测量；发现问题单独立项并回挂 #62，修复后入回归 | F1–F4 | 探索记录、问题清单与新 issue、回归用例 | 每轮有场景/发现/盲区记录；确认缺陷有最小复现 |
 
@@ -560,3 +560,61 @@
 - 控制台 UI 入口、容量预算、流畅度/磁盘基线在批次 4；探索轮在批次 5。
 - C8/C9 的完整真机端到端（含真实客户端与 Remote SSH）在批次 3 与发版前抽测。
 - 批次 2 已随插件 0.3.31 / 引擎 0.2.66 发布（Release v0.3.31，五平台资产 5/5，本机升级验证通过）；issue #62 仍未回帖（保持 in_progress）。
+
+## 14. 批次 3 实施记录
+
+**完成日期**：2026-12-25。**发布**：插件 0.3.32 / 引擎 0.2.67（五平台资产 5/5，本机升级验证通过）。
+
+### 门禁确认
+
+- **C1 三对照**：在真实引擎上跑「官方直连 / 官方透传 / BYOK」——引擎新增仅回环 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`（随 0.2.67 发布），非回环或非法地址在启动前拒绝。
+- **缺陷处理**：小缺陷本批修复，大缺陷另开单（本批未发现需要修复的产品缺陷；引擎取消/断开语义、压缩替换历史语义按既有设计记录）。
+- **夜间平台**：桥接 `ubuntu-latest` + `macos-15-intel`；引擎 `ubuntu-22.04` + `macos-15-intel`；Windows 继续由 PR CI 覆盖并列入未测项。
+- **发版节奏**：完成后按前两批发版（0.3.32 / 0.2.67）；issue #62 仍暂不回帖（保持 in_progress）。
+
+### 引擎层（cursor-byok-enhanced 0.2.67，commit `f29af4b`）
+
+| 矩阵 | 落点 | 内容 |
+|---|---|---|
+| C1 / C5 | `server/tests/three_way.rs`、`server/src/bin/cursor-magpie-bridge.rs`、`server/src/local_app/mod.rs` | `CURSOR_BRIDGE_OFFICIAL_UPSTREAM` 仅接受 `http://` 回环基础地址（单测覆盖拒绝 https/外网/认证/query）；`CursorHarness::set_official_upstream` 覆盖本地 router fallback 与 MITM 代理。`three_paths_report_comparable_metrics` 对同一探针组跑直连 / `router_with_upstream` 透传 / BYOK（真实 HTTP + Connect RunSSE）：透传方法/路径/查询/头/正文与 429 状态体一致、注入延迟 80ms 下的额外耗时拆分、BYOK 工具清单含 Shell/Read/Task、401 分类、实际 HTTP 版本，写 `three-way.json` |
+| C3 / C4 | `server/tests/fault_matrix.rs`、`server/tests/support/mock_provider.rs`、`server/tests/support/nightly.rs` | 本地 SSE mock 上游（脚本化状态码/延迟/注释心跳/逐条事件/usage+done/断流/无首包）。快速 5 项：401/403/404/422 快速失败不重试、无首包在请求 deadline 内超时（无 ttfr/ttfb）、仅心跳空闲看门狗收束、心跳不计入 `ttfr_ms`/`ttft_ms`、仅 usage/done 无有效响应。`#[ignore]` 3 项：408/429/500/502/503 各重试一次成功（5s 退避）、持续 503 止于 9 次尝试、中途断流保留部分输出并重试一次（仅成功尝试落库） |
+| A5 / A8 | `server/tests/multi_window.rs` | 两窗口同会话 steer→steer→cancel→新窗口重发：编号消息 appended 事件与最终历史各恰一次、取消终态 `canceled`、`/runs` 归零。父 Run（子代理完成启动）+ 后台 Shell 完成 + 兄弟会话交错：上下文归属不串、runtime 完成消息各一次、`/runs` 峰值 2→1→0、`runs` 状态齐全 |
+| B1 / B2 / B3 / B5 | `server/tests/long_session.rs`（`#[ignore = "nightly long"]`） | 两轮自动压缩跨 Store 重开（摘要链保留、超长原文不复活）；双图根 + 自动压缩 + 重开（压缩前图片根到达模型、摘要请求见超大回答、压缩后续聊见摘要、压缩后图片 blob 哈希一致且可读、零 KV GET）；pending 工具轮跨两次 Store 重开后续聊 |
+| B6 | `server/src/store/migrations.rs`（`#[ignore = "nightly long"]`） | 迁移 8–13 各阶段中断后完成升级，保留 100 条消息与检查点，外键/quick_check 通过；新版本库（迁移 999）打开被拒绝并给出可读错误 |
+| 夜间流水线 | `.github/workflows/nightly.yml` | 每日 `cron: 41 18 * * *` + `workflow_dispatch`；`ubuntu-22.04` + `macos-15-intel`；常规 `cargo test -p cursor-server` + `-- --ignored`；写入 step summary，上传日志与 `target/nightly-reports/*.json` |
+
+说明：B2 长版确认并记录既有设计行为——压缩会以摘要替换历史模型上下文，历史根图片不会在压缩后的模型请求中单独保留；本批按「压缩前图片可达 + 摘要携带超大回答 + 压缩后可续聊 + 图片 blob 持久化哈希一致可读」断言，未改动压缩语义。
+
+### 桥接层（本仓库 0.3.32）
+
+| 矩阵 | 落点 | 内容 |
+|---|---|---|
+| 夹具 | `test/harness/connect-client.mjs` | 最小 Connect/protobuf 客户端：BidiAppend + RunSSE、KV 自动 ACK、`dropAfterMs` 断流、`reconnectAfterMs` 重连、取消、`modelHash`、HTTP 探测；解码文本/回合结束/追加消息/摘要/KV/EndStream |
+| 夹具 | `test/harness/engine-runtime.mjs`、`test/harness/mock-gateway.mjs` | 引擎二进制解析（`CURSOR_BRIDGE_ENGINE_BIN` → 本机安装 → 构建缓存）、隔离 CA 准备（seeded / 本机已受信 CA / `--init-ca` / Linux `trusted.json`）、启动/重启/停止；mock 网关扩展 `/v1/responses` SSE 脚本与响应头立即刷新 |
+| 场景 | `test/nightly/scenarios/real-engine-injection.mjs` | C3/C4 真实引擎端到端：正常延迟 TTFR/ttfb 拆分、429 重试一次（2 次尝试记录 429→200）、401 快速失败（1 次尝试、报告含 401）、中途断流保留部分输出并重试（首尝试 ttfr 非空）、仅 usage/done 无文本无错、心跳 300ms 不计入 TTFR（ttfr ≥ 250、ttfb < 250） |
+| 场景 | `test/nightly/scenarios/three-way.mjs` | C1/C5 真实引擎：直连 / `CURSOR_BRIDGE_OFFICIAL_UPSTREAM` 透传（方法/路径/查询/头/正文一致、429 体透传、80ms 注入延迟与额外耗时）/ BYOK（工具清单、401 分类）；后端 HTTP/1.1 与 MITM 代理 CONNECT + TLS ALPN h1/h2（`GetServerConfig` 本地路径 200，alpn `http/1.1` 与 `h2`） |
+| 场景 | `test/nightly/scenarios/real-engine-restart.mjs` | B5/B6 真实引擎：SIGTERM 重启后同会话续聊的模型输入包含上一轮用户与助手内容、Run 报告跨重启可查；SIGKILL 后再续聊成功；`quick_check=ok`、外键干净 |
+| 场景 | `test/nightly/scenarios/ssh-reconnect.mjs` | C6：SSH 管理器隧道断开 → 退避期内不重复拉起 → 到点重连同参数、健康 reconcile 单隧道进程、时间线事件齐全；分层诊断（gateway/route-timeout/proxy/stalled）互不混淆；真实引擎 RunSSE 断流 → run `cancelled` → 同 `message_id` 新 run 重试完成、重试输入中消息恰一次、每次尝试 1 次 provider 调用、DB 完整 |
+| 场景 | `test/nightly/scenarios/control-concurrency.mjs` | A5 桥接：两个执行服务实例（两页面）并发 12 次状态读取（200）+ 40 个队列/中断请求（edit/cancel/reorder/send-now/interrupt）全部 200、按会话计数恰一次、无串会话；`edited:false` 保留结构化 409 |
+| 场景 | `test/nightly/scenarios/cleanup-soak.mjs` | B8：保留天数边界（5 天前后 1 小时）+ 共享 blob/edges 保留；并发写入期间 `pruneDatabase` 无错且新行保留、外键干净；`bridge.js retain` worker 25ms 被 SIGKILL 后重试继续清理并保持完整；lite 运行相对启动基线零新增/零增长、无 `bridge.db`/WAL |
+| 场景 | `test/nightly/scenarios/random-ops.mjs` | F2：4 个固定种子 × 60 步，失败自动最小化并给出复现命令 |
+| 报告 | `test/nightly/run-all.mjs`、`report.mjs`、`fetch-engine.mjs` | 顺序执行、JSON/MD 报告（脱敏、摘要、样本、未测项、失败最小复现与回放命令）、step summary、失败退出码；按 `integrity.json` 下载校验引擎资产 |
+| 流水线 | `.github/workflows/nightly.yml` | 每日 `cron: 23 18 * * *` + `workflow_dispatch`（可选 `only`）；`ubuntu-latest` + `macos-15-intel`：下载校验引擎、生成并信任隔离 CA（macOS 加入系统钥匙串；Linux 用每库 `trusted.json`）、全量单测、夜间场景、报告与日志 artifacts |
+| 单测 | `test/nightly.test.js` | 6 项：Connect 编码/解码/模型哈希、mock 网关脚本与注入、报告脱敏与输出、引擎二进制解析 |
+
+C6 行为记录：真实引擎中 RunSSE 传输断开触发 `TransportCommand::Disconnect`，引擎按设计取消活动 run 并移除路由（重连旧 request id 会等待 20 秒路由超时后 `not_found`）。场景按真实语义断言「断开 → run canceled → 客户端同 `message_id` 重发 → 消息不重复写入、每次尝试各 1 次 provider 调用」。
+
+### 验证结果
+
+- 桥接：`node --test test/*.test.js` **551 项：522 通过、29 平台跳过、0 失败**（原 545 项 + `nightly.test.js` 6 项）。
+- 引擎：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings` 通过；`cargo test -p cursor-server` **512 项通过**；`cargo test -p cursor-server -- --ignored` **7 项通过**（本机运行需 `NO_PROXY=127.0.0.1,localhost,::1`：系统代理开启时既有 `provider::attempt` 传输用例会走系统代理，属于本机环境差异；CI 无系统代理）。
+- 夜间场景本机全绿（真实引擎 0.2.67，7/7，约 36 秒）：`real-engine-injection` 21.2s、`three-way` 2.5s、`real-engine-restart` 6.7s、`ssh-reconnect` 3.3s、`control-concurrency` 0.1s、`cleanup-soak` 2.8s、`random-ops` 0.3s。
+- 发布：v0.3.32（引擎 0.2.67 五平台资产 5/5，本机升级验证通过，见发版记录）。
+
+### 未测项 / 后续
+
+- Windows 夜间不纳入（PR CI 仍跑桥接单测；真实引擎跨层脚本为 POSIX 路径）。
+- 真实 Grok Build GUI、Remote SSH 真机仍属 Tier 2 发版前抽测。
+- 官方上游经 MITM 代理的 h2 透传未测（h2 协商断言在本地 Cursor 路径；官方透传经引擎后端 h1）。
+- 无首包超时上限与重试上限在真实引擎二进制受 30/60 分钟常量约束，跨层只验证「挂起/超时行为」的引擎层可配置超时版本；随机动作池尚未覆盖 supervisor/执行服务动作。
+- 控制台 UI 入口、容量预算、流畅度/磁盘基线在批次 4；探索轮在批次 5。

@@ -40,7 +40,7 @@ jobs:
       - name: Syntax check
         shell: bash
         run: |
-          for file in agent.js agent-platform.js version.js bridge.js install.js lib/*.js control/*.js ui/*.js test/*.js; do
+          for file in agent.js agent-platform.js version.js bridge.js install.js lib/*.js control/*.js ui/*.js test/*.js test/harness/*.mjs test/nightly/*.mjs test/nightly/scenarios/*.mjs; do
             node --check "$file"
           done
 
@@ -52,5 +52,5 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          git clone --branch engine-0.2.66 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$RUNNER_TEMP/cursor-byok-enhanced"
-          test "$(git -C "$RUNNER_TEMP/cursor-byok-enhanced" rev-parse HEAD)" = 33d6e30a6ff0de75215af66a4ef6821b242b944c
+          git clone --branch engine-0.2.67 --depth 1 https://github.com/kingchen95272025/cursor-byok-enhanced.git "$RUNNER_TEMP/cursor-byok-enhanced"
+          test "$(git -C "$RUNNER_TEMP/cursor-byok-enhanced" rev-parse HEAD)" = f29af4b05c3b932be77b3069d19638c9f7769e6d

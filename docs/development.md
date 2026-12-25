@@ -67,8 +67,8 @@
 `scripts/build-native.sh`：
 
 ```text
-1. 准备固定标签源码：复用或浅克隆 engine-0.2.66 到 ~/.cache/cursor-bridge-engine/sources/<tag>
-2. 校验 HEAD == 33d6e30a6ff0de75215af66a4ef6821b242b944c
+1. 准备固定标签源码：复用或浅克隆 engine-0.2.67 到 ~/.cache/cursor-bridge-engine/sources/<tag>
+2. 校验 HEAD == f29af4b05c3b932be77b3069d19638c9f7769e6d
 3. cargo build --release --locked -p cursor-server --bin cursor-magpie-bridge
    （target 位于 ~/.cache/cursor-bridge-engine/target/<platform>，依赖跨发版复用）
 4. 复制到 bin/，校验 --version 与 integrity.json 的 engineVersion 一致
@@ -181,8 +181,8 @@ cargo fmt --all && cargo clippy -p cursor-server --all-targets -- -D warnings
 cargo test -p cursor-server
 
 # 2. 提交、提升引擎版本并打标签
-git tag -a engine-0.2.66 -m "cursor-byok-enhanced engine 0.2.66"
-git push origin main engine-0.2.66
+git tag -a engine-0.2.67 -m "cursor-byok-enhanced engine 0.2.67"
+git push origin main engine-0.2.67
 
 # 3. 回到本仓库更新四个构建脚本与 CI 的固定标签/commit
 #    scripts/build-native*.sh、.github/workflows/test.yml
@@ -230,6 +230,19 @@ node test/manual-lifecycle.mjs
 ```sh
 node test/harness/random-ops.mjs --seed=7 --steps=50 --out=/tmp/random-ops
 ```
+
+夜间场景（issue #62 批次 3）位于 `test/nightly/`：使用真实引擎二进制（`CURSOR_BRIDGE_ENGINE_BIN` → 本机已安装版本 → 本机构建缓存），缺二进制时真实引擎场景标记 skipped。CI 通过 `node test/nightly/fetch-engine.mjs <dir>` 按 `integrity.json` 下载并校验（输出可执行文件路径）。
+
+```sh
+# 运行全部夜间场景并写出 reports/nightly/nightly-report.{json,md}
+CURSOR_BRIDGE_ENGINE_BIN=/path/to/cursor-magpie-bridge node test/nightly/run-all.mjs --out=reports/nightly
+# 只跑单个场景
+node test/nightly/run-all.mjs --only=real-engine-injection --out=reports/nightly
+# 按 integrity.json 下载并校验当前平台引擎（夜间流水线同款）
+node test/nightly/fetch-engine.mjs /tmp/nightly-engine
+```
+
+隔离 CA 约定：`CURSOR_BRIDGE_NIGHTLY_CA_DIR` 指向含 `ca/ca.crt` 与 `ca/ca.key` 的预置目录（CI 生成并在 macOS 加入系统钥匙串信任）；macOS 本机自动复用已受信的桥接 CA；Linux 在隔离数据目录写入 `ca/trusted.json`；均不存在时执行 `--init-ca`（macOS 未受信时引擎会拒绝启动，属预期）。
 
 ## 调试
 

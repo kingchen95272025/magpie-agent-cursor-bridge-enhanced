@@ -7,10 +7,12 @@
 | 文件 | 用途 |
 |---|---|
 | `env.mjs` | `createIsolatedEnvironment(t)`：临时 home/root/settings，设置 `CURSOR_BRIDGE_ROOT` / `CURSOR_BRIDGE_HOME` / `CURSOR_BRIDGE_SETTINGS` 与平台变量（Windows `APPDATA`/`LOCALAPPDATA`、XDG），结束时自动恢复并清理；`writeSettings(env, settings)` 写入临时 `bridge-settings` 夹具 |
-| `mock-gateway.mjs` | `createMockGateway({models, delayMs, status, failFirst})`：模拟 Magpie 网关（`GET /v1/models`），用于跨层与随机操作测试 |
+| `mock-gateway.mjs` | `createMockGateway({models, delayMs, status, failFirst})`：模拟 Magpie 网关（`GET /v1/models`）与 OpenAI Responses 流式端点（`POST /v1/responses`，脚本化 `textReply` / `errorReply` / `heartbeatOnlyReply` / `heartbeatThenTextReply` / `usageOnlyReply` / `midStreamDisconnectReply` / `stallReply`，记录请求与响应脚本，`pushResponse` 追加脚本） |
 | `fake-engine.mjs` | `fakeEngine(options)`：与 `lib/supervisor.js` 契约一致的假子进程（ready 行、stderr、kill、退出行为） |
 | `write-counter.mjs` | `createWriteCounter()`：带唯一编号的模拟写入计数（`record` / `count` / `assertOnce` / `assertAllOnce`），用于消息不丢、不重复执行断言 |
 | `random-ops.mjs` | 随机操作测试骨架：种子 PRNG、`runScenario`（记录 opIndex + roll 事件序列）、`replayEvents`（确定性回放）、`minimizeFailure`（失败序列自动收缩为最小复现）、CLI 与示例动作池 |
+| `connect-client.mjs` | 最小 Connect/protobuf 客户端：`startRun`（BidiAppend + RunSSE、KV 自动 ACK、`dropAfterMs` 断流、`reconnectAfterMs` 重连）、`cancelRun`、`httpRequest`、`modelHash`，解码文本/工具轮结束/追加消息/摘要/KV/EndStream |
+| `engine-runtime.mjs` | `resolveEngineBinary`（`CURSOR_BRIDGE_ENGINE_BIN` → 本机安装 → 构建缓存）、`prepareEngineData`（隔离 CA 准备）、`writeConnection`、`initCa`、`startEngine`（ready 解析、stderr 尾部、优雅/强杀停止） |
 
 ## 用法
 
@@ -62,5 +64,7 @@ if (!result.ok) {
 已修复并加入自动化：
 盲区（本轮未覆盖及原因）：
 ```
+
+夜间跨层场景位于 `test/nightly/`（入口 `node test/nightly/run-all.mjs --out=reports/nightly`，单个场景加 `--only=<id>`），使用 `connect-client.mjs` + `engine-runtime.mjs` + `mock-gateway.mjs` 驱动真实引擎；报告生成与脱敏在 `test/nightly/report.mjs`。
 
 完整矩阵、基线与批次计划见 [`docs/test-blueprint.md`](../../docs/test-blueprint.md)。

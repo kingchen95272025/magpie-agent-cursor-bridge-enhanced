@@ -128,6 +128,10 @@
 | 失效模型隔离：选中模型从目录消失时降级为空选择（保留目录/官方模型），引擎与代理继续运行，`status.warning` + `model-selection` 诊断 hint 提示到 Magpie → Agents 重选，恢复后清除（issue #62 批次 2） | ✅ 0.3.31（引擎 0.2.66） |
 | 取消后不再派发审批等待超时结果：Auto-Review 分类器等待期间 Stop 后，分类器超时/返回的 fail-closed 审批不再派发工具（引擎 `RunHandle::cancellation_token` + `start_batch` 取消检查） | ✅ 0.3.31（引擎 0.2.66） |
 | 清理预览口径对齐：手动 `traces` 清理为全量（`cutoff: null`，与 `cleanDatabase` 一致），`targetBytes` 非 sessions 返回 0；P0 回归用例（A1/A3/A4/B1/B2/B3/B5/B6/C3/C4）与 `assert_database_integrity` 完整性夹具 | ✅ 0.3.31（引擎 0.2.66） |
+| 夜间跨层场景与报告（`test/nightly`）：真实引擎注入矩阵（C3/C4）、三对照（C1/C5）、重启恢复（B5/B6）、SSH 模拟断连（C6）、两执行页并发（A5）、清理长稳（B8）、随机操作种子（F2）；JSON/MD 报告脱敏并附未测项与最小复现 | ✅ 0.3.32（引擎 0.2.67） |
+| 测试用回环官方上游 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`（仅 loopback `http://`，非回环启动前拒绝），供跨层三对照与诊断 | ✅ 0.3.32（引擎 0.2.67） |
+| 引擎层夜间注入/并发/长稳用例：`fault_matrix`（重试/超时/心跳/断流/TTFR）、`three_way`、`multi_window`、`long_session`、迁移中断长版；`cargo test -- --ignored` 运行 | ✅ 0.3.32（引擎 0.2.67） |
+| 夜间流水线：桥接 `nightly.yml`（ubuntu-latest + macos-15-intel）与引擎 `nightly.yml`（ubuntu-22.04 + macos-15-intel），常规 + `--ignored`，报告与日志 artifacts | ✅ 0.3.32（引擎 0.2.67） |
 
 ## 运行模式、安装与升级
 

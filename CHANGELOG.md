@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.32（引擎 0.2.67：回环测试官方上游、夜间故障注入/长稳测试与夜间流水线；桥接侧新增跨层夜间场景与报告）
+
+- **引擎 0.2.67（五平台重建）**：
+  - 新增 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`（仅 `http://` 回环 `127.0.0.1` / `localhost` / `[::1]`，无认证/查询/片段；非回环或非法地址启动前拒绝）把官方透传指向本地模拟上游；`CursorHarness::set_official_upstream` 同步本地 router fallback 与 MITM 代理的 `CursorProxy`，未设置时保持 `https://api2.cursor.sh`。单测 `official_upstream_override_accepts_only_plain_loopback_http`。
+  - 新增 `tests/support/mock_provider.rs`（本地 HTTP/SSE 模拟上游：状态码、延迟、SSE 注释心跳、逐条事件、usage/done、中途断流、无首包 `Stall`，记录请求方法/路径/查询/头/正文）与 `tests/support/nightly.rs`（真实 `ProviderRouter` 装配、`/__byok-api__/runs` 探测、Connect Run 辅助、`target/nightly-reports/*.json` 写入）。
+  - 新增 `tests/three_way.rs`（C1/C5：同一探针组三路径对照，透传方法/路径/查询/头/正文与 429 透传、注入延迟 vs 额外耗时、BYOK 工具清单、401 分类、实际 HTTP 版本）、`tests/fault_matrix.rs`（C3/C4：快速 5 项 + `#[ignore]` 3 项覆盖 408/429/500/502/503 重试、持续 503 止于 9 次、中途断流保留部分输出、无首包超时、仅心跳空闲超时、心跳不计入 TTFR、仅 usage/done）、`tests/multi_window.rs`（A5 两窗口 steer/steer/cancel/重发编号恰一次；A8 父 Run + 后台 Shell + 兄弟会话交错归属与 `/runs` 峰值/归零）、`tests/long_session.rs`（B1/B2/B3 两轮自动压缩跨 Store 重开、双图根压缩+重开 blob 哈希一致、B5 pending 工具跨两次重开）、`store/migrations.rs` 长版（迁移 8–13 各阶段中断恢复保留 100 条消息与检查点、新版本库 999 打开被拒绝）。
+  - 新增 `.github/workflows/nightly.yml`（每日 schedule + `workflow_dispatch`；`ubuntu-22.04` + `macos-15-intel`；常规 `cargo test -p cursor-server` + `-- --ignored`；日志与 `target/nightly-reports/*.json` artifacts）。
+- **桥接侧：夜间场景、夹具与报告（issue #62 批次 3）**：
+  - `test/harness/connect-client.mjs`：最小 Connect/protobuf 客户端（BidiAppend + RunSSE、KV 自动 ACK、断流/重连/取消、`modelHash`、HTTP 探测）；`test/harness/mock-gateway.mjs` 扩展 `/v1/responses` SSE 脚本（`textReply`/`errorReply`/`heartbeatOnlyReply`/`heartbeatThenTextReply`/`usageOnlyReply`/`midStreamDisconnectReply`/`stallReply`、响应头立即刷新、请求与响应脚本记录）；`test/harness/engine-runtime.mjs`（引擎二进制解析、`prepareEngineData` 隔离 CA、启动/重启/停止与 stderr 尾部）。
+  - `test/nightly/run-all.mjs` + `report.mjs`：七个跨层场景顺序执行、JSON/MD 报告（脱敏、摘要、样本、未测项、失败最小复现）、`$GITHUB_STEP_SUMMARY` 追加、失败退出码 1；`test/nightly/fetch-engine.mjs` 按 `integrity.json` 下载并校验引擎资产。
+  - 场景：`real-engine-injection`（C3/C4：正常 TTFR 拆分、429 重试一次、401 快速失败、中途断流部分输出、仅 usage/done、心跳不计 TTFR）、`three-way`（C1/C5：官方直连 / 回环透传 / BYOK 同一探针组 + 后端 HTTP/1.1 与 MITM 代理 h1/h2 ALPN）、`real-engine-restart`（B5/B6：SIGTERM 重启续聊保留历史、SIGKILL 后再续聊、`quick_check` 与外键干净、Run 报告跨重启可查）、`ssh-reconnect`（C6：SSH 隧道管理器断连退避重连与单进程约束、传输断开取消 + 重发同消息幂等不重复、上游/客户端/桥接分层诊断）、`control-concurrency`（A5：两执行页并发状态读取与队列 edit/cancel/reorder/send-now/interrupt，计数恰一次、409 保留）、`cleanup-soak`（B8：保留天数边界 + 共享 blob/edges 保留、并发写入下清理、retention worker SIGKILL 后重试、lite 运行零新增/零增长）、`random-ops`（F2：4 个种子 × 60 步回放与最小化）。
+  - 新增 `.github/workflows/nightly.yml`（每日 schedule + `workflow_dispatch`，`ubuntu-latest` + `macos-15-intel`：下载并校验引擎资产、生成并信任隔离 CA、全量单测、夜间场景、报告 artifacts）；新增 `test/nightly.test.js`（6 项夹具单测）。
+- **文档**：`docs/test-blueprint.md` 新增 §14 批次 3 实施记录；`docs/development.md` 增夜间命令与引擎引脚；`test/harness/README.md`、`docs/capabilities.md`、`README.md` 同步。
+- **测试**：桥接 `node --test test/*.test.js` 551 项（522 通过、29 平台跳过、0 失败）；引擎 `cargo fmt --check` / `cargo clippy -p cursor-server --all-targets -- -D warnings` / `cargo test -p cursor-server` 512 项 / `-- --ignored` 7 项全绿；本机 7 个夜间场景全部通过（真实引擎 0.2.67，约 36 秒）。
+- **版本**：插件 0.3.32；引擎 0.2.67（五平台重建，`integrity.json` `engineVersion` 0.2.67、资产指向 `v0.3.32`）。
+- 版本号升至 0.3.32。
+
 ## 0.3.31（引擎 0.2.66：取消后不再派发审批等待超时结果、P0 回归用例与完整性夹具；桥接侧修复失效模型隔离、修正清理预览口径并补 C7/E6/预览一致性测试）
 
 - **引擎 0.2.66（五平台重建）**：
