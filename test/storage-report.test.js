@@ -7,7 +7,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform from '../lib/platform.js';
-import {previewCleanup, readOccupancy} from '../control/database.js';
+import {previewCleanup, readOccupancy, cleanDatabase} from '../control/database.js';
 import {createControlServer} from '../control/server.js';
 import {version} from '../version.js';
 
@@ -92,14 +92,15 @@ test('previewCleanup counts sessions, traces, all and vacuum rows without writin
 
   const traces = await previewCleanup(dbPath, {scope: 'traces', olderThanDays: 5, now});
   assert.equal(traces.backupRecommended, false);
+  assert.equal(traces.cutoff, null, 'manual traces cleanup drains the whole call log');
   assert.deepEqual(traces.willDelete, {
-    llm_calls: 1,
-    cursor_run_traces: 1,
+    llm_calls: 2,
+    cursor_run_traces: 2,
     llm_call_requests: 1,
     llm_call_response_chunks: 1,
     cursor_run_trace_artifacts: 1
   });
-  assert.equal(traces.rowsToDelete, 5);
+  assert.equal(traces.rowsToDelete, 7);
 
   const all = await previewCleanup(dbPath, {scope: 'all', now});
   assert.equal(all.vacuum, true);
@@ -126,11 +127,12 @@ test('previewCleanup validates arguments and estimates a targetBytes budget', {s
   const expectedDays = Math.max(1, Math.ceil((now - Math.floor(old / DAY) * DAY) / DAY));
   const tracesTarget = await previewCleanup(dbPath, {scope: 'traces', targetBytes: 1, now});
   assert.equal(tracesTarget.targetBytes, 1);
-  assert.equal(tracesTarget.suggestedOlderThanDays, expectedDays);
-  assert.ok(tracesTarget.notes.some((note) => note.includes('targetBytes')));
+  assert.equal(tracesTarget.suggestedOlderThanDays, 0, 'traces cleanup is whole-scope, no day threshold');
+  assert.ok(tracesTarget.notes.some((note) => note.includes('清空全部调用日志')));
 
   const sessionsTarget = await previewCleanup(dbPath, {scope: 'sessions', targetBytes: 1, now});
   assert.equal(sessionsTarget.suggestedOlderThanDays, expectedDays);
+  assert.ok(sessionsTarget.notes.some((note) => note.includes('targetBytes')));
 
   const vacuumTarget = await previewCleanup(dbPath, {scope: 'vacuum', targetBytes: 1, now});
   assert.equal(vacuumTarget.suggestedOlderThanDays, 0);
@@ -144,6 +146,25 @@ test('previewCleanup validates arguments and estimates a targetBytes budget', {s
   assert.equal(missing.exists, false);
   assert.equal(missing.rowsToDelete, 0);
   assert.ok(missing.notes.length > 0);
+});
+
+test('previewCleanup matches the rows a real cleanup removes', {skip: SKIP}, async (t) => {
+  const {dbPath: sessionsDb} = seedDatabase(t);
+  const sessionsPreview = await previewCleanup(sessionsDb, {scope: 'sessions', olderThanDays: 5});
+  const sessionsCleaned = await cleanDatabase(sessionsDb, {scope: 'sessions', olderThanDays: 5, vacuum: false});
+  for (const [table, rows] of Object.entries(sessionsPreview.willDelete)) {
+    assert.equal(sessionsCleaned.counts[table] || 0, rows, `sessions preview must match the cleaned ${table} rows`);
+  }
+  assert.equal(sessionsCleaned.counts.conversations, sessionsPreview.willDelete.conversations);
+  assert.equal(sessionsCleaned.check, 'ok');
+
+  const {dbPath: tracesDb} = seedDatabase(t);
+  const tracesPreview = await previewCleanup(tracesDb, {scope: 'traces', olderThanDays: 5});
+  const tracesCleaned = await cleanDatabase(tracesDb, {scope: 'traces', olderThanDays: 5, vacuum: false});
+  for (const [table, rows] of Object.entries(tracesPreview.willDelete)) {
+    assert.equal(tracesCleaned.counts[table] || 0, rows, `traces preview must match the cleaned ${table} rows`);
+  }
+  assert.equal(tracesCleaned.check, 'ok');
 });
 
 test('readOccupancy reports a file-level breakdown across managed paths', (t) => {

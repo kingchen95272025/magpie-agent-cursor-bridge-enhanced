@@ -71,7 +71,7 @@
 | 语言/运行时 | Node >= 20（本机 v24.18.0），`type: module` | Rust workspace（`server`、`apps/desktop`、`crates/semble-core`、`support/benchmarks/semble`） |
 | 测试入口 | `node --test test/*.test.js` | `cargo test --workspace --all-targets` |
 | 数据库落点 | `<config>/data/bridge.db`（经 `CURSOR_BYOK_DATA_DIR=<root>/data` 传给引擎） | `server/src/bin/cursor-magpie-bridge.rs` 连接 `root.join("bridge.db")` |
-| 版本契约 | `version.js`、`package.json`、`integrity.json` 三者一致；引擎 pin `engineVersion`、`engineAssets` 与 `platforms` 各平台摘要 | 引擎标签 `engine-0.2.65`，由桥接 `integrity.json` 与 CI 校验 |
+| 版本契约 | `version.js`、`package.json`、`integrity.json` 三者一致；引擎 pin `engineVersion`、`engineAssets` 与 `platforms` 各平台摘要 | 引擎标签 `engine-0.2.66`，由桥接 `integrity.json` 与 CI 校验 |
 
 ### 3.2 桥接层测试资产
 
@@ -422,7 +422,7 @@
 | 批次 | 内容 | 覆盖矩阵 | 主要产出 | 验收标准 |
 |---|---|---|---|---|
 | **批次 1 · 测试与诊断基座** ✅ | 按 Run ID 导出脱敏时间线（引擎接口 + 桥接入口/CLI）；占用明细与清理预览接口设计/实现；共享测试夹具（隔离环境、mock 上游、假引擎、唯一编号写入夹具）；随机操作骨架与探索记录模板；修复 `manual-lifecycle.mjs` 过时断言（2026-12-25 已完成，见[§12 实施记录](#12-批次-1-实施记录)） | 交付要求（Run ID）、E4、F2 基础、A1/A6 夹具 | 新接口与脚本、夹具模块、模板 | 样例 Run 可导出合规 JSON；预览不执行；种子回放可用 |
-| **批次 2 · P0 跨层回归进 PR CI** | 补齐 A/B/C 缺口中的确定性用例：唯一编号模拟写入、审批等待 Stop、压缩后续聊、Fork 纯文本、升级中断恢复、历史完整性巡检、目录失效模型隔离；桥接侧 C7/C8/C9/E6/E7 单元；P0 最小集纳入 Tier 0；引擎 CI 增夜间平台扩展 | A1–A4、A6、B1–B5、B7、B8、C2、C3、C4、C7、C8、C9、E6、E7 | P0 最小回归集、CI 更新 | Tier 0 全绿且时长在预算内；P0 最小集可重复通过 |
+| **批次 2 · P0 跨层回归进 PR CI** ✅ | 补齐 A/B/C 缺口中的确定性用例：唯一编号模拟写入、审批等待 Stop、压缩后续聊、Fork 纯文本、升级中断恢复、历史完整性巡检、目录失效模型隔离；桥接侧 C7/C8/C9/E6/E7 单元；P0 最小集纳入 Tier 0；引擎 CI 增夜间平台扩展（2026-12-25 已完成，见[§13 批次 2 实施记录](#13-批次-2-实施记录)） | A1–A4、A6、B1–B5、B7、B8、C2、C3、C4、C7、C8、C9、E6、E7 | P0 最小回归集、CI 更新 | Tier 0 全绿且时长在预算内；P0 最小集可重复通过 |
 | **批次 3 · 故障注入与夜间长稳** | 三对照脚本（C1）、429/5xx/无首包/仅心跳/半途断流注入矩阵（C3/C4）、HTTP 版本与工具可用性（C5）、SSH 模拟断连（C6）、多窗口并发（A5/A8）、长会话/含图/重启恢复/升级中断长版（B1/B2/B3/B5/B6/B8）、新增夜间 workflow 与报告产物 | C1–C6、A5、A8、B 长版 | 夜间流水线、注入脚本、报告 artifacts | 夜间连续跑通；失败可定位并附最小复现 |
 | **批次 4 · 流畅度与磁盘基线** | D1–D6 采样与报告脚本；E1–E8 固定负载与时间断点；容量预算与日志/诊断/临时文件上限实现；清理预览接入控制台；跨版本对比报告 | D1–D6、E1–E8 | 基线报告（JSON+MD）、容量预算实现 | 报告字段齐全（含未测项）；清理释放与预测一致；无界增长项清零 |
 | **批次 5 · 探索性测试轮** | 按 F1–F4 逐方向开展：安装/首次配置/迁移/卸载端到端；随机操作多轮（随机种子）；边界条件清单；长期累积回落测量；发现问题单独立项并回挂 #62，修复后入回归 | F1–F4 | 探索记录、问题清单与新 issue、回归用例 | 每轮有场景/发现/盲区记录；确认缺陷有最小复现 |
@@ -507,3 +507,56 @@
 - 容量预算与日志/诊断/临时文件上限实现、固定负载与 24h 磁盘基线属于批次 4。
 - 未回帖 issue #62（按用户选择，后续批次统一回复）。
 - 版本号/CHANGELOG/引擎 pin 未改动，待发版门禁确认后按发版流程统一更新（预计引擎 0.2.65 / 插件 0.3.30）。
+
+## 13. 批次 2 实施记录
+
+**完成日期**：2026-12-25。范围按批准方案执行（引擎新增测试与夹具；桥接修复 C2 并补 C7/B8/E4/E6 测试）；实施中发现一个引擎 P0 缺陷并一并修复（见 A2）。
+
+### 引擎层（`cursor-byok-enhanced`）
+
+| 矩阵 | 落点 | 内容 |
+|---|---|---|
+| A1 | `tests/conversation_delivery.rs` | `concurrent_sessions_keep_numbered_followups_isolated`：会话 A 两次编号 follow-up（u-a1/u-a2）与会话 B 一次（u-b1）分别落入各自请求历史，`WriteCounter` 断言每个编号 appended 恰一次、不串会话；末尾 `assert_database_integrity` |
+| A2 | `tests/auto_review.rs` | `cancel_while_the_auto_review_classifier_is_pending_stops_without_dispatching_tools`：分类器挂起（`magpie_timeout_seconds: 1`、不重试）时发送 CancelAction → run 以 `canceled` 结束且**不派发** Shell；**发现并修复缺陷**：此前取消后分类器超时仍会派发工具 |
+| A3 | `tests/resume_and_cancel.rs` | 现有 `cancel_settles_pending_round_and_stale_resume_skips_replay` 接入 `WriteCounter`：客户端收到 exec 后记一次写入，取消结算 + 恢复不重放 → 计数恰为 1 |
+| A4 | `tests/error_lifecycle.rs` | `cancel_during_generation_then_resending_the_message_completes_fresh`：响应挂起时取消 → 以相同消息重发 → 新 run 仅输出新内容、provider 请求数 2 |
+| B1/B3 | `tests/compaction.rs` | `compacted_history_survives_follow_up_and_a_store_reopen`：自动压缩 → 续聊 → 关闭连接池并重开同一数据库 → 再续聊；摘要保留、400K 原文不复活、`assert_database_integrity` |
+| B2 | `tests/image_history.rs` | 降级组合（按方案允许）：`image_history_continues_across_two_turns_without_kv_fetches` 双图历史 + 两轮纯文本续聊、零 KV GET、两图均到达模型；**压缩 + 图片**组合未做（留批次 3 长版） |
+| B4 | 已有覆盖 | `image_history.rs::forked_history_with_cursor_uint8array_image_root_reaches_the_model` 已直接覆盖 #48 回归（含图 fork 历史 + 纯文本追问）；批次 2 未重复新增 |
+| B5 | `tests/checkpoint_recovery.rs` | `pending_tool_round_resumes_after_the_store_is_reopened`：staged pending 工具 → 关闭 store 池并重开同一 DB + 新 registry → resume 先派发 pending 工具再调模型完成；`assert_database_integrity` |
+| B6 | `src/store/migrations.rs` | `upgrade_after_an_interrupted_migration_stage_completes_and_keeps_rows`：迁移仅到 v8 的旧库（含已插入会话/消息）→ `run` 继续到 v14，数据保留、新列存在、外键检查干净 |
+| B7 | `tests/support/fixtures.rs` | 新增 `assert_database_integrity(&Store)`（`foreign_key_check` + `quick_check` + 悬空 `blob_edges` 检查），接入 A1/B1/B2/B5/C3/C4 用例与 `harness_support` smoke |
+| C3 | `tests/error_lifecycle.rs`、`src/run/model_cycle.rs` | 429 重试一次后完成（`rate_limited_provider_retries_once_and_completes`，含一次 5 秒重试延迟）；401 立即失败不重试（`rejected_provider_request_fails_fast_without_retry`）；单测补 429/5xx/408 可重试与 401/403/404/422 快速失败 |
+| C4 | `src/provider/event.rs`、`tests/error_lifecycle.rs` | `is_valid_response_event` 单测（transport 标记/用量/完成不计入，内容事件计入）；`heartbeat_only_streams_do_not_produce_a_visible_response`（仅标记/用量/完成无文本输出，有 TextDelta 才有可见响应） |
+| C2（跨层支撑） | 桥接降级后的连接格式由真实引擎验证（见下） | — |
+| C8/C9/E7 | 已有覆盖登记 | C8：`install.test.js` 激活失败回滚、`auto-setup.test.js` 下载重试、`control.test.js` update worker 超时；C9：`supervisor.test.js` 停止还原顺序与关闭期失败、`cursor-agent.test.js` env 往返；E7：`supervisor.test.js` lite 跳过清理、`timeline.test.js` lite 不写盘、引擎 lite 单测 |
+
+**A2 发现的引擎缺陷与修复**（超出原「引擎不改产品代码」范围，按规范一并修复）：
+
+- **现象**：Auto-Review 分类器挂起时用户按 Stop（CancelAction），run 以 `canceled` 结束，但分类器超时后的 fail-closed 手动审批结果仍会继续派发工具（`ExecServerMessage`）给客户端。
+- **修复**：`server/src/run/handle.rs` 增加 `RunHandle::cancellation_token()`（克隆取消令牌）；`server/src/cursor/tools/mod.rs` 的 `ToolDispatcher::start_batch` 增加 `cancelled: &(dyn Fn() -> bool + Send + Sync)`，在工具循环入口及 `review_call` 返回后检查取消，已取消则中止批次不再派发；`server/src/cursor/conversation/output.rs` 在派发工具批次前取 run 取消令牌传入。分类器等待本身仍按其 deadline 结束（取消不会立即中断 classify，后续可再优化）。
+- **配套**：`tools/mod.rs` 与 `tests/tool_round.rs` 的现有 `start_batch` 调用同步补 `&|| false`。
+
+### 桥接层（本仓库）
+
+| 矩阵 | 落点 | 内容 |
+|---|---|---|
+| C2 | `lib/config.js`、`lib/supervisor.js`、`control/diagnostics.js`、`control/server.js` | 新增 `resolveStaleSelection(raw)`：目录非空且选中模型不在目录时返回 `{text: {...model: ''}, model}`；supervisor 捕获 `selected model missing from catalogue` 后改用降级连接（model 置空、保留 gateway/key/目录），引擎与代理保持运行、官方与其它 Magpie 模型继续可用，`status` 带稳定 warning（`selected model missing from catalogue: <model>; reselect the model in Magpie → Agents (other models and official models remain available)`），恢复有效选择后 warning 清除且不重启引擎；`HINTS` 新增 `model-selection`；`buildDiagnostics` 对 `status.warning` 也做分类 |
+| C2 测试 | `test/config.test.js`、`test/supervisor.test.js`、`test/diagnostics.test.js`、`test/control.test.js` | 降级函数单测；supervisor 失效模型保持 connected + warning + 恢复清除；diagnostics hint 文案；`/api/diagnostics` 从 `status.json` warning 生成 hint |
+| C7 | `test/supervisor.test.js` | `a restarted engine publishes its new proxy and backend addresses`：崩溃重启后发布新 proxy/backend 端口、`reconcileAgentsWindow` 收到新地址、旧地址不残留（harness 增加 `reconcileAgentsWindow`/自定义 proxy/backend 支持） |
+| B8 / E4 | `test/storage-report.test.js`、`control/database.js` | `previewCleanup matches the rows a real cleanup removes`：sessions/traces 预览的 `willDelete` 与 `cleanDatabase` 实际 `counts` 逐表一致；**修正 preview 口径**：手动 traces 清理为全量（与 `buildTracesScript` 一致），`cutoff` 返回 null、非 sessions 的 `targetBytes` 建议为 0，并补充各范围 notes |
+| E6 | `test/database.test.js` | `session cleanup keeps attachments shared across branches and their edges`：清理旧会话后共享 blob、`blob_edges` 与引用它们的 trace artifact 保留；随后 traces 清理只删 artifact，blob/edges 仍在，外键干净 |
+| C8/C9/E7 | 已有覆盖登记 | 同引擎层表格（桥接侧既有测试）；未新增 |
+
+### 验证结果
+
+- 桥接：`node --test test/*.test.js` **545 项：516 通过、29 平台跳过、0 失败**（原 538 项 + 新增 7 项）。
+- 引擎：`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings` 通过；`cargo test -p cursor-server` **503 项全部通过**（原 489 项 + 新增 14 项）；clippy + 全量测试约 112 秒（本机缓存热）。
+- 隔离真实引擎验证（release 0.2.65 + 临时数据目录 + 本机已信任 CA）：`resolveStaleSelection` 生成的降级连接（`model: ''`、保留 2 个模型目录）可被真实引擎接受——`ready.models = 2`、proxy/backend 就绪、`GET /__byok-api__/runs` 返回 200。
+
+### 未做 / 后续
+
+- B2 的「图片历史 + 上下文压缩」组合留待批次 3 长版；C5/C6 与三对照脚本体在批次 3。
+- 控制台 UI 入口、容量预算、流畅度/磁盘基线在批次 4；探索轮在批次 5。
+- C8/C9 的完整真机端到端（含真实客户端与 Remote SSH）在批次 3 与发版前抽测。
+- 引擎产品代码在批次 2 发生了修复（A2），发版需引擎新版本（预计 0.2.66，五平台重建）与插件 0.3.31；待发版门禁确认。

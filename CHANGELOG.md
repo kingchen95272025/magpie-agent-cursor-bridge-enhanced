@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.31（引擎 0.2.66：取消后不再派发审批等待超时结果、P0 回归用例与完整性夹具；桥接侧修复失效模型隔离、修正清理预览口径并补 C7/E6/预览一致性测试）
+
+- **引擎 0.2.66（五平台重建）**：
+  - 修复（issue #62 批次 2 A2）：Auto-Review 分类器挂起期间收到 CancelAction 后，分类器超时/返回的 fail-closed 审批结果仍会派发工具。`RunHandle::cancellation_token` + `ToolDispatcher::start_batch(..., cancelled)`（工具循环入口与 `review_call` 返回后检查取消，已取消即停止派发）+ `output.rs` 传入 run 取消令牌；`tools/mod.rs` 与 `tests/tool_round.rs` 现有调用补 `&|| false`。分类器等待本身仍按其 deadline 结束。新增 `tests/auto_review.rs::cancel_while_the_auto_review_classifier_is_pending_stops_without_dispatching_tools`。
+  - 测试与夹具（14 项）：A1 `concurrent_sessions_keep_numbered_followups_isolated`、A3 取消结算 + `WriteCounter`、A4 `cancel_during_generation_then_resending_the_message_completes_fresh`、B1/B3 `compacted_history_survives_follow_up_and_a_store_reopen`、B2 `image_history_continues_across_two_turns_without_kv_fetches`、B5 `pending_tool_round_resumes_after_the_store_is_reopened`、B6 `upgrade_after_an_interrupted_migration_stage_completes_and_keeps_rows`、C3 429 重试/401 快速失败（含 `model_cycle` 单测）、C4 `is_valid_response_event` 单测与 `heartbeat_only_streams_do_not_produce_a_visible_response`、`fixtures::assert_database_integrity`（`foreign_key_check` + `quick_check` + 悬空 `blob_edges`）接入新增用例。
+- **桥接侧：失效模型隔离（C2，issue #62）**：
+  - `lib/config.js` 新增 `resolveStaleSelection(raw)`：目录非空且选中模型不在目录时返回 `{text: {...model:''}, model}`；`lib/supervisor.js` 捕获 `selected model missing from catalogue` 后改用降级连接（保留 gateway/key/完整目录）继续运行，引擎与代理不停止、官方与其它 Magpie 模型保持可用，`status` 带稳定 `warning` 提示 `selected model missing from catalogue: <model>; reselect the model in Magpie → Agents (other models and official models remain available)`，恢复有效选择后 warning 清除且不重启引擎；`validate()` 严格校验不变。
+  - `control/diagnostics.js` 新增 `model-selection` hint（提示到 Magpie → Agents 重新选择）；`control/server.js` 的诊断包也会对 `status.warning` 做归类。
+- **桥接侧：清理预览口径修正（B8/E4）**：
+  - `previewCleanup` 的 `traces` 范围与 `cleanDatabase` 的 `buildTracesScript` 对齐（手动 traces 清理为全量、`cutoff: null`），`targetBytes` 对非 `sessions` 范围返回建议 0，并补充各范围 `notes`；新增 `previewCleanup` 与真实 `cleanDatabase` 计数逐表一致的测试。
+- **新增桥接测试**：`test/supervisor.test.js`（重启后发布新 proxy/backend 且 `reconcileAgentsWindow` 收到新地址、失效模型告警与恢复）、`test/config.test.js`、`test/diagnostics.test.js`、`test/control.test.js`（status.warning 归类）、`test/database.test.js`（分支共享附件 + `blob_edges` 保留）、`test/storage-report.test.js`（预览与清理一致）。
+- **文档**：`docs/test-blueprint.md` 批次 2 标记完成并新增 §13 实施记录；`docs/capabilities.md` 与 `README.md` 版本同步。
+- **测试**：桥接 `node --test test/*.test.js` 545 项（516 通过、29 平台跳过、0 失败）；引擎 `cargo fmt --check` / `cargo clippy -D warnings` / `cargo test -p cursor-server` 全绿（503 项）；`resolveStaleSelection` 降级连接经真实引擎（升级前 0.2.65）启动验证 `ready.models=2`、`/__byok-api__/runs` 200。
+- **版本**：插件 0.3.31；引擎 0.2.66（五平台重建，`integrity.json` `engineVersion` 0.2.66、资产指向 `v0.3.31`）。
+- 版本号升至 0.3.31。
+
 ## 0.3.30（引擎 0.2.65：按 Run 导出诊断接口与测试夹具；桥接侧新增按 Run ID 导出脱敏时间线、占用明细与清理预览、测试夹具与随机操作骨架、issue #62 测试蓝图）
 
 - **引擎 0.2.65（五平台重建）**：

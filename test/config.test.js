@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {validate,gatewayModels,standbyConnection,resolveConnection,magpieGatewayBase,chooseConnection,chooseConnectionText,MAGPIE_AGENT_KEY} from '../lib/config.js';
+import {validate,gatewayModels,standbyConnection,resolveConnection,resolveStaleSelection,magpieGatewayBase,chooseConnection,chooseConnectionText,MAGPIE_AGENT_KEY} from '../lib/config.js';
 import {connect,agent} from '../agent.js';
 import {version} from '../version.js';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -39,6 +39,21 @@ test('resolveConnection stays in standby only while Magpie has no models',()=>{
   // An explicit disable is always a disconnect.
   const off=JSON.stringify({...c,enabled:false});
   assert.equal(resolveConnection(off,{gateway,empty:true}),off);
+});
+test('resolveStaleSelection drops only the stale selection and keeps the catalogue',()=>{
+  const stale=JSON.stringify({...c,model:'removed/model',models:[{id:'provider/model'},{id:'provider/other'}]});
+  const degraded=resolveStaleSelection(stale);
+  assert.ok(degraded);
+  assert.equal(degraded.model,'removed/model');
+  assert.deepEqual(JSON.parse(degraded.text),{...c,model:'',models:[{id:'provider/model'},{id:'provider/other'}]});
+  assert.doesNotThrow(()=>validate(JSON.parse(degraded.text)));
+  // Nothing to degrade: a valid selection, an empty selection, an empty
+  // catalogue, a disabled connection or malformed JSON.
+  assert.equal(resolveStaleSelection(JSON.stringify(c)),null);
+  assert.equal(resolveStaleSelection(JSON.stringify({...c,model:''})),null);
+  assert.equal(resolveStaleSelection(JSON.stringify({...c,model:'missing',models:[]})),null);
+  assert.equal(resolveStaleSelection(JSON.stringify({...c,enabled:false,model:'missing'})),null);
+  assert.equal(resolveStaleSelection('{'),null);
 });
 test('magpieGatewayBase takes the port from gateway.json and probes loopback only',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cursor-bridge-gateway-'));

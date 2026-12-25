@@ -10,7 +10,7 @@ const BASE_SETTINGS={runMode:'default',subagentMode:'async',refreshSeconds:15,ga
 // A ChildProcess-shaped fake: the supervisor only needs stdout/stderr, once(),
 // kill(), pid and the exitCode/signalCode contract. Ready is emitted on the
 // next tick so the readline interface is attached first.
-function fakeEngine({ready=true,exitEarly=false,onKill,stderr=''}) {
+function fakeEngine({ready=true,exitEarly=false,onKill,stderr='',proxy='http://127.0.0.1:58160',backend='http://127.0.0.1:53902'}) {
   const child=new EventEmitter();
   child.stdout=new PassThrough();
   child.stderr=new PassThrough();
@@ -36,7 +36,7 @@ function fakeEngine({ready=true,exitEarly=false,onKill,stderr=''}) {
       child.emit('exit',1,null);
       return;
     }
-    if(ready) child.stdout.write(JSON.stringify({event:'ready',proxy:'http://127.0.0.1:58160',backend:'http://127.0.0.1:53902'})+'\n');
+    if(ready) child.stdout.write(JSON.stringify({event:'ready',proxy,backend})+'\n');
   });
   return child;
 }
@@ -54,6 +54,8 @@ function harness(options={}) {
         ready:options.ready??true,
         exitEarly:options.exitEarly??false,
         stderr:options.stderr??'',
+        proxy:options.proxy?.(state),
+        backend:options.backend?.(state),
         onKill:(signal)=>{events.push(['kill',signal]);state.kills.push(signal);}
       });
       state.children.push(child);
@@ -79,6 +81,7 @@ function harness(options={}) {
     reconcileOrca:options.reconcileOrca,
     orcaIntervalMs:options.orcaIntervalMs??30*1000,
     reconcileExecutionService:options.reconcileExecutionService,
+    reconcileAgentsWindow:options.reconcileAgentsWindow,
     onEngineStderr:()=>{},
     wait:async(ms)=>{
       if(ms===1) loopTicks+=1;
@@ -130,6 +133,66 @@ test('a valid connection starts the engine and publishes the proxy',async()=>{
   // applyProxy() makes the second call a no-op, so only the value matters.
   assert.deepEqual([...new Set(h.state.proxies)],['http://127.0.0.1:58160']);
   assert.deepEqual(h.state.effective,[{models:[{id:'m'}]}]);
+});
+
+test('a stale selected model keeps the engine and proxy with a reselect warning',async()=>{
+  const stale=JSON.stringify({enabled:true,gateway:'http://127.0.0.1:3425/v1',key:'test-only',model:'removed-model',models:[{id:'m'}]});
+  const h=harness({maxTicks:2,connection:()=>stale});
+  await h.supervisor.run();
+  assert.equal(h.state.spawns.length,1,'the engine starts from the degraded connection');
+  assert.ok(!h.state.publishes.some(entry=>entry.state==='error'),'the stale selection is not a connection error');
+  const connected=h.state.publishes.filter(entry=>entry.state==='connected');
+  assert.ok(connected.length>=1);
+  assert.equal(connected[0].model,null,'the stale selection is dropped');
+  assert.match(String(connected[0].warning||''),/selected model missing from catalogue: removed-model/);
+  assert.match(String(connected[0].warning||''),/reselect/);
+  assert.match(String(connected[0].warning||''),/official models remain available/);
+  assert.deepEqual(h.state.effective[0],{models:[{id:'m'}]},'the catalogue is kept');
+
+  // Once a valid model is selected again the warning clears without a restart.
+  const fixed=JSON.stringify({enabled:true,gateway:'http://127.0.0.1:3425/v1',key:'test-only',model:'m',models:[{id:'m'}]});
+  const h2=harness({
+    maxTicks:3,
+    connection:(state)=>state.publishes.some(entry=>entry.state==='connected')?fixed:stale,
+    isEnding:(state)=>state.publishes.filter(entry=>entry.state==='connected'&&!entry.warning).length>=1
+  });
+  await h2.supervisor.run();
+  const states=h2.state.publishes.filter(entry=>entry.state==='connected');
+  assert.match(String(states[0].warning||''),/selected model missing/);
+  assert.equal(states.at(-1).warning,undefined,'the warning clears after a valid selection returns');
+  assert.equal(states.at(-1).model,'m');
+  assert.equal(h2.state.spawns.length,1,'catalogue hot-swap instead of an engine restart');
+});
+
+test('a restarted engine publishes its new proxy and backend addresses',async()=>{
+  const seen=[];
+  const h=harness({
+    maxTicks:5,
+    proxy:(state)=>state.spawns.length?'http://127.0.0.1:58161':'http://127.0.0.1:58160',
+    backend:(state)=>state.spawns.length?'http://127.0.0.1:53903':'http://127.0.0.1:53902',
+    reconcileAgentsWindow:({proxy,backend})=>{seen.push(`${proxy}|${backend}`);},
+    wait:async(ms,state,{advance})=>{
+      advance(20000);
+      if(state.children.length===1&&state.spawns.length===1&&!state.crashed){
+        state.crashed=true;
+        const child=state.children[0];
+        child.exitCode=1;
+        child.emit('exit',1,null);
+      }
+    },
+    isEnding:(state,tick)=>tick>=3
+  });
+  await h.supervisor.run();
+  assert.equal(h.state.spawns.length,2,'the crashed engine is replaced');
+  const connected=h.state.publishes.filter(entry=>entry.state==='connected');
+  assert.equal(connected[0].proxy,'http://127.0.0.1:58160');
+  assert.equal(connected[0].backend,'http://127.0.0.1:53902');
+  assert.equal(connected.at(-1).proxy,'http://127.0.0.1:58161');
+  assert.equal(connected.at(-1).backend,'http://127.0.0.1:53903');
+  // The Agents Window reconcile hook receives the restarted engine's new
+  // addresses on the next loop pass (the crash itself reports nulls).
+  assert.ok(seen.includes('http://127.0.0.1:58161|http://127.0.0.1:53903'));
+  assert.deepEqual([...new Set(h.state.proxies)],['http://127.0.0.1:58160','http://127.0.0.1:58161']);
 });
 
 test('execution service reconcile runs on every loop pass with current settings',async()=>{

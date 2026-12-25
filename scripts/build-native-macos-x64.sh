@@ -12,7 +12,7 @@ if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
   exit 1
 fi
 rustup target list --installed | grep -qx x86_64-apple-darwin || rustup target add x86_64-apple-darwin
-source_dir="$(engine_ensure_source engine-0.2.65 ce1af41fc692e5c52c216a452894760009d0da71)"
+source_dir="$(engine_ensure_source engine-0.2.66 33d6e30a6ff0de75215af66a4ef6821b242b944c)"
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
   CARGO_TARGET_DIR="$(engine_target_dir darwin-x64)"
   export CARGO_TARGET_DIR

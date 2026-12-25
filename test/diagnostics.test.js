@@ -149,6 +149,14 @@ test('classify recognises a route wait timeout from the engine log', () => {
   assert.match(hints[0].hint, /20 秒/);
 });
 
+test('classify points a stale selected model to the Magpie model picker', () => {
+  const hints = classify('WARN selected model missing from catalogue: group/opus; reselect the model in Magpie → Agents (other models and official models remain available)');
+  assert.deepEqual(hints.map((hint) => hint.id), ['model-selection']);
+  assert.match(hints[0].label, /选中模型/);
+  assert.match(hints[0].hint, /Magpie → Agents 重新选择/);
+  assert.match(hints[0].hint, /其他模型与官方模型仍可用/);
+});
+
 test('extractAssociations summarises engine request, conversation and tool-call ids', () => {
   const log = [
     '2026-12-19T03:37:44.946740Z  INFO cursor_server::api::cursor::handlers: bidi append received request_id=4d25a379-137a-44e1-ba08-0478a48a3f4b conversation_id=74719174-27f0-41ab-a5f0-108d3bda6c02 action=user_message',

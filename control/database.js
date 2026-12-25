@@ -1237,13 +1237,14 @@ export async function previewCleanup(dbPath, {
     const roundScope = `(SELECT round_id FROM tool_rounds WHERE run_id IN ${runScope})`;
     willDelete.tool_round_calls = await countPreviewRows(dbPath, 'tool_round_calls', `round_id IN ${roundScope}`, tables);
   } else if (scope === 'traces') {
-    const callsWhere = `created_at_ms < ${cutoff}`;
-    const tracesWhere = `received_at_ms < ${cutoff}`;
-    willDelete.llm_calls = await countPreviewRows(dbPath, 'llm_calls', callsWhere, tables);
-    willDelete.cursor_run_traces = await countPreviewRows(dbPath, 'cursor_run_traces', tracesWhere, tables);
-    willDelete.llm_call_requests = await countPreviewRows(dbPath, 'llm_call_requests', `call_id IN (SELECT call_id FROM llm_calls WHERE ${callsWhere})`, tables);
-    willDelete.llm_call_response_chunks = await countPreviewRows(dbPath, 'llm_call_response_chunks', `call_id IN (SELECT call_id FROM llm_calls WHERE ${callsWhere})`, tables);
-    willDelete.cursor_run_trace_artifacts = await countPreviewRows(dbPath, 'cursor_run_trace_artifacts', `request_id IN (SELECT request_id FROM cursor_run_traces WHERE ${tracesWhere})`, tables);
+    // Manual traces cleanup drains the whole call log and trace tables (see
+    // buildTracesScript: cutoff is null), matching cleanDatabase instead of
+    // the age-based online retention.
+    willDelete.llm_calls = await countPreviewRows(dbPath, 'llm_calls', '', tables);
+    willDelete.cursor_run_traces = await countPreviewRows(dbPath, 'cursor_run_traces', '', tables);
+    willDelete.llm_call_requests = await countPreviewRows(dbPath, 'llm_call_requests', 'call_id IN (SELECT call_id FROM llm_calls)', tables);
+    willDelete.llm_call_response_chunks = await countPreviewRows(dbPath, 'llm_call_response_chunks', 'call_id IN (SELECT call_id FROM llm_calls)', tables);
+    willDelete.cursor_run_trace_artifacts = await countPreviewRows(dbPath, 'cursor_run_trace_artifacts', 'request_id IN (SELECT request_id FROM cursor_run_traces)', tables);
   } else if (scope === 'all') {
     for (const table of CLEANUP_ALL_ORDER) {
       if (tables.has(table)) willDelete[table] = await countPreviewRows(dbPath, table, '', tables);
@@ -1256,11 +1257,13 @@ export async function previewCleanup(dbPath, {
   let suggestedOlderThanDays = null;
   if (target > 0) {
     const needed = Math.max(0, target - freelistBytes);
-    if (scope === 'vacuum' || needed === 0) {
+    if (scope !== 'sessions' || needed === 0) {
+      // traces, all and vacuum clean whole tables regardless of age, so no
+      // retention day threshold applies.
       suggestedOlderThanDays = 0;
     } else {
       let accumulated = 0;
-      for (const entry of await dailyDeleteBytes(dbPath, scope, tables)) {
+      for (const entry of await dailyDeleteBytes(dbPath, 'sessions', tables)) {
         accumulated += entry.bytes;
         if (accumulated >= needed) {
           suggestedOlderThanDays = Math.max(1, Math.ceil((now - entry.dayStart) / 86400000));
@@ -1272,12 +1275,15 @@ export async function previewCleanup(dbPath, {
   const notes = [];
   if (!effectiveVacuum) notes.push('未选择 VACUUM：删除后的空闲页会被后续写入复用，文件不会立即缩小');
   if (freelistBytes > 0) notes.push(`当前空闲页约 ${freelistBytes} 字节，VACUUM 可回收这部分空间`);
-  if (target > 0) notes.push('targetBytes 估算按内容字节与 UTC 日边界近似，实际释放取决于页利用率与是否执行 VACUUM');
+  if (scope === 'traces') notes.push('traces 清理会清空全部调用日志与请求追踪（不受保留天数影响）');
+  if (scope === 'all') notes.push('all 清理会清空全部运行时会话与遥测数据（保留配置表）');
+  if (scope === 'sessions') notes.push('sessions 按会话最后更新时间清理，只删除超过保留天数且非活跃的会话');
+  if (target > 0 && scope === 'sessions') notes.push('targetBytes 估算按内容字节与 UTC 日边界近似，实际释放取决于页利用率与是否执行 VACUUM');
   return {
     exists: true,
     scope,
     olderThanDays: days,
-    cutoff: scope === 'sessions' || scope === 'traces' ? cutoff : null,
+    cutoff: scope === 'sessions' ? cutoff : null,
     vacuum: effectiveVacuum,
     willDelete,
     rowsToDelete,

@@ -1771,6 +1771,10 @@ export function createControlServer({
       for (const hint of classify(entry.text)) hints.set(hint.id, hint);
     }
     const runtime = readJson(p.status) || {};
+    // A live warning in status.json (stale selected model, gateway outage) is
+    // not always repeated in the log tails; classify it as well so the
+    // diagnostics bundle always carries the actionable hint.
+    for (const hint of classify(typeof runtime.warning === 'string' ? runtime.warning : '')) hints.set(hint.id, hint);
     const connected = ['connected', 'standby'].includes(runtime.state);
     let cursorProxy = null;
     try {

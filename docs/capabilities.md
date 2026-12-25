@@ -125,6 +125,9 @@
 | 按 Run ID 导出脱敏时间线：`GET /__byok-api__/runs/{run_id}`、`GET/POST /api/diagnostics` 带 `run`、`bridge.js run-report <run_id>`（引擎 0.2.65；正文与工具参数/结果不外带） | ✅ 0.3.30（引擎 0.2.65） |
 | 磁盘占用明细与清理预览：`readOccupancy`（数据库/日志/诊断/备份/缓存/旧引擎/临时文件）+ 只读 `GET /api/database/cleanup/preview`（删除行数、VACUUM 估算、targetBytes 建议） | ✅ 0.3.30（引擎 0.2.65） |
 | 测试夹具与随机操作骨架：`test/harness/`（隔离环境、模拟网关、假引擎、唯一编号写入计数、种子回放与失败最小化）；issue #62 测试蓝图 `docs/test-blueprint.md` | ✅ 0.3.30（引擎 0.2.65） |
+| 失效模型隔离：选中模型从目录消失时降级为空选择（保留目录/官方模型），引擎与代理继续运行，`status.warning` + `model-selection` 诊断 hint 提示到 Magpie → Agents 重选，恢复后清除（issue #62 批次 2） | ✅ 0.3.31（引擎 0.2.66） |
+| 取消后不再派发审批等待超时结果：Auto-Review 分类器等待期间 Stop 后，分类器超时/返回的 fail-closed 审批不再派发工具（引擎 `RunHandle::cancellation_token` + `start_batch` 取消检查） | ✅ 0.3.31（引擎 0.2.66） |
+| 清理预览口径对齐：手动 `traces` 清理为全量（`cutoff: null`，与 `cleanDatabase` 一致），`targetBytes` 非 sessions 返回 0；P0 回归用例（A1/A3/A4/B1/B2/B3/B5/B6/C3/C4）与 `assert_database_integrity` 完整性夹具 | ✅ 0.3.31（引擎 0.2.66） |
 
 ## 运行模式、安装与升级
 

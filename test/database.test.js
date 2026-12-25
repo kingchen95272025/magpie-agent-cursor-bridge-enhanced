@@ -266,6 +266,25 @@ test('session cleanup removes old conversations and keeps shared blobs', {skip: 
   assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
 });
 
+test('session cleanup keeps attachments shared across branches and their edges', {skip: SKIP}, async (t) => {
+  const {dbPath} = fakeDatabase(t);
+  const result = await cleanDatabase(dbPath, {scope: 'sessions', olderThanDays: 5, vacuum: false});
+  assert.equal(result.counts.conversations, 1);
+  // Attachments shared by the removed and the kept conversation stay, and so
+  // do the edges plus the trace artifact that still references them.
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM blobs;'))[0].n), 2);
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM blob_edges;'))[0].n), 1);
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM cursor_run_trace_artifacts a JOIN blobs b ON b.blob_id = a.blob_id;'))[0].n), 1);
+  assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
+
+  // A later trace cleanup removes only the artifact row; shared blobs stay.
+  const traces = await cleanDatabase(dbPath, {scope: 'traces', vacuum: false});
+  assert.equal(traces.counts.cursor_run_trace_artifacts, 1);
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM blobs;'))[0].n), 2);
+  assert.equal(Number(JSON.parse(query(dbPath, 'SELECT COUNT(*) AS n FROM blob_edges;'))[0].n), 1);
+  assert.equal(query(dbPath, 'PRAGMA foreign_key_check;').trim(), '');
+});
+
 test('trace cleanup removes call logs but keeps conversations', {skip: SKIP}, async (t) => {
   const {dbPath} = fakeDatabase(t);
   const result = await cleanDatabase(dbPath, {scope: 'traces', vacuum: false});

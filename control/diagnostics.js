@@ -369,6 +369,12 @@ const HINTS = [
     hint: 'Magpie 网关不可达或鉴权失败。确认 Magpie 正在运行，并在 Agents 页面重新连接模型。'
   },
   {
+    id: 'model-selection',
+    pattern: /selected model missing from catalogue/i,
+    label: '选中模型已不在目录',
+    hint: 'Magpie 目录中已没有当前选中的模型（可能已下架或改名）；桥接已忽略该选择并继续运行，其他模型与官方模型仍可用。请到 Magpie → Agents 重新选择模型后重连。'
+  },
+  {
     id: 'protocol',
     pattern: /not part of the captured protocol|BidiAppend contains no AgentClientMessage|failed to decode|decode error/i,
     label: '协议不匹配',

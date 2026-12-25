@@ -481,6 +481,34 @@ test('diagnostics include a reconnect timeline, request associations and remote 
   assert.ok(diagnostics.hints.some((hint) => hint.id === 'route-timeout'));
 });
 
+test('diagnostics classify a stale selected model warning from status.json', async (t) => {
+  const home = fakeHome(t);
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const root = platformModule.pathsFor(home).config;
+  const statusFile = path.join(root, 'status.json');
+  const status = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+  status.warning = 'selected model missing from catalogue: group/opus; reselect the model in Magpie → Agents (other models and official models remain available)';
+  fs.writeFileSync(statusFile, JSON.stringify(status));
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(resolve);
+  }));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+
+  const diagnostics = JSON.parse((await request(port, {path: '/api/diagnostics', headers})).body);
+  const hint = diagnostics.hints.find((entry) => entry.id === 'model-selection');
+  assert.ok(hint, 'the live status warning becomes an actionable hint without a log line');
+  assert.match(hint.hint, /Magpie → Agents 重新选择/);
+});
+
 test('control settings validate and are written to the bridge root', async (t) => {
   const home = fakeHome(t);
   const previous = process.env.CURSOR_BRIDGE_HOME;
