@@ -1,0 +1,320 @@
+{
+  "schema": 1,
+  "kind": "disk-baseline",
+  "generatedAt": "2026-12-25T16:41:47.982Z",
+  "platform": "linux-x64",
+  "environment": {
+    "pluginVersion": "0.3.33",
+    "engineVersion": "0.2.67",
+    "os": "linux",
+    "arch": "x64",
+    "node": "v20.20.2"
+  },
+  "metrics": {
+    "capacity": {
+      "trimmedLogs": [
+        {
+          "name": "supervisor.log",
+          "beforeBytes": 3145728,
+          "keptBytes": 1048576
+        },
+        {
+          "name": "execution-service.log",
+          "beforeBytes": 2097152,
+          "keptBytes": 1048576
+        }
+      ],
+      "diagnostics": {
+        "kept": 3,
+        "deleted": 3,
+        "freedBytes": 614400
+      },
+      "tempDumps": {
+        "kept": 20,
+        "deleted": 5
+      },
+      "freedBytes": 3765248
+    },
+    "lite": {
+      "turns": 3,
+      "baselineFiles": 34,
+      "added": [],
+      "grown": []
+    },
+    "e1": {
+      "round": {
+        "turns": 8,
+        "durationMs": 16522
+      },
+      "before": {
+        "dbBytes": 274432,
+        "walBytes": 0,
+        "blobsBytes": 0,
+        "blobsRows": 0,
+        "messages": 0,
+        "checkpoints": 0,
+        "llmCalls": 0,
+        "occupancyTotal": 308167,
+        "occupancyItems": [
+          {
+            "id": "database",
+            "bytes": 307200,
+            "files": 3
+          },
+          {
+            "id": "engine-log",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "supervisor-log",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "execution-service-log",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "diagnostics",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "backups",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "ca",
+            "bytes": 967,
+            "files": 3
+          },
+          {
+            "id": "releases",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "engine-cache",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "temp-dumps",
+            "bytes": 0,
+            "files": 0
+          }
+        ]
+      },
+      "after": {
+        "dbBytes": 1101824,
+        "walBytes": 0,
+        "blobsBytes": 549491,
+        "blobsRows": 59,
+        "messages": 19,
+        "checkpoints": 20,
+        "llmCalls": 11,
+        "occupancyTotal": 1135559,
+        "occupancyItems": [
+          {
+            "id": "database",
+            "bytes": 1134592,
+            "files": 3
+          },
+          {
+            "id": "engine-log",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "supervisor-log",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "execution-service-log",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "diagnostics",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "backups",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "ca",
+            "bytes": 967,
+            "files": 3
+          },
+          {
+            "id": "releases",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "engine-cache",
+            "bytes": 0,
+            "files": 0
+          },
+          {
+            "id": "temp-dumps",
+            "bytes": 0,
+            "files": 0
+          }
+        ]
+      },
+      "delta": {
+        "dbBytes": 827392,
+        "walBytes": 0,
+        "blobsBytes": 549491,
+        "blobsRows": 59,
+        "messages": 19,
+        "checkpoints": 20,
+        "llmCalls": 11,
+        "occupancyTotal": 827392
+      },
+      "rounding": "linear extrapolation from one measured round at the measured cadence",
+      "roundsPerHour": 217.9,
+      "rate": {
+        "dbBytesMBPerRound": 0.789,
+        "walBytesMBPerRound": 0,
+        "blobsBytesMBPerRound": 0.524,
+        "occupancyTotalMBPerRound": 0.789
+      },
+      "projections": {
+        "dbBytes": {
+          "hours1": 171.93,
+          "hours8": 1375.439,
+          "hours24": 4126.316
+        },
+        "walBytes": {
+          "hours1": 0,
+          "hours8": 0,
+          "hours24": 0
+        },
+        "blobsBytes": {
+          "hours1": 114.183,
+          "hours8": 913.462,
+          "hours24": 2740.386
+        },
+        "occupancyTotal": {
+          "hours1": 171.93,
+          "hours8": 1375.439,
+          "hours24": 4126.316
+        }
+      }
+    },
+    "e2": {
+      "preview": {
+        "scope": "traces",
+        "rowsToDelete": 11,
+        "estimatedReclaimBytes": 0,
+        "willDelete": {
+          "llm_calls": 11,
+          "cursor_run_traces": 0,
+          "llm_call_requests": 0,
+          "llm_call_response_chunks": 0,
+          "cursor_run_trace_artifacts": 0
+        }
+      },
+      "actual": {
+        "counts": {
+          "cursor_run_trace_artifacts": 0,
+          "cursor_run_traces": 0,
+          "llm_call_requests": 0,
+          "llm_call_response_chunks": 0,
+          "llm_calls": 11
+        },
+        "beforeBytes": 1101824,
+        "afterBytes": 1093632,
+        "releasedBytes": 8192,
+        "check": "ok"
+      },
+      "predictedVsActualBytes": 8192,
+      "note": "preview.estimatedReclaimBytes counts pages already on the freelist before deletion; pages freed by the deletes are released by VACUUM and show up in actual.releasedBytes.",
+      "occupancyAfterCleanup": [
+        {
+          "id": "database",
+          "bytes": 1093632,
+          "files": 1
+        },
+        {
+          "id": "engine-log",
+          "bytes": 0,
+          "files": 0
+        },
+        {
+          "id": "supervisor-log",
+          "bytes": 0,
+          "files": 0
+        },
+        {
+          "id": "execution-service-log",
+          "bytes": 0,
+          "files": 0
+        },
+        {
+          "id": "diagnostics",
+          "bytes": 0,
+          "files": 0
+        },
+        {
+          "id": "backups",
+          "bytes": 0,
+          "files": 0
+        },
+        {
+          "id": "ca",
+          "bytes": 967,
+          "files": 3
+        },
+        {
+          "id": "releases",
+          "bytes": 0,
+          "files": 0
+        },
+        {
+          "id": "engine-cache",
+          "bytes": 0,
+          "files": 0
+        },
+        {
+          "id": "temp-dumps",
+          "bytes": 0,
+          "files": 0
+        }
+      ]
+    },
+    "lowDisk": {
+      "readonlyBackup": {
+        "rejected": true,
+        "error": "Error: stepping, unable to open database: /tmp/cursor-bridge-nightly-L50UJY/config/data/backups-ro/bridge-2026-12-25T16-41-47-926Z-sessions-9350207c.db (14)",
+        "quickCheck": "ok"
+      },
+      "tmpfs": {
+        "error": "Error: stepping, database or disk is full (13)",
+        "quickCheck": "ok",
+        "mounted": true
+      }
+    },
+    "softLimit": {
+      "limitMB": 0.05,
+      "enforced": true,
+      "beforeBytes": 1093632,
+      "afterBytes": 811008,
+      "callsRemoved": 0,
+      "sessionsRemoved": 1
+    }
+  },
+  "baselineComparison": {
+    "available": false,
+    "changes": []
+  }
+}

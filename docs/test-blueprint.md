@@ -671,7 +671,8 @@ C6 行为记录：真实引擎中 RunSSE 传输断开触发 `TransportCommand::D
 
 ### 夜间流水线与首次远端运行修复
 
-- 桥接 nightly 首次远端运行：Linux 作业通过（修复 `cleanup-soak` 并发写入 `.timeout 10000`，commit `aa466b8`）；macOS 场景因 `prepareEngineData` 未读取 `CURSOR_BRIDGE_NIGHTLY_CA_DIR` 生成未受信 CA 失败，修复为读取 `process.env` 并在 workflow 校验钥匙串指纹（commit `c66d2d1`）；发现 runner 上 `security add-trusted-cert -k login.keychain-db` 会等待交互挂起，改为仅系统钥匙串 + sudo。引擎 nightly ubuntu-22.04 作业通过（常规 + `--ignored`），macOS 作业排队后被取消（runner 容量，待复测）；引擎 CI push 的 macOS 桌面 clippy 因 `macos-latest` 容量取消，已改 `macos-15-intel`（commit `4f634ef`，CI 通过）。
+- 桥接 nightly 首次远端运行：Linux 作业通过（修复 `cleanup-soak` 并发写入 `.timeout 10000`，commit `aa466b8`）；macOS 场景因 `prepareEngineData` 未读取 `CURSOR_BRIDGE_NIGHTLY_CA_DIR` 生成未受信 CA 失败，修复为读取 `process.env` 并在 workflow 校验钥匙串指纹（commit `c66d2d1`）；发现 runner 上 `security add-trusted-cert -k login.keychain-db` 会等待交互挂起，改为仅系统钥匙串 + sudo；batch 4 首次偏远运行再次暴露执行状态大库未遵循 Linux XDG 目录（`performance-baseline` 失败），修复后 **nightly run `51816026558`（commit `1204525`）在 darwin-x64 与 linux-x64 双平台全绿**（单测 + 9 场景）。Linux 作业的 E5 tmpfs ENOSPC 实测生效（备份报 `database or disk is full (13)`，原库 `quick_check=ok`）；darwin-x64 按约定记未测。已提交 `test/nightly/baselines/{darwin-arm64,darwin-x64,linux-x64}/{performance,disk}.json` 初始基线。
+- 引擎 nightly：ubuntu-22.04 作业通过（常规 + `--ignored`）；同批 macOS-15-intel 作业排队后被 runner 取消，已重新 dispatch（run `51815440309`，ubuntu 再次通过，macOS 复测中）；引擎 CI push 的 macOS 桌面 clippy 因 `macos-latest` 容量取消，已改 `macos-15-intel`（commit `4f634ef`，CI 通过）。
 - 桥接 `nightly.yml`：fetch 后复制引擎到包内 `bin/`、`hours` dispatch 输入（≤5h 真长跑）、作业 350 分钟超时。
 
 ### 验证结果
@@ -685,5 +686,5 @@ C6 行为记录：真实引擎中 RunSSE 传输断开触发 `TransportCommand::D
 - D2/D5 浏览器首屏与滚动帧耗时不在夜间自动采集（Tier 2 手动/CDP）。
 - 真实 8h/24h 断点不在 GitHub 宿主夜间内（6h 上限）：夜间为短负载实测 + 线性外推，真实长跑用本地 `scripts/disk-soak.mjs` 或 dispatch `hours ≤ 5h`。
 - macOS ENOSPC 未模拟（Linux tmpfs 尝试可用性取决于 runner 权限）；真实 Grok Build GUI 与 Remote SSH 真机仍属 Tier 2。
-- 引擎 nightly macOS 作业首次运行被 runner 取消，待下次调度/手动复测；Linux 基线文件（`baselines/linux-x64/`）待首次远端通过后提交。
+- Linux/macOS 平台基线文件已随夜间成功运行提交（`baselines/linux-x64/`、`baselines/darwin-x64/`）；引擎 nightly macOS 作业首次被 runner 取消，已重新 dispatch 复测中。
 - 批次 5 探索轮未开始；issue #62 未回帖。
