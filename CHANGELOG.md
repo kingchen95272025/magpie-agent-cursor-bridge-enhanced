@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.33（引擎 0.2.67 不变：流畅度与磁盘基线、容量预算与日志/诊断/临时文件上限、控制台占用明细/清理预览/按 Run 导出入口）
+
+- **容量预算与文件上限（issue #62 批次 4，E3/E8）**：
+  - 新增 `lib/capacity.js`：`trimLogFile`（copy-truncate 单代轮转，原 inode 截断，适配 launchd/systemd/子进程已打开的追加 fd）、`pruneDiagnostics`（按份数与总字节保留最新诊断包，最新一份始终保留）、`pruneTempDumps`（`$TMPDIR/bidi-dump-*.bin` 按 20 份 / 32MB / 7 天清理）、`pruneCapacity` 汇总与 `capacitySummaryLine`。
+  - 设置新增：`logsMaxMB`（默认 4，supervisor*.log 与 execution-service.log 各自上限）、`diagnosticsKeep`（默认 20）、`diagnosticsMaxMB`（默认 50）、`databaseSoftLimitMB`（默认 4096，0 关闭）；`bridge-settings` 校验与 `/api/settings` 回显同步。
+  - `bridge.js retain` / `lib/retention.js` 参数扩展为 `retain ROOT tracesDays sessionsDays [softLimitMB]`；`pruneDatabase(..., {softLimitMB})` 超限时先批量清空 traces，仍超则按最旧会话（每批 ≤10）继续删至回落到上限或批次预算，预算按已用页（`(pageCount-freelistCount)*pageSize`）+ WAL 计量，结果附 `softLimit` 摘要；worker 随后执行 `pruneCapacity` 并写入 `retention.json`。
+  - supervisor 启动时执行一次容量清理，周期 retention 在非 lite 模式始终运行（即使两个按天范围设为 0）；`execution-service` 启动前按 `logsMaxMB` 裁剪日志；`POST /api/diagnostics`（完整诊断包与按 Run 导出）写完后裁剪诊断包与临时文件并记录日志。
+- **控制台 UI**：
+  - 数据库管理卡片新增「磁盘占用明细」（`occupancy` 各类别大小/文件数与策略标签）与「清理预览」（范围/目标容量 → `GET /api/database/cleanup/preview` 展示将删除行数、预计释放、建议天数与说明，只读不执行）。
+  - 日志与诊断卡片新增「按 Run 导出脱敏时间线」输入框与导出按钮（`POST /api/diagnostics {run}`，显示保存路径，404/502 错误提示）。
+  - 设置表单新增容量字段（`logsMaxMB`、`diagnosticsKeep`、`diagnosticsMaxMB`、`databaseSoftLimitMB`）并纳入回填、保存与默认值。
+- **流畅度基线 D1–D6（`test/nightly/scenarios/performance-baseline.mjs`、`test/nightly/baseline.mjs`）**：
+  - D1 supervisor 冷启动总耗时与引擎 spawn→ready 拆分（3 样本）；D2 大库（1200 消息 + 200 工具轮 + 400 调用）执行状态冷开与 etag 轮询；D3 切换会话/子代理的 unchanged 复用；D4 10 轮 TTFR 拆分（注入 60/200ms 延迟与 300ms 心跳，`ttfb/ttft/ttfr/duration/overhead`、失败率）；D5 工具结果写库→状态接口可见耗时（轮询间隔单列）；D6 流内取消（connect-client 新增 `cancelAfterMs`）停止耗时与断流后同消息重试耗时；`/runs` 归零。
+  - 报告 `performance-baseline.{json,md}`（p50/p95/max、环境、未测项、基线对比）；初始基线提交 `test/nightly/baselines/darwin-arm64/performance.json`；基线文件缺失时仅报告不失败。
+- **磁盘基线 E1–E8（`test/nightly/disk-load.mjs`、`disk-baseline.mjs`、`scripts/disk-soak.mjs`）**：
+  - 固定负载：小回复、128KB 大回复、压缩触发（20K 模型窗口 + 50K 用量锚点）、引擎重启，共 8 轮；快照 `bridge.db`/WAL/blobs/消息/检查点/llm_calls 与 `readOccupancy` 全类别增量，输出 MB/轮、按测得节拍的 1/8/24h 线性外推（明确标注外推）；E2 `previewCleanup` 与 `cleanDatabase(traces + VACUUM)` 实测释放对比（逐表计数一致、预计释放口径差异附说明）与完整性校验；E3/E8 生成超限日志/诊断包/临时文件验证 `pruneCapacity`；E5 只读备份目录失败路径（清理被拒且库完好）+ Linux nightly 尝试 tmpfs 模拟 ENOSPC（无权限/非 Linux 记未测）；E7 lite 固定负载零新增/零增长；真实库验证 `databaseSoftLimitMB` 软上限；报告 `disk-baseline.{json,md}`，基线 `test/nightly/baselines/darwin-arm64/disk.json`。
+  - `scripts/disk-soak.mjs --hours=1|8|24`（可 `--rounds-per-hour` 控节奏）真实长跑并记录 1h/8h/24h 断点占用；`nightly.yml` 增加 `workflow_dispatch` `hours`（≤5h）执行真实长跑。
+- **夜间流水线与首次远端运行修复**：
+  - 桥接 `nightly.yml`：fetch 后将引擎复制到包内 `bin/`（D1 supervisor 使用）、`hours` 输入、作业超时 350 分钟、macOS CA 信任仅使用系统钥匙串（登录钥匙串在 runner 会挂起）并校验指纹；首次远端运行暴露并修复：`cleanup-soak` 并发写入 SQLite busy（`.timeout 10000`）、夜间场景默认 `env` 导致未读取 `CURSOR_BRIDGE_NIGHTLY_CA_DIR`（`prepareEngineData` 读取 `process.env` + 单测）。
+  - 引擎 CI `desktop-rust` 的 macOS 运行器由 `macos-latest` 改为 `macos-15-intel`（避开 arm64 排队取消；commit `4f634ef`）。
+- **测试**：新增 `test/capacity.test.js`（5 项：日志轮转、诊断包保留、临时转储、容量汇总、软上限 traces→最旧会话顺序）；扩展 `bridge-settings`/`retention`/`control`（诊断导出后裁剪 + UI 接线）/`nightly.test.js`（基线汇总与对比、固定负载脚本）与 `ui-css`；桥接全量 `node --test test/*.test.js` 561 项（532 通过、29 平台跳过、0 失败）；本机 9 个夜间场景全绿（真实引擎 0.2.67，约 93 秒）。
+- **文档**：`docs/test-blueprint.md` 批次 4 标记完成并新增 §15 实施记录；`docs/development.md` 夜间/基线/长跑命令；`test/harness/README.md`、`docs/capabilities.md`、`README.md` 同步。
+- **版本**：插件 0.3.33；引擎保持 0.2.67（无原生改动，`engineAssets` 沿用 `v0.3.32`）。
+- 版本号升至 0.3.33。
+
 ## 0.3.32（引擎 0.2.67：回环测试官方上游、夜间故障注入/长稳测试与夜间流水线；桥接侧新增跨层夜间场景与报告）
 
 - **引擎 0.2.67（五平台重建）**：

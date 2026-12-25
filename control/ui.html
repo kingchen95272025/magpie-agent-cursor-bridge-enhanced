@@ -178,6 +178,10 @@
             <span class="label">引擎日志上限<span class="tip" role="button" tabindex="0" aria-label="引擎日志上限说明" data-tip="engine.log 超过该大小时轮转。下次后台启动生效；轻量模式仅在错误时写入 engine.log。">?</span></span>
             <label class="field" for="logLimitMB"><input id="logLimitMB" type="number" min="1" max="64" step="1" inputmode="numeric" aria-label="引擎日志上限（MB）"><span class="unit">MB</span></label>
           </div>
+          <div class="setting">
+            <span class="label">后台/执行服务日志上限<span class="tip" role="button" tabindex="0" aria-label="后台与执行服务日志上限说明" data-tip="supervisor.log、supervisor-error.log 与 execution-service.log 各自超过该大小时轮转（保留最新一段到 .1）。下一轮容量清理或服务重启时生效。">?</span></span>
+            <label class="field" for="logsMaxMB"><input id="logsMaxMB" type="number" min="1" max="64" step="1" inputmode="numeric" aria-label="后台与执行服务日志上限（MB）"><span class="unit">MB</span></label>
+          </div>
         </div>
       </div>
 
@@ -191,6 +195,20 @@
           <div class="setting">
             <span class="label">历史会话保留<span class="tip" role="button" tabindex="0" aria-label="历史会话保留说明" data-tip="后台自动删除超过天数未更新的会话、消息与检查点；0 表示不自动清理。需要立即回收磁盘空间时，请使用下方「数据库管理」的手动清理。">?</span></span>
             <label class="field" for="sessionsRetentionDays"><input id="sessionsRetentionDays" type="number" min="0" max="3650" step="1" inputmode="numeric" aria-label="历史会话保留（天）"><span class="unit">天</span></label>
+          </div>
+        </div>
+        <div class="settings-row">
+          <div class="setting">
+            <span class="label">诊断包保留份数<span class="tip" role="button" tabindex="0" aria-label="诊断包保留份数说明" data-tip="data/diagnostics 下的诊断包与按 Run 导出文件按修改时间保留最新 N 份；超出时删除最旧文件并写入日志。">?</span></span>
+            <label class="field" for="diagnosticsKeep"><input id="diagnosticsKeep" type="number" min="1" max="200" step="1" inputmode="numeric" aria-label="诊断包保留份数"><span class="unit">份</span></label>
+          </div>
+          <div class="setting">
+            <span class="label">诊断包容量上限<span class="tip" role="button" tabindex="0" aria-label="诊断包容量上限说明" data-tip="data/diagnostics 下所有诊断包的总容量上限，超限时从最旧文件开始删除（最新一份始终保留）。">?</span></span>
+            <label class="field" for="diagnosticsMaxMB"><input id="diagnosticsMaxMB" type="number" min="1" max="1024" step="1" inputmode="numeric" aria-label="诊断包容量上限（MB）"><span class="unit">MB</span></label>
+          </div>
+          <div class="setting">
+            <span class="label">数据库容量软上限<span class="tip" role="button" tabindex="0" aria-label="数据库容量软上限说明" data-tip="bridge.db 已用空间（不含空闲页，加 WAL）超过该值时，后台清理先删除全部调用日志/trace，再按最旧顺序删除会话直到回落到上限内；释放的页会被后续写入复用，文件大小需手动清理/压缩才会缩小。0 表示关闭该预算。">?</span></span>
+            <label class="field" for="databaseSoftLimitMB"><input id="databaseSoftLimitMB" type="number" min="0" max="65536" step="1" inputmode="numeric" aria-label="数据库容量软上限（MB，0=关闭）"><span class="unit">MB</span></label>
           </div>
         </div>
       </div>
@@ -520,12 +538,33 @@
         <summary>近 7 天消息增长</summary>
         <div id="dbDaysBody"></div>
       </details>
+      <details id="dbOccupancyBox" class="db-sub" hidden>
+        <summary>磁盘占用明细<span class="hint" id="dbOccupancyHint"></span></summary>
+        <div id="dbOccupancyBody"></div>
+      </details>
 
       <div class="cleanup">
         <div class="cleanup-head">
           <h3>清理</h3>
           <span class="hint">清理会写入数据库；勾选压缩时会暂停桥接，完成后自动重启。</span>
         </div>
+        <div class="cleanup-row">
+          <div class="cleanup-copy">
+            <strong>清理预览</strong>
+            <span class="hint">只读统计将删除的行数与预计释放空间，不执行清理</span>
+          </div>
+          <div class="cleanup-controls">
+            <select id="previewScope" aria-label="清理预览范围">
+              <option value="traces">调用日志</option>
+              <option value="sessions">历史会话</option>
+              <option value="vacuum">仅压缩</option>
+              <option value="all">清空全部</option>
+            </select>
+            <label class="hint">目标 <input id="previewTargetMB" type="number" min="0" step="1" inputmode="numeric" aria-label="目标容量（MB，可选）" placeholder="—"> MB</label>
+            <button type="button" id="previewRun" class="ghost">计算预览</button>
+          </div>
+        </div>
+        <pre id="previewOutput" class="output" hidden></pre>
         <div class="cleanup-row">
           <div class="cleanup-copy">
             <strong>请求调用日志</strong>
@@ -733,6 +772,16 @@
         </select></label>
         <button id="logRefresh" class="ghost" type="button">读取日志</button>
         <button id="diagDownload" class="primary" type="button">导出诊断包</button>
+      </div>
+      <div class="cleanup-row">
+        <div class="cleanup-copy">
+          <strong>按 Run 导出脱敏时间线</strong>
+          <span class="hint">输入 Run ID（runs.run_id）导出该 Run 的聚合、时间线与关联日志（已脱敏）</span>
+        </div>
+        <div class="cleanup-controls">
+          <input id="diagRunId" class="diag-run-input" type="text" placeholder="run_id" autocomplete="off" spellcheck="false" aria-label="Run ID">
+          <button id="diagRunExport" class="ghost" type="button">导出 Run</button>
+        </div>
       </div>
       <div id="diagHints" class="diag-hints"></div>
       <pre id="diagOutput" class="output" hidden></pre>

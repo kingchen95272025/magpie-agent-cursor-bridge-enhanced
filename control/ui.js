@@ -158,6 +158,7 @@ Rules:
   let pollTimer = null;
   let lastOverview = null;
   let dbData = null;
+  let dbOccupancy = null;
   let dbLoading = false;
   let agentModels = {at: 0, models: null, connected: null};
   let pendingClean = null;
@@ -857,7 +858,7 @@ Rules:
     if (values?.showOfficialModels !== undefined) $('showOfficialModels').value = values.showOfficialModels ? 'on' : 'off';
     fillAgentReview(values?.agentReview);
     fillAutoReview(values?.autoReview);
-    for (const key of ['refreshSeconds', 'gatewayGraceSeconds', 'logLimitMB', 'tracesRetentionDays', 'sessionsRetentionDays']) {
+    for (const key of ['refreshSeconds', 'gatewayGraceSeconds', 'logLimitMB', 'logsMaxMB', 'diagnosticsKeep', 'diagnosticsMaxMB', 'databaseSoftLimitMB', 'tracesRetentionDays', 'sessionsRetentionDays']) {
       if (values?.[key] !== undefined) $(key).value = values[key];
     }
   }
@@ -1939,7 +1940,7 @@ Rules:
     }
     // Agent Review settings live in their own card and are saved there, so
     // this form never rewrites them.
-    for (const key of ['refreshSeconds', 'gatewayGraceSeconds', 'logLimitMB', 'tracesRetentionDays', 'sessionsRetentionDays']) {
+    for (const key of ['refreshSeconds', 'gatewayGraceSeconds', 'logLimitMB', 'logsMaxMB', 'diagnosticsKeep', 'diagnosticsMaxMB', 'databaseSoftLimitMB', 'tracesRetentionDays', 'sessionsRetentionDays']) {
       const raw = $(key).value.trim();
       if (raw !== '') body[key] = Number(raw);
     }
@@ -3035,6 +3036,8 @@ Rules:
       $('dbCategories').replaceChildren();
       $('dbConversations').hidden = true;
       $('dbDaysBox').hidden = true;
+      $('dbOccupancyBox').hidden = true;
+      $('dbOccupancyBody').replaceChildren();
       $('cleanCallsHint').textContent = '暂无数据库文件';
       updateDbControls();
       return;
@@ -3114,7 +3117,62 @@ Rules:
     const calls = rows.get('llm_calls')?.rows || 0;
     const traces = rows.get('cursor_run_traces')?.rows || 0;
     $('cleanCallsHint').textContent = `模型调用 ${numberText(calls)} 条 · 请求追踪 ${numberText(traces)} 条`;
+    renderOccupancy();
     updateDbControls();
+  }
+
+  function renderOccupancy() {
+    const box = $('dbOccupancyBox');
+    if (!box) return;
+    const occupancy = dbOccupancy;
+    const items = occupancy?.items || [];
+    box.hidden = !items.length;
+    if (!items.length) {
+      $('dbOccupancyHint').textContent = '';
+      $('dbOccupancyBody').replaceChildren();
+      return;
+    }
+    $('dbOccupancyHint').textContent = `总计 ${bytes(occupancy.totalBytes)} · ${items.length} 类`;
+    const policy = {manual: '手动清理', rotate: '自动轮转', prune: '自动剪枝', keep: '保留'};
+    const rows = items.map((entry) => [
+      {text: entry.label, title: entry.id},
+      entry.files > 1 ? `${bytes(entry.bytes)} · ${numberText(entry.files)} 个文件` : bytes(entry.bytes),
+      policy[entry.cleanup] || entry.cleanup || ''
+    ]);
+    $('dbOccupancyBody').replaceChildren(dbTable(['类别', '占用', '策略'], rows));
+  }
+
+  async function runCleanupPreview() {
+    const scope = $('previewScope').value;
+    const days = Number($('cleanDays').value) || 3;
+    const params = new URLSearchParams({
+      scope,
+      olderThanDays: String(days),
+      vacuum: scope === 'vacuum' || $('dbVacuum').checked ? '1' : '0'
+    });
+    const targetMB = Number($('previewTargetMB').value);
+    if (Number.isFinite(targetMB) && targetMB > 0) {
+      params.set('targetBytes', String(Math.round(targetMB * 1024 * 1024)));
+    }
+    const box = $('previewOutput');
+    box.hidden = false;
+    box.textContent = '正在计算清理预览（只读，不删除）…';
+    try {
+      const data = await api(`/api/database/cleanup/preview?${params.toString()}`);
+      const preview = data.preview || {};
+      const parts = Object.entries(preview.willDelete || {})
+        .filter(([, count]) => Number(count) > 0)
+        .map(([table, count]) => `${table} ${numberText(count)}`);
+      const lines = [
+        `范围：${preview.scope || scope} · 预计删除 ${numberText(preview.rowsToDelete || 0)} 行（${parts.join('、') || '无'}）`,
+        `预计释放：${bytes(preview.estimatedReclaimBytes || 0)}${preview.backupRecommended ? ' · 建议清理前备份' : ''}`,
+        preview.suggestedOlderThanDays ? `按目标容量建议清理天数：${preview.suggestedOlderThanDays} 天` : '',
+        ...(preview.notes || [])
+      ].filter(Boolean);
+      box.textContent = lines.join('\n');
+    } catch (error) {
+      box.textContent = `清理预览失败：${error.message}`;
+    }
   }
 
   async function loadDatabase({force = false, quiet = false, deep = false} = {}) {
@@ -3131,6 +3189,7 @@ Rules:
       if (deep) params.set('deep', '1');
       const query = params.toString();
       const data = await api(`/api/database${query ? `?${query}` : ''}`);
+      dbOccupancy = data.occupancy || null;
       renderDatabase(data.database);
     } catch (error) {
       $('dbState').textContent = '统计失败';
@@ -4269,6 +4328,24 @@ Rules:
     }
   }
 
+  async function exportRunReport() {
+    const runId = $('diagRunId').value.trim();
+    if (!runId) {
+      notice('请输入 Run ID（来自 runs.run_id）。', 'warning');
+      return;
+    }
+    $('diagState').textContent = '正在导出 Run 时间线…';
+    try {
+      const data = await api('/api/diagnostics', {method: 'POST', body: {run: runId}});
+      renderDiagHints(data.hints);
+      $('diagState').textContent = 'Run 时间线已保存';
+      notice(`Run 时间线已保存：${prettyPath(data.file)}（已脱敏）。`, 'ok');
+    } catch (error) {
+      $('diagState').textContent = 'Run 导出失败';
+      notice(`Run 时间线导出失败：${error.message}`, 'error');
+    }
+  }
+
   async function exportDiagnostics() {
     $('diagState').textContent = '正在生成诊断包…';
     try {
@@ -4570,6 +4647,8 @@ Rules:
     });
     $('logRefresh').addEventListener('click', loadLogs);
     $('diagDownload').addEventListener('click', exportDiagnostics);
+    $('diagRunExport').addEventListener('click', exportRunReport);
+    $('previewRun').addEventListener('click', runCleanupPreview);
     $('selftestRun').addEventListener('click', runSelfTestUI);
     for (const button of document.querySelectorAll('[data-clean]')) {
       button.addEventListener('click', () => showCleanupConfirm(button.dataset.clean));
@@ -4658,7 +4737,7 @@ Rules:
       if (button) saveModelRow(button.dataset.saveModel);
     });
     $('resetSettings').addEventListener('click', () => {
-      const defaults = lastOverview?.settings?.defaults || {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', showOfficialModels: false, refreshSeconds: 15, gatewayGraceSeconds: 60, logLimitMB: 4, tracesRetentionDays: 7, sessionsRetentionDays: 0};
+      const defaults = lastOverview?.settings?.defaults || {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', showOfficialModels: false, refreshSeconds: 15, gatewayGraceSeconds: 60, logLimitMB: 4, logsMaxMB: 4, diagnosticsKeep: 20, diagnosticsMaxMB: 50, databaseSoftLimitMB: 4096, tracesRetentionDays: 7, sessionsRetentionDays: 0};
       httpProtocolDirty = true;
       fillSettings(defaults);
       $('settingsHint').textContent = '已填入默认值，点击「保存」后生效';

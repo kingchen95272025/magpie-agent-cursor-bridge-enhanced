@@ -417,6 +417,7 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .cli-actions button.link:hover:not(:disabled) { border-color: var(--line-strong); background: var(--surface-3); }
 .cli-actions button.link:disabled { opacity: .55; }
 .diag-toolbar { flex-wrap: wrap; }
+.diag-run-input { width: 220px; height: 28px; }
 .diag-hints { display: flex; flex-direction: column; gap: 6px; }
 .selftest-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 #selftestResults:empty { display: none; }

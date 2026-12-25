@@ -231,16 +231,23 @@ node test/manual-lifecycle.mjs
 node test/harness/random-ops.mjs --seed=7 --steps=50 --out=/tmp/random-ops
 ```
 
-夜间场景（issue #62 批次 3）位于 `test/nightly/`：使用真实引擎二进制（`CURSOR_BRIDGE_ENGINE_BIN` → 本机已安装版本 → 本机构建缓存），缺二进制时真实引擎场景标记 skipped。CI 通过 `node test/nightly/fetch-engine.mjs <dir>` 按 `integrity.json` 下载并校验（输出可执行文件路径）。
+夜间场景（issue #62 批次 3/4）位于 `test/nightly/`：使用真实引擎二进制（`CURSOR_BRIDGE_ENGINE_BIN` → 本机已安装版本 → 本机构建缓存），缺二进制时真实引擎场景标记 skipped。CI 通过 `node test/nightly/fetch-engine.mjs <dir>` 按 `integrity.json` 下载并校验（输出可执行文件路径），再把引擎复制到包内 `bin/`（D1 supervisor 冷启动使用）。共 9 个场景：真实引擎注入矩阵、三对照、重启恢复、SSH 模拟断连、两执行页并发、清理长稳、磁盘基线（E1–E8）、流畅度基线（D1–D6）、随机操作种子。
 
 ```sh
 # 运行全部夜间场景并写出 reports/nightly/nightly-report.{json,md}
 CURSOR_BRIDGE_ENGINE_BIN=/path/to/cursor-magpie-bridge node test/nightly/run-all.mjs --out=reports/nightly
 # 只跑单个场景
 node test/nightly/run-all.mjs --only=real-engine-injection --out=reports/nightly
+# 流畅度/磁盘基线（写 performance-baseline.* / disk-baseline.*，按平台读取 test/nightly/baselines/<platform>/*.json 对比）
+node test/nightly/run-all.mjs --only=performance-baseline --out=reports/nightly
+node test/nightly/run-all.mjs --only=disk-baseline --out=reports/nightly
+# 真实时长磁盘长跑（1/8/24h 断点；--rounds-per-hour 控制节奏，默认按首轮实测节拍全速）
+node scripts/disk-soak.mjs --hours=1 --rounds-per-hour=12 --out=reports/nightly
 # 按 integrity.json 下载并校验当前平台引擎（夜间流水线同款）
 node test/nightly/fetch-engine.mjs /tmp/nightly-engine
 ```
+
+基线文件位于 `test/nightly/baselines/<platform>/performance.json` 与 `disk.json`（`darwin-arm64` 已提交；新平台首次运行后可从报告 JSON 复制）；缺少基线时报告只记录本次指标、不失败。GitHub 宿主 runner 单 job 上限 6h，`nightly.yml` 夜间默认跑短固定负载并线性外推 1/8/24h，`workflow_dispatch` 的 `hours`（≤5h）会执行 `scripts/disk-soak.mjs` 实测。
 
 隔离 CA 约定：`CURSOR_BRIDGE_NIGHTLY_CA_DIR` 指向含 `ca/ca.crt` 与 `ca/ca.key` 的预置目录（CI 生成并在 macOS 加入系统钥匙串信任）；macOS 本机自动复用已受信的桥接 CA；Linux 在隔离数据目录写入 `ca/trusted.json`；均不存在时执行 `--init-ca`（macOS 未受信时引擎会拒绝启动，属预期）。
 

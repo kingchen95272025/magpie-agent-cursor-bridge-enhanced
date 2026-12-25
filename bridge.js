@@ -13,6 +13,7 @@ import {acquireSupervisorLock} from './lib/supervisor-lock.js';
 import {pruneDatabase} from './control/database.js';
 import {buildRunReport} from './control/run-report.js';
 import {runRetentionWorker} from './lib/retention.js';
+import {pruneCapacity,capacitySummaryLine} from './lib/capacity.js';
 import {writeAgentEnv,removeAgentEnv,installEnvHook,reconcileDaemonProtocol} from './lib/cursor-agent.js';
 import {createAgentsWindowProxyRepair} from './lib/agents-window-repair.js';
 import {withLoopbackNoProxy} from './lib/engine-env.js';
@@ -288,7 +289,15 @@ if(command==='status') {
   const target=process.argv[3]||root;
   const tracesDays=Number(process.argv[4])||0;
   const sessionsDays=Number(process.argv[5])||0;
-  const result=await pruneDatabase(path.join(target,'data/bridge.db'),{tracesDays,sessionsDays,check:false});
+  const softLimitMB=Number(process.argv[6])||0;
+  const result=await pruneDatabase(path.join(target,'data/bridge.db'),{tracesDays,sessionsDays,softLimitMB,check:false});
+  try {
+    let targetSettings={};
+    try {targetSettings=readBridgeSettings(target);} catch { /* defaults */ }
+    result.capacity=pruneCapacity({root:target,settings:targetSettings});
+  } catch(error) {
+    result.capacityError=String(error?.message||error);
+  }
   process.stdout.write(JSON.stringify(result));
 } else if(command==='run-report') {
   // Per-Run diagnostics export (issue #62): prints one redacted JSON document
@@ -318,6 +327,13 @@ if(command==='status') {
   fs.mkdirSync(root,{recursive:true,mode:0o700});
   if(!platform.IS_WIN) process.umask(0o077);
   try {activeRunMode=readBridgeSettings(root).runMode;} catch { /* keep the default */ }
+  // Apply file-level capacity budgets (logs, diagnostics, temp dumps) before
+  // serving; the periodic retention worker keeps them bounded afterwards.
+  try {
+    const capacity=pruneCapacity({root,settings:readBridgeSettings(root)});
+    const line=capacitySummaryLine(capacity);
+    if(line) console.log(`[bridge] ${line}`);
+  } catch { /* capacity cleanup must never block startup */ }
   if(platform.IS_WIN) mirrorConsoleToFiles();
   ensureAgentsWindowHook();
   const lock=file('supervisor.lock');
@@ -433,14 +449,19 @@ if(command==='status') {
     // engine or vacuums. It runs in a worker process because Bun's SQLite is
     // synchronous and blocking this loop also stops draining the engine's log
     // pipe. The result is kept for the console.
-    pruneDatabase:({tracesDays,sessionsDays})=>runRetentionWorker({
+    pruneDatabase:({tracesDays,sessionsDays,softLimitMB})=>runRetentionWorker({
       runtime:process.execPath,
       bridge:path.join(packageDir,'bridge.js'),
       root,
       tracesDays,
-      sessionsDays
+      sessionsDays,
+      softLimitMB
     }),
-    onPrune:result=>atomic(file('retention.json'),JSON.stringify(result,null,2)),
+    onPrune:result=>{
+      atomic(file('retention.json'),JSON.stringify(result,null,2));
+      const line=capacitySummaryLine(result?.capacity);
+      if(line) console.log(`[bridge] ${line}`);
+    },
     reconcileOrca:({takeover})=>applyOrcaTakeover(takeover),
     reconcileRemoteSsh:state=>remoteSsh.reconcile(state),
     reconcileAgentsWindow:({proxy,backend})=>agentsWindowRepair.tick({proxy,backend}),

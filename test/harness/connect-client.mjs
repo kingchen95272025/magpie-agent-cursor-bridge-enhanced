@@ -277,7 +277,8 @@ export async function startRun({
   timeoutMs = 60000,
   reconnectAfterMs = 0,
   reconnectDelayMs = 100,
-  dropAfterMs = 0
+  dropAfterMs = 0,
+  cancelAfterMs = 0
 }) {
   const appendUrl = new URL('/aiserver.v1.BidiService/BidiAppend', backend).toString();
   const runUrl = new URL('/agent.v1.AgentService/RunSSE', backend).toString();
@@ -332,7 +333,10 @@ export async function startRun({
     kvMessages: 0,
     frames: 0,
     reconnects: 0,
-    dropped: false
+    dropped: false,
+    cancelSentAt: 0,
+    endedAt: 0,
+    cancelError: null
   };
   let compression = String(res.headers['connect-content-encoding'] || 'gzip').toLowerCase();
   let buffer = Buffer.alloc(0);
@@ -381,6 +385,7 @@ export async function startRun({
         }
         outcome.error = outcome.terminal?.error ?? null;
         outcome.errorCode = outcome.error?.code ?? null;
+        outcome.endedAt = Date.now();
         ended = true;
         return;
       }
@@ -433,8 +438,23 @@ export async function startRun({
     }
   };
 
-  const initialStop = reconnectAfterMs || dropAfterMs;
-  await readStream(res, {stopAfterMs: initialStop, reconnecting: initialStop > 0});
+  let cancelTimer = null;
+  if (cancelAfterMs > 0) {
+    cancelTimer = setTimeout(async () => {
+      outcome.cancelSentAt = Date.now();
+      try {
+        await appendMessage(encodeClientCancelMessage());
+      } catch (error) {
+        outcome.cancelError = String(error?.message || error);
+      }
+    }, cancelAfterMs);
+  }
+  try {
+    const initialStop = reconnectAfterMs || dropAfterMs;
+    await readStream(res, {stopAfterMs: initialStop, reconnecting: initialStop > 0});
+  } finally {
+    if (cancelTimer) clearTimeout(cancelTimer);
+  }
   if (dropAfterMs > 0 && !ended) {
     outcome.dropped = true;
     return outcome;

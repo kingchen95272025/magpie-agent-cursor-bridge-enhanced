@@ -4,7 +4,7 @@
 >
 > 本文盘点**桥接层**（本仓库，插件 0.3.29 / 引擎 0.2.64）与**引擎层**（`cursor-byok-enhanced` 0.2.64）的测试现状，给出测试矩阵、性能/磁盘基线方案、CI 落地计划与分批实施路线。
 >
-> **状态**：批次 1–3 已实施（详见 §12–§14）；批次 4–5 待复核。原蓝图（2026-12-25）先产出方案，各批次实施前按门禁单独确认。
+> **状态**：批次 1–4 已实施（详见 §12–§15）；批次 5 待复核。原蓝图（2026-12-25）先产出方案，各批次实施前按门禁单独确认。
 
 ## 目录
 
@@ -424,7 +424,7 @@
 | **批次 1 · 测试与诊断基座** ✅ | 按 Run ID 导出脱敏时间线（引擎接口 + 桥接入口/CLI）；占用明细与清理预览接口设计/实现；共享测试夹具（隔离环境、mock 上游、假引擎、唯一编号写入夹具）；随机操作骨架与探索记录模板；修复 `manual-lifecycle.mjs` 过时断言（2026-12-25 已完成，见[§12 实施记录](#12-批次-1-实施记录)） | 交付要求（Run ID）、E4、F2 基础、A1/A6 夹具 | 新接口与脚本、夹具模块、模板 | 样例 Run 可导出合规 JSON；预览不执行；种子回放可用 |
 | **批次 2 · P0 跨层回归进 PR CI** ✅ | 补齐 A/B/C 缺口中的确定性用例：唯一编号模拟写入、审批等待 Stop、压缩后续聊、Fork 纯文本、升级中断恢复、历史完整性巡检、目录失效模型隔离；桥接侧 C7/C8/C9/E6/E7 单元；P0 最小集纳入 Tier 0；引擎 CI 增夜间平台扩展（2026-12-25 已完成，见[§13 批次 2 实施记录](#13-批次-2-实施记录)） | A1–A4、A6、B1–B5、B7、B8、C2、C3、C4、C7、C8、C9、E6、E7 | P0 最小回归集、CI 更新 | Tier 0 全绿且时长在预算内；P0 最小集可重复通过 |
 | **批次 3 · 故障注入与夜间长稳** ✅ | 三对照脚本（C1）、429/5xx/无首包/仅心跳/半途断流注入矩阵（C3/C4）、HTTP 版本与工具可用性（C5）、SSH 模拟断连（C6）、多窗口并发（A5/A8）、长会话/含图/重启恢复/升级中断长版（B1/B2/B3/B5/B6/B8）、新增夜间 workflow 与报告产物（2026-12-25 已完成，见[§14 批次 3 实施记录](#14-批次-3-实施记录)） | C1–C6、A5、A8、B 长版 | 夜间流水线、注入脚本、报告 artifacts | 夜间连续跑通；失败可定位并附最小复现 |
-| **批次 4 · 流畅度与磁盘基线** | D1–D6 采样与报告脚本；E1–E8 固定负载与时间断点；容量预算与日志/诊断/临时文件上限实现；清理预览接入控制台；跨版本对比报告 | D1–D6、E1–E8 | 基线报告（JSON+MD）、容量预算实现 | 报告字段齐全（含未测项）；清理释放与预测一致；无界增长项清零 |
+| **批次 4 · 流畅度与磁盘基线** ✅ | D1–D6 采样与报告脚本；E1–E8 固定负载与时间断点；容量预算与日志/诊断/临时文件上限实现；清理预览接入控制台；跨版本对比报告（2026-12-26 已完成，见[§15 批次 4 实施记录](#15-批次-4-实施记录)） | D1–D6、E1–E8 | 基线报告（JSON+MD）、容量预算实现 | 报告字段齐全（含未测项）；清理释放与预测一致；无界增长项清零 |
 | **批次 5 · 探索性测试轮** | 按 F1–F4 逐方向开展：安装/首次配置/迁移/卸载端到端；随机操作多轮（随机种子）；边界条件清单；长期累积回落测量；发现问题单独立项并回挂 #62，修复后入回归 | F1–F4 | 探索记录、问题清单与新 issue、回归用例 | 每轮有场景/发现/盲区记录；确认缺陷有最小复现 |
 
 批次执行规则：
@@ -618,3 +618,72 @@ C6 行为记录：真实引擎中 RunSSE 传输断开触发 `TransportCommand::D
 - 官方上游经 MITM 代理的 h2 透传未测（h2 协商断言在本地 Cursor 路径；官方透传经引擎后端 h1）。
 - 无首包超时上限与重试上限在真实引擎二进制受 30/60 分钟常量约束，跨层只验证「挂起/超时行为」的引擎层可配置超时版本；随机动作池尚未覆盖 supervisor/执行服务动作。
 - 控制台 UI 入口、容量预算、流畅度/磁盘基线在批次 4；探索轮在批次 5。
+
+## 15. 批次 4 实施记录
+
+**完成日期**：2026-12-26。**发布**：插件 0.3.33 / 引擎 0.2.67 不变（无原生改动，`engineAssets` 沿用 v0.3.32）。
+
+### 门禁确认
+
+- **长稳断点**：夜间短负载实测速率并线性外推 1/8/24h（报告标注外推）；另提供 `scripts/disk-soak.mjs --hours=1|8|24` 本地长跑与 `nightly.yml` dispatch `hours`（≤5h）实测（GitHub 宿主 runner 单 job 上限 6h）。
+- **DB 软上限**：`databaseSoftLimitMB` 默认 4096MB，0 关闭；超限先清 traces，再按最旧会话删至回落或单轮批次预算，记录日志。
+- **低磁盘演练**：只读备份目录失败路径 + Linux nightly 尝试 tmpfs ENOSPC（不可用或非 Linux 记未测）。
+- **发版**：完成后发布插件 0.3.33；issue #62 仍暂不回帖（保持 in_progress）。
+
+### 容量预算与上限（产品实现）
+
+| 项 | 落点 | 内容 |
+|---|---|---|
+| 容量工具 | `lib/capacity.js` | `trimLogFile`（copy-truncate 单代轮转，原 inode 截断）、`pruneDiagnostics`（份数+字节，最新一份始终保留）、`pruneTempDumps`（20 份 / 32MB / 7 天）、`pruneCapacity` 汇总 |
+| 设置 | `lib/bridge-settings.js`、`control/ui.html`、`control/ui.js` | `logsMaxMB`(4)、`diagnosticsKeep`(20)、`diagnosticsMaxMB`(50)、`databaseSoftLimitMB`(4096, 0 关闭)；严格校验 + 回填/保存/默认值 |
+| 数据库软上限 | `control/database.js::pruneDatabase`、`bridge.js retain`、`lib/retention.js` | 参数 `softLimitMB`；超限先批量清 traces 再删最旧会话（每批 ≤10，最多 50 批）；已用页 `(pageCount-freelistCount)*pageSize` + WAL 计量；结果 `softLimit` 摘要；`retain` 末参传 `softLimitMB` 并执行 `pruneCapacity` |
+| 接入点 | `bridge.js`、`lib/supervisor.js`、`lib/execution-service.js`、`control/server.js` | supervisor 启动清理 + 非 lite 周期 retention 始终运行（含软上限）；执行服务启动前裁剪日志；诊断导出（完整包与按 Run）后裁剪诊断包/临时文件并记录日志 |
+
+### 控制台 UI
+
+- 数据库卡片：磁盘占用明细（`occupancy` 各类别大小/文件数/策略标签）、清理预览（范围/目标容量 → `GET /api/database/cleanup/preview`，只读展示预计删除/释放/建议天数/说明）。
+- 日志与诊断卡片：按 Run 导出脱敏时间线（Run ID → `POST /api/diagnostics {run}`，显示保存路径与错误）。
+- 设置卡片：容量字段回显/保存；`ui-css.test.js` 选择器约束与 `control.test.js` 接线断言。
+
+### 流畅度基线 D1–D6（`test/nightly/scenarios/performance-baseline.mjs`、`test/nightly/baseline.mjs`）
+
+| 指标 | 实现 |
+|---|---|
+| D1 冷启动 | 3 次样本：supervisor 启动→status connected 总耗时；同引擎 spawn→ready 拆分，`pluginOverhead = total − engine`（本机 release：p50 total 268ms / engine 265ms / 插件 2ms） |
+| D2 长会话打开/滚动 | 种子大库（1200 消息 + 200 工具轮 + 400 调用 + 3 会话）启动执行服务；冷开耗时（~30ms）、响应字节（~253KB）、8 次 etag 轮询不变（unchanged 8/8） |
+| D3 切换会话/子代理 | 3 会话 × 3 次 etag 切换（unchanged 9/9，p50 0ms） |
+| D4 TTFR | 10 轮：注入 60/200ms 延迟 + 3 轮 300ms 心跳；`ttfb/ttft/ttfr/duration/overhead` p50/p95/max、失败率；本机 ttfr p50 78ms，overhead p50 6ms，失败率 0 |
+| D5 工具完成到状态可见 | 写库 pending→completed + 结果标记后按 200ms 轮询 `/api/execution/state`；服务端可见 ~23ms（轮询间隔单列） |
+| D6 停止与重连 | `cancelAfterMs` 流内取消：stop p50 10ms；断流后同 message 重试完成 ~2.07s（含引擎重置/重连链路）；`/runs` 取消后 active 0 |
+| 报告与对比 | `performance-baseline.{json,md}`（p50/p95/max、环境、未测项、基线变化百分比）；`test/nightly/baselines/darwin-arm64/performance.json` 初始基线；`connect-client` 新增 `cancelAfterMs` |
+
+### 磁盘基线 E1–E8（`test/nightly/disk-load.mjs`、`disk-baseline.mjs`、`scripts/disk-soak.mjs`）
+
+| 项 | 实现与结果 |
+|---|---|
+| E1 固定负载 | 8 轮：小回复、128KB 大回复、20K 窗口 + 50K 用量锚点触发压缩、引擎重启；快照 db/WAL/blobs/消息/检查点/llm_calls/occupancy 增量。本机单轮 16.7s、db +0.79MB、blobs +0.52MB；按测得节拍（215 轮/h）线性外推 1/8/24h（明确标注 `linear extrapolation`）；`scripts/disk-soak.mjs --hours=1|8|24` 真实长跑，`--rounds-per-hour` 控节奏 |
+| E2 清理释放 | `previewCleanup(traces)` 行数与 `cleanDatabase(traces + VACUUM)` 实际逐表一致（llm_calls 11/11）；实测释放 4.16MB；`estimatedReclaimBytes`（仅删前 freelist）与实测差异附口径说明；`quick_check=ok` + 外键/悬空边干净 |
+| E3/E8 上限 | 超限生成：supervisor.log 3MB / execution-service.log 2MB / 6 个诊断包 / 25 个临时转储 → `pruneCapacity` 轮转日志到 1MB、诊断留 3 份、临时留 20 份；真实库软上限（0.05MB）先清 traces 再删最旧会话 1 个并记录 `softLimit` 摘要 |
+| E4/E6 | 占用明细（occupancy）纳入报告；共享附件保留由批次 1/2 的 `database.test.js` 与 `cleanup-soak` 继续覆盖 |
+| E5 低磁盘 | 只读备份目录：清理被拒（VACUUM INTO 无法建备份）且原库 `quick_check=ok`；Linux nightly 尝试 4MB tmpfs 模拟 ENOSPC（成功挂载则验证失败后原库完好；不可用/非 Linux 记未测）；并发写入与 worker SIGKILL 重试沿用 `cleanup-soak` |
+| E7 lite | 3 轮固定负载相对启动基线零新增/零增长、无 `bridge.db`/WAL |
+| 基线 | `disk-baseline.{json,md}`；`test/nightly/baselines/darwin-arm64/disk.json` 初始基线 |
+
+### 夜间流水线与首次远端运行修复
+
+- 桥接 nightly 首次远端运行：Linux 作业通过（修复 `cleanup-soak` 并发写入 `.timeout 10000`，commit `aa466b8`）；macOS 场景因 `prepareEngineData` 未读取 `CURSOR_BRIDGE_NIGHTLY_CA_DIR` 生成未受信 CA 失败，修复为读取 `process.env` 并在 workflow 校验钥匙串指纹（commit `c66d2d1`）；发现 runner 上 `security add-trusted-cert -k login.keychain-db` 会等待交互挂起，改为仅系统钥匙串 + sudo。引擎 nightly ubuntu-22.04 作业通过（常规 + `--ignored`），macOS 作业排队后被取消（runner 容量，待复测）；引擎 CI push 的 macOS 桌面 clippy 因 `macos-latest` 容量取消，已改 `macos-15-intel`（commit `4f634ef`，CI 通过）。
+- 桥接 `nightly.yml`：fetch 后复制引擎到包内 `bin/`、`hours` dispatch 输入（≤5h 真长跑）、作业 350 分钟超时。
+
+### 验证结果
+
+- 桥接：`node --test test/*.test.js` **561 项：532 通过、29 平台跳过、0 失败**（batch 3 为 551 项）；`test/capacity.test.js` 5 项、`nightly.test.js` 9 项、控制台 UI 接线/诊断裁剪测试通过。
+- 夜间场景（本机真实引擎 0.2.67，9/9 全绿，约 93 秒）：`real-engine-injection` 21.0s、`three-way` 2.5s、`real-engine-restart` 6.6s、`ssh-reconnect` 3.2s、`control-concurrency` 0.1s、`cleanup-soak` 2.6s、`disk-baseline` 23.2s、`performance-baseline` 30.8s、`random-ops` 0.2s。
+- 发布：v0.3.33（插件-only，引擎 0.2.67 与 `engineAssets` v0.3.32 不变；本机升级验证通过）。
+
+### 未测项 / 后续
+
+- D2/D5 浏览器首屏与滚动帧耗时不在夜间自动采集（Tier 2 手动/CDP）。
+- 真实 8h/24h 断点不在 GitHub 宿主夜间内（6h 上限）：夜间为短负载实测 + 线性外推，真实长跑用本地 `scripts/disk-soak.mjs` 或 dispatch `hours ≤ 5h`。
+- macOS ENOSPC 未模拟（Linux tmpfs 尝试可用性取决于 runner 权限）；真实 Grok Build GUI 与 Remote SSH 真机仍属 Tier 2。
+- 引擎 nightly macOS 作业首次运行被 runner 取消，待下次调度/手动复测；Linux 基线文件（`baselines/linux-x64/`）待首次远端通过后提交。
+- 批次 5 探索轮未开始；issue #62 未回帖。

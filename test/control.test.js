@@ -425,6 +425,19 @@ test('logs are redacted and diagnostics omit gateway credentials', async (t) => 
   assert.ok(exported.file.startsWith(path.join(root, 'data', 'diagnostics')));
   assert.ok(fs.existsSync(exported.file));
   assert.doesNotMatch(fs.readFileSync(exported.file, 'utf8'), /secret-gateway-key/);
+
+  // Diagnostics exports share the capacity budget: with keep=2 the oldest
+  // bundle is pruned after the next exports while the newest two stay.
+  fs.writeFileSync(path.join(root, 'bridge-settings.json'), JSON.stringify({diagnosticsKeep: 2}));
+  const second = JSON.parse((await request(port, {method: 'POST', path: '/api/diagnostics', headers})).body);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const third = JSON.parse((await request(port, {method: 'POST', path: '/api/diagnostics', headers})).body);
+  assert.equal(second.ok, true);
+  assert.equal(third.ok, true);
+  const bundles = fs.readdirSync(path.join(root, 'data', 'diagnostics')).filter((name) => /^(diagnostics|run)-.*\.json$/.test(name));
+  assert.equal(bundles.length, 2, `diagnostics keep budget: ${bundles.join(', ')}`);
+  assert.equal(fs.existsSync(exported.file), false, 'the oldest bundle is pruned');
+  assert.equal(fs.existsSync(third.file), true);
 });
 
 test('diagnostics include a reconnect timeline, request associations and remote ssh state', async (t) => {
@@ -551,7 +564,7 @@ test('control settings validate and are written to the bridge root', async (t) =
   assert.equal(badAutoReview.status, 400);
   assert.match(badAutoReview.body, /必须指定模型/);
 
-  const expected = {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'off', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 20, gatewayGraceSeconds: 90, logLimitMB: 6, tracesRetentionDays: 14, sessionsRetentionDays: 30, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', modelNames: {'group/opus': 'Opus 4.5'}, modelOrder: ['group/sonnet', 'group/opus'], modelHidden: ['group/sonnet'], modelEndpoints: {'group/opus': 'chat'}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}};
+  const expected = {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'off', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 20, gatewayGraceSeconds: 90, logLimitMB: 6, logsMaxMB: 4, diagnosticsKeep: 20, diagnosticsMaxMB: 50, databaseSoftLimitMB: 4096, tracesRetentionDays: 14, sessionsRetentionDays: 30, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', modelNames: {'group/opus': 'Opus 4.5'}, modelOrder: ['group/sonnet', 'group/opus'], modelHidden: ['group/sonnet'], modelEndpoints: {'group/opus': 'chat'}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}};
   const good = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify(expected)});
   assert.equal(good.status, 200);
   assert.deepEqual(JSON.parse(good.body).settings, expected);
@@ -1996,4 +2009,26 @@ test('stop action reports Cursor settings skipped because they changed externall
   assert.match(body.stdout, /未完全还原/);
   assert.match(body.stdout, /http\.proxy/);
   assert.equal(fs.existsSync(path.join(p.root, 'settings-journal.json')), false);
+});
+
+test('console database, diagnostics and capacity controls are wired', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  for (const id of [
+    'previewScope', 'previewTargetMB', 'previewRun', 'previewOutput',
+    'dbOccupancyBox', 'dbOccupancyBody', 'dbOccupancyHint',
+    'diagRunId', 'diagRunExport',
+    'logsMaxMB', 'diagnosticsKeep', 'diagnosticsMaxMB', 'databaseSoftLimitMB'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `ui.html must contain #${id}`);
+  }
+  assert.match(ui, /\$\('previewRun'\)\.addEventListener\('click', runCleanupPreview\)/);
+  assert.match(ui, /\$\('diagRunExport'\)\.addEventListener\('click', exportRunReport\)/);
+  assert.match(ui, /\/api\/database\/cleanup\/preview\?\$\{params\.toString\(\)\}/);
+  assert.match(ui, /api\('\/api\/diagnostics', \{method: 'POST', body: \{run: runId\}\}\)/);
+  for (const key of ['logsMaxMB', 'diagnosticsKeep', 'diagnosticsMaxMB', 'databaseSoftLimitMB']) {
+    assert.ok(ui.includes(`'${key}'`), `ui.js must read/write ${key}`);
+  }
+  assert.match(ui, /function renderOccupancy\(\)/);
+  assert.match(ui, /dbOccupancy = data\.occupancy/);
 });

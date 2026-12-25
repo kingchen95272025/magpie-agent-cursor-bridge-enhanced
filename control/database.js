@@ -668,10 +668,15 @@ function deleteRows(statements, table, where = '', available) {
 }
 
 function buildSessionsScript(days, tables, limit = 0) {
-  const cutoff = Date.now() - days * 86400000;
+  // `days === null` selects the oldest conversations regardless of age; the
+  // capacity soft limit uses that path after traces have already been drained.
+  const cutoff = days === null ? null : Date.now() - days * 86400000;
   // Retention runs while the engine keeps writing, so each pass removes a
   // bounded number of conversations and commits; the next pass continues.
   const cap = Number.isInteger(limit) && limit > 0 ? ` LIMIT ${limit}` : '';
+  const selector = cutoff === null
+    ? `SELECT conversation_id FROM conversations ORDER BY updated_at_ms ASC, conversation_id ASC${cap}`
+    : `SELECT conversation_id FROM conversations WHERE updated_at_ms < ${cutoff}${cap}`;
   const doomed = '(SELECT conversation_id FROM _doomed)';
   const runScope = `(SELECT run_id FROM runs WHERE conversation_id IN ${doomed})`;
   const roundScope = `(SELECT round_id FROM tool_rounds WHERE run_id IN ${runScope})`;
@@ -680,7 +685,7 @@ function buildSessionsScript(days, tables, limit = 0) {
     'PRAGMA defer_foreign_keys=ON;',
     'BEGIN IMMEDIATE;',
     'CREATE TEMP TABLE _counts(t TEXT PRIMARY KEY, n INTEGER NOT NULL);',
-    `CREATE TEMP TABLE _doomed AS SELECT conversation_id FROM conversations WHERE updated_at_ms < ${cutoff}${cap};`,
+    `CREATE TEMP TABLE _doomed AS ${selector};`,
     "INSERT OR REPLACE INTO _counts SELECT 'conversations', COUNT(*) FROM _doomed;"
   ];
   countRows(statements, 'messages', `conversation_id IN ${doomed}`, tables);
@@ -942,7 +947,7 @@ export async function cleanDatabase(dbPath, {scope = 'traces', olderThanDays = 3
 // never vacuums: bounded deletes in short transactions keep WAL writers
 // moving, and the freed pages are reused by later writes. Manual cleanup
 // remains the way to reclaim disk space.
-export async function pruneDatabase(dbPath, {tracesDays = 0, sessionsDays = 0, batchSize = 200, busyTimeout = 15000, maxBatches = 50, check = true} = {}) {
+export async function pruneDatabase(dbPath, {tracesDays = 0, sessionsDays = 0, softLimitMB = 0, batchSize = 200, busyTimeout = 15000, maxBatches = 50, check = true} = {}) {
   const result = {
     exists: fs.existsSync(dbPath),
     at: new Date().toISOString(),
@@ -952,10 +957,11 @@ export async function pruneDatabase(dbPath, {tracesDays = 0, sessionsDays = 0, b
     batches: 0,
     durationMs: 0,
     check: null,
-    error: null
+    error: null,
+    softLimit: null
   };
   if (!result.exists) return result;
-  if (!(Number(tracesDays) > 0) && !(Number(sessionsDays) > 0)) return result;
+  if (!(Number(tracesDays) > 0) && !(Number(sessionsDays) > 0) && !(Number(softLimitMB) > 0)) return result;
   const started = Date.now();
   const tables = new Set(await listTables(dbPath));
   const batch = Math.max(1, Math.min(2000, Number(batchSize) || 200));
@@ -990,6 +996,57 @@ export async function pruneDatabase(dbPath, {tracesDays = 0, sessionsDays = 0, b
         result.sessions += deleted;
         if (!deleted) break;
       }
+    }
+    if (Number(softLimitMB) > 0) {
+      // Capacity soft limit: once the time-based passes finish, keep pruning
+      // traces (expired-first is already done; this drains what is left) and
+      // then the oldest sessions until the used bytes fall back under the
+      // budget or one run's batch budget is spent. Freed pages stay in the
+      // file and are reused by later writes, so the budget is measured in
+      // used (non-freelist) bytes plus the WAL rather than the file size.
+      const limitBytes = Number(softLimitMB) * 1024 * 1024;
+      const usedBytes = async () => {
+        const info = await pageInfo(dbPath);
+        const used = info.pageSize && info.pageCount !== null
+          ? Math.max(0, info.pageCount - info.freelistCount) * info.pageSize
+          : 0;
+        return used + fileInfo(`${dbPath}-wal`).size;
+      };
+      const beforeBytes = await usedBytes();
+      let afterBytes = beforeBytes;
+      let callsRemoved = 0;
+      let sessionsRemoved = 0;
+      if (beforeBytes > limitBytes) {
+        for (let pass = 0; pass < passes; pass += 1) {
+          const counts = await run(buildTracesScript(tables, batch));
+          const calls = counts.llm_calls || 0;
+          const traces = counts.cursor_run_traces || 0;
+          callsRemoved += calls;
+          result.calls += calls;
+          result.traces += traces;
+          afterBytes = await usedBytes();
+          if ((!calls && !traces) || afterBytes <= limitBytes) break;
+        }
+        if (afterBytes > limitBytes && tables.has('conversations')) {
+          const sessionBatch = Math.min(batch, 10);
+          for (let pass = 0; pass < passes; pass += 1) {
+            const counts = await run(buildSessionsScript(null, tables, sessionBatch));
+            const deleted = counts.conversations || 0;
+            sessionsRemoved += deleted;
+            result.sessions += deleted;
+            afterBytes = await usedBytes();
+            if (!deleted || afterBytes <= limitBytes) break;
+          }
+        }
+      }
+      result.softLimit = {
+        limitMB: Number(softLimitMB),
+        enforced: beforeBytes > limitBytes,
+        beforeBytes,
+        afterBytes,
+        callsRemoved,
+        sessionsRemoved
+      };
     }
   } catch (error) {
     result.error = String(error?.message || error);

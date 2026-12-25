@@ -87,7 +87,7 @@ test('missing or malformed bridge settings fall back to defaults', (t) => {
 test('out-of-range values fall back per key when read', (t) => {
   const root = setup(t);
   fs.writeFileSync(settingsFile(root), JSON.stringify({refreshSeconds: 30, gatewayGraceSeconds: 9999, logLimitMB: 8}));
-  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
 });
 
 test('official models are off by default and validated strictly', (t) => {
@@ -143,7 +143,7 @@ test('writes validate strictly, round-trip and keep the file private', (t) => {
   const root = setup(t);
   assert.throws(() => write(root, {refreshSeconds: 1}), /5–300/);
   const saved = write(root, {runMode: 'lite', subagentMode: 'sync', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8});
-  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
   assert.deepEqual(read(root), saved);
   if (process.platform !== 'win32') assert.equal(fs.statSync(settingsFile(root)).mode & 0o777, 0o600);
   assert.deepEqual(normalize({}), defaults);
@@ -358,4 +358,27 @@ test('request protocol selection defaults to auto and is validated strictly', (t
     assert.equal(write(root, {httpProtocol: value}).httpProtocol, value);
     assert.equal(read(root).httpProtocol, value);
   }
+});
+
+test('capacity budgets default conservatively and validate strictly', (t) => {
+  const root = setup(t);
+  assert.equal(defaults.logsMaxMB, 4);
+  assert.equal(defaults.diagnosticsKeep, 20);
+  assert.equal(defaults.diagnosticsMaxMB, 50);
+  assert.equal(defaults.databaseSoftLimitMB, 4096);
+  const normalized = normalize({logsMaxMB: 8, diagnosticsKeep: 5, diagnosticsMaxMB: 120, databaseSoftLimitMB: 0});
+  assert.deepEqual(
+    {logsMaxMB: normalized.logsMaxMB, diagnosticsKeep: normalized.diagnosticsKeep, diagnosticsMaxMB: normalized.diagnosticsMaxMB, databaseSoftLimitMB: normalized.databaseSoftLimitMB},
+    {logsMaxMB: 8, diagnosticsKeep: 5, diagnosticsMaxMB: 120, databaseSoftLimitMB: 0}
+  );
+  fs.writeFileSync(settingsFile(root), JSON.stringify({logsMaxMB: 0, diagnosticsKeep: 999, diagnosticsMaxMB: 'x', databaseSoftLimitMB: -1}));
+  assert.deepEqual(
+    (({logsMaxMB, diagnosticsKeep, diagnosticsMaxMB, databaseSoftLimitMB}) => ({logsMaxMB, diagnosticsKeep, diagnosticsMaxMB, databaseSoftLimitMB}))(read(root)),
+    {logsMaxMB: 4, diagnosticsKeep: 20, diagnosticsMaxMB: 50, databaseSoftLimitMB: 4096},
+    'out-of-range capacity values fall back per key'
+  );
+  assert.throws(() => write(root, {logsMaxMB: 0}), /后台\/执行服务日志上限（MB）需为 1–64 的整数/);
+  assert.throws(() => write(root, {diagnosticsKeep: 0}), /诊断包保留份数需为 1–200 的整数/);
+  assert.throws(() => write(root, {databaseSoftLimitMB: -1}), /数据库容量软上限（MB，0=关闭）需为 0–65536 的整数/);
+  assert.equal(write(root, {databaseSoftLimitMB: 0}).databaseSoftLimitMB, 0, '0 disables the soft limit');
 });

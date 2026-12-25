@@ -1,0 +1,139 @@
+{
+  "schema": 1,
+  "kind": "performance-baseline",
+  "generatedAt": "2026-12-25T16:31:53.456Z",
+  "platform": "darwin-arm64",
+  "environment": {
+    "pluginVersion": "0.3.33",
+    "engineVersion": "0.2.67",
+    "os": "darwin",
+    "arch": "arm64",
+    "node": "v24.18.0"
+  },
+  "metrics": {
+    "d2": {
+      "coldOpenMs": 20,
+      "responseBytes": 252813,
+      "poll": {
+        "samples": 8,
+        "p50": 0,
+        "p95": 1,
+        "max": 1,
+        "avg": 0.3
+      },
+      "unchangedCount": 8,
+      "pollCount": 8
+    },
+    "d3": {
+      "switch": {
+        "samples": 9,
+        "p50": 0,
+        "p95": 1,
+        "max": 1,
+        "avg": 0.3
+      },
+      "conversations": 3,
+      "unchangedCount": 9
+    },
+    "d5": {
+      "serverVisibleMs": 22,
+      "polls": 1,
+      "pollIntervalMs": 200
+    },
+    "d1": {
+      "total": {
+        "samples": 3,
+        "p50": 267,
+        "p95": 270,
+        "max": 270,
+        "avg": 267.7
+      },
+      "engine": {
+        "samples": 3,
+        "p50": 171,
+        "p95": 172,
+        "max": 172,
+        "avg": 170.7
+      },
+      "pluginOverhead": {
+        "samples": 3,
+        "p50": 98,
+        "p95": 98,
+        "max": 98,
+        "avg": 97
+      }
+    },
+    "d4": {
+      "turns": 10,
+      "failures": 0,
+      "failureRate": 0,
+      "ttfb": {
+        "samples": 10,
+        "p50": 3,
+        "p95": 4,
+        "max": 4,
+        "avg": 2.9
+      },
+      "ttft": {
+        "samples": 10,
+        "p50": 66,
+        "p95": 314,
+        "max": 314,
+        "avg": 157.2
+      },
+      "ttfr": {
+        "samples": 10,
+        "p50": 66,
+        "p95": 314,
+        "max": 314,
+        "avg": 157
+      },
+      "duration": {
+        "samples": 10,
+        "p50": 69,
+        "p95": 315,
+        "max": 315,
+        "avg": 158.3
+      },
+      "overhead": {
+        "samples": 10,
+        "p50": 6,
+        "p95": 14,
+        "max": 14,
+        "avg": 7
+      },
+      "injectedMs": {
+        "samples": 10,
+        "p50": 60,
+        "p95": 300,
+        "max": 300,
+        "avg": 150
+      }
+    },
+    "d6": {
+      "stop": {
+        "samples": 3,
+        "p50": 7,
+        "p95": 9,
+        "max": 9,
+        "avg": 7.3
+      },
+      "reconnect": {
+        "samples": 3,
+        "p50": 2057,
+        "p95": 2057,
+        "max": 2057,
+        "avg": 2055.7
+      },
+      "activeAfterCancel": [
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "baselineComparison": {
+    "available": false,
+    "changes": []
+  }
+}

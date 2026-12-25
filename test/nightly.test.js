@@ -24,6 +24,8 @@ import {
 } from './harness/mock-gateway.mjs';
 import {createReport} from './nightly/report.mjs';
 import {prepareEngineData, resolveEngineBinary} from './harness/engine-runtime.mjs';
+import {compareMetrics, summarize} from './nightly/baseline.mjs';
+import {createRoundScript} from './nightly/disk-load.mjs';
 
 test('connect client encodes a text run, cancel and KV ack fields', () => {
   const message = encodeClientRunMessage({
@@ -233,4 +235,34 @@ test('engine binary resolution prefers an explicit environment override', () => 
   } finally {
     fs.rmSync(directory, {recursive: true, force: true});
   }
+});
+
+test('baseline helpers summarize percentiles and compare flat metrics', () => {
+  const stats = summarize([10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+  assert.equal(stats.samples, 10);
+  assert.equal(stats.p50, 50);
+  assert.equal(stats.p95, 100);
+  assert.equal(stats.max, 100);
+  assert.equal(stats.avg, 55);
+  assert.deepEqual(summarize([]), {samples: 0, p50: null, p95: null, max: null, avg: null});
+  const comparison = compareMetrics(
+    {d4: {ttfr: {p50: 120, p95: 150}}},
+    {metrics: {d4: {ttfr: {p50: 100, p95: 150}}}}
+  );
+  assert.equal(comparison.available, true);
+  assert.deepEqual(comparison.changes, [
+    {metric: 'd4.ttfr.p50', baseline: 100, current: 120, changePercent: 20}
+  ]);
+  assert.equal(compareMetrics({d4: {ttfr: {p50: 120}}}, null).available, false);
+});
+
+test('fixed disk load script covers small, large, restart and compaction turns', () => {
+  const script = createRoundScript(3);
+  assert.equal(script.length, 8);
+  const kinds = script.map((step) => step.kind);
+  assert.ok(kinds.includes('large'));
+  assert.ok(kinds.includes('anchor'));
+  assert.ok(kinds.includes('compaction'));
+  assert.ok(script.some((step) => step.restart));
+  assert.equal(new Set(script.map((step) => step.name)).size, script.length);
 });

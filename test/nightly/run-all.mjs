@@ -4,6 +4,8 @@ import {fileURLToPath} from 'node:url';
 import {version as pluginVersion} from '../../version.js';
 import {createReport} from './report.mjs';
 import cleanupSoak from './scenarios/cleanup-soak.mjs';
+import diskBaseline from './scenarios/disk-baseline.mjs';
+import performanceBaseline from './scenarios/performance-baseline.mjs';
 import controlConcurrency from './scenarios/control-concurrency.mjs';
 import randomOps from './scenarios/random-ops.mjs';
 import realEngineInjection from './scenarios/real-engine-injection.mjs';
@@ -24,6 +26,8 @@ const scenarios = [
   sshReconnect,
   controlConcurrency,
   cleanupSoak,
+  diskBaseline,
+  performanceBaseline,
   randomOps
 ];
 
@@ -66,7 +70,7 @@ async function main() {
     const started = Date.now();
     let entry;
     try {
-      const result = (await scenario.run()) || {status: 'fail', error: 'scenario returned no result'};
+      const result = (await scenario.run({outDir, report})) || {status: 'fail', error: 'scenario returned no result'};
       entry = {
         id: scenario.id,
         title: scenario.title,

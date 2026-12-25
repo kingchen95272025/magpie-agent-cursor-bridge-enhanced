@@ -41,7 +41,7 @@ test('retention runs in a separate runtime process and returns its JSON result',
   assert.deepEqual(result, {calls: 2, traces: 1, sessions: 0, batches: 1});
   assert.equal(calls.length, 1);
   assert.equal(calls[0].command, 'C:\\runtime.exe');
-  assert.deepEqual(calls[0].args, ['C:\\release\\bridge.js', 'retain', 'C:\\state', '7', '3']);
+  assert.deepEqual(calls[0].args, ['C:\\release\\bridge.js', 'retain', 'C:\\state', '7', '3', '0']);
   assert.equal(calls[0].options.env.CURSOR_BRIDGE_ROOT, 'C:\\state');
   assert.equal(calls[0].timeout, undefined);
 });
@@ -49,7 +49,11 @@ test('retention runs in a separate runtime process and returns its JSON result',
 test('retention arguments are exactly the bridge retain contract', () => {
   assert.deepEqual(
     retentionArguments({bridge: 'b.js', root: '/state', tracesDays: 0, sessionsDays: 0}),
-    ['b.js', 'retain', '/state', '0', '0']
+    ['b.js', 'retain', '/state', '0', '0', '0']
+  );
+  assert.deepEqual(
+    retentionArguments({bridge: 'b.js', root: '/state', tracesDays: 7, sessionsDays: 3, softLimitMB: 4096}),
+    ['b.js', 'retain', '/state', '7', '3', '4096']
   );
 });
 

@@ -16,6 +16,7 @@ import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryS
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
 import {version} from '../version.js';
 import {readDatabase, readRecentCalls, readOccupancy, previewCleanup} from './database.js';
+import {pruneCapacity, capacitySummaryLine} from '../lib/capacity.js';
 import {buildRunReport} from './run-report.js';
 import {readExecutionServiceStatus, setExecutionServiceDesired, findPortPid} from '../lib/execution-service.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
@@ -1518,6 +1519,16 @@ export function executionOpenUrl(settings = {}) {
   return `http://127.0.0.1:${port}/`;
 }
 
+// Diagnostics exports share the capacity budget with logs and temp dumps;
+// every export (and the periodic retention worker) trims the oldest bundles.
+function pruneDiagnosticsAfterExport(p, log) {
+  try {
+    const capacity = pruneCapacity({root: p.root, settings: readBridgeSettings(p.root)});
+    const line = capacitySummaryLine(capacity);
+    if (line) log?.(`[bridge] ${line}`);
+  } catch { /* capacity cleanup is best effort */ }
+}
+
 export function createControlServer({
   repoRoot,
   port,
@@ -2618,6 +2629,7 @@ export function createControlServer({
             const safe = runId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'run';
             const file = path.join(p.diagnostics, `run-${safe}-${stamp}.json`);
             atomic(file, JSON.stringify(data, null, 2) + '\n');
+            pruneDiagnosticsAfterExport(p, log);
             return sendJson(res, 200, {ok: true, file, generated: data.generated, hints: data.hints});
           } catch (error) {
             return sendJson(res, Number(error?.statusCode) === 404 ? 404 : 502, {ok: false, error: String(error?.message || error)});
@@ -2626,6 +2638,7 @@ export function createControlServer({
         const data = await buildDiagnostics();
         const file = path.join(p.diagnostics, `diagnostics-${stamp}.json`);
         atomic(file, JSON.stringify(data, null, 2) + '\n');
+        pruneDiagnosticsAfterExport(p, log);
         return sendJson(res, 200, {ok: true, file, generated: data.generated, hints: data.hints});
       }
 

@@ -15,6 +15,10 @@ on:
         description: "Comma-separated scenario ids (empty runs all)"
         required: false
         default: ""
+      hours:
+        description: "Optional real-time disk soak hours (<=5) via scripts/disk-soak.mjs"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -27,6 +31,7 @@ jobs:
   nightly:
     name: Nightly (${{ matrix.key }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +58,15 @@ jobs:
           echo "CURSOR_BRIDGE_ENGINE_BIN=$(cat engine-path.txt)" >> "$GITHUB_ENV"
           cat engine-path.txt
 
+      - name: Stage engine into the package bin
+        shell: bash
+        run: |
+          target="$(node --input-type=module -e "import platform from './lib/platform.js'; console.log(platform.enginePathFor(process.cwd()))")"
+          mkdir -p "$(dirname "$target")"
+          cp "$CURSOR_BRIDGE_ENGINE_BIN" "$target"
+          chmod +x "$target"
+          echo "staged engine at $target"
+
       - name: Seed trusted bridge CA
         shell: bash
         run: |
@@ -62,8 +76,9 @@ jobs:
             echo "Linux marks the isolated CA via ca/trusted.json"
           else
             CA="$RUNNER_TEMP/nightly-ca/ca/ca.crt"
-            security add-trusted-cert -d -r trustRoot -k "$HOME/Library/Keychains/login.keychain-db" "$CA" || true
-            sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA" || true
+            # The login keychain prompts for user interaction on hosted runners
+            # and would hang the step; the system keychain accepts sudo.
+            sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA"
             FP=$(openssl x509 -in "$CA" -outform der | shasum -a 1 | awk '{print toupper($1)}')
             found=0
             for kc in "$HOME/Library/Keychains/login.keychain-db" /Library/Keychains/System.keychain; do
@@ -94,6 +109,13 @@ jobs:
             args+=(--only="$ONLY")
           fi
           node test/nightly/run-all.mjs "${args[@]}"
+
+      - name: Disk soak (dispatch hours)
+        if: ${{ github.event.inputs.hours != '' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          node scripts/disk-soak.mjs --hours="${{ github.event.inputs.hours }}" --out=reports/nightly
 
       - name: Upload nightly report
         if: always()

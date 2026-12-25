@@ -132,6 +132,11 @@
 | 测试用回环官方上游 `CURSOR_BRIDGE_OFFICIAL_UPSTREAM`（仅 loopback `http://`，非回环启动前拒绝），供跨层三对照与诊断 | ✅ 0.3.32（引擎 0.2.67） |
 | 引擎层夜间注入/并发/长稳用例：`fault_matrix`（重试/超时/心跳/断流/TTFR）、`three_way`、`multi_window`、`long_session`、迁移中断长版；`cargo test -- --ignored` 运行 | ✅ 0.3.32（引擎 0.2.67） |
 | 夜间流水线：桥接 `nightly.yml`（ubuntu-latest + macos-15-intel）与引擎 `nightly.yml`（ubuntu-22.04 + macos-15-intel），常规 + `--ignored`，报告与日志 artifacts | ✅ 0.3.32（引擎 0.2.67） |
+| 容量预算与文件上限：`logsMaxMB`（supervisor*.log / execution-service.log 轮转）、`diagnosticsKeep`/`diagnosticsMaxMB`（诊断包按份数+容量保留）、`databaseSoftLimitMB`（bridge.db 已用页+WAL 超限先清 traces 再删最旧会话，默认 4096MB，0 关闭）、`$TMPDIR/bidi-dump-*.bin` 20 份/32MB/7 天；worker/supervisor/导出/执行服务启动全链路接入并记录日志 | ✅ 0.3.33（引擎 0.2.67） |
+| 控制台入口：数据库卡片「磁盘占用明细」与「清理预览」（只读，范围/目标容量估算）、日志与诊断卡片「按 Run 导出脱敏时间线」、设置表单容量字段（回显/保存/默认值） | ✅ 0.3.33（引擎 0.2.67） |
+| 流畅度基线 D1–D6：supervisor 冷启动拆分、大库执行状态打开/轮询/切换耗时、TTFR 拆分（注入延迟与心跳不计、失败率）、工具结果到状态可见、流内取消与断流重试耗时；`performance-baseline.{json,md}` 与基线对比、`baselines/<platform>/performance.json` | ✅ 0.3.33（引擎 0.2.67） |
+| 磁盘基线 E1–E8：固定负载（大回复/压缩触发/重启）增量与外推 1/8/24h、清理预览 vs 实测释放、容量上限验证、只读备份失败与 Linux tmpfs ENOSPC、lite 零增长、软上限实测；`disk-baseline.{json,md}`、`scripts/disk-soak.mjs --hours=1|8|24` 真长跑、`baselines/<platform>/disk.json` | ✅ 0.3.33（引擎 0.2.67） |
+| 夜间流水线更新：引擎复制到包内 `bin/`、dispatch `hours`（≤5h）真长跑、350 分钟超时、macOS 系统钥匙串信任 + 指纹校验（修复 runner 上登录钥匙串阻塞）；引擎 CI macOS clippy 改 `macos-15-intel` | ✅ 0.3.33（引擎 0.2.67） |
 
 ## 运行模式、安装与升级
 

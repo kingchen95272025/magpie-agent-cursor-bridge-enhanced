@@ -65,6 +65,6 @@ if (!result.ok) {
 盲区（本轮未覆盖及原因）：
 ```
 
-夜间跨层场景位于 `test/nightly/`（入口 `node test/nightly/run-all.mjs --out=reports/nightly`，单个场景加 `--only=<id>`），使用 `connect-client.mjs` + `engine-runtime.mjs` + `mock-gateway.mjs` 驱动真实引擎；报告生成与脱敏在 `test/nightly/report.mjs`。
+夜间跨层场景位于 `test/nightly/`（入口 `node test/nightly/run-all.mjs --out=reports/nightly`，单个场景加 `--only=<id>`），使用 `connect-client.mjs` + `engine-runtime.mjs` + `mock-gateway.mjs` 驱动真实引擎；报告生成与脱敏在 `test/nightly/report.mjs`；批次 4 新增 `baseline.mjs`（分位数汇总、平台基线文件与对比）、`disk-load.mjs`（固定磁盘负载）、`scenarios/performance-baseline.mjs` 与 `scenarios/disk-baseline.mjs`。
 
 完整矩阵、基线与批次计划见 [`docs/test-blueprint.md`](../../docs/test-blueprint.md)。

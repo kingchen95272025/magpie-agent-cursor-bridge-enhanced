@@ -40,7 +40,7 @@ jobs:
       - name: Syntax check
         shell: bash
         run: |
-          for file in agent.js agent-platform.js version.js bridge.js install.js lib/*.js control/*.js ui/*.js test/*.js test/harness/*.mjs test/nightly/*.mjs test/nightly/scenarios/*.mjs; do
+          for file in agent.js agent-platform.js version.js bridge.js install.js lib/*.js control/*.js ui/*.js test/*.js test/harness/*.mjs test/nightly/*.mjs test/nightly/scenarios/*.mjs scripts/disk-soak.mjs; do
             node --check "$file"
           done
 

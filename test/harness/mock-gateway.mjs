@@ -6,7 +6,7 @@ import http from 'node:http';
 // replies are scripted per scenario: status errors, delayed first bytes,
 // comment heartbeats, usage-only completions and mid-stream disconnects.
 
-export function responsesTextSteps(text, {delayMs = 0} = {}) {
+export function responsesTextSteps(text, {delayMs = 0, usage = null} = {}) {
   const steps = [];
   if (delayMs > 0) steps.push({sleep: delayMs});
   if (text) steps.push({data: {type: 'response.output_text.delta', delta: text}});
@@ -14,7 +14,7 @@ export function responsesTextSteps(text, {delayMs = 0} = {}) {
   steps.push({
     data: {
       type: 'response.completed',
-      response: {usage: {input_tokens: 12, output_tokens: 4, total_tokens: 16}}
+      response: {usage: usage || {input_tokens: 12, output_tokens: 4, total_tokens: 16}}
     }
   });
   steps.push({done: true});
@@ -22,8 +22,8 @@ export function responsesTextSteps(text, {delayMs = 0} = {}) {
 }
 
 /** Normal completed text reply; `delayMs` waits before the first text event. */
-export function textReply(text, {delayMs = 0} = {}) {
-  return {steps: responsesTextSteps(text, {delayMs})};
+export function textReply(text, {delayMs = 0, usage = null} = {}) {
+  return {steps: responsesTextSteps(text, {delayMs, usage})};
 }
 
 /** Error reply with a JSON body (used for 429/500/401 injections). */
@@ -125,6 +125,7 @@ export async function createMockGateway({
   };
 
   const handleResponse = async (req, res, body) => {
+    res.on('error', () => { /* client cancelled mid-stream */ });
     responseHits += 1;
     let parsed = null;
     try {
