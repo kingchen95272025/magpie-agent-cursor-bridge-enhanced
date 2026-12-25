@@ -24,7 +24,7 @@
 从 Magpie 插件页安装（推荐）：在 **Magpie → Plugins** 添加固定版本地址：
 
 ```text
-github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.24
+github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.25
 ```
 
 安装或升级后，插件宿主会在首次安装或版本变化时**自动执行初始化并启动后台服务**，无需先手动点「启动」。未配置供应商模型时，原生引擎也会以「等待模型」就绪运行；之后在 Magpie 添加供应商并连接模型即可自动热同步。自动初始化失败时，控制台会显示原因，可点「启动」重试；也可在终端手动运行一次初始化：

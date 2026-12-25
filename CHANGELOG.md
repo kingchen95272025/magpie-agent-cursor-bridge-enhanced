@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.25（Windows 远程控制页面无法检测 Cursor Agent Host 修复；引擎 0.2.63 不变）
+
+- **修复（Windows 平台远程控制页面新建会话提示「未检测到 Cursor Agent Host（请先打开 Grok Build / Cursor）」）**：
+  - **根因**：Windows 上 Cursor Agent Host daemon（`grok-agents`）不使用 Unix socket 文件，而是在命名管道上提供同一 `agent.v1.AgentHostService` Connect/HTTP2 服务。管道名由 Cursor 的 `agentHostDaemonEndpoint` 生成：`\\.\pipe\<pipePrefix>-<用户名>-<sha256(小写 daemon 根目录)前 12 位>`（Grok Build 默认根目录 `%USERPROFILE%\.grok\agent-host-daemon`、前缀 `grok-build-desktop`；独立版根目录 `%USERPROFILE%\.molten-glass`、前缀 `molten-glass`）。`control/agent-host.js` 原先只枚举 `daemon.sock` 并用 `stat.isSocket()` 校验，Windows 命名管道既不在这些路径、`stat` 也不是 socket，导致始终判定未检测到 Agent Host。
+  - **修复**：`control/agent-host.js` 在 `win32` 下按 Cursor 相同规则推导命名管道候选（覆盖 `%USERPROFILE%`、`MOLTEN_GLASS_DAEMON_DIR`、`.grok/build-desktop`、`.molten-glass`、`.cursor-agents`，兼容大小写/斜杠/`\\?\` 前缀与用户名替换），并以 `\\.\pipe\` 枚举兜底（过滤 `-grep` 管道，优先当前用户与 Grok Build 前缀）；`CURSOR_BRIDGE_AGENT_HOST_SOCKET` 显式覆盖同样支持管道路径；HTTP/2 一元与流式调用沿用现有 `http2.connect`，协议不变。
+  - **验证**：`test/agent-host.test.js` 新增 Windows 管道名推导、候选排序/过滤单测与 Windows 命名管道发现及 `ListModels` / `CreateSession` / `SendAction` 端到端用例；插件 `node --test test/*.test.js` 510 项（438 通过、72 平台跳过、0 失败）；Windows 真机（Cursor 3.36.4、Grok Build，daemon 监听 `\\.\pipe\grok-build-desktop-admin-fc566230fcfb`）实测 `findAgentHostSocket()` 命中该管道、`/api/execution/options` 返回 `available: true` 与 6 个模型。
+- **文档**：`docs/console.md`、`docs/capabilities.md` 补充 Windows 命名管道说明。
+- **版本**：0.3.25；引擎 0.2.63 与五平台引擎资产不变，`engineAssets` 继续指向 `v0.3.23`，无需重新构建或上传引擎资产。
+- 版本号升至 0.3.25。
+
 ## 0.3.24（实时执行过程与远程控制 Beta（仅局域网远程控制测试）；项目/会话管理、消息队列、主题切换与素雅视觉；引擎 0.2.63 不变）
 
 - **实时执行过程与远程控制（Beta）**：

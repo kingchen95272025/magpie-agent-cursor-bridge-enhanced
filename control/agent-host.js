@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http2 from 'node:http2';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 
 // Minimal client for Cursor's local Agent Host daemon (the `grok-agents`
 // process that owns session turns, tool execution and AskQuestion
@@ -19,6 +19,11 @@ import {randomUUID} from 'node:crypto';
 
 const SERVICE = 'agent.v1.AgentHostService';
 const SOCKET_REL = path.join('.grok', 'agent-host-daemon', 'daemon.sock');
+// Windows has no Unix socket for the daemon: Cursor's agent host listens on
+// a named pipe whose name is derived from the daemon storage root (see below).
+const WINDOWS_PIPE_ROOT = '\\\\.\\pipe\\';
+const WINDOWS_PIPE_PREFIXES = ['grok-build-desktop', 'molten-glass', 'cursor-agents'];
+const WINDOWS_PIPE_NAME = /^(?:grok-build-desktop|molten-glass|cursor-agents)-.+-[0-9a-f]{12}$/;
 const MODE_ENUM = {agent: 1, ask: 2, plan: 3, debug: 4, multitask: 7};
 const SKILL_CONTENT_LIMIT = 256 * 1024;
 const COMMAND_CONTENT_LIMIT = 128 * 1024;
@@ -58,12 +63,115 @@ function errorMessage(error) {
   return String(error?.message || error || '未知错误');
 }
 
+function sanitizeWindowsUser(value) {
+  return textOf(value).replace(/[^A-Za-z0-9._-]/g, '_') || 'user';
+}
+
+function defaultUserName(environment = process.env) {
+  try {
+    const name = os.userInfo().username;
+    if (name) return name;
+  } catch { /* fall back to environment */ }
+  return textOf(environment?.USERNAME).trim() || textOf(environment?.USER).trim() || 'user';
+}
+
+function isWindowsPipePath(value) {
+  return textOf(value).toLowerCase().startsWith('\\\\.\\pipe\\');
+}
+
+// Cursor lowercases/normalizes the daemon storage root before hashing so the
+// pipe name stays stable across casings and trailing separators.
+function windowsRootKey(root) {
+  let value = textOf(root).trim();
+  if (value.startsWith('\\\\?\\UNC\\')) value = `\\\\${value.slice(8)}`;
+  else if (value.startsWith('\\\\?\\')) value = value.slice(4);
+  const normalized = path.win32.normalize(value);
+  const head = path.win32.parse(normalized).root;
+  const trimmed = normalized.length <= head.length ? normalized : normalized.replace(/[\\/]+$/, '');
+  return trimmed.toLowerCase();
+}
+
+// Cursor's agent host daemon names its Windows pipe
+//   \\.\pipe\<pipePrefix>-<user>-<sha256(lowercasedRoot)[:12]>
+// (agentHostDaemonEndpoint in @cursor/agent-host-daemon). Reproduce that
+// derivation so the execution page reaches the same daemon the IDE uses.
+export function agentHostWindowsPipe(root, {userName = '', pipePrefix = WINDOWS_PIPE_PREFIXES[0]} = {}) {
+  const user = sanitizeWindowsUser(userName);
+  const digest = createHash('sha256').update(windowsRootKey(root)).digest('hex').slice(0, 12);
+  return `${WINDOWS_PIPE_ROOT}${pipePrefix}-${user}-${digest}`;
+}
+
+function windowsDaemonRoots({home, environment}) {
+  const p = path.win32;
+  const roots = [];
+  const seen = new Set();
+  const add = (root, prefixes) => {
+    const key = windowsRootKey(root);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    roots.push({root, prefixes});
+  };
+  const custom = textOf(environment.MOLTEN_GLASS_DAEMON_DIR).trim();
+  if (custom) {
+    add(custom, ['grok-build-desktop', 'molten-glass']);
+    add(p.join(custom, 'build-desktop'), ['grok-build-desktop', 'molten-glass']);
+  }
+  add(p.join(home, '.grok', 'agent-host-daemon'), ['grok-build-desktop']);
+  add(p.join(home, '.grok', 'build-desktop'), ['grok-build-desktop']);
+  add(p.join(home, '.molten-glass'), ['molten-glass']);
+  add(p.join(home, '.cursor-agents'), ['molten-glass', 'grok-build-desktop']);
+  return roots;
+}
+
+// Filter and rank pipe names returned by `fs.readdirSync('\\\\.\\pipe\\')`:
+// keep only daemon-shaped names (this drops the sibling `-grep` pipe and
+// unrelated pipes), preferring the current user and hosted Grok Build first.
+export function windowsAgentHostPipeCandidates(names = [], {userName = ''} = {}) {
+  const user = sanitizeWindowsUser(userName);
+  return (Array.isArray(names) ? names : [])
+    .map((name) => textOf(name))
+    .map((name, index) => {
+      if (!WINDOWS_PIPE_NAME.test(name)) return null;
+      const prefixAt = WINDOWS_PIPE_PREFIXES.findIndex((prefix) => name.startsWith(`${prefix}-`));
+      if (prefixAt < 0) return null;
+      const own = name.startsWith(`${WINDOWS_PIPE_PREFIXES[prefixAt]}-${user}-`);
+      return {pipe: `${WINDOWS_PIPE_ROOT}${name}`, rank: prefixAt * 2 + (own ? 0 : 1), index};
+    })
+    .filter(Boolean)
+    .sort((left, right) => left.rank - right.rank || left.index - right.index)
+    .map((entry) => entry.pipe);
+}
+
+function endpointPresent(candidate) {
+  try {
+    const info = fs.statSync(candidate);
+    // Windows named pipes stat as regular files and are addressed directly.
+    if (isWindowsPipePath(candidate)) return true;
+    return info.isSocket();
+  } catch {
+    return false;
+  }
+}
+
 // Look in every location the managed / standalone / legacy agents daemon can
 // use. A caller can override everything with CURSOR_BRIDGE_AGENT_HOST_SOCKET.
-export function agentHostSocketCandidates({home = os.homedir(), environment = process.env} = {}) {
+export function agentHostSocketCandidates({
+  home = os.homedir(),
+  environment = process.env,
+  platform = process.platform,
+  userName = defaultUserName(environment)
+} = {}) {
   const list = [];
   const explicit = textOf(environment.CURSOR_BRIDGE_AGENT_HOST_SOCKET).trim();
   if (explicit) list.push(explicit);
+  if (platform === 'win32') {
+    for (const {root, prefixes} of windowsDaemonRoots({home, environment})) {
+      for (const pipePrefix of prefixes) {
+        list.push(agentHostWindowsPipe(root, {userName, pipePrefix}));
+      }
+    }
+    return [...new Set(list)];
+  }
   const custom = textOf(environment.MOLTEN_GLASS_DAEMON_DIR).trim();
   if (custom) {
     list.push(path.join(custom, 'daemon.sock'));
@@ -79,15 +187,26 @@ export function agentHostSocketCandidates({home = os.homedir(), environment = pr
   return [...new Set(list)];
 }
 
-export function findAgentHostSocket({home = os.homedir(), environment = process.env, socketPath = ''} = {}) {
+export function findAgentHostSocket({
+  home = os.homedir(),
+  environment = process.env,
+  socketPath = '',
+  platform = process.platform,
+  userName = defaultUserName(environment)
+} = {}) {
   const explicit = textOf(socketPath).trim();
-  if (explicit) {
-    try { if (fs.statSync(explicit).isSocket()) return explicit; } catch { /* fall through */ }
+  if (explicit && endpointPresent(explicit)) return explicit;
+  for (const candidate of agentHostSocketCandidates({home, environment, platform, userName})) {
+    if (endpointPresent(candidate)) return candidate;
   }
-  for (const candidate of agentHostSocketCandidates({home, environment})) {
-    try {
-      if (fs.statSync(candidate).isSocket()) return candidate;
-    } catch { /* next candidate */ }
+  if (platform === 'win32') {
+    // Custom roots / backend profiles can produce a pipe name that is not in
+    // the static list; the system pipe namespace still tells us it exists.
+    let names = [];
+    try { names = fs.readdirSync(WINDOWS_PIPE_ROOT); } catch { /* no pipe namespace */ }
+    for (const pipe of windowsAgentHostPipeCandidates(names, {userName})) {
+      if (endpointPresent(pipe)) return pipe;
+    }
   }
   return '';
 }
@@ -460,11 +579,18 @@ function normalizeQueuedTurn(turn) {
   };
 }
 
-export function createAgentHostControl({home = os.homedir(), environment = process.env, socketPath = '', log = () => {}} = {}) {
+export function createAgentHostControl({
+  home = os.homedir(),
+  environment = process.env,
+  socketPath = '',
+  platform = process.platform,
+  userName = defaultUserName(environment),
+  log = () => {}
+} = {}) {
   const watchers = new Map();
   let modelCache = {socket: '', at: 0, payload: null};
 
-  const socket = () => findAgentHostSocket({home, environment, socketPath});
+  const socket = () => findAgentHostSocket({home, environment, socketPath, platform, userName});
   const requireSocket = () => {
     const found = socket();
     if (!found) throw new Error('未检测到 Cursor Agent Host（请先打开 Grok Build / Cursor，并确认当前版本使用本地 Agent Host）');

@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import http2 from 'node:http2';
 import os from 'node:os';
 import path from 'node:path';
-import {createAgentHostControl, AGENT_MODES} from '../control/agent-host.js';
+import {createAgentHostControl, AGENT_MODES, agentHostWindowsPipe, agentHostSocketCandidates, windowsAgentHostPipeCandidates, findAgentHostSocket} from '../control/agent-host.js';
 
 const SKIP = process.platform === 'win32' ? 'Agent Host Unix socket tests run on POSIX only' : false;
+const WIN_SKIP = process.platform === 'win32' ? false : 'Agent Host Windows named-pipe tests run on Windows only';
 
 function frame(value, flags = 0) {
   const payload = Buffer.from(JSON.stringify(value));
@@ -374,4 +375,119 @@ test('agent host interactions watcher parses pending AskQuestion snapshots', {sk
       options: [{id: 'a', label: '甲'}, {id: 'b', label: '乙'}]
     }]
   });
+});
+
+test('windows agent host pipe names follow Cursor daemon derivation', () => {
+  assert.equal(
+    agentHostWindowsPipe('C:\\Users\\admin\\.grok\\agent-host-daemon', {userName: 'admin'}),
+    '\\\\.\\pipe\\grok-build-desktop-admin-fc566230fcfb'
+  );
+  // Cursor hashes the lowercased, normalized root: casing, separators and the
+  // \\?\ device prefix must not change the pipe name.
+  assert.equal(
+    agentHostWindowsPipe('c:/users/ADMIN/.grok/agent-host-daemon/', {userName: 'admin'}),
+    '\\\\.\\pipe\\grok-build-desktop-admin-fc566230fcfb'
+  );
+  assert.equal(
+    agentHostWindowsPipe('\\\\?\\C:\\Users\\admin\\.grok\\agent-host-daemon', {userName: 'admin'}),
+    '\\\\.\\pipe\\grok-build-desktop-admin-fc566230fcfb'
+  );
+  assert.equal(
+    agentHostWindowsPipe('C:\\Users\\admin\\.molten-glass', {userName: 'admin', pipePrefix: 'molten-glass'}),
+    '\\\\.\\pipe\\molten-glass-admin-2f346b2697c1'
+  );
+  assert.equal(
+    agentHostWindowsPipe('C:\\Users\\admin\\.grok\\agent-host-daemon', {userName: 'a b'}),
+    '\\\\.\\pipe\\grok-build-desktop-a_b-fc566230fcfb'
+  );
+  assert.equal(
+    agentHostWindowsPipe('C:\\Users\\admin\\.grok\\agent-host-daemon', {userName: ''}),
+    '\\\\.\\pipe\\grok-build-desktop-user-fc566230fcfb'
+  );
+  const candidates = agentHostSocketCandidates({home: 'C:\\Users\\admin', environment: {}, platform: 'win32', userName: 'admin'});
+  assert.equal(candidates[0], '\\\\.\\pipe\\grok-build-desktop-admin-fc566230fcfb');
+  assert.ok(candidates.includes('\\\\.\\pipe\\molten-glass-admin-2f346b2697c1'));
+  const custom = agentHostSocketCandidates({
+    home: 'C:\\Users\\admin',
+    environment: {MOLTEN_GLASS_DAEMON_DIR: 'D:\\Grok\\daemon'},
+    platform: 'win32',
+    userName: 'admin'
+  });
+  assert.equal(custom[0], '\\\\.\\pipe\\grok-build-desktop-admin-113285bfdd2f');
+  assert.ok(custom.includes('\\\\.\\pipe\\molten-glass-admin-113285bfdd2f'));
+});
+
+test('windows agent host pipe enumeration skips grep/unrelated pipes and ranks the current user first', () => {
+  assert.deepEqual(
+    windowsAgentHostPipeCandidates([
+      'grok-build-desktop-admin-fc566230fcfb-grep',
+      'molten-glass-admin-2f346b2697c1',
+      'grok-build-desktop-other-aaaaaaaaaaaa',
+      'grok-build-desktop-admin-bbbbbbbbbbbb',
+      'ssh-agent',
+      'grok-build-desktop-admin-notahash'
+    ], {userName: 'admin'}),
+    [
+      '\\\\.\\pipe\\grok-build-desktop-admin-bbbbbbbbbbbb',
+      '\\\\.\\pipe\\grok-build-desktop-other-aaaaaaaaaaaa',
+      '\\\\.\\pipe\\molten-glass-admin-2f346b2697c1'
+    ]
+  );
+});
+
+test('agent host discovers the daemon pipe on Windows and drives RPC over it', {skip: WIN_SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-pipe-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const userName = os.userInfo().username;
+  const root = path.win32.join(home, '.grok', 'agent-host-daemon');
+  const pipe = agentHostWindowsPipe(root, {userName});
+  const calls = [];
+  const sessions = new Set();
+  const server = http2.createServer();
+  server.on('session', (session) => {
+    sessions.add(session);
+    session.on('close', () => sessions.delete(session));
+  });
+  server.on('stream', (stream, headers) => {
+    const method = String(headers[':path'] || '').split('/').pop();
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('end', () => {
+      let body = {};
+      try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}; } catch { /* keep empty */ }
+      calls.push({method, body});
+      if (method === 'ListModels') return respondJson(stream, {models: [{modelId: 'win-model', displayName: 'Windows Model'}]});
+      if (method === 'CreateSession') return respondJson(stream, {});
+      if (method === 'SendAction') return respondJson(stream, {turnId: 'turn-win', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'});
+      respondJson(stream, {});
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(pipe, () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+  t.after(async () => {
+    for (const session of sessions) {
+      try { session.destroy(); } catch { /* ignore */ }
+    }
+    await new Promise((resolve) => server.close(() => resolve()));
+  });
+  const control = createAgentHostControl({home, environment: {}, platform: 'win32', userName});
+  t.after(() => control.close());
+  assert.equal(findAgentHostSocket({home, environment: {}, platform: 'win32', userName}), pipe);
+  assert.equal(findAgentHostSocket({home: path.join(home, 'missing'), environment: {}, socketPath: pipe, platform: 'win32', userName}), pipe);
+  assert.equal(control.available(), true);
+  const options = await control.options({});
+  assert.equal(options.available, true);
+  assert.equal(options.error, '');
+  assert.deepEqual(options.models.map((model) => model.id), ['win-model']);
+  const created = await control.createSession({workspace: home});
+  assert.match(created.sessionId, /^[0-9a-f-]{36}$/);
+  assert.equal(created.socket, pipe);
+  const sent = await control.sendUserMessage({sessionId: created.sessionId, text: 'hello', modelId: 'win-model', parameters: [], workspace: home});
+  assert.deepEqual(sent, {turnId: 'turn-win', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'});
+  assert.deepEqual(calls.map((call) => call.method), ['ListModels', 'CreateSession', 'SendAction']);
 });
