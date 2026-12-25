@@ -38,11 +38,13 @@ CREATE TABLE service_settings(setting_key TEXT PRIMARY KEY, value_json TEXT NOT 
 `;
 
 function sqliteInput(dbPath, sql) {
-  execFileSync('sqlite3', [dbPath], {input: sql, encoding: 'utf8'});
+  // Wait for short prune transactions instead of failing with SQLITE_BUSY
+  // when the concurrent writer and the cleanup overlap.
+  execFileSync('sqlite3', ['-cmd', '.timeout 10000', dbPath], {input: sql, encoding: 'utf8'});
 }
 
 function queryJson(dbPath, statement) {
-  const output = execFileSync('sqlite3', ['-json', '-readonly', dbPath, statement], {encoding: 'utf8'}).trim();
+  const output = execFileSync('sqlite3', ['-json', '-readonly', '-cmd', '.timeout 10000', dbPath, statement], {encoding: 'utf8'}).trim();
   return output ? JSON.parse(output) : [];
 }
 
