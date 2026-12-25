@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import path from 'node:path';
 import {createAgentsWindowProxyRepair, cursorProxyEnv, fetchActiveRuns} from '../lib/agents-window-repair.js';
 
 const PROXY = 'http://127.0.0.1:58160';
@@ -62,7 +63,7 @@ test('missing proxy waits for the grace period, then relaunches once while idle'
   assert.equal(repaired.repaired, true);
   assert.equal(restarts.length, 1);
   assert.equal(restarts[0].proxy, PROXY);
-  assert.equal(restarts[0].caPath, '/tmp/bridge-root/data/ca/ca.crt');
+  assert.equal(restarts[0].caPath, path.join('/tmp/bridge-root', 'data', 'ca', 'ca.crt'));
   assert.match(logs.join('\n'), /restarted Grok Build with the bridge environment/);
 
   // The cooldown stops a relaunch loop while the new daemon is starting, but
