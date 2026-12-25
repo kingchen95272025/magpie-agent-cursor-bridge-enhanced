@@ -1711,6 +1711,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.equal(manifest.scripts.execution, 'node control/execution-server.js');
 
   const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  assert.match(page, /<title>远程控制 · Grok Build（Cursor）· Magpie Bridge<\/title>/);
   assert.match(page, /Beta 测试版：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。/);
   assert.match(page, /<main class="cx-app" id="app" data-pane="list" data-sidebar="shown">/);
   assert.match(page, /id="followToggle"/);
