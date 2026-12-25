@@ -56,7 +56,7 @@ export async function createRealEngine({
   };
   const connectionFile = path.join(isolated.root, 'connection.json');
   writeConnection(connectionFile, connection);
-  prepareEngineData({engineBin, dataDir, env});
+  prepareEngineData({engineBin, dataDir, env: {...process.env, ...env}});
   const start = () =>
     startEngine({engineBin, connectionFile, dataDir, env});
   let engine = start();

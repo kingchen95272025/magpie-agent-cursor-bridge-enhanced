@@ -73,7 +73,7 @@ export function initCa(engineBin, dataDir, {timeoutMs = 15000, env = process.env
  * - on Linux the per-data-dir `ca/trusted.json` marker marks the certificate
  *   installed without touching the system trust store.
  */
-export function prepareEngineData({engineBin, dataDir, env = {}, home = os.homedir()}) {
+export function prepareEngineData({engineBin, dataDir, env = process.env, home = os.homedir()}) {
   const caDir = path.join(dataDir, 'ca');
   fs.mkdirSync(caDir, {recursive: true});
   const certDest = path.join(caDir, 'ca.crt');

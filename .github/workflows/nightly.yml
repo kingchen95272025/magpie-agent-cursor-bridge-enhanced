@@ -61,7 +61,21 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             echo "Linux marks the isolated CA via ca/trusted.json"
           else
-            sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$RUNNER_TEMP/nightly-ca/ca/ca.crt"
+            CA="$RUNNER_TEMP/nightly-ca/ca/ca.crt"
+            security add-trusted-cert -d -r trustRoot -k "$HOME/Library/Keychains/login.keychain-db" "$CA" || true
+            sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CA" || true
+            FP=$(openssl x509 -in "$CA" -outform der | shasum -a 1 | awk '{print toupper($1)}')
+            found=0
+            for kc in "$HOME/Library/Keychains/login.keychain-db" /Library/Keychains/System.keychain; do
+              if security find-certificate -a -Z "$kc" 2>/dev/null | grep -qi "$FP"; then
+                echo "nightly CA trusted in $kc"
+                found=1
+              fi
+            done
+            if [ "$found" != "1" ]; then
+              echo "::error::nightly CA $FP is not visible in the engine keychains"
+              exit 1
+            fi
           fi
           echo "CURSOR_BRIDGE_NIGHTLY_CA_DIR=$RUNNER_TEMP/nightly-ca" >> "$GITHUB_ENV"
 

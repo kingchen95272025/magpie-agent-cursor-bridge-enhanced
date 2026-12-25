@@ -23,7 +23,7 @@ import {
   usageOnlyReply
 } from './harness/mock-gateway.mjs';
 import {createReport} from './nightly/report.mjs';
-import {resolveEngineBinary} from './harness/engine-runtime.mjs';
+import {prepareEngineData, resolveEngineBinary} from './harness/engine-runtime.mjs';
 
 test('connect client encodes a text run, cancel and KV ack fields', () => {
   const message = encodeClientRunMessage({
@@ -199,6 +199,26 @@ test('nightly report redacts secrets and writes json plus markdown', () => {
     assert.match(markdown, /## Untested \/ limitations/);
   } finally {
     fs.rmSync(outDir, {recursive: true, force: true, maxRetries: 6, retryDelay: 50});
+  }
+});
+
+test('prepareEngineData copies a seeded CA from the nightly environment', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-engine-ca-'));
+  const previous = process.env.CURSOR_BRIDGE_NIGHTLY_CA_DIR;
+  try {
+    const seeded = path.join(directory, 'seeded');
+    fs.mkdirSync(path.join(seeded, 'ca'), {recursive: true});
+    fs.writeFileSync(path.join(seeded, 'ca', 'ca.crt'), 'SEEDED-CERT');
+    fs.writeFileSync(path.join(seeded, 'ca', 'ca.key'), 'SEEDED-KEY');
+    process.env.CURSOR_BRIDGE_NIGHTLY_CA_DIR = seeded;
+    const dataDir = path.join(directory, 'data');
+    prepareEngineData({engineBin: '/nonexistent-engine', dataDir});
+    assert.equal(fs.readFileSync(path.join(dataDir, 'ca', 'ca.crt'), 'utf8'), 'SEEDED-CERT');
+    assert.equal(fs.readFileSync(path.join(dataDir, 'ca', 'ca.key'), 'utf8'), 'SEEDED-KEY');
+  } finally {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_NIGHTLY_CA_DIR;
+    else process.env.CURSOR_BRIDGE_NIGHTLY_CA_DIR = previous;
+    fs.rmSync(directory, {recursive: true, force: true});
   }
 });
 
