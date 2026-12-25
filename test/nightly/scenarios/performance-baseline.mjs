@@ -84,14 +84,34 @@ SELECT 'llm-' || x, 'run-big', 'conv-big', 'group/opus', 'Opus', 'completed', 10
 }
 
 function seedLargeExecutionHome() {
+  // pathsFor() reads XDG_CONFIG_HOME / APPDATA on Linux and Windows, so point
+  // them at the temporary home as well (same pattern as control.test.js).
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-perf-exec-'));
+  const keys = ['APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'];
+  const previous = {};
+  for (const key of keys) previous[key] = process.env[key];
+  if (process.platform === 'win32') {
+    process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+    process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+    fs.mkdirSync(process.env.APPDATA, {recursive: true});
+    fs.mkdirSync(process.env.LOCALAPPDATA, {recursive: true});
+  } else {
+    process.env.XDG_CONFIG_HOME = path.join(home, 'xdg-config');
+    process.env.XDG_DATA_HOME = path.join(home, 'xdg-data');
+  }
+  const restoreEnv = () => {
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  };
   const root = platform.pathsFor(home).config;
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir, {recursive: true});
   const dbPath = path.join(dataDir, 'bridge.db');
   seedLargeExecutionDb(dbPath);
   fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({version: '0.3.33-nightly', state: 'connected', mode: 'default'}));
-  return {home, root, dbPath};
+  return {home, root, dbPath, restoreEnv};
 }
 
 async function measureExecutionState(metrics, untested) {
@@ -179,6 +199,7 @@ async function measureExecutionState(metrics, untested) {
     if (server) await new Promise((resolve) => server.close(resolve));
     if (previousHome === undefined) delete process.env.CURSOR_BRIDGE_HOME;
     else process.env.CURSOR_BRIDGE_HOME = previousHome;
+    layout.restoreEnv?.();
     fs.rmSync(layout.home, {recursive: true, force: true, maxRetries: 6, retryDelay: 50});
   }
 }
