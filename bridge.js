@@ -83,7 +83,10 @@ function ensureAgentsWindowHook() {
     // the live connection by syncAgentEnv() instead of unconditionally at
     // startup, so a disconnected supervisor restores the official shortcuts.
     if(platform.IS_WIN) return;
-    const result=installEnvHook({root});
+    // CURSOR_BRIDGE_HOME must reach the hook too: a supervisor started
+    // against an isolated home (tests, portable copies) otherwise rewrites
+    // the real user's shell rc to source the foreign root's agent-env.
+    const result=installEnvHook({root, home:homeDir()});
     if(result.changed) console.log(`agents-window environment hook installed: ${result.path}`);
     else if(result.reason==='corrupt') console.error(`agents-window environment hook skipped: ${result.path} has a corrupt bridge marker block`);
   } catch(error) {

@@ -3,8 +3,9 @@ name: nightly
 # Issue #62 Tier 1 nightly: full bridge unit suite plus the cross-layer
 # scenarios in test/nightly (real engine + mock Magpie gateway, fault injection,
 # three-way comparison, restart recovery, SSH reconnect, execution concurrency,
-# cleanup soak and seeded random operations). Reports land under
-# reports/nightly and are archived as artifacts.
+# cleanup soak, performance/disk baselines, the install journey, boundary
+# conditions, long-running accumulation and seeded random operations). Reports
+# land under reports/nightly and are archived as artifacts.
 
 on:
   schedule:

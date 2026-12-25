@@ -266,3 +266,36 @@ test('fixed disk load script covers small, large, restart and compaction turns',
   assert.ok(script.some((step) => step.restart));
   assert.equal(new Set(script.map((step) => step.name)).size, script.length);
 });
+
+test('exploration action pool extends the file-level pool with process actions', async () => {
+  const {explorationActions} = await import('./harness/explore-actions.mjs');
+  const names = explorationActions().map((action) => action.name);
+  for (const expected of [
+    'set-settings',
+    'read-settings',
+    'record-timeline',
+    'write-connection',
+    'clear-connection',
+    'bridge-settings-write',
+    'bridge-settings-partial',
+    'bridge-settings-invalid',
+    'timeline-roundtrip',
+    'connection-partial',
+    'proxy-journal-corrupt',
+    'readonly-root-roundtrip',
+    'start-supervisor',
+    'stop-supervisor',
+    'kill-supervisor',
+    'start-control',
+    'stop-control',
+    'control-settings-roundtrip',
+    'control-diagnostics-export',
+    'cleanup-preview',
+    'retention-prune',
+    'start-execution',
+    'stop-execution'
+  ]) {
+    assert.ok(names.includes(expected), `missing action ${expected}`);
+  }
+  assert.equal(new Set(names).size, names.length, 'action names must be unique for replay');
+});

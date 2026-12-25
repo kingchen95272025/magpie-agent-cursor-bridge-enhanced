@@ -4,7 +4,7 @@
 >
 > 本文盘点**桥接层**（本仓库，插件 0.3.29 / 引擎 0.2.64）与**引擎层**（`cursor-byok-enhanced` 0.2.64）的测试现状，给出测试矩阵、性能/磁盘基线方案、CI 落地计划与分批实施路线。
 >
-> **状态**：批次 1–4 已实施（详见 §12–§15）；批次 5 待复核。原蓝图（2026-12-25）先产出方案，各批次实施前按门禁单独确认。
+> **状态**：批次 1–5 已实施（详见 §12–§16）。原蓝图（2026-12-25）先产出方案，各批次实施前按门禁单独确认。
 
 ## 目录
 
@@ -425,7 +425,7 @@
 | **批次 2 · P0 跨层回归进 PR CI** ✅ | 补齐 A/B/C 缺口中的确定性用例：唯一编号模拟写入、审批等待 Stop、压缩后续聊、Fork 纯文本、升级中断恢复、历史完整性巡检、目录失效模型隔离；桥接侧 C7/C8/C9/E6/E7 单元；P0 最小集纳入 Tier 0；引擎 CI 增夜间平台扩展（2026-12-25 已完成，见[§13 批次 2 实施记录](#13-批次-2-实施记录)） | A1–A4、A6、B1–B5、B7、B8、C2、C3、C4、C7、C8、C9、E6、E7 | P0 最小回归集、CI 更新 | Tier 0 全绿且时长在预算内；P0 最小集可重复通过 |
 | **批次 3 · 故障注入与夜间长稳** ✅ | 三对照脚本（C1）、429/5xx/无首包/仅心跳/半途断流注入矩阵（C3/C4）、HTTP 版本与工具可用性（C5）、SSH 模拟断连（C6）、多窗口并发（A5/A8）、长会话/含图/重启恢复/升级中断长版（B1/B2/B3/B5/B6/B8）、新增夜间 workflow 与报告产物（2026-12-25 已完成，见[§14 批次 3 实施记录](#14-批次-3-实施记录)） | C1–C6、A5、A8、B 长版 | 夜间流水线、注入脚本、报告 artifacts | 夜间连续跑通；失败可定位并附最小复现 |
 | **批次 4 · 流畅度与磁盘基线** ✅ | D1–D6 采样与报告脚本；E1–E8 固定负载与时间断点；容量预算与日志/诊断/临时文件上限实现；清理预览接入控制台；跨版本对比报告（2026-12-26 已完成，见[§15 批次 4 实施记录](#15-批次-4-实施记录)） | D1–D6、E1–E8 | 基线报告（JSON+MD）、容量预算实现 | 报告字段齐全（含未测项）；清理释放与预测一致；无界增长项清零 |
-| **批次 5 · 探索性测试轮** | 按 F1–F4 逐方向开展：安装/首次配置/迁移/卸载端到端；随机操作多轮（随机种子）；边界条件清单；长期累积回落测量；发现问题单独立项并回挂 #62，修复后入回归 | F1–F4 | 探索记录、问题清单与新 issue、回归用例 | 每轮有场景/发现/盲区记录；确认缺陷有最小复现 |
+| **批次 5 · 探索性测试轮** ✅ | 按 F1–F4 逐方向开展：安装/首次配置/迁移/卸载端到端；随机操作多轮（随机种子）；边界条件清单；长期累积回落测量；发现问题单独立项并回挂 #62，修复后入回归（2026-12-26 已完成，见[§16 批次 5 实施记录](#16-批次-5-实施记录)） | F1–F4 | 探索记录、问题清单与新 issue、回归用例 | 每轮有场景/发现/盲区记录；确认缺陷有最小复现 |
 
 批次执行规则：
 
@@ -687,4 +687,52 @@ C6 行为记录：真实引擎中 RunSSE 传输断开触发 `TransportCommand::D
 - 真实 8h/24h 断点不在 GitHub 宿主夜间内（6h 上限）：夜间为短负载实测 + 线性外推，真实长跑用本地 `scripts/disk-soak.mjs` 或 dispatch `hours ≤ 5h`。
 - macOS ENOSPC 未模拟（Linux tmpfs 尝试可用性取决于 runner 权限）；真实 Grok Build GUI 与 Remote SSH 真机仍属 Tier 2。
 - Linux/macOS 平台基线文件已随夜间成功运行提交（`baselines/linux-x64/`、`baselines/darwin-x64/`）；引擎 nightly macOS 作业首次被 runner 取消，已重新 dispatch 复测中。
-- 批次 5 探索轮未开始；issue #62 未回帖。
+- 批次 5 探索轮已完成（见 §16）；issue #62 已统一回帖。
+
+
+## 16. 批次 5 实施记录
+
+**完成日期**：2026-12-26。**发布**：插件 0.3.34 / 引擎 0.2.67 不变（无原生改动，`engineAssets` 沿用 v0.3.32）。**探索记录**：[`docs/exploration-2026-12-26.md`](exploration-2026-12-26.md)。
+
+### 门禁确认
+
+- **引擎 nightly 核查**：run `51815440309` 实际已双平台 success（macOS `rust-cache` post 步骤约 2 分钟属正常保存缓存）；用户选择不改 workflow，直接进入批次 5。
+- **F1 隔离方式**：使用 `lib/install.js` 导出函数编排旅程，`launchctl`/`systemctl`/`security`/`certutil`/`magpie` 注入假 `exec`/`launch`；真实引擎 `--init-ca` 与真实暂存 release 的 supervisor/引擎在隔离目录运行，不修改产品入口。
+- **范围与深度**：F1/F3/F4 作为 nightly 场景并加入 `run-all`；F2 动作池扩展到进程级（supervisor 启停/SIGKILL、控制台与执行服务 API、半截配置、只读文件、诊断导出），多种子多轮（12 种子 × 40 步）；F4 循环 4 轮采样进程/句柄/连接/RSS/临时文件并断言回落 + 进程内 handle 回收单测。
+- **缺陷处理**：小缺陷本批修复并加入回归，大缺陷开单（本轮均为小缺陷，无新 issue）；**发版**：完成后发插件 0.3.34；issue #62 批次 5 完成后统一回帖。
+
+### 探索场景与夹具
+
+| 方向 | 落点 | 内容 |
+|---|---|---|
+| F1 | `test/nightly/scenarios/install-journey.mjs` | 新装（校验包/引擎、CA、stage、激活日志、激活、plist/unit、旧 release 剪枝、installation.json、wrapper/rc/入口）→ 首次配置（待机 → 连接 → 代理写入隔离 Cursor settings/journal → 真实对话）→ 迁移到第二台机器（配置根复制、CA 复用、历史保留、真实对话）→ 卸载（stopJob/restoreProxy/rc/入口恢复、CA 与数据保留）→ 重装（release 复用、CA/历史保留、再对话） |
+| F2 | `test/harness/explore-actions.mjs`、`basic-actions.mjs`、`test/nightly/scenarios/random-ops.mjs`、`test/harness/random-ops.mjs` | 23 个动作（文件级 + 进程级），`createActionContext`/`closeActionContext` 管理子进程与服务器；夜间 12 种子 × 40 步；失败最小化并给 `--pool=explore` 复现命令；CLI 新增 `--pool=explore` |
+| F3 | `test/nightly/scenarios/boundary.mjs` | 特殊字符路径（数据层 + 真实 supervisor/引擎/对话 + 隔离 rc 钩子）、半写配置（settings/timeline/connection/journal）、只读 root、时区与未来时间/未来行、控制台并发保存/外部编辑/越界/畸形 JSON/只读目录/`__proto__` |
+| F4 | `test/nightly/scenarios/accumulation.mjs`、`test/handles.test.js` | 4 轮：真实 supervisor+引擎对话/停止、控制台服务启停与请求、执行服务启停与状态接口；采样子进程/fd/活动资源/RSS/临时转储/诊断包/文件数；空闲后断言回落、耗时无恶化、DB 完整性；进程内服务器 8 轮启停句柄回收单测 |
+
+### 发现与修复（小缺陷，均附最小复现与回归）
+
+| 编号 | 问题 | 根因 / 修复 | 回归 |
+|---|---|---|---|
+| F3-1 | 隔离 `CURSOR_BRIDGE_HOME` 下 supervisor 仍改写真实用户 `~/.zshrc` 的 agents-window 块（D1 场景在本机曾污染真实 rc） | `bridge.js` `ensureAgentsWindowHook()` 调用 `installEnvHook({root})` 未传 `home`，默认 `os.homedir()`；改为 `home: homeDir()` | `test/supervisor.test.js` 隔离 rc 钩子用例；`boundary` 场景断言隔离 home 收到钩子且真实 rc 哈希不变 |
+| F3-2 | 损坏的 `settings-journal.json` 使 `applyProxy`/`restoreProxy` 永久抛错（连接/停止/卸载均失败） | `lib/settings.js` 新增 `readJournal()`：解析失败改名为 `.corrupt-<epoch>` 留作诊断并告警，按无 journal 继续（与 settings.json 损坏保留 journal 的语义区分） | `test/settings.test.js` 损坏 journal 隔离用例；`boundary` 场景 `half-written-config` |
+| F4-1 | supervisor 发 SIGTERM 后即使引擎已退出、已打印 stopped，进程仍多存活约 12 秒（实测 14.0s；控制台/launchd/systemd 停止显慢） | `lib/supervisor.js` `terminate()` 的 `wait(engineStopTimeoutMs)` 定时器未清除并继续引用事件循环；改为可取消 + `unref()` 的 `setTimeout`，引擎退出即 `clearTimeout` | `test/supervisor.test.js` 子进程计时用例（旧实现 3036ms 失败 / 修复后 24ms）；`accumulation` 场景 `stop-graceful-bounded`（`stopMs` 9.0s → 2.0s） |
+
+观察（未确认为缺陷，记录在探索文档）：待机→连接后引擎 2s 轮询热加载新模型哈希前的并发窗口（测试改为轮询 `model_configs`）；空库迁移窗口内 `previewCleanup(sessions)` 的 400 提示；`POST /api/diagnostics {run}` 未连接时 502 提示。
+
+### 验证结果
+
+- 桥接：`node --test test/*.test.js` **566 项：537 通过、29 平台跳过、0 失败**（批次 4 为 561 项）；新增单测 5 项（损坏 journal 隔离、supervisor rc home、supervisor 停止定时器、进程内服务器句柄回收、探索动作池清单）。
+- 本地多轮探索（darwin-arm64，引擎 0.2.67）：F2 随机操作 25 种子 × 60 步与 40 种子 × 50 步全部通过；修复后 12 种子 × 40 步连续 3 次通过。
+- 本地夜间场景（12 个）：全绿，约 2.4 分钟（见发布记录中的耗时）。
+- 夜间流水线：CI 结果见下方发布记录。
+- 发布：v0.3.34（插件-only，引擎 0.2.67 与 `engineAssets` v0.3.32 不变）——见发布记录。
+- issue #62：统一回帖汇总批次 1–5（见发布记录）。
+
+### 未测项 / 后续
+
+- 慢磁盘未模拟；真实系统时钟跳变未做（用 TZ 子进程 + 未来 mtime/未来时间戳行模拟）。
+- 第三方 Magpie 插件并发写 `bridge-settings.json` 未覆盖（外部编辑 + 控制台并发已测）。
+- F1 在 macOS 使用夜间预置受信 CA（新 CA 生成/信任由 `install.test.js` 单测覆盖）。
+- 真实 Grok Build GUI、Remote SSH 真机、浏览器首屏/滚动帧仍属 Tier 2 发版前抽测；Windows 夜间未跑（PR CI 单测覆盖）。
+- 真实 8h/24h 长跑仍由 `scripts/disk-soak.mjs` / dispatch `hours` 承担。

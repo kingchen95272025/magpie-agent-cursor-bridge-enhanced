@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.34（引擎 0.2.67 不变：issue #62 批次 5 探索性测试轮——F1 安装/迁移/卸载旅程、F2 进程级随机操作、F3 边界条件、F4 长期累积；修复 rc 钩子隔离、损坏 journal 隔离与停止后 12 秒退出延迟）
+
+- **F1 安装 → 首次配置 → 迁移 → 卸载 → 重装（`test/nightly/scenarios/install-journey.mjs`，nightly 场景 `install-journey`）**：
+  - 隔离临时 HOME/root，`launchctl`/`systemctl`/`security`/`certutil`/`magpie` 注入假 `exec`/`launch`，真实引擎 `--init-ca` 与真实暂存 release 的 supervisor/引擎运行：校验包/引擎 → CA → `stage` → 激活日志 → `activate`（plist/systemd unit 路径、旧 release 剪枝、installation.json）→ 安装 wrapper/shell hook/env hook/`cursor-agent` 入口并确认预置 rc 与官方入口保留 → 待机 → 连接模型 → 真实对话回包与代理/还原 → 配置根复制到第二台机器重新安装（CA 复用、历史保留、对话可用）→ 模拟卸载（stopJob/restoreProxy/rc/入口恢复，CA 与数据保留）→ 重装（release 复用、CA/历史保留、再对话）。
+- **F2 随机操作多轮（`test/harness/explore-actions.mjs`、`basic-actions.mjs`、`test/nightly/scenarios/random-ops.mjs`）**：
+  - 动作池由 5 个文件级动作扩展到 23 个（bridge-settings 写入/半截/非法、timeline、connection 半截/禁用、损坏 settings journal、只读 root、真实 supervisor 启停/SIGKILL、控制台服务启停与 `/api/settings`/清理预览/诊断导出、执行服务启停与状态接口、清理预览、保留清理）；`createActionContext`/`closeActionContext` 统一管理子进程与服务器；夜间 12 种子 × 40 步，失败自动最小化并给 `node test/harness/random-ops.mjs --seed=<n> --steps=40 --pool=explore` 复现命令；CLI 新增 `--pool=explore`。
+- **F3 边界条件（`test/nightly/scenarios/boundary.mjs`，nightly 场景 `boundary`）**：
+  - 特殊字符路径（空格/中文/单引号/`$`/`#`）下 settings/timeline/connection/journal 与真实 supervisor+引擎+对话；半写 bridge-settings/timeline/connection/settings-journal；只读 root（明确报错、timeline 静默、无部分状态）；TZ 切换（UTC ISO 一致）、未来 mtime 与未来时间戳行不被误删；控制台并发保存合并、外部编辑保留、越界/畸形 JSON/只读目录 400 且文件不变、`__proto__` 不污染。
+- **F4 长期累积（`test/nightly/scenarios/accumulation.mjs`、nightly 场景 `accumulation`；`test/handles.test.js`）**：
+  - 同一隔离安装 4 轮：真实 supervisor+引擎对话/停止、控制台服务启停与请求、执行服务启停与状态接口；采样子进程、fd、活动资源、RSS、临时转储、诊断包、文件数；空闲后断言回落（无子进程/无监听 server 句柄/fd 与 RSS 有界/诊断包每轮 +1/临时文件不超上限/耗时无恶化/DB 完整性）；进程内单测反复启停控制台与执行服务器 8 轮断言句柄归零、活动资源不增长、无监听器泄漏告警。
+- **修复（探索发现的小缺陷，均附最小复现与回归）**：
+  - `bridge.js`：`ensureAgentsWindowHook()` 未把 `CURSOR_BRIDGE_HOME` 传给 `installEnvHook`，隔离/便携运行时会把真实用户 `~/.zshrc` 的 agents-window 块改写为临时 root；改为 `home: homeDir()`（`test/supervisor.test.js` + `boundary` 场景回归）。
+  - `lib/settings.js`：损坏的 `settings-journal.json` 让 `applyProxy`/`restoreProxy` 永久抛错；新增 `readJournal()` 将其改名为 `.corrupt-<epoch>` 保留诊断并告警，继续按无 journal 处理（`test/settings.test.js` + `boundary` 回归）。
+  - `lib/supervisor.js`：`terminate()` 的 `engineStopTimeoutMs` 定时器在引擎先退出后未清除，supervisor 打印 stopped 后仍被撑住约 12 秒才退出（实测 SIGTERM→退出 14.0s）；改为可取消 + `unref()` 的 `setTimeout` 并在引擎退出时 `clearTimeout`（SIGTERM→退出 2.0s；`test/supervisor.test.js` 计时用例 + `accumulation` 场景 `stop-graceful-bounded` 回归）。
+- **测试**：新增 `test/handles.test.js`（1 项）与 `supervisor/settings` 回归 3 项、`nightly.test.js` 探索动作池清单 1 项；桥接全量 `node --test test/*.test.js` **566 项（537 通过、29 平台跳过、0 失败）**；本地夜间场景 12 个（原 9 个 + install-journey/boundary/accumulation，random-ops 升级）全绿；F2 本地探索 25 种子 × 60 步与 40 种子 × 50 步通过。
+- **文档**：新增 `docs/exploration-2026-12-26.md`（探索记录：场景/发现/最小复现/盲区）；`docs/test-blueprint.md` 批次 5 标记完成并新增 §16 实施记录；`docs/development.md`、`test/harness/README.md`、`docs/capabilities.md` 同步。
+- **版本**：插件 0.3.34；引擎保持 0.2.67（无原生改动，`engineAssets` 沿用 `v0.3.32`）。
+- 版本号升至 0.3.34。
+
 ## 0.3.33（引擎 0.2.67 不变：流畅度与磁盘基线、容量预算与日志/诊断/临时文件上限、控制台占用明细/清理预览/按 Run 导出入口）
 
 - **容量预算与文件上限（issue #62 批次 4，E3/E8）**：

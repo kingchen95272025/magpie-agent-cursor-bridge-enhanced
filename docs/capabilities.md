@@ -137,6 +137,11 @@
 | 流畅度基线 D1–D6：supervisor 冷启动拆分、大库执行状态打开/轮询/切换耗时、TTFR 拆分（注入延迟与心跳不计、失败率）、工具结果到状态可见、流内取消与断流重试耗时；`performance-baseline.{json,md}` 与基线对比、`baselines/<platform>/performance.json` | ✅ 0.3.33（引擎 0.2.67） |
 | 磁盘基线 E1–E8：固定负载（大回复/压缩触发/重启）增量与外推 1/8/24h、清理预览 vs 实测释放、容量上限验证、只读备份失败与 Linux tmpfs ENOSPC、lite 零增长、软上限实测；`disk-baseline.{json,md}`、`scripts/disk-soak.mjs --hours=1|8|24` 真长跑、`baselines/<platform>/disk.json` | ✅ 0.3.33（引擎 0.2.67） |
 | 夜间流水线更新：引擎复制到包内 `bin/`、dispatch `hours`（≤5h）真长跑、350 分钟超时、macOS 系统钥匙串信任 + 指纹校验（修复 runner 上登录钥匙串阻塞）；引擎 CI macOS clippy 改 `macos-15-intel` | ✅ 0.3.33（引擎 0.2.67） |
+| F1 安装旅程端到端（隔离 HOME/root、假系统命令、真实引擎 `--init-ca` 与真实暂存 supervisor）：全新安装 → 首次配置（待机→连接→对话→代理还原）→ 迁移到第二台机器（CA 复用、历史保留）→ 卸载（rc/入口恢复、CA 与数据保留）→ 重装（release 复用、再对话） | ✅ 0.3.34（引擎 0.2.67） |
+| F2 进程级随机操作动作池（23 个动作：settings/timeline/connection、损坏 journal、只读 root、supervisor 启停/SIGKILL、控制台与执行服务 API、清理预览、保留清理）与 12 种子 × 40 步夜间回归、失败自动最小化与复现命令 | ✅ 0.3.34（引擎 0.2.67） |
+| F3 边界条件场景：特殊字符路径（含真实 supervisor/引擎/对话与隔离 rc 钩子）、半写配置（settings/timeline/connection/journal）、只读 root、TZ 与未来时间、控制台并发保存/外部编辑/越界/畸形 JSON/`__proto__` | ✅ 0.3.34（引擎 0.2.67） |
+| F4 长期累积场景：4 轮真实 supervisor/引擎对话 + 控制台/执行服务启停，采样进程/fd/活动资源/RSS/临时文件/诊断包并断言空闲回落；进程内服务器句柄回收单测 | ✅ 0.3.34（引擎 0.2.67） |
+| 探索修复：`CURSOR_BRIDGE_HOME` 隔离下的 agents-window rc 钩子写入隔离 home（不再改写真实 `~/.zshrc`）；损坏 `settings-journal.json` 自动隔离为 `.corrupt-<epoch>`；supervisor 停止后不再因未清除定时器多存活约 12 秒（SIGTERM→退出 14.0s → 2.0s） | ✅ 0.3.34（引擎 0.2.67） |
 
 ## 运行模式、安装与升级
 

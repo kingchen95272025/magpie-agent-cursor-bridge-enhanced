@@ -367,3 +367,18 @@ test('auto mode leaves a protocol switch made in Grok Build untouched', t => {
   assert.deepEqual(restoreProxy(j),[]);
   assert.deepEqual(document(s).data,{'cursor.general.disableHttp2':true,'cursor.general.disableHttp1SSE':true},'disconnect does not undo the user setting');
 });
+
+test('a corrupt settings journal is isolated so connect, disconnect and uninstall keep working', t => {
+  const [s,j]=setup(t);
+  fs.writeFileSync(s,'{"editor.fontSize":16}\n');
+  fs.writeFileSync(j,'{"settings":');
+  applyProxy(s,j,'http://127.0.0.1:1234');
+  const journal=JSON.parse(fs.readFileSync(j,'utf8'));
+  assert.equal(journal.entries['http.proxy'].applied.value,'http://127.0.0.1:1234');
+  const corrupt=()=>fs.readdirSync(path.dirname(j)).filter(name=>name.startsWith('undo.json.corrupt-'));
+  assert.equal(corrupt().length,1,'the unreadable journal is kept for diagnosis');
+  fs.writeFileSync(j,'{broken');
+  assert.deepEqual(restoreProxy(j),[]);
+  assert.equal(corrupt().length,2,'restore isolates a corrupt journal instead of throwing');
+  assert.deepEqual(restoreProxy(j),[]);
+});

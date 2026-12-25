@@ -225,13 +225,15 @@ docker run --rm --platform linux/amd64 -v "$PWD:/work" -w /work rust:1-bookworm 
 node test/manual-lifecycle.mjs
 ```
 
-共享测试夹具与随机操作骨架位于 `test/harness/`（issue #62 批次 1）：`env.mjs` 隔离环境、`mock-gateway.mjs` 模拟 Magpie 网关、`fake-engine.mjs` 假子进程、`write-counter.mjs` 唯一编号写入计数、`random-ops.mjs` 种子回放与失败最小化。用法见 [`test/harness/README.md`](../test/harness/README.md)：
+共享测试夹具与随机操作骨架位于 `test/harness/`（issue #62 批次 1/5）：`env.mjs` 隔离环境、`mock-gateway.mjs` 模拟 Magpie 网关、`fake-engine.mjs` 假子进程、`write-counter.mjs` 唯一编号写入计数、`random-ops.mjs` 种子回放与失败最小化、`basic-actions.mjs` 文件级动作池、`explore-actions.mjs` 进程级探索动作池（supervisor/控制台/执行服务/只读根/损坏配置）。用法见 [`test/harness/README.md`](../test/harness/README.md)：
 
 ```sh
 node test/harness/random-ops.mjs --seed=7 --steps=50 --out=/tmp/random-ops
+# 进程级探索动作池（supervisor 启停、控制台/执行服务 API、损坏配置等）
+node test/harness/random-ops.mjs --seed=7 --steps=40 --pool=explore --out=/tmp/random-ops
 ```
 
-夜间场景（issue #62 批次 3/4）位于 `test/nightly/`：使用真实引擎二进制（`CURSOR_BRIDGE_ENGINE_BIN` → 本机已安装版本 → 本机构建缓存），缺二进制时真实引擎场景标记 skipped。CI 通过 `node test/nightly/fetch-engine.mjs <dir>` 按 `integrity.json` 下载并校验（输出可执行文件路径），再把引擎复制到包内 `bin/`（D1 supervisor 冷启动使用）。共 9 个场景：真实引擎注入矩阵、三对照、重启恢复、SSH 模拟断连、两执行页并发、清理长稳、磁盘基线（E1–E8）、流畅度基线（D1–D6）、随机操作种子。
+夜间场景（issue #62 批次 3–5）位于 `test/nightly/`：使用真实引擎二进制（`CURSOR_BRIDGE_ENGINE_BIN` → 本机已安装版本 → 本机构建缓存），缺二进制时真实引擎场景标记 skipped。CI 通过 `node test/nightly/fetch-engine.mjs <dir>` 按 `integrity.json` 下载并校验（输出可执行文件路径），再把引擎复制到包内 `bin/`（D1 supervisor 冷启动与 F1/F4 使用）。共 12 个场景：真实引擎注入矩阵、三对照、重启恢复、SSH 模拟断连、两执行页并发、清理长稳、磁盘基线（E1–E8）、流畅度基线（D1–D6）、安装/首次配置/迁移/卸载/重装旅程（F1）、边界条件（F3）、长期累积（F4）、随机操作种子（F2，12 种子 × 40 步）。探索记录见 [`docs/exploration-2026-12-26.md`](exploration-2026-12-26.md)。
 
 ```sh
 # 运行全部夜间场景并写出 reports/nightly/nightly-report.{json,md}
@@ -241,6 +243,8 @@ node test/nightly/run-all.mjs --only=real-engine-injection --out=reports/nightly
 # 流畅度/磁盘基线（写 performance-baseline.* / disk-baseline.*，按平台读取 test/nightly/baselines/<platform>/*.json 对比）
 node test/nightly/run-all.mjs --only=performance-baseline --out=reports/nightly
 node test/nightly/run-all.mjs --only=disk-baseline --out=reports/nightly
+# 批次 5 探索场景（F1 安装旅程 / F3 边界 / F4 累积 / F2 随机操作）
+node test/nightly/run-all.mjs --only=install-journey,boundary,accumulation,random-ops --out=reports/nightly
 # 真实时长磁盘长跑（1/8/24h 断点；--rounds-per-hour 控制节奏，默认按首轮实测节拍全速）
 node scripts/disk-soak.mjs --hours=1 --rounds-per-hour=12 --out=reports/nightly
 # 按 integrity.json 下载并校验当前平台引擎（夜间流水线同款）

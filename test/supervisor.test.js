@@ -1,8 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {spawn, spawnSync} from 'node:child_process';
 import {EventEmitter} from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {PassThrough} from 'node:stream';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createSupervisor, engineStartFailureMessage} from '../lib/supervisor.js';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const CONNECTION=JSON.stringify({enabled:true,gateway:'http://127.0.0.1:3425/v1',key:'test-only',model:'m',models:[{id:'m'}]});
 const BASE_SETTINGS={runMode:'default',subagentMode:'async',refreshSeconds:15,gatewayGraceSeconds:60,modelNames:{},modelOrder:[]};
@@ -659,4 +666,103 @@ test('repeated engine startup failures back off instead of respawning every loop
   await h.supervisor.run();
   assert.equal(h.state.spawns.length,3);
   assert.deepEqual(delays,[1,2],'the retry delay grows between consecutive startup failures');
+});
+
+test('supervisor start writes the agents-window hook into CURSOR_BRIDGE_HOME, not the real home', {skip: process.platform === 'win32', timeout: 15000}, async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-hook-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true, maxRetries: 6, retryDelay: 50}));
+  const realHome = path.join(base, 'real-home');
+  const isolatedHome = path.join(base, 'isolated-home');
+  const root = path.join(base, 'root');
+  for (const dir of [realHome, isolatedHome, root]) fs.mkdirSync(dir, {recursive: true});
+  const realRc = path.join(realHome, '.zshrc');
+  fs.writeFileSync(realRc, '# user rc sentinel\n');
+  const child = spawn(process.execPath, [path.join(repoRoot, 'bridge.js'), 'supervise'], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      HOME: realHome,
+      CURSOR_BRIDGE_HOME: isolatedHome,
+      CURSOR_BRIDGE_ROOT: root,
+      CURSOR_BRIDGE_SETTINGS: path.join(base, 'settings.json'),
+      SHELL: '/bin/zsh',
+      ZDOTDIR: ''
+    },
+    stdio: 'ignore'
+  });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+  const isolatedRc = path.join(isolatedHome, '.zshrc');
+  let hook = '';
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      hook = fs.readFileSync(isolatedRc, 'utf8');
+      if (hook.includes('cursor-bridge agents-window')) break;
+    } catch {
+      /* written shortly after start */
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.match(hook, /cursor-bridge agents-window/, 'the isolated home must receive the rc hook');
+  assert.match(hook, new RegExp(path.join(root, 'agent-env').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(fs.readFileSync(realRc, 'utf8'), '# user rc sentinel\n', 'the real home rc must stay untouched');
+});
+
+test('shutdown clears the engine stop timer instead of lingering for the full grace period', {timeout: 15000}, () => {
+  // A real supervisor process with a real timer: the fake engine exits as soon
+  // as it is signalled, so the process must terminate far sooner than the
+  // configured engineStopTimeoutMs.
+  const supervisorUrl = pathToFileURL(path.join(repoRoot, 'lib/supervisor.js')).href;
+  const script = `
+    import {EventEmitter} from 'node:events';
+    import {PassThrough} from 'node:stream';
+    import {createSupervisor} from ${JSON.stringify(supervisorUrl)};
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.exitCode = null;
+    child.signalCode = null;
+    child.pid = 4242;
+    child.kill = (signal) => {
+      if (child.exitCode !== null) return false;
+      child.exitCode = 0;
+      child.stdout.end();
+      child.stderr.end();
+      child.emit('exit', 0, signal);
+      return true;
+    };
+    process.nextTick(() => child.stdout.write(JSON.stringify({event: 'ready', proxy: 'http://127.0.0.1:58160', backend: 'http://127.0.0.1:53902'}) + '\\n'));
+    let ended = false;
+    const supervisor = createSupervisor({
+      spawnEngine: () => child,
+      publish: () => {},
+      readSettings: () => ({runMode: 'default', subagentMode: 'async', refreshSeconds: 15, gatewayGraceSeconds: 60, modelNames: {}, modelOrder: []}),
+      readConnection: () => JSON.stringify({enabled: true, gateway: 'http://127.0.0.1:3425/v1', key: 'k', model: 'm', models: [{id: 'm'}]}),
+      fetchCatalogue: async () => ({models: [{id: 'm'}]}),
+      writeEffective: () => {},
+      applyProxy: () => {},
+      restoreProxy: () => {},
+      wait: (ms) => { if (ms === 1) { ended = true; return Promise.resolve(); } return new Promise((resolve) => setTimeout(resolve, ms)); },
+      now: () => Date.now(),
+      isEnding: () => ended,
+      engineReadyTimeoutMs: 200,
+      engineStopTimeoutMs: 3000,
+      loopIntervalMs: 1
+    });
+    const started = Date.now();
+    await supervisor.run();
+    process.on('exit', () => console.log('EXIT_MS=' + (Date.now() - started)));
+  `;
+  const started = Date.now();
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 10000
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(result.status, 0, result.stderr);
+  const reported = Number(/EXIT_MS=(\d+)/.exec(result.stdout)?.[1] || 0);
+  assert.ok(reported > 0, `child did not finish: ${result.stdout} ${result.stderr}`);
+  assert.ok(elapsed < 2500, `supervisor process lingered ${elapsed}ms after its engine had exited (grace timer not cleared)`);
 });

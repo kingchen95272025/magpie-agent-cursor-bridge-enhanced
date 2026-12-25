@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {read as readBridgeSettings} from '../../lib/bridge-settings.js';
-import {recordTimeline} from '../../lib/timeline.js';
-import {createIsolatedEnvironment, writeSettings} from './env.mjs';
+import {createIsolatedEnvironment} from './env.mjs';
+import {basicActions} from './basic-actions.mjs';
 
 // Seeded random-operation harness (issue #62 F2). Runs an injectable action
 // pool against an isolated environment, records every step (op index + roll)
@@ -95,58 +94,9 @@ export async function minimizeFailure(events, actions, {setup = async () => ({})
   return current;
 }
 
-// Sample pool for the CLI: safe settings/timeline/connection operations that
-// run against an isolated environment. Later batches extend this pool with
-// supervisor, console and execution-service actions.
-export function basicActions() {
-  return [
-    {
-      name: 'set-settings',
-      async run({env}, roll) {
-        const refreshSeconds = 5 + Math.floor(roll * 60);
-        const runMode = roll > 0.5 ? 'lite' : 'default';
-        writeSettings(env, {refreshSeconds, runMode});
-        const value = readBridgeSettings(env.root);
-        return {refreshSeconds: value.refreshSeconds, runMode: value.runMode};
-      }
-    },
-    {
-      name: 'read-settings',
-      async run({env}) {
-        const value = readBridgeSettings(env.root);
-        return {refreshSeconds: value.refreshSeconds, runMode: value.runMode};
-      }
-    },
-    {
-      name: 'record-timeline',
-      async run({env}, roll) {
-        const entry = recordTimeline(env.root, {
-          type: 'explore',
-          state: roll > 0.5 ? 'connected' : 'disconnected'
-        });
-        return {at: entry?.at || null};
-      }
-    },
-    {
-      name: 'write-connection',
-      async run({env}, roll) {
-        const enabled = roll > 0.3;
-        fs.writeFileSync(
-          env.connection,
-          JSON.stringify({enabled, model: 'group/opus', models: [{id: 'group/opus'}]})
-        );
-        return {enabled};
-      }
-    },
-    {
-      name: 'clear-connection',
-      async run({env}) {
-        fs.writeFileSync(env.connection, '{}');
-        return {cleared: true};
-      }
-    }
-  ];
-}
+// The batch-1 action pool moved to basic-actions.mjs so explore-actions.mjs
+// can extend it without a circular import back into this runner.
+export {basicActions} from './basic-actions.mjs';
 
 function option(args, name, fallback = null) {
   const hit = args.find((arg) => arg.startsWith(`--${name}=`));
@@ -158,18 +108,34 @@ async function main() {
   const seed = Number(option(args, 'seed', '1')) || 1;
   const steps = Math.max(1, Number(option(args, 'steps', '50')) || 50);
   const out = option(args, 'out', '');
-  const actions = basicActions();
+  const pool = option(args, 'pool', 'basic');
   const created = [];
-  const freshContext = () => {
-    const env = createIsolatedEnvironment(null, {prefix: 'cursor-bridge-random-'});
-    created.push(env);
-    return {env};
-  };
+  const liveContexts = [];
+  let actions;
+  let setup;
+  if (pool === 'explore') {
+    const {explorationActions, createActionContext} = await import('./explore-actions.mjs');
+    actions = explorationActions();
+    setup = async () => {
+      const env = createIsolatedEnvironment(null, {prefix: 'cursor-bridge-random-'});
+      created.push(env);
+      const context = createActionContext({env});
+      liveContexts.push(context);
+      return context;
+    };
+  } else {
+    actions = basicActions();
+    setup = async () => {
+      const env = createIsolatedEnvironment(null, {prefix: 'cursor-bridge-random-'});
+      created.push(env);
+      return {env};
+    };
+  }
   try {
-    const result = await runScenario({seed, steps, actions, setup: async () => freshContext()});
+    const result = await runScenario({seed, steps, actions, setup});
     let minimal = null;
     if (!result.ok) {
-      const events = await minimizeFailure(result.events, actions, {setup: async () => freshContext()});
+      const events = await minimizeFailure(result.events, actions, {setup});
       minimal = events.map(({op, opIndex, roll}) => ({op, opIndex, roll}));
     }
     const lines = result.events.map((event) => JSON.stringify(event)).join('\n') + '\n';
@@ -184,12 +150,17 @@ async function main() {
       ok: result.ok,
       seed,
       steps,
+      pool,
       events: result.events.length,
       minimal,
       out: out || null
     }));
     if (!result.ok) process.exitCode = 1;
   } finally {
+    if (pool === 'explore') {
+      const {closeActionContext} = await import('./explore-actions.mjs');
+      for (const context of liveContexts) await closeActionContext(context).catch(() => {});
+    }
     for (const env of created) env.cleanup();
   }
 }

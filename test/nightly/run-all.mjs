@@ -3,8 +3,11 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {version as pluginVersion} from '../../version.js';
 import {createReport} from './report.mjs';
+import accumulation from './scenarios/accumulation.mjs';
+import boundary from './scenarios/boundary.mjs';
 import cleanupSoak from './scenarios/cleanup-soak.mjs';
 import diskBaseline from './scenarios/disk-baseline.mjs';
+import installJourney from './scenarios/install-journey.mjs';
 import performanceBaseline from './scenarios/performance-baseline.mjs';
 import controlConcurrency from './scenarios/control-concurrency.mjs';
 import randomOps from './scenarios/random-ops.mjs';
@@ -13,7 +16,7 @@ import realEngineRestart from './scenarios/real-engine-restart.mjs';
 import sshReconnect from './scenarios/ssh-reconnect.mjs';
 import threeWay from './scenarios/three-way.mjs';
 
-// Nightly scenario runner (issue #62 batch 3). Runs each scenario in order,
+// Nightly scenario runner (issue #62 batches 3-5). Runs each scenario in order,
 // records pass/fail/skipped with timing and samples, writes
 // nightly-report.json/.md under --out and appends the Markdown to the GitHub
 // step summary. Exits non-zero when any scenario fails.
@@ -28,6 +31,9 @@ const scenarios = [
   cleanupSoak,
   diskBaseline,
   performanceBaseline,
+  installJourney,
+  boundary,
+  accumulation,
   randomOps
 ];
 
