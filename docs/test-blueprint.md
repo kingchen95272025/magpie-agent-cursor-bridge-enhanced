@@ -678,7 +678,7 @@ C6 行为记录：真实引擎中 RunSSE 传输断开触发 `TransportCommand::D
 
 - 桥接：`node --test test/*.test.js` **561 项：532 通过、29 平台跳过、0 失败**（batch 3 为 551 项）；`test/capacity.test.js` 5 项、`nightly.test.js` 9 项、控制台 UI 接线/诊断裁剪测试通过。
 - 夜间场景（本机真实引擎 0.2.67，9/9 全绿，约 93 秒）：`real-engine-injection` 21.0s、`three-way` 2.5s、`real-engine-restart` 6.6s、`ssh-reconnect` 3.2s、`control-concurrency` 0.1s、`cleanup-soak` 2.6s、`disk-baseline` 23.2s、`performance-baseline` 30.8s、`random-ops` 0.2s。
-- 发布：v0.3.33（插件-only，引擎 0.2.67 与 `engineAssets` v0.3.32 不变；本机升级验证通过）。
+- 发布：v0.3.33（插件-only，引擎 0.2.67 与 `engineAssets` v0.3.32 不变；本机升级验证通过：`0.3.33`、`connected`、6 models、引擎 `--version` 0.2.67、`/__byok-api__/runs` 200、真实 run-report `{plugin:0.3.33, engine:0.2.67}`）——桥接 commit `5b67ece` / tag `v0.3.33` / Release `497510198`。
 
 ### 未测项 / 后续
 
