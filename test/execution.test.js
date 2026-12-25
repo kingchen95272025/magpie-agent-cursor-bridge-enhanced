@@ -8,7 +8,8 @@ import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import platform from '../lib/platform.js';
-import {createExecutionServer, executionAllowedHosts} from '../control/execution-server.js';
+import {createExecutionServer, executionAllowedHosts, readWorkspacePreview, listWorkspaceEntries} from '../control/execution-server.js';
+import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE} from '../control/execution-ui-settings.js';
 import {AGENT_MODES} from '../control/agent-host.js';
 import {createControlServer, executionOpenUrl} from '../control/server.js';
 import {normalize as normalizeBridgeSettings} from '../lib/bridge-settings.js';
@@ -17,6 +18,7 @@ import {
   readExecutionProjects,
   readExecutionProjectSessions,
   readExecutionTrace,
+  readExecutionWorkspace,
   readExecutionState,
   executionEtag,
   deleteExecutionConversations,
@@ -666,6 +668,300 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(lite.mode, 'lite');
   assert.equal(lite.unchanged, undefined);
   assert.notEqual(lite.etag, picked.etag);
+});
+
+test('execution UI settings store persists normalized values and migrates per key', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-settings-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  let nowValue = 1000;
+  const store = createExecutionUiSettingsStore({root, now: () => nowValue++});
+  assert.deepEqual(store.snapshot(), {version: 0, updatedAt: 0, settings: {}});
+  const first = store.set('theme', 'dark');
+  assert.equal(first.changed, true);
+  assert.equal(first.version, 1);
+  assert.equal(first.settings.theme, 'dark');
+  assert.equal(store.set('theme', 'dark').changed, false);
+  assert.equal(store.snapshot().version, 1);
+
+  const layout = store.set('layout', {
+    groups: [{id: 'g1', name: '组一'}, {id: 'g1', name: '重复'}, {id: '', name: '无效'}, {id: 'g2', name: '  '}],
+    assignments: {'/p/a': 'g1', '/p/b': 'missing'},
+    pinned: ['/p/a', '/p/a', 42, '/p/b'],
+    orders: {__ungrouped__: ['/p/a', '/p/a', 'x']},
+    pinnedSessions: {
+      s1: {projectKey: '/p/a', projectName: 'A', title: '标题', status: 'completed', running: false, updatedAt: 5},
+      s2: {projectKey: ''}
+    },
+    expandedPinnedSessions: ['/p/a', '/p/a'],
+    expandedSessionSubagents: ['main-1'],
+    collapsedProjects: ['/p/a'],
+    collapsedGroups: ['g1', 'missing']
+  });
+  assert.equal(layout.version, 2);
+  assert.deepEqual(layout.settings.layout.groups, [{id: 'g1', name: '组一'}]);
+  assert.deepEqual(layout.settings.layout.assignments, {'/p/a': 'g1'});
+  assert.deepEqual(layout.settings.layout.pinned, ['/p/a', '/p/b']);
+  assert.deepEqual(layout.settings.layout.orders, {__ungrouped__: ['/p/a', 'x']});
+  assert.deepEqual(Object.keys(layout.settings.layout.pinnedSessions), ['s1']);
+  assert.deepEqual(layout.settings.layout.collapsedGroups, ['g1']);
+  assert.deepEqual(layout.settings.layout.expandedSessionSubagents, ['main-1']);
+
+  for (const [key, value] of [
+    ['sidebar', false],
+    ['sidebarWidth', 333.7],
+    ['composerCollapsed', true],
+    ['jumpPosition', {left: 12.4, top: '30'}],
+    ['newSession', {mode: 'multitask', model: 'Opus', workspace: '/w', parameters: {context: '1m', bad: 1}}],
+    ['conversationModes', {c1: 'plan', c2: 'bogus'}]
+  ]) assert.equal(store.set(key, value).changed, true);
+  const snapshot = store.snapshot();
+  assert.equal(snapshot.settings.sidebar, false);
+  assert.equal(snapshot.settings.sidebarWidth, 334);
+  assert.equal(snapshot.settings.composerCollapsed, true);
+  assert.deepEqual(snapshot.settings.jumpPosition, {left: 12, top: 30});
+  assert.deepEqual(snapshot.settings.newSession, {mode: 'multitask', model: 'Opus', workspace: '/w', parameters: {context: '1m'}});
+  assert.deepEqual(snapshot.settings.conversationModes, {c1: 'plan'});
+  assert.equal(snapshot.version, 8);
+
+  assert.throws(() => store.set('unknown', 1), (error) => error.statusCode === 400);
+  assert.throws(() => store.set('theme', 'blue'), (error) => error.statusCode === 400);
+  assert.throws(() => store.set('sidebarWidth', 'wide'), (error) => error.statusCode === 400);
+  assert.throws(() => store.set('layout', {blob: 'x'.repeat(140 * 1024)}), (error) => error.statusCode === 400);
+  assert.equal(store.snapshot().version, 8, 'invalid writes keep the revision');
+
+  const file = path.join(root, EXECUTION_UI_SETTINGS_FILE);
+  assert.equal(fs.existsSync(file), true);
+  const reloaded = createExecutionUiSettingsStore({root, now: () => 9999});
+  assert.equal(reloaded.snapshot().version, 8);
+  assert.equal(reloaded.snapshot().settings.theme, 'dark');
+  assert.deepEqual(reloaded.snapshot().settings.layout, snapshot.settings.layout);
+
+  const secondRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-settings-migrate-'));
+  t.after(() => fs.rmSync(secondRoot, {recursive: true, force: true}));
+  const fresh = createExecutionUiSettingsStore({root: secondRoot});
+  const adopted = fresh.migrate({theme: 'light', sidebar: false, bad: 'x'});
+  assert.equal(adopted.changed, true);
+  assert.deepEqual(adopted.adopted, ['theme', 'sidebar']);
+  assert.equal(adopted.version, 1);
+  const later = fresh.migrate({theme: 'dark', sidebarWidth: 300, unknown: 1});
+  assert.deepEqual(later.adopted, ['sidebarWidth']);
+  assert.equal(later.settings.theme, 'light');
+  assert.equal(later.version, 2);
+  assert.equal(fresh.migrate({theme: 'dark'}).changed, false);
+
+  const brokenRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-settings-broken-'));
+  t.after(() => fs.rmSync(brokenRoot, {recursive: true, force: true}));
+  fs.writeFileSync(path.join(brokenRoot, EXECUTION_UI_SETTINGS_FILE), '{not json');
+  const broken = createExecutionUiSettingsStore({root: brokenRoot});
+  assert.deepEqual(broken.snapshot(), {version: 0, updatedAt: 0, settings: {}});
+  assert.equal(broken.set('sidebar', false).version, 1);
+});
+
+test('execution settings endpoints persist per-key updates and expose the revision', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const first = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  let server = first.server;
+  t.after(() => new Promise((resolve) => {
+    if (!server.listening) return resolve();
+    server.close(() => resolve());
+  }));
+  const page = await request(first.port, {path: '/'});
+  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  assert.equal((await request(first.port, {path: '/api/execution/settings'})).status, 403);
+  const initial = JSON.parse((await request(first.port, {path: '/api/execution/settings', headers})).body);
+  assert.equal(initial.ok, true);
+  assert.equal(initial.exists, false);
+  assert.equal(initial.version, 0);
+  assert.deepEqual(initial.settings, {});
+
+  const putTheme = JSON.parse((await request(first.port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'theme', value: 'dark'})})).body);
+  assert.equal(putTheme.ok, true);
+  assert.equal(putTheme.changed, true);
+  assert.equal(putTheme.version, 1);
+  assert.equal(putTheme.settings.theme, 'dark');
+  const same = JSON.parse((await request(first.port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'theme', value: 'dark'})})).body);
+  assert.equal(same.changed, false);
+  assert.equal(same.version, 1);
+
+  const putLayout = JSON.parse((await request(first.port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'layout', value: {pinned: ['/p/a'], collapsedProjects: ['/p/a'], expandedSessionSubagents: ['conv-run']}})})).body);
+  assert.equal(putLayout.version, 2);
+  assert.deepEqual(putLayout.settings.layout.pinned, ['/p/a']);
+  assert.equal(putLayout.settings.layout.version, 1);
+
+  assert.equal((await request(first.port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'nope', value: 1})})).status, 400);
+  assert.equal((await request(first.port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'theme', value: 'blue'})})).status, 400);
+  assert.equal((await request(first.port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'theme'})})).status, 400);
+
+  const state = JSON.parse((await request(first.port, {path: '/api/execution/state?conversation=conv-run', headers})).body);
+  assert.equal(state.settingsVersion, 2);
+  const unchanged = JSON.parse((await request(first.port, {path: `/api/execution/state?conversation=conv-run&etag=${state.etag}`, headers})).body);
+  assert.equal(unchanged.unchanged, true);
+  assert.equal(unchanged.settingsVersion, 2);
+
+  const migrated = JSON.parse((await request(first.port, {method: 'POST', path: '/api/execution/settings/migrate', headers, body: JSON.stringify({settings: {theme: 'light', sidebar: false, sidebarWidth: 320, bad: 'x'}})})).body);
+  assert.equal(migrated.ok, true);
+  assert.deepEqual(migrated.adopted, ['sidebar', 'sidebarWidth']);
+  assert.equal(migrated.settings.theme, 'dark');
+  assert.equal(migrated.settings.sidebar, false);
+  assert.equal(migrated.version, 3);
+  assert.equal((await request(first.port, {method: 'POST', path: '/api/execution/settings/migrate', headers, body: JSON.stringify({settings: []})})).status, 400);
+
+  const after = JSON.parse((await request(first.port, {path: '/api/execution/state?conversation=conv-run', headers})).body);
+  assert.equal(after.settingsVersion, 3);
+
+  await new Promise((resolve) => server.close(resolve));
+  const second = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  server = second.server;
+  const page2 = await request(second.port, {path: '/'});
+  const token2 = page2.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers2 = {'x-magpiebridge-token': token2};
+  const reloaded = JSON.parse((await request(second.port, {path: '/api/execution/settings', headers: headers2})).body);
+  assert.equal(reloaded.exists, true);
+  assert.equal(reloaded.version, 3);
+  assert.equal(reloaded.settings.theme, 'dark');
+  assert.deepEqual(reloaded.settings.layout.pinned, ['/p/a']);
+  assert.equal(reloaded.settings.sidebarWidth, 320);
+  assert.equal(fs.existsSync(path.join(layout.root, EXECUTION_UI_SETTINGS_FILE)), true);
+});
+
+test('execution file preview endpoint reads workspace files safely', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-file-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(path.join(workspace, 'src'), {recursive: true});
+  const pythonText = 'line one\nline two\nline three\n';
+  fs.writeFileSync(path.join(workspace, 'src', 'app.py'), pythonText);
+  fs.writeFileSync(path.join(workspace, 'README.md'), '# Preview\n\nHello\n');
+  fs.writeFileSync(path.join(workspace, 'src', 'binary.dat'), Buffer.from([0, 1, 2, 3, 4]));
+  fs.mkdirSync(path.join(workspace, 'docs', 'nested'), {recursive: true});
+  fs.writeFileSync(path.join(workspace, 'docs', 'nested', 'unique-name.md'), '# Unique\n');
+  fs.writeFileSync(path.join(workspace, 'src', 'dup-name.txt'), 'one');
+  fs.writeFileSync(path.join(workspace, 'docs', 'nested', 'dup-name.txt'), 'two');
+  fs.writeFileSync(path.join(root, 'outside.txt'), 'outside secret');
+  let symlinkOk = false;
+  try {
+    fs.symlinkSync(path.join(root, 'outside.txt'), path.join(workspace, 'link.txt'));
+    symlinkOk = true;
+  } catch { /* symlinks may be unavailable on Windows without privileges */ }
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-file', NULL, ${T(500000)});
+INSERT INTO runs VALUES ('run-file', 'conv-file', 'completed', ${T(499000)}, ${T(500000)}, NULL, NULL);
+INSERT INTO messages VALUES ('conv-file', 'f-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${workspace}\n</user_info>`))}, NULL, ${T(498900)});
+INSERT INTO messages VALUES ('conv-file', 'f-u', 'user', 'runtime', ${S(parts('<user_query>预览文件</user_query>'))}, NULL, ${T(498950)});
+`);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+  const fileUrl = (rel) => `/api/execution/file?conversation=conv-file&path=${encodeURIComponent(rel)}`;
+  const relative = JSON.parse((await request(port, {path: fileUrl('src/app.py'), headers})).body);
+  assert.equal(relative.ok, true);
+  assert.equal(relative.path, 'src/app.py');
+  assert.equal(relative.text, pythonText);
+  assert.equal(relative.lines, 3);
+  assert.equal(relative.truncated, false);
+  assert.equal(relative.bytes, Buffer.byteLength(pythonText));
+  const dotted = JSON.parse((await request(port, {path: fileUrl('./src/app.py'), headers})).body);
+  assert.equal(dotted.path, 'src/app.py');
+  const basename = JSON.parse((await request(port, {path: fileUrl('unique-name.md'), headers})).body);
+  assert.equal(basename.ok, true);
+  assert.equal(basename.path, 'docs/nested/unique-name.md');
+  assert.equal(basename.text, '# Unique\n');
+  assert.equal((await request(port, {path: fileUrl('dup-name.txt'), headers})).status, 409);
+  const absolute = JSON.parse((await request(port, {path: fileUrl(path.join(workspace, 'README.md')), headers})).body);
+  assert.equal(absolute.ok, true);
+  assert.equal(absolute.text, '# Preview\n\nHello\n');
+  assert.equal((await request(port, {path: fileUrl('../outside.txt'), headers})).status, 403);
+  if (symlinkOk) assert.equal((await request(port, {path: fileUrl('link.txt'), headers})).status, 403);
+  assert.equal((await request(port, {path: fileUrl('missing.txt'), headers})).status, 404);
+  assert.equal((await request(port, {path: fileUrl('src'), headers})).status, 400);
+  assert.equal((await request(port, {path: fileUrl('src/binary.dat'), headers})).status, 415);
+  assert.equal((await request(port, {path: fileUrl('src/app.py')})).status, 403);
+  assert.equal((await request(port, {path: '/api/execution/file?conversation=bad%20id&path=src/app.py', headers})).status, 400);
+  const truncated = readWorkspacePreview(workspace, 'src/app.py', {limit: 8});
+  assert.equal(truncated.text, 'line one');
+  assert.equal(truncated.truncated, true);
+  assert.equal(truncated.bytes, Buffer.byteLength(pythonText));
+  assert.equal(await readExecutionWorkspace(layout.dbPath, 'conv-file'), workspace);
+});
+
+test('execution workspace file listing powers the @ reference menu', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-mention-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(path.join(workspace, 'src', 'controller'), {recursive: true});
+  fs.mkdirSync(path.join(workspace, 'docs', '需求'), {recursive: true});
+  fs.mkdirSync(path.join(workspace, 'node_modules', 'pkg'), {recursive: true});
+  fs.writeFileSync(path.join(workspace, 'src', 'app.py'), 'print(1)\n');
+  fs.writeFileSync(path.join(workspace, 'src', 'controller', 'user.js'), 'export {};\n');
+  fs.writeFileSync(path.join(workspace, 'docs', 'guide.md'), '# Guide\n');
+  fs.writeFileSync(path.join(workspace, 'docs', '需求', '说明.md'), '# 说明\n');
+  fs.writeFileSync(path.join(workspace, 'README.md'), '# Readme\n');
+  fs.writeFileSync(path.join(workspace, 'node_modules', 'pkg', 'index.js'), 'module.exports = {};\n');
+
+  const top = listWorkspaceEntries(workspace, '');
+  assert.ok(top.items.some((item) => item.path === 'src' && item.type === 'dir'));
+  assert.ok(top.items.some((item) => item.path === 'docs' && item.type === 'dir'));
+  assert.ok(top.items.some((item) => item.path === 'README.md' && item.type === 'file'));
+  assert.equal(top.items.some((item) => item.path.includes('node_modules')), false);
+  assert.equal(top.items.some((item) => item.path === 'src/app.py'), false);
+
+  const app = listWorkspaceEntries(workspace, 'app');
+  assert.equal(app.items[0].path, 'src/app.py');
+  assert.equal(app.items[0].type, 'file');
+  assert.equal(app.items[0].name, 'app.py');
+  assert.equal(app.items[0].dir, 'src');
+
+  const docs = listWorkspaceEntries(workspace, 'docs');
+  assert.ok(docs.items.some((item) => item.path === 'docs' && item.type === 'dir'));
+  assert.ok(docs.items.some((item) => item.path === 'docs/guide.md' && item.type === 'file'));
+
+  const prefix = listWorkspaceEntries(workspace, 'src/');
+  assert.ok(prefix.items.some((item) => item.path === 'src/app.py'));
+  assert.ok(prefix.items.some((item) => item.path === 'src/controller' && item.type === 'dir'));
+
+  const chinese = listWorkspaceEntries(workspace, '说明');
+  assert.equal(chinese.items[0].path, 'docs/需求/说明.md');
+
+  const hidden = listWorkspaceEntries(workspace, 'index');
+  assert.equal(hidden.items.length, 0);
+
+  const limited = listWorkspaceEntries(workspace, 'src', {limit: 1});
+  assert.equal(limited.items.length, 1);
+  assert.equal(limited.truncated, false);
+
+  assert.throws(() => listWorkspaceEntries('relative/path', ''), (error) => error.statusCode === 400);
+  assert.throws(() => listWorkspaceEntries(path.join(root, 'missing'), ''), (error) => error.statusCode === 404);
+
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-mention', NULL, ${T(510000)});
+INSERT INTO runs VALUES ('run-mention', 'conv-mention', 'completed', ${T(509000)}, ${T(510000)}, NULL, NULL);
+INSERT INTO messages VALUES ('conv-mention', 'm-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${workspace}\n</user_info>`))}, NULL, ${T(508900)});
+INSERT INTO messages VALUES ('conv-mention', 'm-u', 'user', 'runtime', ${S(parts('<user_query>引用文件</user_query>'))}, NULL, ${T(508950)});
+`);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const headers = {'x-magpiebridge-token': token};
+  const listUrl = `/api/execution/workspace-files?workspace=${encodeURIComponent(workspace)}&q=app`;
+  const listed = JSON.parse((await request(port, {path: listUrl, headers})).body);
+  assert.equal(listed.ok, true);
+  assert.equal(listed.items[0].path, 'src/app.py');
+  assert.equal(listed.truncated, false);
+  const byConversation = JSON.parse((await request(port, {path: '/api/execution/workspace-files?conversation=conv-mention&q=guide', headers})).body);
+  assert.equal(byConversation.ok, true);
+  assert.equal(byConversation.items[0].path, 'docs/guide.md');
+  assert.equal((await request(port, {path: listUrl})).status, 403);
+  assert.equal((await request(port, {path: '/api/execution/workspace-files', headers})).status, 400);
+  assert.equal((await request(port, {path: '/api/execution/workspace-files?conversation=bad%20id', headers})).status, 400);
+  const missingWorkspace = await request(port, {path: `/api/execution/workspace-files?workspace=${encodeURIComponent(path.join(root, 'missing'))}`, headers});
+  assert.equal(missingWorkspace.status, 404);
+  assert.equal(JSON.parse(missingWorkspace.body).ok, false);
 });
 
 test('execution server can be restricted to loopback with the host option', {skip: SKIP}, async (t) => {
@@ -1329,6 +1625,16 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(server, /setExecutionServiceDesired/);
   assert.match(server, /supervisorProcessAlive/);
   assert.match(server, /supervisor-not-running/);
+  const executionServer = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
+  assert.match(executionServer, /api\/execution\/file/);
+  assert.match(executionServer, /api\/execution\/workspace-files/);
+  assert.match(executionServer, /api\/execution\/settings/);
+  assert.match(executionServer, /api\/execution\/settings\/migrate/);
+  assert.match(executionServer, /createExecutionUiSettingsStore/);
+  assert.match(executionServer, /settingsVersion/);
+  assert.match(executionServer, /listWorkspaceEntries/);
+  assert.match(executionServer, /readWorkspacePreview/);
+  assert.match(executionServer, /readExecutionWorkspace/);
   const consoleHtml = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
   const consoleJs = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
   assert.match(consoleHtml, /<button id="executionOpen" class="ghost" type="button"[^>]*>远程控制<span class="beta-badge">Beta<\/span><\/button>/);
@@ -1491,6 +1797,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /latestButton\.textContent = '↓'/);
   assert.match(script, /JUMP_POSITION_STORAGE/);
   assert.match(script, /function setupJumpDrag/);
+  assert.doesNotMatch(script, /stack\.setPointerCapture\(event\.pointerId\)/);
+  assert.match(script, /stack\.setPointerCapture\?\.\(drag\.pointerId\)/);
   assert.match(script, /function applyJumpPosition/);
   assert.match(script, /function buildFileChanges/);
   assert.match(script, /function computeLineDiffRows/);
@@ -1531,6 +1839,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="newSessionPrompt"/);
   assert.match(page, /id="newSessionPromptExpand"/);
   assert.match(page, /id="newSessionSlash"/);
+  assert.match(page, /id="newSessionMention"/);
   assert.match(page, /id="composerInput"/);
   assert.match(page, /id="composerStop"/);
   assert.match(page, /id="composerFold"/);
@@ -1542,6 +1851,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="composerUnfold"/);
   assert.match(page, /id="composerUnfoldIcon"/);
   assert.match(page, /id="composerSlash"/);
+  assert.match(page, /id="composerMention"/);
   assert.match(page, /id="composerMode"/);
   assert.match(page, /id="composerModel"/);
   assert.match(page, /id="composerContext"/);
@@ -1556,6 +1866,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="composerFullscreen"/);
   assert.match(page, /id="composerFullscreenInput"/);
   assert.match(page, /id="composerFullscreenSlash"/);
+  assert.match(page, /id="composerFullscreenMention"/);
   assert.match(page, /id="composerFullscreenSend"/);
   assert.match(page, /id="composerFullscreenClose"/);
   assert.match(page, /id="composerFullscreenTitle"/);
@@ -1578,6 +1889,41 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /api\/execution\/interrupt/);
   assert.match(script, /api\/execution\/interactions\/respond/);
   assert.match(script, /function setupSlashMenu/);
+  assert.match(script, /function setupTokenMenu/);
+  assert.match(script, /function setupMentionMenu/);
+  assert.match(script, /function mentionTokenAt/);
+  assert.match(script, /function positionFloatingMenu/);
+  assert.match(script, /menu\.style\.position = 'fixed'/);
+  assert.match(script, /api\/execution\/workspace-files/);
+  assert.match(script, /@ 引用文件或文件夹/);
+  assert.match(script, /newSessionMention = setupMentionMenu/);
+  assert.match(script, /composerMention = setupMentionMenu/);
+  assert.match(script, /composerFullscreenMention = setupMentionMenu/);
+  assert.match(script, /original\.replace\(\/\^@\+\//);
+  // Multi-device settings: server is authoritative, localStorage is the cache.
+  assert.match(script, /api\/execution\/settings/);
+  assert.match(script, /api\/execution\/settings\/migrate/);
+  assert.match(script, /function queueSettingSync/);
+  assert.match(script, /function flushSetting/);
+  assert.match(script, /function applyServerSettings/);
+  assert.match(script, /function applyRemoteSetting/);
+  assert.match(script, /function fetchAndApplySettings/);
+  assert.match(script, /function checkSettingsRevision/);
+  assert.match(script, /SERVER_SETTING_KEYS/);
+  assert.match(script, /settingsPending/);
+  assert.match(script, /function localSettingValue/);
+  assert.match(script, /state\.serverSettingsVersion = Number\(data\.settingsVersion\)/);
+  assert.match(script, /queueSettingSync\('layout', layout\)/);
+  assert.match(script, /queueSettingSync\('theme'/);
+  assert.match(script, /queueSettingSync\('sidebar'/);
+  assert.match(script, /queueSettingSync\('sidebarWidth'/);
+  assert.match(script, /queueSettingSync\('jumpPosition'/);
+  assert.match(script, /queueSettingSync\('composerCollapsed'/);
+  assert.match(script, /queueSettingSync\('newSession'/);
+  assert.match(script, /queueSettingSync\('conversationModes'/);
+  assert.match(script, /keepalive: true/);
+  assert.match(script, /function normalizeProjectLayout/);
+  assert.match(script, /box\.open === state\.expandedSessionSubagents\.has\(info\.mainId\)/);
   assert.match(script, /function renderWorkspaceMenu/);
   assert.match(script, /PROJECT_LAYOUT_STORAGE/);
   assert.match(script, /function loadProjectLayout/);
@@ -1594,6 +1940,17 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function bindProjectDragHandle/);
   assert.match(script, /function renderProjectEntry/);
   assert.match(script, /function renderSessionRow/);
+  assert.match(script, /function renderSessionSubagents/);
+  assert.match(script, /function sessionSubagentInfo/);
+  assert.match(script, /cx-session-subagent/);
+  assert.match(script, /box\.open = state\.expandedSessionSubagents\.has\(info\.mainId\)/);
+  assert.match(script, /layout\.expandedSessionSubagents = \[\.\.\.state\.expandedSessionSubagents\]/);
+  assert.match(script, /\(isSubagentRunning\(a\) \? 0 : 1\) - \(isSubagentRunning\(b\) \? 0 : 1\)/);
+  assert.doesNotMatch(script, /sub\.conversationId === info\.currentId \? 1 : 2/);
+  assert.match(script, /function parseFileRef/);
+  assert.match(script, /function openFileRef/);
+  assert.match(script, /api\/execution\/file/);
+  assert.match(script, /cx-file-ref/);
   assert.match(script, /function toggleSessionPin/);
   assert.match(script, /pinnedSessionsForProject/);
   assert.match(script, /function deleteSessionWithConfirm/);
@@ -1676,10 +2033,21 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-new-session-btn \{[^}]*background: var\(--cx-accent-wash\);/);
   assert.doesNotMatch(css, /\.cx-new-session-btn \{[^}]*#16a34a/);
   assert.match(css, /\.cx-summary-stats \{/);
+  assert.match(css, /\.cx-session-subagents-head::after \{/);
+  assert.match(css, /\.cx-session-subagents-list \{/);
+  assert.match(css, /\.cx-mention-item \{/);
+  assert.match(css, /\.cx-mention-path \{/);
+  assert.match(css, /#newSessionModal \.cx-modal-card \{ width: min\(760px, 100%\); max-height: min\(88dvh, 860px\); \}/);
+  assert.match(css, /#newSessionModal \.cx-prompt-input \{ min-height: 164px;/);
+  assert.match(css, /#newSessionModal \.cx-modal-card \{ width: 100%; max-height: 92dvh; \}/);
   assert.match(css, /\.cx-stat \{/);
   assert.match(css, /\.cx-stat-label \{/);
   assert.match(css, /\.cx-stat-value \{/);
   assert.match(css, /\.cx-pinned-sessions \{/);
+  assert.match(css, /\.cx-session-subagents \{/);
+  assert.match(css, /\.cx-session-subagent \{/);
+  assert.match(css, /\.cx-file-ref \{/);
+  assert.match(css, /\.cx-code-line\.is-focus \{/);
   assert.match(css, /\.cx-session-main \{/);
   assert.match(css, /\.cx-session-pin, \.cx-session-delete \{/);
   assert.match(css, /\.cx-confirm-card \{/);

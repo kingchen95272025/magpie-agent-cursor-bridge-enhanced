@@ -87,8 +87,9 @@
           <button id="composerFold" class="cx-composer-fold" type="button" aria-label="收起输入框" title="收起输入框" aria-controls="composerBox"></button>
         </div>
         <div class="cx-composer-main">
-          <textarea id="composerInput" class="cx-composer-input" rows="1" placeholder="输入消息；/ 选择命令或技能" title="Enter 发送，Shift+Enter 换行；输入 / 选择命令或技能"></textarea>
+          <textarea id="composerInput" class="cx-composer-input" rows="1" placeholder="输入消息；/ 选择命令或技能，@ 引用文件或文件夹" title="Enter 发送，Shift+Enter 换行；输入 / 选择命令或技能，输入 @ 引用文件或文件夹"></textarea>
           <div class="cx-slash-menu cx-slash-up" id="composerSlash" hidden></div>
+          <div class="cx-slash-menu" id="composerMention" hidden></div>
           <div class="cx-composer-side">
             <button id="composerStop" class="cx-stop-btn" type="button" hidden>■ 停止</button>
             <button id="composerExpand" class="cx-expand-btn" type="button" aria-label="全屏输入" title="全屏输入"></button>
@@ -166,9 +167,10 @@
       <div class="cx-field">
         <span class="cx-field-label">提示词</span>
         <div class="cx-prompt-wrap">
-          <textarea id="newSessionPrompt" class="cx-prompt-input" rows="4" placeholder="输入提示词；输入 / 选择命令或技能"></textarea>
+          <textarea id="newSessionPrompt" class="cx-prompt-input" rows="4" placeholder="输入提示词；/ 选择命令或技能，@ 引用文件或文件夹"></textarea>
           <button id="newSessionPromptExpand" class="cx-expand-btn cx-prompt-expand" type="button" aria-label="全屏输入提示词" title="全屏输入提示词"></button>
           <div class="cx-slash-menu" id="newSessionSlash" hidden></div>
+          <div class="cx-slash-menu" id="newSessionMention" hidden></div>
         </div>
       </div>
       <p class="cx-field-error" id="newSessionError" hidden></p>
@@ -264,8 +266,9 @@
     <button id="composerFullscreenClose" class="cx-icon-btn" type="button" aria-label="退出全屏输入"></button>
   </div>
   <div class="cx-fullscreen-body">
-    <textarea id="composerFullscreenInput" class="cx-fullscreen-input" placeholder="输入消息；/ 选择命令或技能" title="Ctrl/⌘ + Enter 发送，Esc 退出全屏"></textarea>
+    <textarea id="composerFullscreenInput" class="cx-fullscreen-input" placeholder="输入消息；/ 选择命令或技能，@ 引用文件或文件夹" title="Ctrl/⌘ + Enter 发送，Esc 退出全屏"></textarea>
     <div class="cx-slash-menu cx-slash-dock" id="composerFullscreenSlash" hidden></div>
+    <div class="cx-slash-menu cx-slash-dock" id="composerFullscreenMention" hidden></div>
   </div>
   <div class="cx-fullscreen-foot">
     <div class="cx-fullscreen-foot-row">

@@ -792,6 +792,15 @@ function navigationEntry(link) {
   };
 }
 
+export async function readExecutionWorkspace(dbPath, conversationId) {
+  if (!validConversationId(conversationId)) return '';
+  const q = quoteText(conversationId);
+  const rows = await query(dbPath, `SELECT substr(text, instr(text,'Workspace Path: ')+16, 300) AS workspace_raw
+    FROM (SELECT ${TEXT_EXPR} AS text FROM messages WHERE conversation_id = ${q} AND role='user' AND origin='prompt' ORDER BY created_at_ms, message_id)
+    WHERE instr(text,'Workspace Path: ')>0 LIMIT 1;`);
+  return String(rows[0]?.workspace_raw || '').split(/\r?\n/)[0].trim();
+}
+
 export async function readExecutionTrace(dbPath, {conversationId} = {}) {
   if (!validConversationId(conversationId)) return null;
   const q = quoteText(conversationId);

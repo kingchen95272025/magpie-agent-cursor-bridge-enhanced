@@ -24,9 +24,16 @@
   const PROJECT_PAGE_SIZE = 5;
   const USER_CLAMP = 900;
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
+  const NEW_SESSION_STORAGE = 'bridge-execution-new-session';
+  const CONVERSATION_MODES_STORAGE = 'bridge-execution-conversation-modes';
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes'];
   let composerSlash = null;
   let composerFullscreenSlash = null;
   let newSessionSlash = null;
+  let composerMention = null;
+  let composerFullscreenMention = null;
+  let newSessionMention = null;
+  let viewerSeq = 0;
   const FALLBACK_MODES = [
     {id: 'agent', label: 'Agent', hint: '默认执行：读写文件、运行命令'},
     {id: 'plan', label: 'Plan', hint: '只读规划：先调研并给出计划'},
@@ -88,6 +95,7 @@
   function toggleTheme() {
     const next = document.documentElement.dataset.theme !== 'dark';
     try { localStorage.setItem(THEME_STORAGE, next ? 'dark' : 'light'); } catch { /* storage is optional */ }
+    queueSettingSync('theme', next ? 'dark' : 'light');
     if (explicitTheme()) {
       try {
         const url = new URL(location.href);
@@ -309,6 +317,100 @@
     return badge;
   }
 
+  // ---------- file references in prose ----------
+  const FILE_REF_EXTENSIONS = new Set([
+    'tsx', 'ts', 'jsx', 'js', 'mjs', 'cjs', 'jsonc', 'json', 'md', 'markdown', 'mdx', 'mdc',
+    'py', 'pyi', 'php', 'java', 'kt', 'kts', 'go', 'rs', 'rb', 'cs', 'swift', 'm', 'mm',
+    'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'vue', 'svelte', 'astro', 'html', 'htm',
+    'css', 'scss', 'sass', 'less', 'styl', 'xml', 'svg', 'yml', 'yaml', 'toml', 'ini',
+    'cfg', 'conf', 'properties', 'sh', 'bash', 'zsh', 'fish', 'ps1', 'bat', 'cmd', 'sql',
+    'graphql', 'gql', 'proto', 'prisma', 'lock', 'txt', 'rst', 'adoc', 'csv', 'tsv',
+    'diff', 'patch', 'gradle', 'groovy', 'dart', 'lua', 'pl', 'r', 'scala', 'clj', 'ex',
+    'exs', 'erl', 'elm', 'hs', 'fs', 'fsx', 'vb', 'asm'
+  ]);
+  const FILE_REF_SPECIAL = new Set([
+    'dockerfile', 'makefile', 'jenkinsfile', 'gemfile', 'rakefile', 'procfile', 'vagrantfile',
+    'containerfile', 'cmakelists.txt', 'tiltfile', '.env', '.env.local', '.env.example',
+    '.gitignore', '.dockerignore', '.editorconfig', '.npmrc', '.nvmrc', '.prettierrc',
+    '.eslintrc', '.babelrc', '.htaccess', '.gitattributes'
+  ]);
+  const FILE_REF_TOKEN_RE = /(?:[A-Za-z]:[\\/]|~[\\/]|\.{1,2}[\\/]|[\\/])?(?:[A-Za-z0-9_.@+~-]+[\\/])*[A-Za-z0-9_.@+~-]+(?::\d+(?:[-–]\d+)?|#L\d+(?:-L?\d+)?)?/g;
+
+  function parseFileRef(rawToken, {strict = false} = {}) {
+    let original = String(rawToken ?? '').trim();
+    if (!original || original.length > 320) return null;
+    if (original.includes('://')) return null;
+    if (!strict) original = original.replace(/[.,;:!?]+$/, '');
+    if (!original) return null;
+    let filePath = original.replace(/^@+/, '');
+    let line = 0;
+    let lineEnd = 0;
+    const suffix = /(?::(\d+)(?:[-–](\d+))?|#L(\d+)(?:-L?(\d+))?)$/.exec(original);
+    if (suffix) {
+      filePath = original.slice(0, suffix.index);
+      line = Number(suffix[1] || suffix[3]) || 0;
+      lineEnd = Number(suffix[2] || suffix[4]) || line;
+    }
+    if (!filePath || /^[\\/]+$/.test(filePath)) return null;
+    if (/[\s*?<>|"'{}\[\]()]/.test(filePath)) return null;
+    const domainHead = /^([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)[\\/]/.exec(filePath);
+    if (domainHead && /^(?:com|org|net|io|dev|ai|cn|co|app|me|tv|info|edu|gov)$/i.test(domainHead[1].split('.').pop() || '')) return null;
+    const base = (filePath.split(/[\\/]/).pop() || '').toLowerCase();
+    const special = FILE_REF_SPECIAL.has(base) || FILE_REF_SPECIAL.has(filePath.toLowerCase());
+    if (base.startsWith('.') && !base.slice(1).includes('.') && !FILE_REF_SPECIAL.has(base)) return null;
+    const extMatch = /\.([a-z][a-z0-9]{0,11})$/i.exec(base);
+    const ext = extMatch ? extMatch[1].toLowerCase() : '';
+    if (!special && !FILE_REF_EXTENSIONS.has(ext)) return null;
+    return {display: original, path: filePath, line, lineEnd};
+  }
+
+  function createFileRefNode(info, {code = false} = {}) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `cx-file-ref${code ? ' is-code' : ''}`;
+    button.textContent = info.display;
+    const range = info.line ? `（第 ${info.line}${info.lineEnd && info.lineEnd !== info.line ? `-${info.lineEnd}` : ''} 行）` : '';
+    button.title = `点击预览文件：${info.path}${range}`;
+    button.setAttribute('aria-label', `预览文件 ${info.path}${range}`);
+    button.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openFileRef(info);
+    });
+    return button;
+  }
+
+  function appendPlainWithFileRefs(parent, text, {code = false} = {}) {
+    const source = String(text ?? '');
+    if (!source) return;
+    FILE_REF_TOKEN_RE.lastIndex = 0;
+    let last = 0;
+    let match;
+    while ((match = FILE_REF_TOKEN_RE.exec(source))) {
+      if (!match[0] || match[0].length < 3) continue;
+      const before = match.index > 0 ? source[match.index - 1] : '';
+      if (before && /[A-Za-z0-9_./\\:@+~{}*?-]/.test(before)) continue;
+      const info = parseFileRef(match[0]);
+      if (!info) continue;
+      if (match.index > last) parent.append(document.createTextNode(source.slice(last, match.index)));
+      parent.append(createFileRefNode(info, {code}));
+      last = match.lastIndex;
+    }
+    if (last < source.length) parent.append(document.createTextNode(source.slice(last)));
+  }
+
+  function appendCodeWithFileRefs(parent, text) {
+    const trimmed = String(text ?? '').trim();
+    const info = parseFileRef(trimmed, {strict: true});
+    if (info && info.display === trimmed) {
+      parent.append(createFileRefNode(info, {code: true}));
+      return;
+    }
+    const code = el('code', 'cx-md-code');
+    appendPlainWithFileRefs(code, text, {code: true});
+    parent.append(code);
+  }
+
   // ---------- safe Markdown rendering (DOM nodes only) ----------
   function appendInline(parent, text) {
     const source = String(text ?? '');
@@ -316,9 +418,9 @@
     let last = 0;
     let match;
     while ((match = pattern.exec(source))) {
-      if (match.index > last) parent.append(document.createTextNode(source.slice(last, match.index)));
+      if (match.index > last) appendPlainWithFileRefs(parent, source.slice(last, match.index));
       if (match[2] !== undefined) {
-        parent.append(el('code', 'cx-md-code', match[2].replace(/^ | $/g, '')));
+        appendCodeWithFileRefs(parent, match[2].replace(/^ | $/g, ''));
       } else if (match[3] !== undefined) {
         const strong = document.createElement('strong');
         appendInline(strong, match[3]);
@@ -334,7 +436,7 @@
       }
       last = pattern.lastIndex;
     }
-    if (last < source.length) parent.append(document.createTextNode(source.slice(last)));
+    if (last < source.length) appendPlainWithFileRefs(parent, source.slice(last));
   }
 
   function splitTableRow(line) {
@@ -489,6 +591,7 @@
     collapsedProjects: new Set(),
     collapsedGroups: new Set(),
     expandedPinnedSessions: new Set(),
+    expandedSessionSubagents: new Set(),
     projectLayout: null,
     sessionListVersion: 0,
     folds: new Map(),
@@ -535,7 +638,14 @@
     fileChanges: new Map(),
     fileViewer: null,
     error: '',
-    tokenStale: false
+    tokenStale: false,
+    settingsVersion: null,
+    serverSettingsVersion: 0,
+    settingsSynced: false,
+    settingsFetching: false,
+    settingsQueued: false,
+    settingsMigrated: false,
+    pendingNewSessionPrefs: null
   };
 
   // ---------- fetching / polling ----------
@@ -568,6 +678,8 @@
       state.clockOffset = (Number(data.now) || Date.now()) - Date.now();
       state.error = '';
       state.tokenStale = false;
+      state.serverSettingsVersion = Number(data.settingsVersion) || 0;
+      if (!state.settingsSynced || state.settingsVersion !== state.serverSettingsVersion) checkSettingsRevision();
       if (data.unchanged) {
         if (data.etag) state.etag = data.etag;
         renderNotice(state.data);
@@ -759,7 +871,9 @@
   }
 
   function saveSidebarWidth() {
-    try { localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(clampSidebarWidth(state.sidebarWidth))); } catch { /* storage is optional */ }
+    const width = clampSidebarWidth(state.sidebarWidth);
+    try { localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(width)); } catch { /* storage is optional */ }
+    queueSettingSync('sidebarWidth', width);
   }
 
   function setupSidebarResize() {
@@ -842,6 +956,7 @@
     state.collapsedProjects = new Set(state.projectLayout.collapsedProjects || []);
     state.collapsedGroups = new Set(state.projectLayout.collapsedGroups || []);
     state.expandedPinnedSessions = new Set(state.projectLayout.expandedPinnedSessions || []);
+    state.expandedSessionSubagents = new Set(state.projectLayout.expandedSessionSubagents || []);
     const button = $('sidebarToggle');
     if (button && !button.firstChild) button.append(svgIcon('menu'));
     const close = $('closeList');
@@ -883,6 +998,7 @@
   function toggleSidebar() {
     state.sidebarVisible = !state.sidebarVisible;
     try { localStorage.setItem(SIDEBAR_STORAGE, state.sidebarVisible ? '1' : '0'); } catch { /* ignore */ }
+    queueSettingSync('sidebar', state.sidebarVisible);
     applySidebar();
     scheduleJump();
   }
@@ -917,6 +1033,382 @@
     const data = await apiJson(`api/execution/options${query ? `?${query}` : ''}`);
     state.optionsCache.set(key, {at: Date.now(), data});
     return data;
+  }
+
+  // ---------- server-side UI settings (multi-device sync) ----------
+  // localStorage stays a first-paint cache; the execution service holds the
+  // authoritative copy so pinned projects/sessions, layout, theme, sidebar,
+  // jump-button position, composer fold, new-session prefs and conversation
+  // modes follow the user across browsers and phones.
+  const settingsPending = new Map();
+  const settingsTimers = new Map();
+  const settingsChains = new Map();
+  let settingsBusyTimer = null;
+
+  function uiSettingsBusy() {
+    if (document.body.classList.contains('cx-sidebar-resizing') || document.body.classList.contains('cx-project-dragging')) return true;
+    const stack = $('jumpStack');
+    return Boolean(stack && stack.dataset.dragging === '1');
+  }
+
+  function normalizeNewSessionPrefs(raw) {
+    const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const parameters = {};
+    if (source.parameters && typeof source.parameters === 'object' && !Array.isArray(source.parameters)) {
+      for (const [key, value] of Object.entries(source.parameters)) {
+        if (key && typeof value === 'string' && value) parameters[key] = value;
+      }
+    }
+    return {
+      mode: FALLBACK_MODES.some((mode) => mode.id === source.mode) ? source.mode : 'agent',
+      model: typeof source.model === 'string' ? source.model : '',
+      workspace: typeof source.workspace === 'string' ? source.workspace : '',
+      parameters
+    };
+  }
+
+  function normalizeConversationModes(raw) {
+    const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const out = {};
+    for (const [id, mode] of Object.entries(source)) {
+      if (id && FALLBACK_MODES.some((item) => item.id === mode)) out[id] = mode;
+    }
+    return out;
+  }
+
+  function layoutHasContent(layout) {
+    return Boolean(layout && (
+      layout.groups?.length || Object.keys(layout.assignments || {}).length || layout.pinned?.length
+      || Object.keys(layout.orders || {}).length || Object.keys(layout.pinnedSessions || {}).length
+      || layout.expandedPinnedSessions?.length || layout.expandedSessionSubagents?.length
+      || layout.collapsedProjects?.length || layout.collapsedGroups?.length
+    ));
+  }
+
+  function newSessionPrefsHaveContent(prefs) {
+    return Boolean(prefs && (prefs.workspace || prefs.model || prefs.mode !== 'agent' || Object.keys(prefs.parameters || {}).length));
+  }
+
+  // Value a browser already had cached before server sync existed, in the
+  // shape the settings API expects. Absent/empty values are not uploaded.
+  function localSettingValue(key) {
+    try {
+      if (key === 'theme') {
+        const value = localStorage.getItem(THEME_STORAGE);
+        return value === 'dark' || value === 'light' ? value : undefined;
+      }
+      if (key === 'sidebar') {
+        const value = localStorage.getItem(SIDEBAR_STORAGE);
+        return value === '0' ? false : value === '1' ? true : undefined;
+      }
+      if (key === 'sidebarWidth') {
+        const value = Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE));
+        return Number.isFinite(value) && value > 0 ? value : undefined;
+      }
+      if (key === 'composerCollapsed') {
+        const value = localStorage.getItem(COMPOSER_COLLAPSED_STORAGE);
+        return value === '0' ? false : value === '1' ? true : undefined;
+      }
+      if (key === 'jumpPosition') {
+        const raw = localStorage.getItem(JUMP_POSITION_STORAGE);
+        if (!raw) return undefined;
+        const parsed = JSON.parse(raw);
+        return parsed && Number.isFinite(parsed.left) && Number.isFinite(parsed.top)
+          ? {left: Number(parsed.left), top: Number(parsed.top)}
+          : undefined;
+      }
+      if (key === 'layout') {
+        const raw = localStorage.getItem(PROJECT_LAYOUT_STORAGE);
+        if (!raw) return undefined;
+        const layout = normalizeProjectLayout(JSON.parse(raw));
+        return layoutHasContent(layout) ? layout : undefined;
+      }
+      if (key === 'newSession') {
+        const raw = localStorage.getItem(NEW_SESSION_STORAGE);
+        if (!raw) return undefined;
+        const prefs = normalizeNewSessionPrefs(JSON.parse(raw));
+        return newSessionPrefsHaveContent(prefs) ? prefs : undefined;
+      }
+      if (key === 'conversationModes') {
+        const raw = localStorage.getItem(CONVERSATION_MODES_STORAGE);
+        if (!raw) return undefined;
+        const map = normalizeConversationModes(JSON.parse(raw));
+        return Object.keys(map).length ? map : undefined;
+      }
+    } catch { return undefined; }
+    return undefined;
+  }
+
+  function applyNewSessionPrefsState(prefs) {
+    const current = normalizeNewSessionPrefs({
+      mode: state.newSessionMode,
+      model: state.newSessionModel,
+      workspace: state.newSessionWorkspace,
+      parameters: state.newSessionParameters
+    });
+    if (JSON.stringify(current) === JSON.stringify(prefs)) return false;
+    state.newSessionMode = prefs.mode;
+    state.newSessionModel = prefs.model;
+    state.newSessionWorkspace = prefs.workspace;
+    state.newSessionParameters = {...prefs.parameters};
+    return true;
+  }
+
+  function applyRemoteSetting(key, value) {
+    if (key === 'layout') {
+      const normalized = normalizeProjectLayout(value);
+      const current = state.projectLayout ? normalizeProjectLayout(state.projectLayout) : null;
+      const same = Boolean(current) && JSON.stringify(current) === JSON.stringify(normalized);
+      if (!same) {
+        state.projectLayout = normalized;
+        state.collapsedProjects = new Set(normalized.collapsedProjects || []);
+        state.collapsedGroups = new Set(normalized.collapsedGroups || []);
+        state.expandedPinnedSessions = new Set(normalized.expandedPinnedSessions || []);
+        state.expandedSessionSubagents = new Set(normalized.expandedSessionSubagents || []);
+        state.sessionsKey = '';
+      }
+      try { localStorage.setItem(PROJECT_LAYOUT_STORAGE, JSON.stringify(normalized)); } catch { /* optional */ }
+      return !same;
+    }
+    if (key === 'theme') {
+      const next = value === 'dark' ? 'dark' : value === 'light' ? 'light' : '';
+      if (!next) return false;
+      const previous = savedTheme();
+      if (previous !== next) {
+        try { localStorage.setItem(THEME_STORAGE, next); } catch { /* optional */ }
+      }
+      const wantDark = currentTheme() === 'dark';
+      const shownDark = document.documentElement.dataset.theme === 'dark';
+      if (wantDark !== shownDark) paintTheme(wantDark);
+      return previous !== next || wantDark !== shownDark;
+    }
+    if (key === 'sidebar') {
+      const next = Boolean(value);
+      const serialized = next ? '1' : '0';
+      let changed = false;
+      try {
+        if (localStorage.getItem(SIDEBAR_STORAGE) !== serialized) {
+          localStorage.setItem(SIDEBAR_STORAGE, serialized);
+          changed = true;
+        }
+      } catch { /* optional */ }
+      if (state.sidebarVisible !== next) {
+        state.sidebarVisible = next;
+        applySidebar();
+        scheduleJump();
+        changed = true;
+      }
+      return changed;
+    }
+    if (key === 'sidebarWidth') {
+      const next = Number(value);
+      if (!Number.isFinite(next) || next <= 0) return false;
+      let changed = false;
+      try {
+        if (Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE)) !== next) {
+          localStorage.setItem(SIDEBAR_WIDTH_STORAGE, String(next));
+          changed = true;
+        }
+      } catch { /* optional */ }
+      if (state.sidebarWidth !== next) {
+        state.sidebarWidth = next;
+        applySidebarWidth();
+        changed = true;
+      }
+      return changed;
+    }
+    if (key === 'jumpPosition') {
+      const next = value && Number.isFinite(Number(value.left)) && Number.isFinite(Number(value.top))
+        ? {left: Math.round(Number(value.left)), top: Math.round(Number(value.top))}
+        : null;
+      let changed = false;
+      try {
+        const cached = localStorage.getItem(JUMP_POSITION_STORAGE) || '';
+        const serialized = next ? JSON.stringify(next) : '';
+        if (cached !== serialized) {
+          if (next) localStorage.setItem(JUMP_POSITION_STORAGE, serialized);
+          else localStorage.removeItem(JUMP_POSITION_STORAGE);
+          changed = true;
+        }
+      } catch { /* optional */ }
+      const current = state.jumpPosition;
+      const same = (!next && !current) || Boolean(next && current && current.left === next.left && current.top === next.top);
+      if (!same) {
+        state.jumpPosition = next;
+        applyJumpPosition();
+        changed = true;
+      }
+      return changed;
+    }
+    if (key === 'composerCollapsed') {
+      const next = Boolean(value);
+      const serialized = next ? '1' : '0';
+      let changed = false;
+      try {
+        if (localStorage.getItem(COMPOSER_COLLAPSED_STORAGE) !== serialized) {
+          localStorage.setItem(COMPOSER_COLLAPSED_STORAGE, serialized);
+          changed = true;
+        }
+      } catch { /* optional */ }
+      if (state.composerCollapsed !== next) {
+        setComposerCollapsed(next, {sync: false});
+        changed = true;
+      }
+      return changed;
+    }
+    if (key === 'newSession') {
+      const normalized = normalizeNewSessionPrefs(value);
+      const serialized = JSON.stringify(normalized);
+      let changed = false;
+      try {
+        if (localStorage.getItem(NEW_SESSION_STORAGE) !== serialized) {
+          localStorage.setItem(NEW_SESSION_STORAGE, serialized);
+          changed = true;
+        }
+      } catch { /* optional */ }
+      if (state.newSessionOpen) {
+        // 不打断正在编辑的弹窗，关闭后再应用远端偏好
+        state.pendingNewSessionPrefs = normalized;
+        return changed;
+      }
+      if (applyNewSessionPrefsState(normalized)) changed = true;
+      return changed;
+    }
+    if (key === 'conversationModes') {
+      const normalized = normalizeConversationModes(value);
+      const serialized = JSON.stringify(normalized);
+      let changed = false;
+      try {
+        if (localStorage.getItem(CONVERSATION_MODES_STORAGE) !== serialized) {
+          localStorage.setItem(CONVERSATION_MODES_STORAGE, serialized);
+          changed = true;
+        }
+      } catch { /* optional */ }
+      const currentId = state.composerConversation;
+      const nextMode = currentId ? normalized[currentId] : '';
+      if (nextMode && FALLBACK_MODES.some((mode) => mode.id === nextMode) && state.composerMode !== nextMode) {
+        state.composerMode = nextMode;
+        const select = $('composerMode');
+        if (select) {
+          if ([...select.options].some((option) => option.value === nextMode)) select.value = nextMode;
+          syncSelectTrigger(select);
+        }
+        renderComposerSettings();
+        updateComposerUsage();
+        changed = true;
+      }
+      return changed;
+    }
+    return false;
+  }
+
+  function applyServerSettings(settings) {
+    const applied = new Set();
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return applied;
+    for (const key of SERVER_SETTING_KEYS) {
+      if (!Object.hasOwn(settings, key) || settingsPending.has(key)) continue;
+      try {
+        if (applyRemoteSetting(key, settings[key])) applied.add(key);
+      } catch { /* malformed remote value: keep the local cache */ }
+    }
+    return applied;
+  }
+
+  function queueSettingSync(key, value) {
+    if (!key) return;
+    settingsPending.set(key, value);
+    if (!state.settingsSynced) return;
+    if (settingsTimers.has(key) || settingsChains.has(key)) return;
+    settingsTimers.set(key, setTimeout(() => {
+      settingsTimers.delete(key);
+      flushSetting(key);
+    }, 160));
+  }
+
+  function flushSetting(key) {
+    if (!settingsPending.has(key) || settingsChains.has(key)) return;
+    const value = settingsPending.get(key);
+    settingsPending.delete(key);
+    const timer = settingsTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      settingsTimers.delete(key);
+    }
+    let failed = false;
+    const chain = apiJson('api/execution/settings', {method: 'PUT', body: {key, value}})
+      .catch(() => {
+        failed = true;
+        if (!settingsPending.has(key)) settingsPending.set(key, value);
+      })
+      .finally(() => {
+        settingsChains.delete(key);
+        if (settingsPending.has(key) && !settingsTimers.has(key)) {
+          settingsTimers.set(key, setTimeout(() => {
+            settingsTimers.delete(key);
+            flushSetting(key);
+          }, failed ? 2000 : 160));
+        }
+      });
+    settingsChains.set(key, chain);
+  }
+
+  function checkSettingsRevision() {
+    if (!state.settingsSynced || state.settingsVersion !== state.serverSettingsVersion) fetchAndApplySettings();
+  }
+
+  async function fetchAndApplySettings() {
+    if (state.settingsFetching) {
+      state.settingsQueued = true;
+      return;
+    }
+    if (uiSettingsBusy()) {
+      clearTimeout(settingsBusyTimer);
+      settingsBusyTimer = setTimeout(() => {
+        settingsBusyTimer = null;
+        checkSettingsRevision();
+      }, 300);
+      return;
+    }
+    state.settingsFetching = true;
+    try {
+      const data = await apiJson('api/execution/settings');
+      const settings = data?.settings && typeof data.settings === 'object' && !Array.isArray(data.settings) ? data.settings : {};
+      let version = Number(data?.version) || 0;
+      const applied = applyServerSettings(settings);
+      if (applied.has('layout') && state.data) renderSessions(state.data);
+      if (!state.settingsMigrated) {
+        const missing = {};
+        for (const key of SERVER_SETTING_KEYS) {
+          if (Object.hasOwn(settings, key) || settingsPending.has(key)) continue;
+          const local = localSettingValue(key);
+          if (local !== undefined) missing[key] = local;
+        }
+        if (Object.keys(missing).length) {
+          const result = await apiJson('api/execution/settings/migrate', {method: 'POST', body: {settings: missing}});
+          state.settingsMigrated = true;
+          const migrated = result?.settings && typeof result.settings === 'object' && !Array.isArray(result.settings) ? result.settings : settings;
+          const migratedApplied = applyServerSettings(migrated);
+          if (migratedApplied.has('layout') && state.data) renderSessions(state.data);
+          version = Number(result?.version) || version;
+        } else {
+          state.settingsMigrated = true;
+        }
+      }
+      state.settingsVersion = version;
+      state.serverSettingsVersion = Math.max(state.serverSettingsVersion, version);
+      state.settingsSynced = true;
+      for (const key of [...settingsPending.keys()]) flushSetting(key);
+    } catch {
+      /* 服务端暂不可用：保留本地缓存，下一轮轮询重试 */
+    } finally {
+      state.settingsFetching = false;
+      if (state.settingsQueued) {
+        state.settingsQueued = false;
+        setTimeout(checkSettingsRevision, 0);
+      } else if (state.settingsSynced && state.serverSettingsVersion > state.settingsVersion) {
+        setTimeout(checkSettingsRevision, 50);
+      }
+    }
   }
 
   function shortWorkspaceName(value) {
@@ -1041,6 +1533,194 @@
     return {start: pos - query.length - 1, end: pos, query};
   }
 
+  function mentionTokenAt(input) {
+    const pos = input.selectionStart ?? input.value.length;
+    const before = input.value.slice(0, pos);
+    const match = /(^|\s)@([^\s@]*)$/.exec(before);
+    if (!match) return null;
+    const query = match[2];
+    return {start: pos - query.length - 1, end: pos, query};
+  }
+
+  function floatingAnchor(input, anchor) {
+    if (typeof anchor === 'function') return anchor(input) || input;
+    if (anchor) return anchor;
+    return input.closest('.cx-composer-box') || input.closest('.cx-prompt-wrap') || input;
+  }
+
+  // 输入框菜单使用 fixed 浮层，避免被弹窗卡片的滚动容器裁剪；按输入框上下
+  // 可用空间自动选择方向，并把高度限制在视口内。
+  function positionFloatingMenu(menu, anchor) {
+    if (!menu || !anchor || menu.hidden) return;
+    if (menu.classList.contains('cx-slash-dock')) return;
+    const rect = anchor.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const viewTop = vv && vv.height ? vv.offsetTop : 0;
+    const viewBottom = vv && vv.height ? vv.offsetTop + vv.height : window.innerHeight;
+    const viewHeight = Math.max(240, viewBottom - viewTop);
+    const viewWidth = Math.max(240, window.innerWidth);
+    const gap = 6;
+    const margin = 8;
+    const above = Math.max(0, rect.top - viewTop - margin - gap);
+    const below = Math.max(0, viewBottom - rect.bottom - margin - gap);
+    const cap = Math.min(380, Math.max(180, viewHeight * 0.55));
+    const upward = above >= below || below < 220;
+    const maxHeight = Math.max(120, Math.min(cap, upward ? above : below));
+    const width = Math.max(220, Math.min(rect.width, viewWidth - margin * 2));
+    const left = Math.max(margin, Math.min(rect.left, viewWidth - width - margin));
+    menu.style.position = 'fixed';
+    menu.style.right = 'auto';
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.width = `${Math.round(width)}px`;
+    menu.style.maxHeight = `${Math.round(maxHeight)}px`;
+    if (upward) {
+      menu.style.top = 'auto';
+      menu.style.bottom = `${Math.round(Math.max(0, window.innerHeight - rect.top + gap))}px`;
+    } else {
+      menu.style.bottom = 'auto';
+      menu.style.top = `${Math.round(rect.bottom + gap)}px`;
+    }
+  }
+
+  function setupTokenMenu({
+    input, menu, allow = null, tokenAt, load, onPick,
+    anchor = null, debounceMs = 0, loadingText = '加载中…', errorText = null, renderEntry = null
+  }) {
+    let groups = [];
+    let flat = [];
+    let active = 0;
+    let token = null;
+    let seq = 0;
+    let timer = null;
+    const anchorEl = () => floatingAnchor(input, anchor);
+    const reposition = () => positionFloatingMenu(menu, anchorEl());
+    const close = () => {
+      clearTimeout(timer);
+      timer = null;
+      seq += 1;
+      token = null;
+      groups = [];
+      flat = [];
+      active = 0;
+      menu.hidden = true;
+      menu.textContent = '';
+    };
+    const showNotice = (text) => {
+      menu.textContent = '';
+      menu.hidden = false;
+      menu.append(el('div', 'cx-slash-empty', text));
+      groups = [];
+      flat = [];
+      reposition();
+    };
+    const choose = (entry) => {
+      if (!token || !entry) return;
+      onPick?.(entry, token, {close, update, input});
+    };
+    const setActive = (index) => {
+      if (!flat.length) return;
+      active = (index + flat.length) % flat.length;
+      for (const button of menu.querySelectorAll('.cx-slash-item')) {
+        button.dataset.active = Number(button.dataset.index) === active ? '1' : '0';
+      }
+      const current = menu.querySelector(`.cx-slash-item[data-index="${active}"]`);
+      try { current?.scrollIntoView({block: 'nearest'}); } catch { /* optional */ }
+    };
+    const render = (model, query) => {
+      groups = Array.isArray(model?.groups) ? model.groups : [];
+      flat = groups.flatMap((group) => group.items || []);
+      active = 0;
+      if (!flat.length) {
+        showNotice(model?.emptyText || (query ? `没有匹配「${query}」` : '暂无可选项'));
+        return;
+      }
+      menu.textContent = '';
+      let index = 0;
+      for (const group of groups) {
+        menu.append(el('div', 'cx-slash-head', group.title));
+        for (const entry of group.items || []) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = `cx-slash-item${entry.itemClass ? ` ${entry.itemClass}` : ''}`;
+          button.dataset.index = String(index);
+          button.dataset.kind = entry.kind || '';
+          button.dataset.active = index === active ? '1' : '0';
+          if (typeof renderEntry === 'function') renderEntry(button, entry);
+          else {
+            button.append(el('span', 'cx-slash-name', entry.display || entry.name || ''));
+            if (entry.desc) button.append(el('span', 'cx-slash-desc', entry.desc));
+            if (entry.tag) button.append(el('span', 'cx-slash-tag', entry.tag));
+          }
+          button.addEventListener('pointerdown', (event) => {
+            event.preventDefault();
+            choose(entry);
+          });
+          menu.append(button);
+          index += 1;
+        }
+      }
+      menu.hidden = false;
+      reposition();
+    };
+    const updateNow = async () => {
+      if (allow && !allow()) { close(); return; }
+      const next = tokenAt(input);
+      if (!next) { close(); return; }
+      token = next;
+      const mySeq = ++seq;
+      if (menu.hidden) {
+        menu.hidden = false;
+        menu.textContent = '';
+        menu.append(el('div', 'cx-slash-empty', loadingText));
+        groups = [];
+        flat = [];
+        reposition();
+      }
+      let model;
+      try {
+        model = await load(next.query, next);
+      } catch (error) {
+        if (mySeq !== seq) return;
+        token = null;
+        showNotice(errorText ? errorText(error) : `加载失败：${error?.message || error}`);
+        return;
+      }
+      if (mySeq !== seq) return;
+      const current = tokenAt(input);
+      if (!current) { close(); return; }
+      token = current;
+      render(model, current.query);
+    };
+    const update = () => {
+      if (allow && !allow()) { close(); return; }
+      if (!debounceMs) { updateNow(); return; }
+      clearTimeout(timer);
+      timer = setTimeout(() => { timer = null; updateNow(); }, debounceMs);
+    };
+    const handleKey = (event) => {
+      if (menu.hidden || !flat.length) return false;
+      if (event.key === 'ArrowDown') { event.preventDefault(); setActive(active + 1); return true; }
+      if (event.key === 'ArrowUp') { event.preventDefault(); setActive(active - 1); return true; }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        if (flat[active]) choose(flat[active]);
+        return true;
+      }
+      if (event.key === 'Escape') { event.preventDefault(); close(); return true; }
+      return false;
+    };
+    input.addEventListener('input', () => { update(); });
+    input.addEventListener('blur', () => {
+      setTimeout(() => { if (document.activeElement !== input) close(); }, 120);
+    });
+    const onViewport = () => { if (!menu.hidden) reposition(); };
+    addEventListener('resize', onViewport);
+    addEventListener('scroll', onViewport, true);
+    window.visualViewport?.addEventListener('resize', onViewport);
+    window.visualViewport?.addEventListener('scroll', onViewport);
+    return {update: updateNow, close, handleKey, reposition};
+  }
+
   function slashEntriesFromOptions(options, query, includeModes) {
     const q = String(query || '').toLowerCase();
     const matches = (...values) => !q || values.some((value) => String(value || '').toLowerCase().includes(q));
@@ -1081,130 +1761,116 @@
   }
 
   function setupSlashMenu({input, menu, includeModes = false, optionsFor, onMode = null, allow = null}) {
-    let groups = [];
-    let flat = [];
-    let active = 0;
-    let token = null;
-    let seq = 0;
-    const close = () => {
-      seq += 1;
-      token = null;
-      groups = [];
-      flat = [];
-      active = 0;
-      menu.hidden = true;
-      menu.textContent = '';
-    };
-    const choose = (entry) => {
-      if (!token || !entry) return;
-      const value = input.value;
-      const before = value.slice(0, token.start);
-      const after = value.slice(token.end);
-      if (entry.kind === 'mode') {
-        input.value = before + after;
-        input.setSelectionRange(before.length, before.length);
-        close();
-        onMode?.(entry.mode);
+    return setupTokenMenu({
+      input,
+      menu,
+      allow,
+      tokenAt: slashTokenAt,
+      loadingText: '加载命令与技能…',
+      errorText: (error) => `读取命令与技能失败：${error?.message || error}`,
+      load: async (query) => {
+        const options = await optionsFor();
+        return {groups: slashEntriesFromOptions(options, query, includeModes)};
+      },
+      onPick: (entry, token, api) => {
+        const value = input.value;
+        const before = value.slice(0, token.start);
+        const after = value.slice(token.end);
+        if (entry.kind === 'mode') {
+          input.value = before + after;
+          input.setSelectionRange(before.length, before.length);
+          api.close();
+          onMode?.(entry.mode);
+          input.dispatchEvent(new Event('input', {bubbles: true}));
+          input.focus();
+          return;
+        }
+        const insert = `/${entry.name} `;
+        input.value = before + insert + after;
+        const pos = before.length + insert.length;
+        input.setSelectionRange(pos, pos);
+        api.close();
         input.dispatchEvent(new Event('input', {bubbles: true}));
         input.focus();
-        return;
       }
-      const insert = `/${entry.name} `;
-      input.value = before + insert + after;
-      const pos = before.length + insert.length;
-      input.setSelectionRange(pos, pos);
-      close();
-      input.dispatchEvent(new Event('input', {bubbles: true}));
-      input.focus();
-    };
-    const setActive = (index) => {
-      if (!flat.length) return;
-      active = (index + flat.length) % flat.length;
-      for (const button of menu.querySelectorAll('.cx-slash-item')) {
-        button.dataset.active = Number(button.dataset.index) === active ? '1' : '0';
-      }
-      const current = menu.querySelector(`.cx-slash-item[data-index="${active}"]`);
-      try { current?.scrollIntoView({block: 'nearest'}); } catch { /* optional */ }
-    };
-    const render = (options, query) => {
-      menu.textContent = '';
-      groups = slashEntriesFromOptions(options, query, includeModes);
-      flat = groups.flatMap((group) => group.items);
-      active = 0;
-      if (!flat.length) {
-        menu.hidden = false;
-        menu.append(el('div', 'cx-slash-empty', query ? `没有匹配「/${query}」的命令或技能` : '暂无可用的命令或技能'));
-        return;
-      }
-      let index = 0;
-      for (const group of groups) {
-        menu.append(el('div', 'cx-slash-head', group.title));
-        for (const entry of group.items) {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'cx-slash-item';
-          button.dataset.index = String(index);
-          button.dataset.kind = entry.kind;
-          button.dataset.active = index === 0 ? '1' : '0';
-          button.append(el('span', 'cx-slash-name', entry.display));
-          if (entry.desc) button.append(el('span', 'cx-slash-desc', entry.desc));
-          if (entry.tag) button.append(el('span', 'cx-slash-tag', entry.tag));
-          button.addEventListener('pointerdown', (event) => {
-            event.preventDefault();
-            choose(entry);
-          });
-          menu.append(button);
-          index += 1;
-        }
-      }
-      menu.hidden = false;
-    };
-    const update = async () => {
-      if (allow && !allow()) { close(); return; }
-      const next = slashTokenAt(input);
-      if (!next) { close(); return; }
-      token = next;
-      const mySeq = ++seq;
-      if (menu.hidden) {
-        menu.hidden = false;
-        menu.textContent = '';
-        menu.append(el('div', 'cx-slash-empty', '加载命令与技能…'));
-      }
-      let options;
-      try {
-        options = await optionsFor();
-      } catch (error) {
-        if (mySeq !== seq) return;
-        menu.textContent = '';
-        menu.append(el('div', 'cx-slash-empty', `读取命令与技能失败：${error?.message || error}`));
-        flat = [];
-        groups = [];
-        token = null;
-        return;
-      }
-      if (mySeq !== seq) return;
-      const current = slashTokenAt(input);
-      if (!current) { close(); return; }
-      token = current;
-      render(options, current.query);
-    };
-    const handleKey = (event) => {
-      if (menu.hidden || !flat.length) return false;
-      if (event.key === 'ArrowDown') { event.preventDefault(); setActive(active + 1); return true; }
-      if (event.key === 'ArrowUp') { event.preventDefault(); setActive(active - 1); return true; }
-      if (event.key === 'Enter' || event.key === 'Tab') {
-        event.preventDefault();
-        if (flat[active]) choose(flat[active]);
-        return true;
-      }
-      if (event.key === 'Escape') { event.preventDefault(); close(); return true; }
-      return false;
-    };
-    input.addEventListener('input', () => { update(); });
-    input.addEventListener('blur', () => {
-      setTimeout(() => { if (document.activeElement !== input) close(); }, 120);
     });
-    return {update, close, handleKey};
+  }
+
+  async function fetchWorkspaceFiles({conversation = '', workspace = '', query = ''} = {}) {
+    const params = new URLSearchParams();
+    if (conversation) params.set('conversation', conversation);
+    if (workspace) params.set('workspace', workspace);
+    if (query) params.set('q', query);
+    const queryString = params.toString();
+    const data = await apiJson(`api/execution/workspace-files${queryString ? `?${queryString}` : ''}`);
+    return data || {};
+  }
+
+  function setupMentionMenu({input, menu, workspaceFor, allow = null}) {
+    return setupTokenMenu({
+      input,
+      menu,
+      allow,
+      debounceMs: 120,
+      anchor: (node) => node.closest('.cx-composer-box') || node.closest('.cx-prompt-wrap') || node,
+      tokenAt: mentionTokenAt,
+      loadingText: '正在读取工作区文件…',
+      errorText: (error) => `读取工作区文件失败：${error?.message || error}`,
+      renderEntry: (button, entry) => {
+        const icon = el('span', 'cx-mention-icon');
+        icon.append(svgIcon(entry.type === 'dir' ? 'folder' : 'file'));
+        button.append(icon);
+        const pathLabel = el('span', 'cx-slash-name cx-mention-path', entry.path);
+        pathLabel.title = entry.path;
+        button.append(pathLabel);
+        button.append(el('span', 'cx-slash-tag', entry.type === 'dir' ? '文件夹' : '文件'));
+      },
+      load: async (query) => {
+        const source = workspaceFor?.() || null;
+        if (!source || (!source.conversation && !source.workspace)) {
+          return {groups: [], emptyText: '请先选择工作区后再使用 @ 引用'};
+        }
+        const data = await fetchWorkspaceFiles({
+          conversation: source.conversation || '',
+          workspace: source.workspace || '',
+          query
+        });
+        const items = (Array.isArray(data.items) ? data.items : [])
+          .filter((item) => item && item.path)
+          .map((item) => ({
+            kind: item.type === 'dir' ? 'dir' : 'file',
+            type: item.type === 'dir' ? 'dir' : 'file',
+            path: String(item.path),
+            display: String(item.path)
+          }));
+        if (!items.length) {
+          return {
+            groups: [],
+            emptyText: query
+              ? `工作区中没有匹配「${query}」的文件或文件夹`
+              : '工作区内没有可引用的文件或文件夹'
+          };
+        }
+        return {
+          groups: [{
+            title: query ? `工作区匹配 · ${countText(items.length)} 项` : '工作区文件与文件夹',
+            items
+          }]
+        };
+      },
+      onPick: (entry, token, api) => {
+        const value = input.value;
+        const before = value.slice(0, token.start);
+        const after = value.slice(token.end);
+        const insert = `@${entry.path}${entry.type === 'dir' ? '/' : ''} `;
+        input.value = before + insert + after;
+        const pos = before.length + insert.length;
+        input.setSelectionRange(pos, pos);
+        api.close();
+        input.dispatchEvent(new Event('input', {bubbles: true}));
+        input.focus();
+      }
+    });
   }
 
   // ---------- custom select picker (replaces native popups on mobile) ----------
@@ -1502,7 +2168,7 @@
 
   function loadConversationMode(conversationId) {
     try {
-      const map = JSON.parse(localStorage.getItem('bridge-execution-conversation-modes') || '{}');
+      const map = JSON.parse(localStorage.getItem(CONVERSATION_MODES_STORAGE) || '{}');
       const saved = map && typeof map === 'object' ? map[conversationId] : '';
       return FALLBACK_MODES.some((mode) => mode.id === saved) ? saved : 'agent';
     } catch { return 'agent'; }
@@ -1510,12 +2176,14 @@
 
   function saveConversationMode(conversationId, mode) {
     if (!conversationId) return;
+    let map = {};
     try {
-      const current = JSON.parse(localStorage.getItem('bridge-execution-conversation-modes') || '{}');
-      const map = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
-      map[conversationId] = mode;
-      localStorage.setItem('bridge-execution-conversation-modes', JSON.stringify(map));
-    } catch { /* storage is optional */ }
+      const current = JSON.parse(localStorage.getItem(CONVERSATION_MODES_STORAGE) || '{}');
+      map = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+    } catch { map = {}; }
+    map[conversationId] = mode;
+    try { localStorage.setItem(CONVERSATION_MODES_STORAGE, JSON.stringify(map)); } catch { /* storage is optional */ }
+    queueSettingSync('conversationModes', map);
   }
 
   function populateComposerModes(modes) {
@@ -1818,6 +2486,8 @@
     if (pop) pop.hidden = true;
     composerSlash?.close();
     newSessionSlash?.close();
+    composerMention?.close();
+    newSessionMention?.close();
     if (mode === 'queue') {
       const turn = queueTurns().find((item) => item.turnId === state.fullscreenQueueTurnId);
       input.value = state.queueDrafts.has(state.fullscreenQueueTurnId)
@@ -1829,7 +2499,7 @@
     }
     const title = $('composerFullscreenTitle');
     if (title) title.textContent = mode === 'newSession' ? '全屏输入提示词' : mode === 'queue' ? '全屏编辑排队消息' : '全屏输入';
-    input.placeholder = mode === 'newSession' ? '输入提示词；/ 选择命令或技能' : mode === 'queue' ? '编辑排队消息…' : '输入消息；/ 选择命令或技能';
+    input.placeholder = mode === 'newSession' ? '输入提示词；/ 选择命令或技能，@ 引用文件或文件夹' : mode === 'queue' ? '编辑排队消息…' : '输入消息；/ 选择命令或技能，@ 引用文件或文件夹';
     input.title = mode === 'newSession' ? 'Ctrl/⌘ + Enter 开始会话，Esc 退出全屏' : mode === 'queue' ? 'Ctrl/⌘ + Enter 保存，Esc 退出全屏' : 'Ctrl/⌘ + Enter 发送，Esc 退出全屏';
     const note = $('composerFullscreenNote');
     if (note) {
@@ -1841,6 +2511,7 @@
     overlay.hidden = false;
     document.body.classList.add('cx-fullscreen-open');
     composerFullscreenSlash?.close();
+    composerFullscreenMention?.close();
     setTimeout(() => input.focus(), 30);
   }
 
@@ -1878,6 +2549,7 @@
       }
     }
     composerFullscreenSlash?.close();
+    composerFullscreenMention?.close();
     overlay.hidden = true;
     document.body.classList.remove('cx-fullscreen-open');
     if (state.fullscreenMode === 'queue') renderComposerQueue();
@@ -1918,6 +2590,7 @@
         note.textContent = '';
       }
       newSessionSlash?.close();
+      newSessionMention?.close();
       const created = await submitNewSession();
       if (created) return;
       const error = $('newSessionError');
@@ -2090,7 +2763,7 @@
     scheduleJump();
   }
 
-  function setComposerCollapsed(collapsed) {
+  function setComposerCollapsed(collapsed, {sync = true} = {}) {
     const next = Boolean(collapsed);
     if (state.composerCollapsed === next) {
       applyComposerCollapsed();
@@ -2098,8 +2771,10 @@
     }
     state.composerCollapsed = next;
     try { localStorage.setItem(COMPOSER_COLLAPSED_STORAGE, next ? '1' : '0'); } catch { /* storage is optional */ }
+    if (sync) queueSettingSync('composerCollapsed', next);
     if (next) {
       composerSlash?.close();
+      composerMention?.close();
       closeComposerSettings();
       closeFullscreenInput({sync: false});
       closeSelectPicker();
@@ -2110,7 +2785,7 @@
     renderComposerQueue();
     if (!next) {
       syncComposerHeight();
-      if (!isMobileView()) setTimeout(() => $('composerInput')?.focus(), 20);
+      if (sync && !isMobileView()) setTimeout(() => $('composerInput')?.focus(), 20);
     }
   }
 
@@ -2122,6 +2797,7 @@
     box.hidden = !visible;
     if (!visible) {
       composerSlash?.close();
+      composerMention?.close();
       closeComposerSettings();
       closeFullscreenInput({sync: false});
       const pop = $('composerUsagePop');
@@ -2186,6 +2862,7 @@
       input.value = '';
       syncComposerHeight();
       composerSlash?.close();
+      composerMention?.close();
       if (fromFullscreen) {
         const fullInput = $('composerFullscreenInput');
         if (fullInput) fullInput.value = '';
@@ -2389,19 +3066,19 @@
   }
 
   function saveNewSessionPrefs() {
-    try {
-      localStorage.setItem('bridge-execution-new-session', JSON.stringify({
-        mode: state.newSessionMode,
-        model: state.newSessionModel,
-        workspace: state.newSessionWorkspace,
-        parameters: state.newSessionParameters || {}
-      }));
-    } catch { /* storage is optional */ }
+    const prefs = {
+      mode: state.newSessionMode,
+      model: state.newSessionModel,
+      workspace: state.newSessionWorkspace,
+      parameters: state.newSessionParameters || {}
+    };
+    try { localStorage.setItem(NEW_SESSION_STORAGE, JSON.stringify(prefs)); } catch { /* storage is optional */ }
+    queueSettingSync('newSession', prefs);
   }
 
   function loadNewSessionPrefs() {
     try {
-      const saved = JSON.parse(localStorage.getItem('bridge-execution-new-session') || '{}');
+      const saved = JSON.parse(localStorage.getItem(NEW_SESSION_STORAGE) || '{}');
       if (saved && typeof saved === 'object') {
         if (FALLBACK_MODES.some((mode) => mode.id === saved.mode)) state.newSessionMode = saved.mode;
         if (typeof saved.model === 'string') state.newSessionModel = saved.model;
@@ -2441,6 +3118,8 @@
 
   function openNewSession(workspace = '') {
     if (!state.data) return;
+    loadNewSessionPrefs();
+    state.pendingNewSessionPrefs = null;
     if (typeof workspace === 'string' && workspace.trim()) state.newSessionWorkspace = workspace.trim();
     state.newSessionOpen = true;
     state.newSessionSending = false;
@@ -2484,6 +3163,7 @@
       submit.textContent = '开始会话';
     }
     newSessionSlash?.close();
+    newSessionMention?.close();
     if (typeof workspace === 'string' && workspace.trim()) saveNewSessionPrefs();
     refreshNewSessionOptions();
     if (!isMobileView()) setTimeout(() => prompt?.focus(), 20);
@@ -2492,7 +3172,12 @@
   function closeNewSession() {
     if (state.newSessionSending) return;
     state.newSessionOpen = false;
+    if (state.pendingNewSessionPrefs) {
+      state.pendingNewSessionPrefs = null;
+      loadNewSessionPrefs();
+    }
     newSessionSlash?.close();
+    newSessionMention?.close();
     closeWorkspaceMenu();
     closeSelectPicker();
     const overlay = $('composerFullscreen');
@@ -3216,12 +3901,10 @@ ${session.projectName}` : ''}`;
   const PROJECT_LAYOUT_STORAGE = 'bridge-execution-project-layout';
 
   function defaultProjectLayout() {
-    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, expandedPinnedSessions: [], collapsedProjects: [], collapsedGroups: []};
+    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: []};
   }
 
-  function loadProjectLayout() {
-    let raw = null;
-    try { raw = JSON.parse(localStorage.getItem(PROJECT_LAYOUT_STORAGE) || 'null'); } catch { raw = null; }
+  function normalizeProjectLayout(raw) {
     const layout = defaultProjectLayout();
     if (raw && typeof raw === 'object') {
       if (Array.isArray(raw.groups)) {
@@ -3269,8 +3952,17 @@ ${session.projectName}` : ''}`;
       if (Array.isArray(raw.expandedPinnedSessions)) {
         layout.expandedPinnedSessions = raw.expandedPinnedSessions.filter((key) => typeof key === 'string');
       }
+      if (Array.isArray(raw.expandedSessionSubagents)) {
+        layout.expandedSessionSubagents = raw.expandedSessionSubagents.filter((key) => typeof key === 'string');
+      }
     }
     return layout;
+  }
+
+  function loadProjectLayout() {
+    let raw = null;
+    try { raw = JSON.parse(localStorage.getItem(PROJECT_LAYOUT_STORAGE) || 'null'); } catch { raw = null; }
+    return normalizeProjectLayout(raw);
   }
 
   function saveProjectLayout() {
@@ -3279,7 +3971,9 @@ ${session.projectName}` : ''}`;
     layout.collapsedProjects = [...state.collapsedProjects];
     layout.collapsedGroups = [...state.collapsedGroups];
     layout.expandedPinnedSessions = [...state.expandedPinnedSessions];
+    layout.expandedSessionSubagents = [...state.expandedSessionSubagents];
     try { localStorage.setItem(PROJECT_LAYOUT_STORAGE, JSON.stringify(layout)); } catch { /* storage is optional */ }
+    queueSettingSync('layout', layout);
   }
 
   function bumpProjectLayout() {
@@ -3979,7 +4673,75 @@ ${session.projectName}` : ''}`;
     return item;
   }
 
-  function renderProjectEntry(entry, selectedMain, nowMs) {
+  function isSubagentRunning(sub) {
+    return Boolean(sub && (sub.running || sub.status === 'running'));
+  }
+
+  function renderSessionSubagents(info) {
+    if (!info || !info.list?.length) return null;
+    const box = document.createElement('details');
+    box.className = 'cx-session-subagents';
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-label', '子代理会话');
+    box.open = state.expandedSessionSubagents.has(info.mainId);
+    box.addEventListener('toggle', () => {
+      // Setting `open` while rendering matches state; only a real user toggle
+      // should write the layout back.
+      if (box.open === state.expandedSessionSubagents.has(info.mainId)) return;
+      if (box.open) state.expandedSessionSubagents.add(info.mainId);
+      else state.expandedSessionSubagents.delete(info.mainId);
+      saveProjectLayout();
+    });
+    const runningCount = info.list.filter(isSubagentRunning).length;
+    const head = document.createElement('summary');
+    head.className = 'cx-session-subagents-head';
+    head.append(
+      el('span', 'cx-session-subagents-title', '子代理'),
+      el('span', 'cx-session-subagents-count', countText(info.list.length))
+    );
+    if (runningCount) head.append(el('span', 'cx-session-subagents-active', `${countText(runningCount)} 运行中`));
+    box.append(head);
+    // 运行中的子代理优先，其余保持后端链接顺序；选中状态只做高亮，不参与排序，
+    // 这样点击已完成的子代理不会让列表跳动。
+    const list = [...info.list].sort((a, b) => (isSubagentRunning(a) ? 0 : 1) - (isSubagentRunning(b) ? 0 : 1));
+    const rows = el('div', 'cx-session-subagents-list');
+    for (const sub of list) {
+      const running = isSubagentRunning(sub);
+      const current = sub.conversationId === info.currentId;
+      const title = sub.title || sub.description || '子代理会话';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'cx-session-subagent';
+      button.dataset.running = running ? '1' : '0';
+      button.dataset.current = current ? '1' : '0';
+      button.title = `${title}\n${running ? '运行中' : statusLabel(sub.status, sub.running)}${current ? ' · 当前' : ''}\n${sub.conversationId}`;
+      button.setAttribute('aria-label', `跳转到子代理：${title}${running ? '（运行中）' : ''}`);
+      const dot = el('span', 'cx-dot');
+      dot.dataset.state = subagentDotState(sub);
+      button.append(dot, el('span', 'cx-session-subagent-title', title));
+      if (running) button.append(el('span', 'cx-session-subagent-tag', '运行中'));
+      else if (current) button.append(el('span', 'cx-session-subagent-tag', '当前'));
+      button.addEventListener('click', () => navigateTo(sub.conversationId));
+      rows.append(button);
+    }
+    box.append(rows);
+    return box;
+  }
+
+  function sessionSubagentInfo(data, selectedMain) {
+    const trace = data?.trace;
+    const nav = trace?.navigation;
+    if (!trace || !nav || !selectedMain) return null;
+    const list = Array.isArray(nav.subagents)
+      ? nav.subagents.filter((sub) => sub && sub.conversationId)
+      : [];
+    if (!list.length) return null;
+    const viewingSubagent = nav.mode === 'subagent' || Boolean(trace.conversation?.subagent);
+    const currentId = viewingSubagent ? String(trace.conversation?.id || nav.currentId || '') : '';
+    return {mainId: selectedMain, currentId, list};
+  }
+
+  function renderProjectEntry(entry, selectedMain, nowMs, subagentInfo = null) {
     const {project, extras, sessions, total} = entry;
     const pinned = (state.projectLayout.pinned || []).includes(project.key);
     const details = document.createElement('details');
@@ -3988,6 +4750,7 @@ ${session.projectName}` : ''}`;
     if (pinned) details.dataset.pinned = '1';
     details.open = !state.collapsedProjects.has(project.key);
     details.addEventListener('toggle', () => {
+      if (details.open === !state.collapsedProjects.has(project.key)) return;
       if (details.open) state.collapsedProjects.delete(project.key);
       else state.collapsedProjects.add(project.key);
       saveProjectLayout();
@@ -4065,6 +4828,7 @@ ${session.projectName}` : ''}`;
       pinnedTree.className = 'cx-pinned-sessions';
       pinnedTree.open = state.expandedPinnedSessions.has(project.key);
       pinnedTree.addEventListener('toggle', () => {
+        if (pinnedTree.open === state.expandedPinnedSessions.has(project.key)) return;
         if (pinnedTree.open) state.expandedPinnedSessions.add(project.key);
         else state.expandedPinnedSessions.delete(project.key);
         saveProjectLayout();
@@ -4076,13 +4840,23 @@ ${session.projectName}` : ''}`;
       );
       pinnedTree.append(pinnedSummary);
       const pinnedList = el('div', 'cx-pinned-session-list');
-      for (const session of pinnedEntries) pinnedList.append(renderSessionRow(session, selectedMain, nowMs, entry, {pinned: true}));
+      for (const session of pinnedEntries) {
+        pinnedList.append(renderSessionRow(session, selectedMain, nowMs, entry, {pinned: true}));
+        if (subagentInfo && session.id === subagentInfo.mainId) {
+          const tree = renderSessionSubagents(subagentInfo);
+          if (tree) pinnedList.append(tree);
+        }
+      }
       pinnedTree.append(pinnedList);
       box.append(pinnedTree);
     }
     for (const session of sessions) {
       if (pinnedIds.has(session.id)) continue;
       box.append(renderSessionRow(session, selectedMain, nowMs, entry));
+      if (subagentInfo && session.id === subagentInfo.mainId) {
+        const tree = renderSessionSubagents(subagentInfo);
+        if (tree) box.append(tree);
+      }
     }
     if (extras?.loading || sessions.length < total) {
       const more = document.createElement('button');
@@ -4111,11 +4885,17 @@ ${session.projectName}` : ''}`;
       || (nav ? (nav.mode === 'main' ? data.selected : '') : (data.selected || ''))
       || '';
     renderActiveSessions(data, selectedMain);
+    const subagentInfo = sessionSubagentInfo(data, selectedMain);
     const expanded = expandedProjectEntries(data);
     refreshPinnedSessionSnapshots(expanded);
     const signature = JSON.stringify({
       selectedMain,
       version: state.sessionListVersion,
+      subagents: subagentInfo ? {
+        mainId: subagentInfo.mainId,
+        currentId: subagentInfo.currentId,
+        list: subagentInfo.list.map((sub) => [sub.conversationId, sub.title, sub.running, sub.status])
+      } : null,
       layout: {
         groups: state.projectLayout?.groups || [],
         assignments: state.projectLayout?.assignments || {},
@@ -4158,6 +4938,7 @@ ${session.projectName}` : ''}`;
       details.dataset.groupId = group.id;
       details.open = !state.collapsedGroups.has(group.id);
       details.addEventListener('toggle', () => {
+        if (details.open === !state.collapsedGroups.has(group.id)) return;
         if (details.open) state.collapsedGroups.delete(group.id);
         else state.collapsedGroups.add(group.id);
         saveProjectLayout();
@@ -4187,11 +4968,11 @@ ${session.projectName}` : ''}`;
       details.append(summary);
       const body = el('div', 'cx-project-group-body');
       if (!groupEntries.length) body.append(el('div', 'cx-project-group-empty', '暂无项目，可拖动项目到这里或通过项目菜单移入'));
-      else for (const entry of groupEntries) body.append(renderProjectEntry(entry, selectedMain, nowMs));
+      else for (const entry of groupEntries) body.append(renderProjectEntry(entry, selectedMain, nowMs, subagentInfo));
       details.append(body);
       list.append(details);
     }
-    for (const entry of sortedProjectEntries(ungrouped, '')) list.append(renderProjectEntry(entry, selectedMain, nowMs));
+    for (const entry of sortedProjectEntries(ungrouped, '')) list.append(renderProjectEntry(entry, selectedMain, nowMs, subagentInfo));
     const tail = el('div', 'cx-project-drop-tail', '拖到这里：移出项目组 / 移至未分组末尾');
     tail.id = 'projectDropTail';
     tail.hidden = true;
@@ -4599,7 +5380,7 @@ ${session.projectName}` : ''}`;
       return card;
     }
     const wrap = el('div', 'cx-user-text');
-    wrap.textContent = text;
+    appendPlainWithFileRefs(wrap, text);
     const long = text.length > USER_CLAMP || step.text.truncated;
     if (!long) {
       card.append(wrap);
@@ -4646,7 +5427,7 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      container.textContent = thinking;
+      appendPlainWithFileRefs(container, thinking);
       if (round.thinking.truncated) container.append(el('div', 'cx-inline-note', `思考内容较长：显示前 ${countText(thinking.length)} / 共 ${countText(round.thinking.length)} 字符`));
     });
     return details;
@@ -5072,13 +5853,15 @@ ${session.projectName}` : ''}`;
     }
   }
 
-  function appendHighlightedCode(container, text, ext, {lineStart = 1} = {}) {
+  function appendHighlightedCode(container, text, ext, {lineStart = 1, focusLine = 0} = {}) {
     const lines = tokenizeCode(text, ext);
     const box = el('div', 'cx-code-body');
     const start = Number(lineStart) > 0 ? Number(lineStart) : 1;
+    const focus = Number(focusLine) > 0 ? Number(focusLine) : 0;
     const count = Math.max(lines.length, text ? 1 : 0);
     for (let i = 0; i < count; i += 1) {
       const row = el('div', 'cx-code-line');
+      if (focus && start + i === focus) row.classList.add('is-focus');
       row.append(el('span', 'cx-code-num', String(start + i)));
       const code = el('span', 'cx-code-text');
       appendTokenSpans(code, lines[i] || []);
@@ -5177,6 +5960,16 @@ ${session.projectName}` : ''}`;
     body.classList.toggle('is-terminal', view.mode === 'terminal');
     const foot = $('fileViewerFoot');
     if (foot) foot.textContent = '';
+    if (view.loading) {
+      body.append(el('div', 'cx-empty-body', '正在读取文件…'));
+      if (foot) foot.append(el('span', '', 'Esc 关闭'));
+      return;
+    }
+    if (view.errorText) {
+      body.append(el('div', 'cx-empty-body cx-file-viewer-error', view.errorText));
+      if (foot) foot.append(el('span', '', 'Esc 关闭'));
+      return;
+    }
     if (view.mode === 'terminal') {
       const term = el('div', 'cx-terminal');
       const cmd = el('div', 'cx-terminal-cmd');
@@ -5198,7 +5991,18 @@ ${session.projectName}` : ''}`;
       if (foot && view.sourceNote) foot.append(el('span', '', view.sourceNote));
     } else if (view.mode === 'source') {
       if (view.sourceText === null) body.append(el('div', 'cx-empty-body', '（无源码）'));
-      else appendHighlightedCode(body, view.sourceText, pathExtension(view.path), {lineStart: view.lineStart});
+      else {
+        appendHighlightedCode(body, view.sourceText, pathExtension(view.path), {lineStart: view.lineStart, focusLine: view.focusLine});
+        if (view.focusLine) {
+          requestAnimationFrame(() => {
+            const row = body.querySelector('.cx-code-line.is-focus');
+            if (!row) return;
+            const rect = row.getBoundingClientRect();
+            const box = body.getBoundingClientRect();
+            body.scrollTop += rect.top - box.top - Math.max(0, (box.height - rect.height) / 2);
+          });
+        }
+      }
       if (foot && view.sourceNote) foot.append(el('span', '', view.sourceNote));
     } else if (view.mode === 'diff') {
       const rows = view.diff?.rows || [];
@@ -5225,16 +6029,19 @@ ${session.projectName}` : ''}`;
 
   function openFileViewer(options) {
     const viewer = $('fileViewer');
-    if (!viewer) return;
+    if (!viewer) return 0;
     const view = {
       path: String(options.path || ''),
       title: String(options.title || ''),
       badge: String(options.badge || ''),
       meta: String(options.meta || ''),
+      loading: Boolean(options.loading),
+      errorText: String(options.errorText || ''),
       markdown: Boolean(options.markdown),
       sourceText: options.sourceText === undefined ? null : options.sourceText,
       sourceNote: String(options.sourceNote || ''),
       lineStart: Number(options.lineStart) > 0 ? Number(options.lineStart) : 1,
+      focusLine: Number(options.focusLine) > 0 ? Number(options.focusLine) : 0,
       diff: options.diff || null,
       terminal: options.terminal || null,
       modes: [],
@@ -5244,12 +6051,95 @@ ${session.projectName}` : ''}`;
     if (view.diff) view.modes.push({id: 'diff', label: '变更'});
     if (view.markdown && view.sourceText !== null) view.modes.push({id: 'preview', label: '预览'});
     if (view.sourceText !== null) view.modes.push({id: 'source', label: view.markdown ? '源码' : '代码'});
-    if (!view.modes.length) return;
-    view.mode = view.modes.some((mode) => mode.id === options.defaultMode) ? options.defaultMode : view.modes[0].id;
+    if (!view.loading && !view.errorText && !view.modes.length) return 0;
+    view.mode = view.modes.some((mode) => mode.id === options.defaultMode)
+      ? options.defaultMode
+      : (view.modes[0]?.id || '');
+    view.seq = ++viewerSeq;
     state.fileViewer = view;
     renderFileViewer();
     viewer.hidden = false;
     document.body.classList.add('cx-file-viewer-open');
+    return view.seq;
+  }
+
+  function knownFileRefPath(filePath) {
+    if (/[\\/]/.test(filePath)) return '';
+    const wanted = filePath.toLowerCase();
+    const matches = new Set();
+    for (const step of state.data?.trace?.steps || []) {
+      if (step.kind !== 'round') continue;
+      for (const call of step.calls || []) {
+        const candidate = String(fieldsOf(call).path || '').trim();
+        if (!candidate) continue;
+        const name = candidate.split(/[\\/]/).pop() || '';
+        if (name.toLowerCase() === wanted) matches.add(candidate);
+        if (matches.size > 1) return '';
+      }
+    }
+    return matches.size === 1 ? [...matches][0] : '';
+  }
+
+  async function fetchFilePreview(conversation, filePath) {
+    const params = new URLSearchParams({conversation, path: filePath});
+    const response = await fetch(apiPath(`api/execution/file?${params.toString()}`), {
+      headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+      cache: 'no-store'
+    });
+    let data = null;
+    try { data = await response.json(); } catch { /* handled below */ }
+    return {response, data};
+  }
+
+  async function openFileRef(info) {
+    if (!info?.path) return;
+    const nav = state.data?.trace?.navigation;
+    const conversation = nav?.parent?.conversationId
+      || state.data?.selected
+      || state.data?.trace?.conversation?.id
+      || '';
+    const {name} = splitPath(info.path);
+    const seq = openFileViewer({
+      path: info.path,
+      title: name,
+      meta: info.line ? `读取中… · 第 ${info.line} 行` : '读取中…',
+      loading: true
+    });
+    if (!seq) return;
+    try {
+      let result = await fetchFilePreview(conversation, info.path);
+      if (!result.response.ok && result.response.status === 404) {
+        const known = knownFileRefPath(info.path);
+        if (known && known !== info.path) result = await fetchFilePreview(conversation, known);
+      }
+      const {response, data} = result;
+      if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+      if (!state.fileViewer || state.fileViewer.seq !== seq) return;
+      const filePath = String(data.path || info.path);
+      const markdown = isMarkdownPath(filePath);
+      const lineCount = Math.max(0, Number(data.lines) || 0);
+      const range = info.line ? `第 ${info.line}${info.lineEnd && info.lineEnd !== info.line ? `-${info.lineEnd}` : ''} 行` : '';
+      const meta = [range, `${countText(lineCount)} 行`, data.truncated ? '已截断' : ''].filter(Boolean).join(' · ');
+      openFileViewer({
+        path: filePath,
+        title: splitPath(filePath).name,
+        meta,
+        markdown,
+        sourceText: String(data.text ?? ''),
+        sourceNote: data.truncated
+          ? `文件较大：仅显示前 ${countText(String(data.text ?? '').length)} 字符（共 ${countText(Number(data.bytes) || 0)} 字节）`
+          : '',
+        defaultMode: markdown ? 'preview' : 'source',
+        focusLine: info.line
+      });
+    } catch (error) {
+      if (!state.fileViewer || state.fileViewer.seq !== seq) return;
+      openFileViewer({
+        path: info.path,
+        title: name,
+        errorText: `无法预览文件：${String(error?.message || error)}`
+      });
+    }
   }
 
   function toggleMdPreview(key) {
@@ -6342,7 +7232,12 @@ ${session.projectName}` : ''}`;
       const dx = event.clientX - drag.startX;
       const dy = event.clientY - drag.startY;
       if (!drag.moved && Math.hypot(dx, dy) < 6) return;
-      drag.moved = true;
+      if (!drag.moved) {
+        drag.moved = true;
+        // Capture only after a real drag starts; capturing on pointerdown
+        // retargets pointerup/click to the stack and swallows plain clicks.
+        try { stack.setPointerCapture?.(drag.pointerId); } catch { /* optional */ }
+      }
       stack.dataset.dragging = '1';
       event.preventDefault();
       const margin = 8;
@@ -6366,6 +7261,7 @@ ${session.projectName}` : ''}`;
       const rect = stack.getBoundingClientRect();
       state.jumpPosition = {left: Math.round(rect.left), top: Math.round(rect.top)};
       try { localStorage.setItem(JUMP_POSITION_STORAGE, JSON.stringify(state.jumpPosition)); } catch { /* storage is optional */ }
+      queueSettingSync('jumpPosition', state.jumpPosition);
       suppressClick = true;
       setTimeout(() => { suppressClick = false; }, 80);
     };
@@ -6382,7 +7278,6 @@ ${session.projectName}` : ''}`;
         height: rect.height || 86,
         moved: false
       };
-      try { stack.setPointerCapture(event.pointerId); } catch { /* optional */ }
       window.addEventListener('pointermove', onMove, {passive: false});
       window.addEventListener('pointerup', finish);
       window.addEventListener('pointercancel', finish);
@@ -6645,6 +7540,19 @@ ${session.projectName}` : ''}`;
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') pollSoon();
     });
+    addEventListener('pagehide', () => {
+      for (const [key, value] of settingsPending) {
+        try {
+          fetch(apiPath('api/execution/settings'), {
+            method: 'PUT',
+            headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+            body: JSON.stringify({key, value}),
+            cache: 'no-store',
+            keepalive: true
+          }).catch(() => {});
+        } catch { /* best effort */ }
+      }
+    });
     const scroll = $('scroll');
     scroll.addEventListener('scroll', scheduleJump, {passive: true});
     window.addEventListener('scroll', scheduleJump, {passive: true});
@@ -6725,6 +7633,40 @@ ${session.projectName}` : ''}`;
       },
       optionsFor: () => loadOptions({workspace: $('newSessionWorkspace')?.value || state.newSessionWorkspace})
     });
+    composerMention = setupMentionMenu({
+      input: $('composerInput'),
+      menu: $('composerMention'),
+      allow: () => {
+        const context = composerContext();
+        return Boolean(context && !context.subagent && !state.pendingConversation && !state.composerCollapsed);
+      },
+      workspaceFor: () => {
+        const context = composerContext();
+        return context ? {conversation: context.conversationId, workspace: context.workspace} : null;
+      }
+    });
+    composerFullscreenMention = setupMentionMenu({
+      input: $('composerFullscreenInput'),
+      menu: $('composerFullscreenMention'),
+      allow: () => state.fullscreenMode !== 'queue',
+      workspaceFor: () => {
+        if (state.fullscreenMode === 'newSession') {
+          const workspace = ($('newSessionWorkspace')?.value || state.newSessionWorkspace || '').trim();
+          return workspace ? {workspace} : null;
+        }
+        const context = composerContext();
+        return context ? {conversation: context.conversationId, workspace: context.workspace} : null;
+      }
+    });
+    newSessionMention = setupMentionMenu({
+      input: $('newSessionPrompt'),
+      menu: $('newSessionMention'),
+      allow: () => state.newSessionOpen,
+      workspaceFor: () => {
+        const workspace = ($('newSessionWorkspace')?.value || state.newSessionWorkspace || '').trim();
+        return workspace ? {workspace} : null;
+      }
+    });
 
     $('newSessionOpen').addEventListener('click', () => openNewSession());
     $('newProjectGroup').addEventListener('click', () => openProjectGroupModal({mode: 'create'}));
@@ -6782,6 +7724,7 @@ ${session.projectName}` : ''}`;
       state.newSessionWorkspace = workspaceInput.value.trim();
       state.newSessionOptions = null;
       newSessionSlash?.close();
+      newSessionMention?.close();
       saveNewSessionPrefs();
       updateFullscreenMeta();
       refreshNewSessionOptions();
@@ -6882,6 +7825,7 @@ ${session.projectName}` : ''}`;
     $('newSessionPrompt').addEventListener('keydown', (event) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (newSessionSlash?.handleKey(event)) return;
+      if (newSessionMention?.handleKey(event)) return;
       if (event.key === 'Escape') { event.preventDefault(); closeNewSession(); return; }
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
@@ -6896,10 +7840,12 @@ ${session.projectName}` : ''}`;
         updateComposer();
       }
       syncComposerHeight();
+      composerMention?.reposition();
     });
     composerInput.addEventListener('keydown', (event) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (composerSlash?.handleKey(event)) return;
+      if (composerMention?.handleKey(event)) return;
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
         sendComposerMessage();
@@ -6930,6 +7876,7 @@ ${session.projectName}` : ''}`;
     fullscreenInput.addEventListener('keydown', (event) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (composerFullscreenSlash?.handleKey(event)) return;
+      if (composerFullscreenMention?.handleKey(event)) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         closeFullscreenInput();

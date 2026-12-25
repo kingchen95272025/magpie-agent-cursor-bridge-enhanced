@@ -8,7 +8,8 @@ import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform, {localNetworkUrls} from '../lib/platform.js';
 import {read as readBridgeSettings} from '../lib/bridge-settings.js';
-import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, executionEtag, deleteExecutionConversations} from './execution.js';
+import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, readExecutionWorkspace, executionEtag, deleteExecutionConversations} from './execution.js';
+import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
 
 // Standalone HTTP service for the 执行过程（实时） page.
@@ -34,6 +35,16 @@ const DEFAULT_PORT = 3590;
 const DEFAULT_HOST = '0.0.0.0';
 const TOKEN_HEADER = 'x-magpiebridge-token';
 const EXECUTION_MEMO_TTL = 4000;
+const FILE_PREVIEW_LIMIT = 1536 * 1024;
+const WORKSPACE_SKIP_DIRS = new Set([
+  'node_modules', '.git', 'dist', 'build', 'vendor', 'target', '.next', '.nuxt',
+  '.cache', 'coverage', '.idea', '.vscode', '__pycache__'
+]);
+const WORKSPACE_LIST_LIMIT = 40;
+const WORKSPACE_SCAN_MAX = 16000;
+const WORKSPACE_SCAN_DEADLINE = 400;
+const WORKSPACE_INDEX_TTL = 30000;
+const workspaceIndexCache = new Map();
 const ASSETS = new Map([
   ['/execution.css', {file: 'execution.css', type: 'text/css; charset=utf-8'}],
   ['/execution-ui.js', {file: 'execution-ui.js', type: 'text/javascript; charset=utf-8'}]
@@ -101,6 +112,219 @@ function pageCsp() {
 
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+function filePreviewError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+function findWorkspaceBasename(workspaceReal, name) {
+  if (!name || /[\\/]/.test(name)) return {match: '', ambiguous: false};
+  const skipDirs = WORKSPACE_SKIP_DIRS;
+  const queue = [workspaceReal];
+  const matches = [];
+  let visited = 0;
+  const deadline = Date.now() + 400;
+  while (queue.length && visited < 12000 && Date.now() < deadline) {
+    const dir = queue.shift();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, {withFileTypes: true});
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > 12000 || Date.now() > deadline) break;
+      if (entry.isDirectory()) {
+        if (!skipDirs.has(entry.name)) queue.push(path.join(dir, entry.name));
+      } else if (entry.isFile() && entry.name === name) {
+        matches.push(path.join(dir, entry.name));
+        if (matches.length > 1) return {match: '', ambiguous: true};
+      }
+    }
+  }
+  return {match: matches.length === 1 ? matches[0] : '', ambiguous: false};
+}
+
+// Read a text file for the file-reference preview. The path is resolved inside
+// the conversation workspace (after realpath, so symlinks cannot escape); only
+// regular files within that boundary are readable.
+export function readWorkspacePreview(workspace, requested, {homeDir = os.homedir(), limit = FILE_PREVIEW_LIMIT} = {}) {
+  const rawWorkspace = String(workspace || '').trim();
+  const rawPath = String(requested || '').trim();
+  if (!rawWorkspace) throw filePreviewError(404, '未找到会话工作区');
+  if (!rawPath || rawPath.length > 1024 || rawPath.includes('\0')) throw filePreviewError(400, '文件路径无效');
+  let workspaceReal;
+  try {
+    workspaceReal = fs.realpathSync(rawWorkspace);
+    if (!fs.statSync(workspaceReal).isDirectory()) throw new Error('not a directory');
+  } catch {
+    throw filePreviewError(404, '工作区目录不存在');
+  }
+  let candidate;
+  if (rawPath === '~' || rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    candidate = path.join(homeDir, rawPath.slice(1));
+  } else if (path.isAbsolute(rawPath)) {
+    candidate = rawPath;
+  } else {
+    candidate = path.resolve(workspaceReal, rawPath);
+  }
+  let real;
+  try {
+    real = fs.realpathSync(candidate);
+  } catch {
+    if (!/[\\/]/.test(rawPath) && !rawPath.startsWith('~') && !path.isAbsolute(rawPath)) {
+      const found = findWorkspaceBasename(workspaceReal, rawPath);
+      if (found.ambiguous) throw filePreviewError(409, `工作区内存在多个同名文件，请使用完整路径：${rawPath}`);
+      if (found.match) {
+        try { real = fs.realpathSync(found.match); } catch { /* stays missing */ }
+      }
+    }
+    if (!real) throw filePreviewError(404, `文件不存在：${rawPath}`);
+  }
+  const relative = path.relative(workspaceReal, real);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw filePreviewError(403, '仅支持预览当前工作区内的文件');
+  }
+  let stat;
+  try {
+    stat = fs.statSync(real);
+  } catch {
+    throw filePreviewError(404, `文件不存在：${rawPath}`);
+  }
+  if (!stat.isFile()) throw filePreviewError(400, '仅支持预览普通文件');
+  const maxBytes = Math.max(1, Number(limit) || FILE_PREVIEW_LIMIT);
+  const want = Math.min(stat.size, maxBytes);
+  const buffer = Buffer.alloc(want);
+  const fd = fs.openSync(real, 'r');
+  let read = 0;
+  try {
+    while (read < want) {
+      const count = fs.readSync(fd, buffer, read, want - read, read);
+      if (!count) break;
+      read += count;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  const data = buffer.subarray(0, read);
+  if (data.subarray(0, Math.min(data.length, 8192)).includes(0)) {
+    throw filePreviewError(415, '暂不支持预览二进制文件');
+  }
+  const text = data.toString('utf8');
+  const normalized = text.replace(/\r\n/g, '\n');
+  const lines = normalized ? normalized.split('\n').length - (normalized.endsWith('\n') ? 1 : 0) : 0;
+  const displayPath = rawPath.startsWith('~') || path.isAbsolute(rawPath)
+    ? rawPath
+    : relative.split(path.sep).join('/');
+  return {
+    path: displayPath,
+    text,
+    truncated: stat.size > read,
+    bytes: stat.size,
+    lines: Math.max(lines, normalized ? 1 : 0),
+    modifiedAt: Math.round(Number(stat.mtimeMs) || 0)
+  };
+}
+
+function buildWorkspaceIndex(workspaceReal, {maxEntries = WORKSPACE_SCAN_MAX, deadlineMs = WORKSPACE_SCAN_DEADLINE} = {}) {
+  const entries = [];
+  const queue = [{rel: '', full: workspaceReal}];
+  const deadline = Date.now() + deadlineMs;
+  let truncated = false;
+  while (queue.length && entries.length < maxEntries) {
+    const current = queue.shift();
+    let dirents;
+    try {
+      dirents = fs.readdirSync(current.full, {withFileTypes: true});
+    } catch {
+      continue;
+    }
+    dirents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const dirent of dirents) {
+      if (entries.length >= maxEntries || Date.now() > deadline) { truncated = true; break; }
+      const rel = current.rel ? `${current.rel}/${dirent.name}` : dirent.name;
+      if (dirent.isDirectory()) {
+        if (WORKSPACE_SKIP_DIRS.has(dirent.name)) continue;
+        entries.push({path: rel, name: dirent.name, dir: current.rel, type: 'dir'});
+        queue.push({rel, full: path.join(current.full, dirent.name)});
+      } else if (dirent.isFile()) {
+        entries.push({path: rel, name: dirent.name, dir: current.rel, type: 'file'});
+      }
+    }
+    if (truncated) break;
+  }
+  return {entries, truncated: truncated || queue.length > 0};
+}
+
+function workspaceIndex(workspaceReal, {now = Date.now()} = {}) {
+  const cached = workspaceIndexCache.get(workspaceReal);
+  if (cached && now - cached.at < WORKSPACE_INDEX_TTL) return cached;
+  const built = buildWorkspaceIndex(workspaceReal);
+  const entry = {at: now, ...built};
+  workspaceIndexCache.set(workspaceReal, entry);
+  while (workspaceIndexCache.size > 3) {
+    const oldest = [...workspaceIndexCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (!oldest) break;
+    workspaceIndexCache.delete(oldest[0]);
+  }
+  return entry;
+}
+
+// List files and folders inside a workspace for the composer @ reference menu.
+// Only workspace-relative paths are returned; heavy directories are skipped and
+// the scan is bounded by entry count and a short deadline, cached briefly so
+// typing a query does not rescan the tree every keystroke.
+export function listWorkspaceEntries(workspace, query = '', {limit = WORKSPACE_LIST_LIMIT, now = Date.now()} = {}) {
+  const rawWorkspace = String(workspace || '').trim();
+  const rawQuery = String(query || '').trim().slice(0, 200);
+  if (!rawWorkspace) throw filePreviewError(400, '请选择工作区');
+  if (!path.isAbsolute(rawWorkspace) && !rawWorkspace.startsWith('~')) throw filePreviewError(400, '工作区路径无效');
+  let workspaceReal;
+  try {
+    const resolved = rawWorkspace.startsWith('~') ? path.join(os.homedir(), rawWorkspace.slice(1)) : rawWorkspace;
+    workspaceReal = fs.realpathSync(resolved);
+    if (!fs.statSync(workspaceReal).isDirectory()) throw new Error('not a directory');
+  } catch {
+    throw filePreviewError(404, '工作区目录不存在');
+  }
+  const indexed = workspaceIndex(workspaceReal, {now});
+  const q = rawQuery.toLowerCase().replace(/\\/g, '/');
+  const max = Math.max(1, Math.min(60, Number(limit) || WORKSPACE_LIST_LIMIT));
+  let items;
+  if (!q) {
+    items = indexed.entries
+      .filter((entry) => !entry.dir)
+      .sort((a, b) => (a.type === b.type ? 0 : a.type === 'dir' ? -1 : 1) || a.name.localeCompare(b.name))
+      .slice(0, max);
+  } else {
+    const scored = [];
+    for (const entry of indexed.entries) {
+      const lowerPath = entry.path.toLowerCase();
+      const lowerName = entry.name.toLowerCase();
+      let score = -1;
+      if (lowerPath.startsWith(q)) score = 0;
+      else if (lowerName.startsWith(q)) score = 1;
+      else if (lowerName.includes(q)) score = 2;
+      else if (lowerPath.includes(q)) score = 3;
+      if (score < 0) continue;
+      scored.push({entry, score});
+    }
+    scored.sort((a, b) => a.score - b.score
+      || a.entry.path.length - b.entry.path.length
+      || a.entry.path.localeCompare(b.entry.path));
+    items = scored.slice(0, max).map((item) => item.entry);
+  }
+  return {
+    workspace: workspaceReal,
+    query: rawQuery,
+    items,
+    total: items.length,
+    truncated: Boolean(indexed.truncated)
+  };
 }
 
 function sendJson(res, status, body) {
@@ -210,6 +434,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
   const database = path.join(root, 'data', 'bridge.db');
   const statusFile = path.join(root, 'status.json');
   const files = {database, databaseWal: `${database}-wal`, databaseShm: `${database}-shm`};
+  const settingsStore = createExecutionUiSettingsStore({root, now});
   const control = agentHost || createAgentHostControl({home: homeDir, log});
   const token = randomBytes(32).toString('hex');
   let ownPort = port;
@@ -273,6 +498,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         const etagParam = String(url.searchParams.get('etag') || '').trim();
         const stamp = now();
         const mode = readJson(statusFile)?.mode || null;
+        const settingsVersion = settingsStore.snapshot().version;
         const emptyWatch = {interactions: [], version: 0, error: ''};
         const queueFor = async (id) => {
           if (!id || typeof control.listQueuedTurns !== 'function') return {turns: [], queueRevision: 0};
@@ -296,14 +522,14 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           if (etagParam && memo && memo.etag === etagParam && memo.signature === signature
             && memo.mode === mode && memo.watchKey === previewKey && memo.queueKey === previewQueueKey
             && stamp - memo.at < EXECUTION_MEMO_TTL) {
-            return sendJson(res, 200, {ok: true, unchanged: true, etag: etagParam, now: stamp, mode});
+            return sendJson(res, 200, {ok: true, unchanged: true, etag: etagParam, now: stamp, mode, settingsVersion});
           }
           const state = await readExecutionState(database, {conversation, now: stamp});
           const watchId = state.selected || previewId || '';
           const watch = watchId === previewId ? preview : (watchId ? control.interactionsFor(watchId) : emptyWatch);
           const queue = watchId === previewId ? previewQueue : await queueFor(watchId);
           const interactions = watch.interactions || [];
-          const full = {...state, mode, interactions, queue};
+          const full = {...state, mode, interactions, queue, settingsVersion};
           const etag = executionEtag(full);
           memo = {
             signature, etag, mode, at: stamp,
@@ -312,11 +538,74 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
             selected: state.selected || ''
           };
           if (etagParam && etagParam === etag) {
-            return sendJson(res, 200, {ok: true, unchanged: true, etag, now: stamp, mode});
+            return sendJson(res, 200, {ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion});
           }
           return sendJson(res, 200, {ok: true, etag, ...full});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取执行过程失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/settings') {
+        const snap = settingsStore.snapshot();
+        return sendJson(res, 200, {ok: true, exists: snap.version > 0, ...snap});
+      }
+
+      if (req.method === 'PUT' && url.pathname === '/api/execution/settings') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const key = String(body.key || '').trim();
+        if (!key || !Object.hasOwn(body, 'value')) return sendJson(res, 400, {ok: false, error: '设置项或取值无效'});
+        try {
+          const result = settingsStore.set(key, body.value);
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 500, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/settings/migrate') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const values = body.settings;
+        if (!values || typeof values !== 'object' || Array.isArray(values)) {
+          return sendJson(res, 400, {ok: false, error: '设置格式无效'});
+        }
+        try {
+          const result = settingsStore.migrate(values);
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 500, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/file') {
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const requested = String(url.searchParams.get('path') || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        try {
+          const workspace = await readExecutionWorkspace(database, conversation);
+          const preview = readWorkspacePreview(workspace, requested, {homeDir});
+          return sendJson(res, 200, {ok: true, ...preview});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, error: `读取文件失败：${error?.message || error}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/workspace-files') {
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const requestedWorkspace = String(url.searchParams.get('workspace') || '').trim();
+        const query = String(url.searchParams.get('q') || '').trim().slice(0, 200);
+        if (conversation && !CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        try {
+          let workspace = requestedWorkspace;
+          if (conversation && !workspace) workspace = await readExecutionWorkspace(database, conversation);
+          const listed = listWorkspaceEntries(workspace, query, {limit: WORKSPACE_LIST_LIMIT});
+          return sendJson(res, 200, {ok: true, ...listed});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, error: String(error?.message || error)});
         }
       }
 
