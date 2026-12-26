@@ -145,6 +145,7 @@
 
 | 历史会话多条 reasoning 签名兼容：官方 Claude 单条 assistant 消息含多个 `reasoning.signature`（thinking + narration）时保留首个并跳过其余，BYOK envelope 优先、多个 envelope 仍报冲突；修复旧会话切到桥接模型后恢复解码失败（issue #66） | ✅ 0.3.35（引擎 0.2.68） |
 | MCP 工具归一化去重：`request.mcp_tools` 与 `RequestContext.tools` 重复或归一化碰撞时保留首个（`request.mcp_tools` 优先）并 warn，修复 `duplicate MCP tool name after normalization` 导致 MCP/Kettu 工具整轮不可用（issue #65） | ✅ 0.3.35（引擎 0.2.68） |
+| Statsig bootstrap Connect-JSON 兼容：Molten 窗口 `application/json` 请求的 BootstrapStatsig 响应按 JSON 打补丁并写入 gate memory（`statsig-gate-memory.json`），上游拒绝/不可达/解码失败时按请求编码返回 JSON/proto 的 local 回退并保留 molten gates（issue #64 跟进） | ✅ 0.3.36（引擎 0.2.69） |
 
 ## 运行模式、安装与升级
 

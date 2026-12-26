@@ -21,7 +21,7 @@ if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
   exit 1
 fi
 rustup target list --installed | grep -qx x86_64-pc-windows-gnu || rustup target add x86_64-pc-windows-gnu
-source_dir="$(engine_ensure_source engine-0.2.68 effc5ff0da1463c2e63cba181743c83a26c71435)"
+source_dir="$(engine_ensure_source engine-0.2.69 f85609161a3bc45c98d5210134db1d45b7fec8ca)"
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
   CARGO_TARGET_DIR="$(engine_target_dir win32-x64)"
   export CARGO_TARGET_DIR

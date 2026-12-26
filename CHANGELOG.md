@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.36（引擎 0.2.69：BootstrapStatsig 支持 Connect-JSON 响应并写入 gate memory，local 回退与请求编码对齐）
+
+- **引擎 0.2.69（五平台重建，issue #64 跟进）**：
+  - **现象**：升级到 0.3.29+ 后 Molten 窗口仍偶发被踢回内置 Agents Window；`engine.log` 反复出现 `Cursor Statsig bootstrap was invalid`（重试一次后 `using local bootstrap`）：`status=200 OK content_type=application/json content_encoding=- body_len≈1192534 body_prefix_hex=7b22636f6e666967223a227b5c22666561747572655f6761`（`{"config":"{\"feature_ga…`）；纯 Molten 运行期间 `statsig-gate-memory.json` 从未生成；上游短暂不可达（`error sending request`）同样回退 local 丢 molten gates。
+  - **根因**：Molten Agents Window 以 Connect-JSON（`Content-Type: application/json`）请求 `BootstrapStatsig`，上游返回 `{"config":"<转义 Statsig config>","generatedAtMs":…}`；引擎 `cursor/services/analytics.rs::patch_upstream` 只按 protobuf 解码，合法 JSON 响应每次刷新都失败并回退；`remember_molten_gates` 只在 proto 成功路径调用，JSON 响应永远写不进 gate memory；`local_response` 固定返回 `application/proto`，与 JSON 请求编码不匹配。
+  - **修复**：`uses_json_encoding` 按 `Content-Type` 媒体类型（`application/json` / `application/connect+json`，忽略参数与大小写）识别编码；`patch_upstream` 按响应编码分派 `patch_proto_upstream` / `patch_json_upstream`（解析 `config` 字符串 → `patch_statsig_config`（固定 gate 补丁 + `remember_molten_gates` + 日志）→ 写回并保留外层字段，支持 Connect envelope 重封；解压过的响应移除编码头）；`local_response(wants_json)` 按请求编码返回 JSON（`generatedAtMs` 为 proto3 JSON 字符串）或 proto，所有回退路径（读取请求体失败、上游拒绝、上游不可达、解码失败）共用并保留记忆 molten gates。
+  - **引擎测试**：`analytics.rs` 新增 5 项单测（`recognizes_connect_json_content_types`、`patches_connect_json_bootstrap_and_remembers_molten_gates`、`patches_framed_connect_json_bootstrap`、`rejects_invalid_connect_json_bootstrap`、`local_response_matches_request_encoding`）；`tests/statsig_bootstrap.rs` 新增 3 项 JSON 集成用例（JSON 上游成功写记忆与 gzip/molten=false 覆盖、连续坏响应 JSON 回退、上游不可达时 JSON/proto 各自编码回退并保留记忆）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（528 passed / 0 failed / 7 ignored）。
+- **构建与资产**：四个构建脚本与 CI 固定 `engine-0.2.69`（commit `f85609161a3bc45c98d5210134db1d45b7fec8ca`），五平台引擎重建；`integrity.json` `engineVersion` 0.2.69、各平台摘要与 `engineAssets` 更新指向 `v0.3.36`。
+- **本机实测**：隔离引擎（0.2.69 二进制 + 回环模拟上游）25/25 检查通过（JSON 上游 200 打补丁并生成 gate memory、HTML 坏响应重试一次后 JSON 回退带记忆 gates、上游不可达 JSON/proto 各自编码回退带记忆 gates）；本机升级 0.3.36 后连接正常。
+- **测试**：桥接 `node --test test/*.test.js` **566 项：537 通过、29 平台跳过（Windows 本机）、0 失败**。
+- 版本号升至 0.3.36。
+
 ## 0.3.35（引擎 0.2.68：issue #66 历史会话多条 reasoning 签名恢复解码兼容、issue #65 MCP 工具归一化重名去重）
 
 - **引擎 0.2.68（五平台重建，issue #66）**：
