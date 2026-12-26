@@ -73,6 +73,8 @@
 
 配置目录、数据目录、诊断目录、`engine.log`、`supervisor.log`、`supervisor-error.log`、安装目录、插件目录。
 
+顶部「刷新状态」重新读取运行信息；「检查更新」读取 GitHub 最新版本；「刷新页面」获取新的控制口令；「GitHub」通过本机默认浏览器打开项目仓库（地址取自 `package.json` 的 `homepage` / `repository`，未配置时自动隐藏）。
+
 ## 日志与诊断
 
 - 折叠卡片可读取三类日志尾部（100–1000 行），按证书、端口、网关、协议、连接停滞、路由等待超时、启动超时、代理改动归类并给出操作建议。
@@ -141,7 +143,7 @@
 - **公网隧道**：`executionTunnel`（off/on 意图）+ `executionTunnelProvider`（`quick` / `named-token` / `named-config`）+ `executionTunnelHostname` + `executionTunnelConfigPath` + `executionTunnelBinary`；新模块 `lib/execution-tunnel.js` 由桥接监管器托管（`reconcileExecutionTunnel`），状态写 `execution-tunnel.json`、日志 `execution-tunnel.log`。开启前置：访问控制已启用且有启用密钥（否则不启动）、执行服务健康、cloudflared 可用；禁用/删除全部密钥、关闭访问控制会自动停止隧道。快速隧道抓取随机 `trycloudflare.com` 地址并回填 `executionRemoteUrl`；固定域名写 `https://<hostname>`；崩溃退避重启并换址；固定域名端口变化给出告警；停止时清空自动回填值。命名隧道 Token 存 `<config>/execution-tunnel.token`（0600），经 `TUNNEL_TOKEN_FILE` 传给 cloudflared（不进 argv），接口只回 `tokenSet`。
 - **cloudflared 获取**：优先级 `CURSOR_BRIDGE_CLOUDFLARED` 环境变量 → `executionTunnelBinary` 设置 → `<config>/tools/cloudflared`（下载位置）→ PATH；控制台「安装 cloudflared」按平台从 GitHub Release API 取资产，**必须**取得 `digest: sha256:…` 才下载，`defaultDownload`（curl/代理/续传）后校验 sha256、安全解包/复制、`--version` 探测并原子落盘（0700）。
 - **放行与安全**：`executionRemoteUrl` 仅接受 https（拒绝凭据与 `#`）；`armed` 时才把该 origin 加入 Host/Origin 白名单（Host 支持无端口 443）；拒绝 `Origin: null`；非回环 `/healthz` 只返回 `{ok:true}`；保存设置日志脱敏（`key` → `***`）；设置写入统一跨进程锁（`patch`）；执行页无有效会话时显示「需要连接密钥」遮罩，输入密钥后解锁。
-- **控制台交互与文档入口**：「远程控制」卡片重排为三步渐进式（① 连接密钥 → ② 公网访问 → ③ 手机访问）；字段与提示按条件出现；「管理」面板支持新增/手动输入/启用开关/显示/复制密钥/复制链接/设为默认/重新生成/删除（二次确认）；新增可复用确认弹窗（`#executionConfirmDialog`）；卡片右上角「使用说明」打开内置 `#remoteDocsDialog`（快速上手 5 步 + 安全提示），「完整说明」经 `POST /api/open` 的 `docs-remote` 目标打开本仓库 `docs/remote-control.md`；密钥管理 API `POST /api/execution-keys`（`add/update/regenerate/remove/set-default/set-required`，关闭访问控制同时 `executionTunnel=off`）；隧道 API `GET /api/execution-tunnel`、`POST /api/execution-tunnel/start|stop|restart|install`、`POST/DELETE /api/execution-tunnel/token`。详见 [远程控制使用说明](remote-control.md) 与 [实现技术方案](remote-control-design.md)。
+- **控制台交互与文档入口**：「远程控制」卡片按步骤渐进式排列（执行服务 → ① 连接密钥 → ② 公网访问 → 手机扫码）；字段与提示按条件出现；「管理」面板支持新增/手动输入/启用开关/显示/复制密钥/复制链接/设为默认/重新生成/删除（二次确认）；新增可复用确认弹窗（`#executionConfirmDialog`）；卡片右上角「使用说明」打开内置 `#remoteDocsDialog`（快速上手 5 步 + 安全提示），「完整说明」经 `POST /api/open` 的 `docs-remote` 目标打开本仓库 `docs/remote-control.md`；密钥管理 API `POST /api/execution-keys`（`add/update/regenerate/remove/set-default/set-required`，关闭访问控制同时 `executionTunnel=off`）；隧道 API `GET /api/execution-tunnel`、`POST /api/execution-tunnel/start|stop|restart|install`、`POST/DELETE /api/execution-tunnel/token`。详见 [远程控制使用说明](remote-control.md) 与 [实现技术方案](remote-control-design.md)。
 
 - **页头「远程控制」按钮（带 Beta 徽标）**：未配置公网远程控制链接且本机服务未运行时，先调用 `POST /api/execution-service/start` 交给桥接后台托管启动，再调用 `POST /api/open`（`target: execution`）用系统默认浏览器打开执行页；配置了公网远程控制链接（托管隧道或外部入口）时直接打开该链接；链接自动带上默认连接密钥的 `#k=` 片段。启动或打开失败（桥接后台未运行、端口被占用、无可用打开命令等）会在顶部提示。
 - **折叠卡片「远程控制」（Beta）**：

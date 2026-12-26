@@ -1,6 +1,6 @@
 # 工作原理详解：协议、模型目录与数据安全
 
-> 本文对应 [README](../README.md#二工作原理) 第二章的 2.4–2.6 节；总体架构、请求链路与 Agent 循环见 README 第二章。
+> 本文对应 [README](../README.md#26-更多原理) 第二章 2.6「更多原理」；总体架构、请求链路、Agent 循环与远程控制原理见 README 第二章——其中 [2.4 网页端远程控制会话原理](../README.md#24-网页端远程控制会话原理) 与 [2.5 远程隧道控制原理](../README.md#25-远程隧道控制原理) 是远程控制的原理概览，完整实现方案见 [远程控制实现技术方案](remote-control-design.md)。
 >
 > 返回 [README](../README.md) · 文档中心 [docs/README.md](README.md)
 
@@ -62,11 +62,18 @@ Grok Build 请求里的 `requested_model.model_id` 是桥接生成的 `model_has
   settings-journal.json           # Grok Build 代理恢复记录（连接时存在）
   status.json                     # 后台运行状态
   engine.log                      # 原生桥接诊断（0600，4 MiB 轮转；轻量模式仅写 error 级）
+  bridge-settings.json            # 控制台设置与连接密钥（0600）
+  execution-service.json / .log   # 执行服务（远程控制页）托管状态与输出
+  execution-ui-settings.json      # 远程控制页跨设备偏好
+  execution-tunnel.json / .log    # 公网隧道状态（不含密钥 / Token）与 cloudflared 输出
+  execution-tunnel.token          # 命名隧道 Token（0600，配置后存在）
+  tools/cloudflared               # 控制台一键下载的 cloudflared（0700）
   data/ca/                        # 本机证书与私钥
   data/bridge.db                  # 会话、调用、检查点（会持续增长）
 ```
 
-- 监听地址只在本机回环，不对外暴露；
+- 监听地址只在本机回环，不对外暴露；例外是执行服务（远程控制页，默认 `0.0.0.0:3590`）：启用访问控制后本机 / 局域网 / 公网统一校验连接密钥，无可用密钥时所有 API 返回 401（fail-closed）；控制台始终只监听 `127.0.0.1`；
+- 远程入口只接受 `https://`，其 origin 只有在访问控制已启用且至少有一个启用密钥时才加入执行服务的 Host / Origin 白名单；公网流量经 Cloudflare 边缘终止 TLS，Cloudflare 可见明文（已接受的取舍）；
 - CA 与私钥仅存在本机，首次安装时请求 macOS 信任；
 - 桥接只对 Grok Build 域名做协议转换，其余流量原样转发；
 - `bridge.db` 会记录完整会话与调用，属于敏感数据，注意备份与清理；

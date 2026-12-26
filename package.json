@@ -2,7 +2,7 @@
   "name": "magpie-agent-cursor-bridge",
   "version": "0.3.38",
   "type": "module",
-  "description": "No Grok Build (Cursor) subscription needed — Magpie models inside Grok Build",
+  "description": "No Grok Build (Cursor) account needed — phone remote control included; Magpie models in Grok Build, cross-platform, with console, subagents and virtual/real account switching.",
   "license": "MIT",
   "main": "./control/host.js",
   "magpie": {
