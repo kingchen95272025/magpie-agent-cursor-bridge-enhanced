@@ -392,13 +392,26 @@ test('readExecutionTunnelStatus exposes state without secrets', (t) => {
 function fakeHome(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-tunnel-console-'));
   t.after(() => fs.rmSync(home, {recursive: true, force: true}));
-  // createControlServer resolves paths from CURSOR_BRIDGE_HOME (macOS pathsFor
-  // ignores XDG entirely), so the env var is the isolation boundary here.
-  const previousBridgeHome = process.env.CURSOR_BRIDGE_HOME;
+  // createControlServer resolves paths from CURSOR_BRIDGE_HOME, but pathsFor
+  // still reads the platform config-dir env vars (APPDATA on Windows, XDG on
+  // Linux; macOS ignores XDG). Redirect all of them to the temp home so every
+  // test gets a fresh settings file and its own lastGood cache entry.
+  const envKeys = ['CURSOR_BRIDGE_HOME', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'];
+  const previous = {};
+  for (const key of envKeys) previous[key] = process.env[key];
+  if (process.platform === 'win32') {
+    process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+    process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+  } else {
+    process.env.XDG_CONFIG_HOME = path.join(home, 'xdg-config');
+    process.env.XDG_DATA_HOME = path.join(home, 'xdg-data');
+  }
   process.env.CURSOR_BRIDGE_HOME = home;
   t.after(() => {
-    if (previousBridgeHome === undefined) delete process.env.CURSOR_BRIDGE_HOME;
-    else process.env.CURSOR_BRIDGE_HOME = previousBridgeHome;
+    for (const key of envKeys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
   });
   const root = platform.pathsFor(home).config;
   fs.mkdirSync(root, {recursive: true});
