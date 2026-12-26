@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {applyModelNames, applyModelPreferences, defaults, normalize, presetSupported, read, settingsFile, supportedPresetContexts, write} from '../lib/bridge-settings.js';
+import {applyModelNames, applyModelPreferences, defaults, generateExecutionAccessKey, generateExecutionKeyId, normalize, patch, presetSupported, read, readForEnforcement, redactSettingsForLog, resolveDefaultExecutionKey, settingsFile, supportedPresetContexts, validExecutionHostname, write} from '../lib/bridge-settings.js';
 
 const setup = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-settings-'));
@@ -87,7 +87,7 @@ test('missing or malformed bridge settings fall back to defaults', (t) => {
 test('out-of-range values fall back per key when read', (t) => {
   const root = setup(t);
   fs.writeFileSync(settingsFile(root), JSON.stringify({refreshSeconds: 30, gatewayGraceSeconds: 9999, logLimitMB: 8}));
-  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
 });
 
 test('official models are off by default and validated strictly', (t) => {
@@ -143,7 +143,7 @@ test('writes validate strictly, round-trip and keep the file private', (t) => {
   const root = setup(t);
   assert.throws(() => write(root, {refreshSeconds: 1}), /5–300/);
   const saved = write(root, {runMode: 'lite', subagentMode: 'sync', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8});
-  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
   assert.deepEqual(read(root), saved);
   if (process.platform !== 'win32') assert.equal(fs.statSync(settingsFile(root)).mode & 0o777, 0o600);
   assert.deepEqual(normalize({}), defaults);
@@ -381,4 +381,150 @@ test('capacity budgets default conservatively and validate strictly', (t) => {
   assert.throws(() => write(root, {diagnosticsKeep: 0}), /诊断包保留份数需为 1–200 的整数/);
   assert.throws(() => write(root, {databaseSoftLimitMB: -1}), /数据库容量软上限（MB，0=关闭）需为 0–65536 的整数/);
   assert.equal(write(root, {databaseSoftLimitMB: 0}).databaseSoftLimitMB, 0, '0 disables the soft limit');
+});
+
+test('execution access keys normalize, validate and stay fail-safe', (t) => {
+  const root = setup(t);
+  const keyA = 'A'.repeat(32);
+  const keyB = 'b'.repeat(24) + 'C_d-9';
+  const single = normalize({executionAccessKeys: [{id: 'ek_1', name: ' 我的手机 ', key: keyA, enabled: true, createdAt: 1234}]});
+  assert.deepEqual(single.executionAccessKeys, [{id: 'ek_1', name: '我的手机', key: keyA, enabled: true, createdAt: 1234}]);
+  assert.equal(single.executionAccessRequired, true, 'a key list implies required on lenient read');
+  assert.equal(normalize({executionAccessKeys: [{id: 'ek_1', key: keyA}], executionAccessRequired: false}).executionAccessRequired, false);
+  assert.equal(normalize({}).executionAccessRequired, false);
+  assert.equal(normalize({executionAccessKeys: [{id: 'ek_1', key: keyA}]}).executionAccessKeys[0].enabled, true);
+  // Invalid entries are dropped on lenient reads and rejected on strict saves.
+  const dropped = normalize({executionAccessKeys: [{id: 'ek_short', key: 'short'}, {id: 'ek_2', key: keyB}]});
+  assert.deepEqual(dropped.executionAccessKeys.map((entry) => entry.id), ['ek_2']);
+  assert.equal(dropped.executionAccessKeys[0].key, keyB);
+  assert.throws(() => write(root, {executionAccessKeys: [{id: 'ek_1', key: 'short'}]}), /连接密钥需为 16–64/);
+  assert.throws(() => write(root, {executionAccessKeys: [{id: 'ek_1', key: keyA}, {id: 'ek_1', key: keyB}]}), /ID 重复/);
+  assert.throws(() => write(root, {executionAccessKeys: [{id: 'ek_1', key: keyA}, {id: 'ek_2', key: keyA}]}), /不能重复/);
+  assert.throws(() => write(root, {executionAccessKeys: [{id: 'ek_1', key: keyA}], executionAccessRequired: 'yes'}), /开关值/);
+  const many = Array.from({length: 21}, (_, index) => ({id: `ek_${index}`, key: `${String(index).padStart(20, 'a')}${'x'.repeat(12)}`}));
+  assert.throws(() => write(root, {executionAccessKeys: many}), /最多 20 个/);
+});
+
+test('default access key resolution falls back to the first enabled key', () => {
+  const keyA = 'A'.repeat(32);
+  const keyB = 'B'.repeat(32);
+  const keyC = 'C'.repeat(32);
+  const base = {executionAccessRequired: true, executionAccessKeys: [
+    {id: 'ek_a', key: keyA, enabled: true},
+    {id: 'ek_b', key: keyB, enabled: false},
+    {id: 'ek_c', key: keyC, enabled: true}
+  ]};
+  assert.equal(resolveDefaultExecutionKey(normalize(base)).id, 'ek_a');
+  assert.equal(resolveDefaultExecutionKey(normalize({...base, executionDefaultKeyId: 'ek_c'})).id, 'ek_c');
+  assert.equal(resolveDefaultExecutionKey(normalize({...base, executionDefaultKeyId: 'ek_b'})).id, 'ek_a', 'disabled default falls back');
+  assert.equal(resolveDefaultExecutionKey(normalize({...base, executionDefaultKeyId: 'missing'})).id, 'ek_a');
+  assert.equal(resolveDefaultExecutionKey(normalize({...base, executionAccessRequired: false})), null);
+  assert.equal(resolveDefaultExecutionKey(normalize({executionAccessRequired: true, executionAccessKeys: []})), null);
+  assert.equal(normalize({executionAccessKeys: [{id: 'ek_a', key: keyA}], executionDefaultKeyId: 'nope'}).executionDefaultKeyId, '');
+  assert.equal(normalize({executionAccessKeys: [{id: 'ek_a', key: keyA}], executionDefaultKeyId: 'ek_a'}).executionDefaultKeyId, 'ek_a');
+  const generated = generateExecutionAccessKey();
+  assert.match(generated, /^[A-Za-z0-9_-]{32}$/);
+  assert.match(generateExecutionKeyId(), /^ek_[0-9a-f]{12}$/);
+});
+
+test('executionRemoteUrl accepts only https without credentials or fragment', () => {
+  assert.equal(normalize({executionRemoteUrl: ' https://cursor.example.com/app '}, {strict: true}).executionRemoteUrl, 'https://cursor.example.com/app');
+  assert.throws(() => normalize({executionRemoteUrl: 'http://cursor.example.com'}, {strict: true}), /https:\/\//);
+  assert.throws(() => normalize({executionRemoteUrl: 'https://user:secret@cursor.example.com'}, {strict: true}), /远程控制链接/);
+  assert.throws(() => normalize({executionRemoteUrl: 'https://cursor.example.com/#k=abc'}, {strict: true}), /# 片段/);
+  assert.equal(normalize({executionRemoteUrl: 'http://cursor.example.com'}).executionRemoteUrl, '');
+  assert.equal(normalize({executionRemoteUrl: 'https://user:secret@cursor.example.com'}).executionRemoteUrl, '');
+});
+
+test('tunnel settings validate provider, hostname, intent and paths', (t) => {
+  const root = setup(t);
+  const defaulted = normalize({});
+  assert.equal(defaulted.executionTunnel, 'off');
+  assert.equal(defaulted.executionTunnelProvider, 'quick');
+  assert.equal(defaulted.executionTunnelHostname, '');
+  assert.equal(validExecutionHostname('cursor.example.com'), true);
+  assert.equal(validExecutionHostname('a-b.example.co.uk'), true);
+  assert.equal(validExecutionHostname('localhost'), false);
+  assert.equal(validExecutionHostname('192.168.1.1'), false);
+  assert.equal(validExecutionHostname('a..b.com'), false);
+  assert.equal(validExecutionHostname('-bad.example.com'), false);
+  assert.equal(validExecutionHostname('cursor.example.com:443'), false);
+  const saved = normalize({
+    executionTunnel: 'on',
+    executionTunnelProvider: 'named-token',
+    executionTunnelHostname: ' Cursor.Example.com ',
+    executionTunnelConfigPath: '~/cloudflared/config.yml',
+    executionTunnelBinary: '/opt/homebrew/bin/cloudflared'
+  }, {strict: true});
+  assert.equal(saved.executionTunnel, 'on');
+  assert.equal(saved.executionTunnelProvider, 'named-token');
+  assert.equal(saved.executionTunnelHostname, 'cursor.example.com');
+  assert.equal(saved.executionTunnelConfigPath, '~/cloudflared/config.yml');
+  assert.equal(saved.executionTunnelBinary, '/opt/homebrew/bin/cloudflared');
+  assert.throws(() => normalize({executionTunnelProvider: 'ngrok'}, {strict: true}), /隧道方式需为/);
+  assert.throws(() => normalize({executionTunnelHostname: 'bad host'}, {strict: true}), /固定域名格式无效/);
+  assert.throws(() => normalize({executionTunnel: 'yes'}, {strict: true}), /远程隧道需为 on 或 off/);
+  assert.throws(() => normalize({executionTunnelConfigPath: 'x'.repeat(501)}, {strict: true}), /不能超过 500/);
+  const round = write(root, {executionTunnel: 'on', executionTunnelProvider: 'named-config', executionTunnelHostname: 'cursor.example.com', executionTunnelConfigPath: '/tmp/config.yml'});
+  assert.equal(read(root).executionTunnelProvider, 'named-config');
+  assert.equal(round.executionTunnelHostname, 'cursor.example.com');
+});
+
+test('readForEnforcement fails closed on corrupt settings and tolerates a fresh install', (t) => {
+  const broken = setup(t);
+  fs.writeFileSync(settingsFile(broken), '{not json');
+  const failed = readForEnforcement(broken);
+  assert.equal(failed.ok, false);
+  assert.ok(failed.error);
+  const freshRoot = setup(t);
+  const fresh = readForEnforcement(freshRoot);
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.settings.executionAccessRequired, false);
+  // Reading the defaults first must NOT make a later corrupt file fall back to
+  // that open state.
+  fs.writeFileSync(settingsFile(freshRoot), '{broken after defaults');
+  assert.equal(readForEnforcement(freshRoot).ok, false);
+  // Once a good value was seen, a corrupt file reuses it (still required=true)
+  // instead of opening up.
+  const goodRoot = setup(t);
+  write(goodRoot, {executionAccessRequired: true, executionAccessKeys: [{id: 'ek_1', key: 'A'.repeat(32)}]});
+  const first = readForEnforcement(goodRoot);
+  assert.equal(first.ok, true);
+  fs.writeFileSync(settingsFile(goodRoot), '{broken again');
+  const reused = readForEnforcement(goodRoot);
+  assert.equal(reused.ok, true);
+  assert.equal(reused.settings.executionAccessRequired, true);
+  assert.equal(reused.settings.executionAccessKeys[0].id, 'ek_1');
+  // Deleting an armed settings file also fails closed to the last good value.
+  fs.rmSync(settingsFile(goodRoot), {force: true});
+  const afterDelete = readForEnforcement(goodRoot);
+  assert.equal(afterDelete.ok, true);
+  assert.equal(afterDelete.settings.executionAccessRequired, true);
+});
+
+test('patch merges under the lock, skips no-op writes and refuses corrupt files', (t) => {
+  const root = setup(t);
+  write(root, {executionPort: 3610});
+  const same = patch(root, (current) => current);
+  assert.equal(same.executionPort, 3610);
+  assert.equal(fs.existsSync(path.join(root, 'bridge-settings.lock')), false, 'lock is released');
+  const added = patch(root, (current) => ({...current, executionAccessRequired: true, executionAccessKeys: [{id: 'ek_1', key: 'A'.repeat(32)}]}));
+  assert.equal(added.executionAccessKeys.length, 1);
+  assert.equal(added.executionAccessRequired, true);
+  assert.equal(added.executionPort, 3610, 'other fields survive the patch');
+  assert.equal(read(root).executionAccessKeys[0].id, 'ek_1');
+  assert.equal(fs.existsSync(path.join(root, 'bridge-settings.lock')), false);
+  const broken = setup(t);
+  fs.writeFileSync(settingsFile(broken), '{oops');
+  assert.throws(() => patch(broken, (current) => current), /设置文件损坏/);
+  assert.equal(fs.existsSync(path.join(broken, 'bridge-settings.lock')), false);
+});
+
+test('redactSettingsForLog hides access keys and tunnel tokens', () => {
+  const settings = normalize({executionAccessKeys: [{id: 'ek_1', name: '我的手机', key: 'A'.repeat(32)}]});
+  const redacted = redactSettingsForLog(settings);
+  assert.equal(redacted.executionAccessKeys[0].key, '***');
+  assert.equal(redacted.executionAccessKeys[0].name, '我的手机');
+  assert.equal(settings.executionAccessKeys[0].key, 'A'.repeat(32), 'the original is untouched');
+  assert.equal(redactSettingsForLog({executionTunnelToken: 'secret'}).executionTunnelToken, '***');
 });

@@ -206,6 +206,12 @@ function request(port, {method = 'GET', path: pathname = '/', headers = {}, body
   });
 }
 
+async function authToken(port, headers = {}) {
+  const response = await request(port, {method: 'POST', path: '/api/execution/auth', headers});
+  assert.equal(response.status, 200, `auth failed: ${response.body}`);
+  return JSON.parse(response.body).token;
+}
+
 test('extractUserQuery, toolSummary, promptsMatch and subagentIdFromResult', () => {
   assert.equal(extractUserQuery('prefix <user_query> 做点事 \n</user_query> tail'), '做点事');
   assert.equal(extractUserQuery('<user_query>没有闭合'), '没有闭合');
@@ -571,11 +577,12 @@ test('standalone execution server serves the page and state API on its own port'
 
   const page = await request(port, {path: '/'});
   assert.equal(page.status, 200);
-  assert.match(page.headers['content-security-policy'], /script-src 'self' 'unsafe-inline'/);
+  assert.match(page.headers['content-security-policy'], /script-src 'self';/);
+  assert.doesNotMatch(page.headers['content-security-policy'], /script-src[^;]*'unsafe-inline'/);
   assert.match(page.headers['content-security-policy'], /connect-src 'self'/);
   assert.doesNotMatch(page.headers['content-security-policy'], /frame-ancestors 'self'/);
   assert.doesNotMatch(page.body, /__CONTROL_TOKEN__|__CONTROL_PORT__/);
-  assert.match(page.body, /window\.__BRIDGE_TOKEN__="[0-9a-f]{64}"/);
+  assert.doesNotMatch(page.body, /__BRIDGE_TOKEN__/);
   assert.match(page.body, /src="execution-ui\.js"/);
   assert.doesNotMatch(page.body, /backLink|实时执行过程监控页/);
   for (const pathname of ['/execution.html', '/execution', '/index.html']) {
@@ -597,7 +604,7 @@ test('standalone execution server serves the page and state API on its own port'
   const evilOrigin = await request(port, {path: '/api/execution/state', headers: {origin: 'http://evil.example'}});
   assert.equal(evilOrigin.status, 403);
 
-  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token = await authToken(port);
   const headers = {'x-magpiebridge-token': token};
 
   const lanIp = lanIPv4();
@@ -766,7 +773,7 @@ test('execution settings endpoints persist per-key updates and expose the revisi
     server.close(() => resolve());
   }));
   const page = await request(first.port, {path: '/'});
-  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token = await authToken(first.port);
   const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
   assert.equal((await request(first.port, {path: '/api/execution/settings'})).status, 403);
   const initial = JSON.parse((await request(first.port, {path: '/api/execution/settings', headers})).body);
@@ -814,7 +821,7 @@ test('execution settings endpoints persist per-key updates and expose the revisi
   const second = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
   server = second.server;
   const page2 = await request(second.port, {path: '/'});
-  const token2 = page2.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token2 = await authToken(second.port);
   const headers2 = {'x-magpiebridge-token': token2};
   const reloaded = JSON.parse((await request(second.port, {path: '/api/execution/settings', headers: headers2})).body);
   assert.equal(reloaded.exists, true);
@@ -854,7 +861,7 @@ INSERT INTO messages VALUES ('conv-file', 'f-u', 'user', 'runtime', ${S(parts('<
   const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const page = await request(port, {path: '/'});
-  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token = await authToken(port);
   const headers = {'x-magpiebridge-token': token};
   const fileUrl = (rel) => `/api/execution/file?conversation=conv-file&path=${encodeURIComponent(rel)}`;
   const relative = JSON.parse((await request(port, {path: fileUrl('src/app.py'), headers})).body);
@@ -946,7 +953,7 @@ INSERT INTO messages VALUES ('conv-mention', 'm-u', 'user', 'runtime', ${S(parts
   const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const page = await request(port, {path: '/'});
-  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token = await authToken(port);
   const headers = {'x-magpiebridge-token': token};
   const listUrl = `/api/execution/workspace-files?workspace=${encodeURIComponent(workspace)}&q=app`;
   const listed = JSON.parse((await request(port, {path: listUrl, headers})).body);
@@ -1087,7 +1094,7 @@ test('execution server control endpoints drive Agent Host and merge pending ques
   const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const page = await request(port, {path: '/'});
-  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token = await authToken(port);
   const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
 
   const options = JSON.parse((await request(port, {path: `/api/execution/options?workspace=${encodeURIComponent(workspace)}`, headers})).body);
@@ -1287,6 +1294,14 @@ test('executionOpenUrl prefers the remote link and falls back to the local port'
   assert.equal(executionOpenUrl({executionPort: 3590, executionRemoteUrl: 'ftp://x'}), 'http://127.0.0.1:3590/');
   assert.equal(executionOpenUrl({executionPort: 3590, executionRemoteUrl: 'not a url'}), 'http://127.0.0.1:3590/');
   assert.equal(executionOpenUrl({}), 'http://127.0.0.1:3590/');
+  // The default connection key rides along as a #k= fragment while access
+  // control is armed; a disabled or missing key never adds one.
+  const key = 'A'.repeat(32);
+  const armed = {executionPort: 3655, executionRemoteUrl: '', executionAccessRequired: true, executionAccessKeys: [{id: 'ek_1', key, enabled: true}]};
+  assert.equal(executionOpenUrl(armed), `http://127.0.0.1:3655/#k=${key}`);
+  assert.equal(executionOpenUrl({...armed, executionRemoteUrl: 'https://remote.example/exec'}), `https://remote.example/exec#k=${key}`);
+  assert.equal(executionOpenUrl({...armed, executionAccessRequired: false}), 'http://127.0.0.1:3655/');
+  assert.equal(executionOpenUrl({...armed, executionAccessKeys: [{id: 'ek_1', key, enabled: false}]}), 'http://127.0.0.1:3655/');
 });
 
 test('console stores the execution port and remote link through the settings API', {skip: SKIP}, async (t) => {
@@ -1295,7 +1310,7 @@ test('console stores the execution port and remote link through the settings API
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const page = await request(port, {path: '/'});
   assert.equal(page.status, 200);
-  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
   const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
   const saved = await request(port, {
     method: 'POST',
@@ -1476,7 +1491,7 @@ test('console stops an externally started execution service through the live lis
   const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const page = await request(port, {path: '/'});
-  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
   const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
 
   const status = JSON.parse((await request(port, {path: '/api/execution-service', headers})).body);
@@ -1506,7 +1521,7 @@ test('console queues execution service start/stop to a live bridge supervisor', 
   const {server, port} = await createControlServer({repoRoot, port: 0, log: () => {}});
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const page = await request(port, {path: '/'});
-  const token = page.body.match(/window\.__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)[1];
   const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
 
   // Without a bridge supervisor the console refuses instead of spawning an
@@ -1639,8 +1654,14 @@ test('console keeps an execution entry and settings card while the page stays st
   const consoleJs = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
   assert.match(consoleHtml, /<button id="executionOpen" class="ghost" type="button"[^>]*>远程控制<span class="beta-badge">Beta<\/span><\/button>/);
   assert.match(consoleHtml, /<h2>远程控制<\/h2><span class="beta-badge">Beta<\/span>/);
-  assert.match(consoleHtml, /Beta 测试版<\/strong>：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。/);
-  assert.match(consoleHtml, /公网远程控制<\/span><span class="hint">后续版本 · 本期未启用<\/span>/);
+  assert.match(consoleHtml, /<h2>远程控制<\/h2><span class="beta-badge">Beta<\/span><span class="hint">连接密钥 · 公网隧道 · 手机扫码<\/span>/);
+  assert.match(consoleHtml, /id="executionKeySummary"/);
+  assert.match(consoleHtml, /id="executionKeyAddQuick"/);
+  assert.match(consoleHtml, /id="executionTunnelProvider"/);
+  assert.match(consoleHtml, /id="executionTunnelStart"/);
+  assert.match(consoleHtml, /id="executionDocs"/);
+  assert.match(consoleHtml, /id="remoteDocsDialog"/);
+  assert.doesNotMatch(consoleHtml, /本期未启用|后续版本实现|后续版本 · 本期未启用/);
   assert.doesNotMatch(consoleHtml, /实时执行/);
   assert.match(consoleHtml, /id="executionCard"/);
   assert.match(consoleHtml, /id="executionPort"/);
@@ -1712,7 +1733,10 @@ test('console keeps an execution entry and settings card while the page stays st
 
   const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
   assert.match(page, /<title>远程控制 · Grok Build（Cursor）· Magpie Bridge<\/title>/);
-  assert.match(page, /Beta 测试版：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。/);
+  assert.match(page, /链接与二维码自动携带连接密钥/);
+  assert.match(page, /id="accessGate"/);
+  assert.match(page, /id="accessGateForm"/);
+  assert.doesNotMatch(page, /Beta 测试版：本期仅实现局域网远程控制/);
   assert.match(page, /<main class="cx-app" id="app" data-pane="list" data-sidebar="shown">/);
   assert.match(page, /id="followToggle"/);
   assert.match(page, /id="sessionList"/);
@@ -1739,7 +1763,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /data-pane="list"/);
   assert.match(page, /每项目默认 5 个/);
   assert.doesNotMatch(page, /backLink/);
-  assert.match(page, /__CONTROL_TOKEN__/);
+  assert.doesNotMatch(page, /__CONTROL_TOKEN__|__BRIDGE_TOKEN__/);
   const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
   // Every database string must go through textContent/DOM nodes; innerHTML
   // would execute HTML/Markdown copied from tool output.

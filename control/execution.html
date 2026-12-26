@@ -135,7 +135,7 @@
       <div class="cx-composer-note" id="composerNote" hidden></div>
     </div>
     <footer class="cx-foot">
-      <span>Beta 测试版：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。</span>
+      <span>远程控制：链接与二维码自动携带连接密钥，请仅在可信设备上使用，不要转发带密钥的链接。</span>
       <span>读取 bridge.db；输入、停止与问答经由本机 Cursor Agent Host。</span>
       <span>页面含本机执行内容（命令、路径、输出），请勿外传。</span>
     </footer>
@@ -317,7 +317,16 @@
   <div class="cx-file-viewer-body" id="fileViewerBody"></div>
   <footer class="cx-file-viewer-foot" id="fileViewerFoot"></footer>
 </div>
-<script>window.__BRIDGE_TOKEN__="__CONTROL_TOKEN__";</script>
+<div class="cx-access-gate" id="accessGate" hidden>
+  <form class="cx-access-card" id="accessGateForm" autocomplete="off">
+    <span class="cx-access-badge">ACCESS KEY</span>
+    <h2 class="cx-access-title">需要连接密钥</h2>
+    <p class="cx-access-sub">请输入控制台配置的连接密钥，或重新扫描带密钥的二维码。</p>
+    <input class="cx-access-input" id="accessGateInput" type="password" inputmode="text" autocomplete="off" spellcheck="false" placeholder="连接密钥" aria-label="连接密钥">
+    <p class="cx-access-note" id="accessGateNote" role="status" aria-live="polite"></p>
+    <button id="accessGateSubmit" class="cx-btn cx-btn-primary cx-access-submit" type="submit">进入</button>
+  </form>
+</div>
 <script src="execution-ui.js"></script>
 </body>
 </html>

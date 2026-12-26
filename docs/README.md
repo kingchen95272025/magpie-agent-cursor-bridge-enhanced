@@ -9,6 +9,8 @@
 | 第一次安装与使用（含截图） | [插件使用教程](plugin-usage.md)、[README 快速上手](../README.md#三快速上手) |
 | 安装、初始化与 Windows / Linux 平台差异 | [安装与平台差异](install.md) |
 | 了解控制台各项功能 | [控制台说明](console.md) |
+| 使用远程控制（连接密钥、公网隧道、手机访问、排障） | [远程控制使用说明](remote-control.md) |
+| 查看远程控制（公网访问、连接密钥、隧道）实现技术方案 | [远程控制实现技术方案](remote-control-design.md) |
 | 接管 Cursor CLI / Grok CLI、Agents Window、Remote-SSH | [客户端与平台接入](integrations.md) |
 | 理解协议细节、模型目录与数据安全 | [工作原理详解](architecture.md) |
 | 排查问题 | [常见问题与排障](faq.md) |

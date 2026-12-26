@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import {randomBytes, timingSafeEqual} from 'node:crypto';
+import {randomBytes, timingSafeEqual, createHash, createHmac} from 'node:crypto';
+import {isIP} from 'node:net';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform, {localNetworkUrls} from '../lib/platform.js';
-import {read as readBridgeSettings} from '../lib/bridge-settings.js';
+import {read as readBridgeSettings, readForEnforcement} from '../lib/bridge-settings.js';
 import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, readExecutionWorkspace, executionEtag, deleteExecutionConversations} from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
@@ -26,14 +27,30 @@ import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
 //
 // The service binds 0.0.0.0 by default so phones on the same LAN can open
 // http://<lan-ip>:<port>/; pass --host 127.0.0.1 (or set
-// CURSOR_BRIDGE_EXECUTION_HOST) to keep it loopback-only. The page carries a
-// per-process token inlined into the HTML (the API refuses requests without
-// it); Host/Origin checks still reject DNS-rebinding hostnames.
+// CURSOR_BRIDGE_EXECUTION_HOST) to keep it loopback-only. The per-process
+// control token is no longer inlined into the page: the page exchanges a
+// connection key (URL fragment #k=) or its HttpOnly session cookie at
+// POST /api/execution/auth for the token. Host/Origin checks reject
+// DNS-rebinding hostnames; a configured remote https origin is only allowed
+// while access control is armed (required + at least one enabled key).
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PORT = 3590;
 const DEFAULT_HOST = '0.0.0.0';
 const TOKEN_HEADER = 'x-magpiebridge-token';
+const ACCESS_KEY_HEADER = 'x-magpiebridge-key';
+const SESSION_COOKIE = 'bridge_exec_session';
+const SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+const AUTH_FAILURE_LIMIT = 10;
+const AUTH_FAILURE_WINDOW_MS = 60 * 1000;
+const AUTH_BLOCK_MS = 30 * 1000;
+const AUTH_GLOBAL_LIMIT = 200;
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '::1']);
+
+function isLoopbackAddress(value) {
+  const raw = String(value || '').trim();
+  return raw === '127.0.0.1' || raw === '::1' || raw === '::ffff:127.0.0.1';
+}
 const EXECUTION_MEMO_TTL = 4000;
 const FILE_PREVIEW_LIMIT = 1536 * 1024;
 const WORKSPACE_SKIP_DIRS = new Set([
@@ -65,7 +82,10 @@ function urlHost(host) {
 // when bound to a LAN-reachable address (0.0.0.0 / :: / a specific interface),
 // the machine's own interface addresses and hostname are accepted too. A
 // public hostname such as evil.example stays rejected to block DNS rebinding.
-export function executionAllowedHosts(port, {bindHost = DEFAULT_HOST, interfaces = os.networkInterfaces(), hostname = os.hostname()} = {}) {
+// `remoteUrl` (https only) is added only when access control is armed
+// (required=true and at least one enabled key), so a filled-in remote link
+// can never expose an unauthenticated server.
+export function executionAllowedHosts(port, {bindHost = DEFAULT_HOST, interfaces = os.networkInterfaces(), hostname = os.hostname(), remoteUrl = '', armed = false} = {}) {
   const value = Number(port);
   const bind = normalizeHostname(bindHost);
   const loopbackOnly = bind === 'localhost' || bind === '::1' || /^127\./.test(bind);
@@ -90,24 +110,80 @@ export function executionAllowedHosts(port, {bindHost = DEFAULT_HOST, interfaces
   }
   const hosts = new Set();
   for (const name of hostnames) hosts.add(name.includes(':') ? `[${name}]:${value}` : `${name}:${value}`);
-  return {hostnames, hosts, loopbackOnly};
+  let remote = null;
+  if (armed === true && typeof remoteUrl === 'string' && remoteUrl.trim()) {
+    try {
+      const parsed = new URL(remoteUrl.trim());
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
+        const remoteName = normalizeHostname(parsed.hostname);
+        const remotePort = parsed.port ? Number(parsed.port) : 443;
+        if (remoteName && Number.isInteger(remotePort) && remotePort >= 1 && remotePort <= 65535) {
+          remote = {hostname: remoteName, port: remotePort, origin: parsed.origin};
+        }
+      }
+    } catch { /* an invalid remote link must never widen the allow-list */ }
+  }
+  return {hostnames, hosts, loopbackOnly, remote};
 }
 
+// Host header parser: accepts `name:port`, `[v6]:port` and (for the remote
+// https entry) a bare `name` / `[v6]` with port=null. Anything with spaces,
+// commas or extra colons is rejected as malformed.
 function parseHostHeader(value) {
   const raw = String(value || '').trim().toLowerCase();
-  if (!raw) return null;
+  if (!raw || /[\s,]/.test(raw)) return null;
   if (raw.startsWith('[')) {
     const end = raw.indexOf(']');
-    if (end < 2 || !/^:\d+$/.test(raw.slice(end + 1))) return null;
-    return {hostname: normalizeHostname(raw.slice(1, end)), port: Number(raw.slice(end + 2))};
+    if (end < 2) return null;
+    const hostname = normalizeHostname(raw.slice(1, end));
+    if (!hostname) return null;
+    const rest = raw.slice(end + 1);
+    if (rest === '') return {hostname, port: null};
+    if (!/^:\d+$/.test(rest)) return null;
+    const port = Number(rest.slice(1));
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? {hostname, port} : null;
   }
-  const match = /^([^:]+):(\d+)$/.exec(raw);
+  const match = /^([^:]+)(?::(\d+))?$/.exec(raw);
   if (!match) return null;
-  return {hostname: normalizeHostname(match[1]), port: Number(match[2])};
+  const hostname = normalizeHostname(match[1]);
+  if (!hostname) return null;
+  if (match[2] === undefined) return {hostname, port: null};
+  const port = Number(match[2]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? {hostname, port} : null;
+}
+
+// Local names need `:ownPort`; the armed remote https entry accepts its exact
+// port, and port 443 without a port (what browsers send for https).
+function hostAllowed(port, access, hostHeader) {
+  if (!hostHeader) return false;
+  if (hostHeader.port === port && access.hostnames.has(hostHeader.hostname)) return true;
+  if (access.remote && hostHeader.hostname === access.remote.hostname) {
+    if (hostHeader.port === access.remote.port) return true;
+    if (hostHeader.port === null && access.remote.port === 443) return true;
+  }
+  return false;
+}
+
+// Missing Origin is allowed (non-browser clients still need the token and the
+// access key/cookie). Any present Origin must match exactly: local http on
+// ownPort, or the configured https remote origin. `null` is rejected.
+function originAllowed(port, access, origin) {
+  if (typeof origin !== 'string' || !origin || origin === 'null') return false;
+  let parsed;
+  try { parsed = new URL(origin); } catch { return false; }
+  if (parsed.username || parsed.password) return false;
+  if (parsed.origin !== origin) return false;
+  if (parsed.protocol === 'http:') {
+    return Number(parsed.port || 80) === port && access.hostnames.has(normalizeHostname(parsed.hostname));
+  }
+  if (parsed.protocol === 'https:') {
+    return Boolean(access.remote) && parsed.origin === access.remote.origin;
+  }
+  return false;
 }
 
 function pageCsp() {
-  return "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }
 
 function readJson(file) {
@@ -331,7 +407,8 @@ function sendJson(res, status, body) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff'
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer'
   });
   res.end(JSON.stringify(body));
 }
@@ -340,7 +417,8 @@ function sendText(res, status, body, type = 'text/plain; charset=utf-8') {
   res.writeHead(status, {
     'content-type': type,
     'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff'
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer'
   });
   res.end(body);
 }
@@ -428,7 +506,7 @@ function executionFileSignature(files) {
   return `${part(files.database)}|${part(files.databaseWal)}|${part(files.databaseShm)}`;
 }
 
-export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST, home, log = () => {}, now = Date.now, agentHost = null, newSessionWaitMs = 3000} = {}) {
+export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST, home, log = () => {}, now = Date.now, agentHost = null, newSessionWaitMs = 3000, authFailureDelayMs = 100} = {}) {
   const homeDir = home || process.env.CURSOR_BRIDGE_HOME || os.homedir();
   const root = platform.current.paths(homeDir).config;
   const database = path.join(root, 'data', 'bridge.db');
@@ -445,32 +523,147 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     const want = Buffer.from(token);
     return got.length === want.length && timingSafeEqual(got, want);
   };
-  const pageHtml = () => fs.readFileSync(path.join(here, 'execution.html'), 'utf8')
-    .replace('__CONTROL_TOKEN__', token);
+  const pageHtml = () => fs.readFileSync(path.join(here, 'execution.html'), 'utf8');
+
+  const sha256 = (value) => createHash('sha256').update(String(value), 'utf8').digest();
+  const sessionHmac = (key, id) => createHmac('sha256', key).update(`v1:${id}`).digest('base64url');
+
+  // Compare the candidate against every enabled key (sha256 digests, fixed
+  // length) without short-circuiting, so timing does not reveal match order.
+  const findEnabledKey = (settings, given) => {
+    const value = typeof given === 'string' ? given.trim() : '';
+    if (!value) return null;
+    const digest = sha256(value);
+    let matched = null;
+    for (const entry of settings.executionAccessKeys || []) {
+      if (!entry || entry.enabled !== true || typeof entry.key !== 'string') continue;
+      const candidate = sha256(entry.key);
+      if (candidate.length === digest.length && timingSafeEqual(candidate, digest)) matched = entry;
+    }
+    return matched;
+  };
+
+  const parseCookies = (header) => {
+    const out = new Map();
+    for (const part of String(header || '').split(';')) {
+      const index = part.indexOf('=');
+      if (index <= 0) continue;
+      const name = part.slice(0, index).trim();
+      if (!name || out.has(name)) continue;
+      out.set(name, part.slice(index + 1).trim());
+    }
+    return out;
+  };
+
+  // Cookie value: keyId.hmac(key, "v1:keyId"). Looking the key up among the
+  // currently enabled entries makes disable/delete/regenerate revoke the
+  // session on the very next request.
+  const findSessionKey = (settings, cookies) => {
+    const raw = cookies.get(SESSION_COOKIE);
+    if (!raw) return null;
+    const dot = raw.indexOf('.');
+    if (dot <= 0) return null;
+    const id = raw.slice(0, dot);
+    const provided = raw.slice(dot + 1);
+    if (!id || !provided || !/^[A-Za-z0-9_-]+$/.test(provided)) return null;
+    const entry = (settings.executionAccessKeys || []).find((item) => item && item.id === id && item.enabled === true && typeof item.key === 'string');
+    if (!entry) return null;
+    const expected = sessionHmac(entry.key, id);
+    const got = Buffer.from(provided);
+    const want = Buffer.from(expected);
+    return got.length === want.length && timingSafeEqual(got, want) ? entry : null;
+  };
+
+  // Failed-access-key throttle: per client bucket plus a global ceiling so
+  // rotating source addresses does not make guessing cheap. Remote requests go
+  // through cloudflared (socket address is loopback), so the visitor's address
+  // comes from Cloudflare's CF-Connecting-IP when the Host is our remote entry.
+  const authBuckets = new Map();
+  let globalAuthFailures = [];
+  let globalBlockedUntil = 0;
+
+  const pruneAuthEntry = (entry, stamp) => {
+    if (!entry) return null;
+    entry.failures = entry.failures.filter((at) => stamp - at < AUTH_FAILURE_WINDOW_MS);
+    return entry;
+  };
+
+  const authClientId = (req, hostHeader, access) => {
+    const socketAddress = req.socket?.remoteAddress || '';
+    const isRemote = Boolean(access.remote && hostHeader && hostHeader.hostname === access.remote.hostname);
+    // CF-Connecting-IP is only meaningful when the request really came through
+    // cloudflared on loopback; LAN clients cannot mint fresh buckets by
+    // spoofing the public Host plus a rotating header.
+    if (isRemote && isLoopbackAddress(socketAddress)) {
+      const forward = req.headers['cf-connecting-ip'];
+      const value = typeof forward === 'string' ? forward.trim() : '';
+      if (value && isIP(value) !== 0) return `cf:${value}`;
+    }
+    return `sock:${socketAddress || 'unknown'}`;
+  };
+
+  const authThrottleSeconds = (client) => {
+    const stamp = now();
+    globalAuthFailures = globalAuthFailures.filter((at) => stamp - at < AUTH_FAILURE_WINDOW_MS);
+    if (globalBlockedUntil > stamp) return Math.max(1, Math.ceil((globalBlockedUntil - stamp) / 1000));
+    const entry = pruneAuthEntry(authBuckets.get(client), stamp);
+    if (entry) authBuckets.set(client, entry);
+    if (entry && entry.blockedUntil > stamp) return Math.max(1, Math.ceil((entry.blockedUntil - stamp) / 1000));
+    if (authBuckets.size > 1000) {
+      for (const [key, value] of authBuckets) {
+        if (authBuckets.size <= 500) break;
+        if (!value.blockedUntil || value.blockedUntil <= stamp) authBuckets.delete(key);
+      }
+    }
+    return 0;
+  };
+
+  const noteAuthFailure = (client) => {
+    const stamp = now();
+    const entry = pruneAuthEntry(authBuckets.get(client), stamp) || {failures: [], blockedUntil: 0};
+    entry.failures.push(stamp);
+    if (entry.failures.length >= AUTH_FAILURE_LIMIT) {
+      entry.blockedUntil = stamp + AUTH_BLOCK_MS;
+      entry.failures = [];
+    }
+    authBuckets.set(client, entry);
+    globalAuthFailures.push(stamp);
+    if (globalAuthFailures.length >= AUTH_GLOBAL_LIMIT) {
+      globalBlockedUntil = stamp + AUTH_BLOCK_MS;
+      globalAuthFailures = [];
+    }
+  };
+
+  const clearAuthFailures = (client) => authBuckets.delete(client);
 
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${urlHost(host)}:${ownPort}`);
-      const access = executionAllowedHosts(ownPort, {bindHost: host});
+      // Fail-closed read for access control: a corrupt file never falls back
+      // to "not required"; it turns every /api/* into a 503 until fixed.
+      const enforcement = readForEnforcement(root);
+      const settings = enforcement.ok ? enforcement.settings : null;
+      const armed = Boolean(settings && settings.executionAccessRequired === true
+        && (settings.executionAccessKeys || []).some((entry) => entry.enabled === true));
+      const access = executionAllowedHosts(ownPort, {
+        bindHost: host,
+        remoteUrl: settings?.executionRemoteUrl || '',
+        armed
+      });
       const hostHeader = parseHostHeader(req.headers.host);
-      if (!hostHeader || hostHeader.port !== ownPort || !access.hostnames.has(hostHeader.hostname)) {
+      if (!hostAllowed(ownPort, access, hostHeader)) {
         return sendText(res, 421, 'misdirected request');
       }
       const origin = req.headers.origin;
-      if (origin !== undefined && origin !== 'null') {
-        let allowed = false;
-        try {
-          const parsed = new URL(String(origin));
-          allowed = parsed.protocol === 'http:'
-            && !parsed.username && !parsed.password
-            && Number(parsed.port || 80) === ownPort
-            && access.hostnames.has(normalizeHostname(parsed.hostname));
-        } catch { /* malformed origin stays forbidden */ }
-        if (!allowed) return sendText(res, 403, 'origin not allowed');
+      if (origin !== undefined && !originAllowed(ownPort, access, origin)) {
+        return sendText(res, 403, 'origin not allowed');
       }
 
       if (req.method === 'GET' && url.pathname === '/healthz') {
-        return sendJson(res, 200, {ok: true, port: ownPort, pid: process.pid});
+        if (hostHeader && LOOPBACK_HOSTNAMES.has(hostHeader.hostname) && isLoopbackAddress(req.socket?.remoteAddress)) {
+          return sendJson(res, 200, {ok: true, port: ownPort, pid: process.pid});
+        }
+        return sendJson(res, 200, {ok: true});
       }
 
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/execution.html' || url.pathname === '/execution')) {
@@ -479,6 +672,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer',
           'content-security-policy': pageCsp()
         });
         return res.end(html);
@@ -489,8 +683,55 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         return sendText(res, 200, fs.readFileSync(path.join(here, asset.file)), asset.type);
       }
 
-      if (url.pathname.startsWith('/api/') && !tokenMatches(req.headers[TOKEN_HEADER])) {
-        return sendJson(res, 403, {ok: false, error: '控制口令无效'});
+      if (url.pathname.startsWith('/api/')) {
+        if (!enforcement.ok) {
+          return sendJson(res, 503, {ok: false, error: '读取访问控制配置失败，请稍后重试'});
+        }
+        const current = enforcement.settings;
+        const required = current.executionAccessRequired === true;
+        const client = authClientId(req, hostHeader, access);
+        const keyEntry = required ? findEnabledKey(current, req.headers[ACCESS_KEY_HEADER]) : null;
+        const cookieEntry = required && !keyEntry ? findSessionKey(current, parseCookies(req.headers.cookie)) : null;
+        const authorized = !required || Boolean(keyEntry || cookieEntry);
+
+        if (req.method === 'POST' && url.pathname === '/api/execution/auth') {
+          if (required) {
+            if (!authorized) {
+              const retryAfter = authThrottleSeconds(client);
+              if (retryAfter > 0) {
+                res.setHeader('retry-after', String(retryAfter));
+                return sendJson(res, 429, {ok: false, error: '尝试过于频繁，请稍后再试'});
+              }
+              noteAuthFailure(client);
+              if (authFailureDelayMs > 0) await sleep(authFailureDelayMs);
+              return sendJson(res, 401, {ok: false, code: 'access_key_required', error: '需要连接密钥'});
+            }
+            // Legitimate key/cookie holders are never throttled or locked out by
+            // other clients' failed attempts.
+            clearAuthFailures(client);
+            if (keyEntry) {
+              const secure = Boolean(access.remote && hostHeader && hostHeader.hostname === access.remote.hostname);
+              const cookie = `${SESSION_COOKIE}=${keyEntry.id}.${sessionHmac(keyEntry.key, keyEntry.id)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure ? '; Secure' : ''}`;
+              res.setHeader('set-cookie', cookie);
+            }
+          }
+          return sendJson(res, 200, {ok: true, token, accessRequired: required});
+        }
+
+        if (required && !authorized) {
+          const retryAfter = authThrottleSeconds(client);
+          if (retryAfter > 0) {
+            res.setHeader('retry-after', String(retryAfter));
+            return sendJson(res, 429, {ok: false, error: '尝试过于频繁，请稍后再试'});
+          }
+          noteAuthFailure(client);
+          if (authFailureDelayMs > 0) await sleep(authFailureDelayMs);
+          return sendJson(res, 401, {ok: false, code: 'access_key_required', error: '需要连接密钥'});
+        }
+        if (required) clearAuthFailures(client);
+        if (!tokenMatches(req.headers[TOKEN_HEADER])) {
+          return sendJson(res, 403, {ok: false, error: '控制口令无效'});
+        }
       }
 
       if (req.method === 'GET' && url.pathname === '/api/execution/state') {

@@ -1,0 +1,619 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import {EventEmitter} from 'node:events';
+import {createHash} from 'node:crypto';
+import {fileURLToPath} from 'node:url';
+import platform from '../lib/platform.js';
+import {normalize as normalizeBridgeSettings, read as readBridgeSettings, write as writeBridgeSettings, settingsFile} from '../lib/bridge-settings.js';
+import {
+  cloudflaredAssetName,
+  findCloudflaredExecutable,
+  installCloudflared,
+  validTunnelToken,
+  writeTunnelToken,
+  readTunnelToken,
+  clearTunnelToken,
+  hasTunnelToken,
+  executionTunnelTokenFile,
+  createExecutionTunnelManager,
+  readExecutionTunnelState,
+  readExecutionTunnelStatus
+} from '../lib/execution-tunnel.js';
+import {createControlServer} from '../control/server.js';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const KEY_A = 'A'.repeat(32);
+
+function tempRoot(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-tunnel-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  return root;
+}
+
+function armedSettings(extra = {}) {
+  return normalizeBridgeSettings({
+    executionAccessRequired: true,
+    executionAccessKeys: [{id: 'ek_a', name: '手机', key: KEY_A, enabled: true, createdAt: 1}],
+    ...extra
+  });
+}
+
+function makeSpawner() {
+  const alive = new Set();
+  const children = [];
+  const spawnCalls = [];
+  let nextPid = 7000;
+  const spawnTunnel = (spec) => {
+    const child = new EventEmitter();
+    child.pid = nextPid;
+    nextPid += 1;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    children.push(child);
+    spawnCalls.push(spec);
+    alive.add(child.pid);
+    return child;
+  };
+  const kill = (pid, signal) => {
+    alive.delete(pid);
+    const child = children.find((item) => item.pid === pid);
+    if (child) child.emit('exit', 0, signal);
+  };
+  return {alive, children, spawnCalls, spawnTunnel, kill, isAlive: (pid) => alive.has(pid)};
+}
+
+function makeManager(root, spawner, overrides = {}) {
+  let clock = 1_000_000;
+  let healthy = true;
+  let binary = {available: true, path: '/fake/cloudflared', source: 'path'};
+  const manager = createExecutionTunnelManager({
+    root,
+    home: root,
+    spawnTunnel: spawner.spawnTunnel,
+    kill: spawner.kill,
+    isAlive: spawner.isAlive,
+    findBinary: () => binary,
+    probeExecution: async () => healthy,
+    pickMetricsPort: async () => 0,
+    log: () => {},
+    errorLog: () => {},
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    ...overrides
+  });
+  return {
+    manager,
+    setHealthy: (value) => { healthy = value; },
+    setBinary: (value) => { binary = value; },
+    advance: (ms) => { clock += ms; }
+  };
+}
+
+const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('cloudflared asset names map known platforms only', () => {
+  assert.equal(cloudflaredAssetName('darwin', 'arm64'), 'cloudflared-darwin-arm64.tgz');
+  assert.equal(cloudflaredAssetName('darwin', 'x64'), 'cloudflared-darwin-amd64.tgz');
+  assert.equal(cloudflaredAssetName('linux', 'x64'), 'cloudflared-linux-amd64');
+  assert.equal(cloudflaredAssetName('linux', 'arm64'), 'cloudflared-linux-arm64');
+  assert.equal(cloudflaredAssetName('win32', 'x64'), 'cloudflared-windows-amd64.exe');
+  assert.equal(cloudflaredAssetName('freebsd', 'x64'), '');
+});
+
+test('tunnel token validation and the 0600 token file', (t) => {
+  const root = tempRoot(t);
+  const token = 'x'.repeat(80);
+  assert.equal(validTunnelToken('short'), '');
+  assert.equal(validTunnelToken('has space'.repeat(10)), '');
+  assert.equal(validTunnelToken(token), token);
+  assert.equal(hasTunnelToken(root), false);
+  assert.throws(() => writeTunnelToken(root, 'short'), /Token 格式无效/);
+  writeTunnelToken(root, token);
+  assert.equal(hasTunnelToken(root), true);
+  assert.equal(readTunnelToken(root), token);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(executionTunnelTokenFile(root)).mode & 0o777, 0o600);
+  clearTunnelToken(root);
+  assert.equal(hasTunnelToken(root), false);
+});
+
+test('cloudflared discovery prefers env, setting, tools dir and PATH in that order', (t) => {
+  const root = tempRoot(t);
+  const home = tempRoot(t);
+  const tools = path.join(root, 'tools');
+  fs.mkdirSync(tools, {recursive: true});
+  const executable = (file) => {
+    fs.writeFileSync(file, 'bin');
+    if (process.platform !== 'win32') fs.chmodSync(file, 0o755);
+  };
+  const downloaded = path.join(tools, process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared');
+  executable(downloaded);
+  assert.deepEqual(findCloudflaredExecutable({root, settings: {}, environment: {}, home, platformName: process.platform}), {available: true, path: downloaded, source: 'downloaded'});
+  const settingPath = path.join(home, 'custom-cloudflared');
+  executable(settingPath);
+  assert.equal(findCloudflaredExecutable({root, settings: {executionTunnelBinary: '~/custom-cloudflared'}, environment: {}, home}).source, 'setting');
+  const envPath = path.join(home, 'env-cloudflared');
+  executable(envPath);
+  assert.equal(findCloudflaredExecutable({root, settings: {executionTunnelBinary: '~/custom-cloudflared'}, environment: {CURSOR_BRIDGE_CLOUDFLARED: envPath}, home}).source, 'env');
+  const pathDir = tempRoot(t);
+  const pathBin = path.join(pathDir, process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared');
+  executable(pathBin);
+  const emptyRoot = tempRoot(t);
+  const fromPath = findCloudflaredExecutable({root: emptyRoot, settings: {}, environment: {PATH: pathDir}, home, platformName: process.platform});
+  assert.equal(fromPath.available, true);
+  assert.equal(fromPath.source, 'path');
+  assert.equal(findCloudflaredExecutable({root: emptyRoot, settings: {}, environment: {}, home, platformName: process.platform}).available, false);
+});
+
+test('installCloudflared verifies the release digest before touching the tools dir', async (t) => {
+  const root = tempRoot(t);
+  const content = Buffer.from('#!/bin/sh\necho cloudflared version 2026.12.2\n');
+  const digest = createHash('sha256').update(content).digest('hex');
+  const release = (digest_) => ({
+    ok: true,
+    json: async () => ({
+      tag_name: '2026.12.2',
+      assets: [{name: 'cloudflared-linux-amd64', digest: digest_ ? `sha256:${digest_}` : '', browser_download_url: 'https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64'}]
+    })
+  });
+  const download = (url, dest) => fs.promises.writeFile(dest, content);
+  const probeVersion = async () => '2026.12.2';
+  const installed = await installCloudflared({root, platformName: 'linux', arch: 'x64', fetchImpl: async () => release(digest), download, probeVersion, log: () => {}});
+  assert.equal(installed.version, '2026.12.2');
+  assert.equal(installed.path, path.join(root, 'tools', 'cloudflared'));
+  assert.equal(fs.readFileSync(installed.path).toString(), content.toString());
+  if (process.platform !== 'win32') assert.equal(fs.statSync(installed.path).mode & 0o777, 0o700);
+  const meta = JSON.parse(fs.readFileSync(path.join(root, 'tools', 'cloudflared.json'), 'utf8'));
+  assert.equal(meta.sha256, digest);
+  assert.equal(meta.asset, 'cloudflared-linux-amd64');
+
+  // Missing digest aborts (fail closed) and leaves no binary behind.
+  const fresh = tempRoot(t);
+  await assert.rejects(
+    () => installCloudflared({root: fresh, platformName: 'linux', arch: 'x64', fetchImpl: async () => release(''), download, probeVersion}),
+    /缺少 sha256 摘要/
+  );
+  assert.equal(fs.existsSync(path.join(fresh, 'tools', 'cloudflared')), false);
+
+  // Mismatched content is rejected too.
+  const bad = tempRoot(t);
+  const wrong = '0'.repeat(64);
+  await assert.rejects(
+    () => installCloudflared({root: bad, platformName: 'linux', arch: 'x64', fetchImpl: async () => release(wrong), download, probeVersion}),
+    /sha256 不匹配/
+  );
+  assert.equal(fs.existsSync(path.join(bad, 'tools', 'cloudflared')), false);
+
+  // Unsupported platform fails before any network call.
+  await assert.rejects(
+    () => installCloudflared({root: tempRoot(t), platformName: 'freebsd', arch: 'x64', fetchImpl: async () => { throw new Error('should not fetch'); }}),
+    /暂不支持一键安装/
+  );
+});
+
+test('tunnel manager requires armed access control, a healthy service and cloudflared', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const {manager, setHealthy, setBinary} = makeManager(root, spawner);
+
+  // required=false -> refused (never expose without keys)
+  await manager.reconcile(normalizeBridgeSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590}));
+  assert.equal(spawner.spawnCalls.length, 0);
+  assert.equal(readExecutionTunnelState(root).status, 'error');
+  assert.match(readExecutionTunnelState(root).lastError, /未启用访问控制|连接密钥/);
+
+  // required=true but all keys disabled -> refused
+  await manager.reconcile(armedSettings({executionTunnel: 'on', executionAccessKeys: [{id: 'ek_a', key: KEY_A, enabled: false}]}));
+  assert.equal(spawner.spawnCalls.length, 0);
+
+  // execution service unhealthy -> waiting
+  setHealthy(false);
+  await manager.reconcile(armedSettings({executionTunnel: 'on', executionPort: 13590}));
+  assert.equal(spawner.spawnCalls.length, 0);
+  assert.equal(readExecutionTunnelState(root).status, 'waiting');
+
+  // cloudflared missing -> error
+  setHealthy(true);
+  setBinary({available: false, path: '', source: ''});
+  await manager.reconcile(armedSettings({executionTunnel: 'on', executionPort: 13590}));
+  assert.equal(spawner.spawnCalls.length, 0);
+  assert.match(readExecutionTunnelState(root).lastError, /cloudflared/);
+  await manager.shutdown();
+});
+
+test('quick tunnel captures the random URL, backfills executionRemoteUrl and updates on change', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const {manager} = makeManager(root, spawner);
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  writeBridgeSettings(root, settings);
+
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+  const spec = spawner.spawnCalls[0];
+  assert.equal(spec.binary, '/fake/cloudflared');
+  assert.deepEqual(spec.args, ['tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:13590']);
+  assert.equal(spec.env.TUNNEL_TOKEN_FILE, undefined);
+  assert.equal(readExecutionTunnelState(root).status, 'starting');
+  assert.equal(readBridgeSettings(root).executionRemoteUrl, '');
+
+  const child = spawner.children[0];
+  child.stdout.emit('data', Buffer.from('INF Your quick Tunnel has been created! Visit it at https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  let state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'running');
+  assert.equal(state.url, 'https://first-tunnel.trycloudflare.com');
+  assert.equal(state.lastAutoUrl, 'https://first-tunnel.trycloudflare.com');
+  assert.equal(readBridgeSettings(root).executionRemoteUrl, 'https://first-tunnel.trycloudflare.com');
+
+  // A later URL from a reconnect replaces the old one.
+  child.stdout.emit('data', Buffer.from('INF |  https://second-tunnel.trycloudflare.com  |\n'));
+  await tick();
+  state = readExecutionTunnelState(root);
+  assert.equal(state.url, 'https://second-tunnel.trycloudflare.com');
+  assert.equal(readBridgeSettings(root).executionRemoteUrl, 'https://second-tunnel.trycloudflare.com');
+
+  // Stopping clears an auto-filled remote URL and kills the child.
+  await manager.reconcile({...settings, executionTunnel: 'off'});
+  state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'stopped');
+  assert.equal(state.pid, null);
+  assert.equal(state.url, '');
+  assert.equal(readBridgeSettings(root).executionRemoteUrl, '');
+  assert.equal(spawner.alive.has(child.pid), false);
+  await manager.shutdown();
+});
+
+test('named-token tunnel uses TUNNEL_TOKEN_FILE (never argv) and a fixed https URL', async (t) => {
+  const root = tempRoot(t);
+  const token = 'Z'.repeat(90);
+  writeTunnelToken(root, token);
+  const spawner = makeSpawner();
+  const {manager} = makeManager(root, spawner);
+  const settings = armedSettings({
+    executionTunnel: 'on',
+    executionTunnelProvider: 'named-token',
+    executionTunnelHostname: 'cursor.example.com',
+    executionPort: 13590
+  });
+  writeBridgeSettings(root, settings);
+
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+  const spec = spawner.spawnCalls[0];
+  assert.deepEqual(spec.args, ['tunnel', '--no-autoupdate', 'run']);
+  assert.ok(spec.args.every((arg) => !arg.includes(token)), 'the token never appears in argv');
+  assert.equal(spec.env.TUNNEL_TOKEN_FILE, executionTunnelTokenFile(root));
+  let state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'starting');
+  assert.equal(state.url, 'https://cursor.example.com');
+  assert.equal(readBridgeSettings(root).executionRemoteUrl, 'https://cursor.example.com');
+  const child = spawner.children[0];
+  child.stderr.emit('data', Buffer.from('INF Registered tunnel connection connIndex=0\n'));
+  await tick();
+  state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'running');
+
+  // Port change on a fixed-domain tunnel only warns (route lives in Cloudflare).
+  await manager.reconcile({...settings, executionPort: 13600});
+  await tick();
+  state = readExecutionTunnelState(root);
+  assert.equal(spawner.spawnCalls.length, 1, 'named tunnels do not restart on a local port change');
+  assert.match(state.warning, /13600/);
+  assert.equal(state.status, 'running');
+
+  await manager.shutdown();
+});
+
+test('named-config tunnel runs with --config and cwd at the config directory; missing config is refused', async (t) => {
+  const root = tempRoot(t);
+  const configDir = path.join(root, 'cf');
+  fs.mkdirSync(configDir, {recursive: true});
+  const configPath = path.join(configDir, 'config.yml');
+  fs.writeFileSync(configPath, 'tunnel: demo\ningress:\n  - hostname: cursor.example.com\n    service: http://127.0.0.1:13590\n');
+  const spawner = makeSpawner();
+  const {manager} = makeManager(root, spawner);
+  const settings = armedSettings({
+    executionTunnel: 'on',
+    executionTunnelProvider: 'named-config',
+    executionTunnelHostname: 'cursor.example.com',
+    executionTunnelConfigPath: configPath,
+    executionPort: 13590
+  });
+  writeBridgeSettings(root, settings);
+
+  await manager.reconcile({...settings, executionTunnelConfigPath: path.join(configDir, 'missing.yml')});
+  assert.equal(spawner.spawnCalls.length, 0);
+  assert.match(readExecutionTunnelState(root).lastError, /配置文件不存在/);
+
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+  const spec = spawner.spawnCalls[0];
+  assert.deepEqual(spec.args, ['tunnel', '--no-autoupdate', '--config', configPath, 'run']);
+  assert.equal(spec.cwd, configDir);
+  assert.equal(readExecutionTunnelState(root).url, 'https://cursor.example.com');
+  await manager.shutdown();
+});
+
+test('a crashing tunnel is restarted with backoff and a config change restarts immediately', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const {manager, advance} = makeManager(root, spawner);
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  await manager.reconcile(settings);
+  const first = spawner.children[0];
+  spawner.alive.delete(first.pid);
+  first.emit('exit', 1);
+  let state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'error');
+  assert.equal(state.restarts, 1);
+
+  // Before the backoff elapses nothing is started.
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+  advance(60_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 2, 'restart after the backoff window');
+
+  // Changing the port restarts a quick tunnel right away.
+  const second = spawner.children[1];
+  assert.ok(second);
+  await manager.reconcile({...settings, executionPort: 13650});
+  assert.equal(spawner.spawnCalls.length, 3);
+  assert.ok(spawner.spawnCalls[2].args.includes('http://127.0.0.1:13650'));
+  await manager.shutdown();
+});
+
+test('readExecutionTunnelStatus exposes state without secrets', (t) => {
+  const root = tempRoot(t);
+  writeTunnelToken(root, 'T'.repeat(60));
+  writeBridgeSettings(root, {
+    executionAccessRequired: true,
+    executionAccessKeys: [{id: 'ek_a', key: KEY_A, enabled: true}],
+    executionTunnel: 'on',
+    executionTunnelProvider: 'named-token',
+    executionTunnelHostname: 'cursor.example.com'
+  });
+  const status = readExecutionTunnelStatus({root});
+  assert.equal(status.desired, 'on');
+  assert.equal(status.provider, 'named-token');
+  assert.equal(status.hostname, 'cursor.example.com');
+  assert.equal(status.armed, true);
+  assert.equal(status.tokenSet, true);
+  assert.equal(JSON.stringify(status).includes('T'.repeat(60)), false, 'the token is never returned');
+});
+
+// ---------- control console API ----------
+
+function fakeHome(t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-tunnel-console-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  // createControlServer resolves paths from CURSOR_BRIDGE_HOME (macOS pathsFor
+  // ignores XDG entirely), so the env var is the isolation boundary here.
+  const previousBridgeHome = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = home;
+  t.after(() => {
+    if (previousBridgeHome === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previousBridgeHome;
+  });
+  const root = platform.pathsFor(home).config;
+  fs.mkdirSync(root, {recursive: true});
+  return {home, root};
+}
+
+function request(port, {method = 'GET', path: pathname = '/', headers = {}, body} = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({host: '127.0.0.1', port, path: pathname, method, headers}, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { data += chunk; });
+      res.on('end', () => resolve({status: res.statusCode, headers: res.headers, body: data}));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+async function consoleSession(t, logs = []) {
+  const layout = fakeHome(t);
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: (line) => logs.push(line)});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const page = await request(port, {path: '/'});
+  const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)?.[1];
+  assert.ok(token, 'console token');
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const post = (pathname, body) => request(port, {method: 'POST', path: pathname, headers, body: JSON.stringify(body)});
+  return {layout, port, headers, post};
+}
+
+test('a crash loop backs off exponentially until the tunnel stays up past the grace window', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const {manager, advance} = makeManager(root, spawner);
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  writeBridgeSettings(root, settings);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+
+  // First crash -> 1s backoff.
+  spawner.alive.delete(spawner.children[0].pid);
+  spawner.children[0].emit('exit', 1);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1, 'no restart before the 1s backoff');
+  advance(1100);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 2);
+
+  // Second crash immediately (never reached the grace window) -> 2s backoff.
+  spawner.alive.delete(spawner.children[1].pid);
+  spawner.children[1].emit('exit', 1);
+  advance(1100);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 2, 'second crash must wait 2s, not 1s');
+  advance(1100);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 3);
+
+  // Surviving the grace window resets the backoff for a later crash.
+  advance(9000);
+  await manager.reconcile(settings);
+  spawner.alive.delete(spawner.children[2].pid);
+  spawner.children[2].emit('exit', 1);
+  advance(1100);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 4);
+  await manager.shutdown();
+});
+
+test('shutdown during an in-flight probe never spawns cloudflared afterwards', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  let releaseProbe = null;
+  const manager = createExecutionTunnelManager({
+    root,
+    home: root,
+    spawnTunnel: spawner.spawnTunnel,
+    kill: spawner.kill,
+    isAlive: spawner.isAlive,
+    findBinary: () => ({available: true, path: '/fake/cloudflared', source: 'path'}),
+    probeExecution: () => new Promise((resolve) => { releaseProbe = resolve; }),
+    pickMetricsPort: async () => 0,
+    log: () => {},
+    errorLog: () => {},
+    now: () => 1_000_000,
+    sleep: async () => {}
+  });
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  const running = manager.reconcile(settings);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(typeof releaseProbe, 'function', 'reconcile is waiting on the probe');
+  const stopping = manager.shutdown();
+  releaseProbe(true);
+  await Promise.all([running, stopping]);
+  assert.equal(spawner.spawnCalls.length, 0, 'stopped manager must not spawn after the probe');
+});
+
+test('disabling or removing the last enabled key turns the tunnel intent off', async (t) => {
+  const {layout, post} = await consoleSession(t);
+  const added = JSON.parse((await post('/api/execution-keys', {action: 'add', name: '唯一'})).body);
+  writeBridgeSettings(layout.root, {...readBridgeSettings(layout.root), executionTunnel: 'on'});
+  const disabled = JSON.parse((await post('/api/execution-keys', {action: 'update', id: added.key.id, enabled: false})).body);
+  assert.equal(disabled.settings.executionTunnel, 'off');
+  assert.equal(disabled.settings.executionAccessRequired, true);
+  writeBridgeSettings(layout.root, {...readBridgeSettings(layout.root), executionTunnel: 'on'});
+  const removed = JSON.parse((await post('/api/execution-keys', {action: 'remove', id: added.key.id})).body);
+  assert.equal(removed.settings.executionTunnel, 'off');
+});
+
+test('console settings save refuses a corrupt settings file instead of writing defaults', async (t) => {
+  const {layout, headers, port} = await consoleSession(t);
+  const file = path.join(layout.root, 'bridge-settings.json');
+  fs.writeFileSync(file, '{corrupt');
+  const res = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({executionPort: 13590})});
+  assert.equal(res.status, 400);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{corrupt', 'the corrupt file must stay untouched');
+});
+
+test('console /api/execution-keys manages the multi-key list and never logs key material', async (t) => {
+  const logs = [];
+  const {layout, post, headers, port} = await consoleSession(t, logs);
+
+  const added = await post('/api/execution-keys', {action: 'add', name: '我的手机'});
+  assert.equal(added.status, 200, added.body);
+  const addedBody = JSON.parse(added.body);
+  assert.match(addedBody.key.id, /^ek_[0-9a-f]{12}$/);
+  assert.match(addedBody.key.key, /^[A-Za-z0-9_-]{32}$/);
+  assert.equal(addedBody.key.name, '我的手机');
+  assert.equal(addedBody.key.enabled, true);
+  assert.equal(addedBody.settings.executionAccessRequired, true);
+  assert.equal(addedBody.settings.executionDefaultKeyId, addedBody.key.id);
+  assert.ok(logs.every((line) => !line.includes(addedBody.key.key)), 'generated keys never reach the log');
+  // Saving the generic settings form also logs a redacted view (never the key).
+  const savedSettings = await post('/api/settings', {executionPort: 13590});
+  assert.equal(savedSettings.status, 200);
+  assert.ok(logs.some((line) => line.includes('bridge settings saved:') && line.includes('"key":"***"')), 'saved settings are logged redacted');
+  assert.ok(logs.every((line) => !line.includes(addedBody.key.key)));
+
+  const id = addedBody.key.id;
+  const renamed = await post('/api/execution-keys', {action: 'update', id, name: '改名', enabled: false});
+  assert.equal(renamed.status, 200);
+  const renamedSettings = JSON.parse(renamed.body).settings;
+  assert.equal(renamedSettings.executionAccessKeys[0].name, '改名');
+  assert.equal(renamedSettings.executionAccessKeys[0].enabled, false);
+
+  // Generated keys are never printed by a manual add either.
+  const second = await post('/api/execution-keys', {action: 'add', name: '备用'});
+  const secondBody = JSON.parse(second.body);
+  assert.equal(secondBody.settings.executionAccessKeys.length, 2);
+  assert.ok(logs.every((line) => !line.includes(secondBody.key.key)));
+  assert.equal(secondBody.settings.executionDefaultKeyId, id, 'an existing default is kept');
+
+  const setDefault = await post('/api/execution-keys', {action: 'set-default', id: secondBody.key.id});
+  assert.equal(JSON.parse(setDefault.body).settings.executionDefaultKeyId, secondBody.key.id);
+
+  const regenerated = await post('/api/execution-keys', {action: 'regenerate', id: secondBody.key.id});
+  const regeneratedBody = JSON.parse(regenerated.body);
+  assert.equal(regeneratedBody.settings.executionAccessKeys[1].id, secondBody.key.id);
+  assert.notEqual(regeneratedBody.settings.executionAccessKeys[1].key, secondBody.key.key);
+  assert.ok(logs.every((line) => !line.includes(regeneratedBody.settings.executionAccessKeys[1].key)));
+
+  // Manual key validation.
+  const badKey = await post('/api/execution-keys', {action: 'add', key: 'short'});
+  assert.equal(badKey.status, 400);
+  assert.match(JSON.parse(badKey.body).error, /16–64/);
+  const manual = await post('/api/execution-keys', {action: 'add', key: 'M'.repeat(20)});
+  assert.equal(manual.status, 200);
+  assert.equal(JSON.parse(manual.body).key.key, 'M'.repeat(20));
+
+  // Removing the default key clears the default (resolver falls back to the first enabled key).
+  await post('/api/execution-keys', {action: 'set-default', id: secondBody.key.id});
+  const removed = await post('/api/execution-keys', {action: 'remove', id: secondBody.key.id});
+  const removedSettings = JSON.parse(removed.body).settings;
+  assert.equal(removedSettings.executionDefaultKeyId, '');
+  assert.equal(removedSettings.executionAccessKeys.some((entry) => entry.id === secondBody.key.id), false);
+
+  // Turning access control off also stops the tunnel intent.
+  writeBridgeSettings(layout.root, {...readBridgeSettings(layout.root), executionTunnel: 'on'});
+  const off = await post('/api/execution-keys', {action: 'set-required', required: false});
+  const offSettings = JSON.parse(off.body).settings;
+  assert.equal(offSettings.executionAccessRequired, false);
+  assert.equal(offSettings.executionTunnel, 'off');
+  const missing = await post('/api/execution-keys', {action: 'remove', id: 'ek_missing'});
+  assert.equal(missing.status, 404);
+
+  // Token write/DELETE never echoes the token.
+  const tokenValue = 'Q'.repeat(80);
+  const savedToken = await post('/api/execution-tunnel/token', {token: tokenValue});
+  assert.equal(savedToken.status, 200);
+  assert.equal(savedToken.body.includes(tokenValue), false);
+  assert.equal(hasTunnelToken(layout.root), true);
+  const status = JSON.parse((await request(port, {path: '/api/execution-tunnel', headers})).body);
+  assert.equal(status.tokenSet, true);
+  assert.equal(JSON.stringify(status).includes(tokenValue), false);
+  const cleared = await request(port, {method: 'DELETE', path: '/api/execution-tunnel/token', headers});
+  assert.equal(cleared.status, 200);
+  assert.equal(hasTunnelToken(layout.root), false);
+  assert.equal(JSON.parse((await request(port, {path: '/api/execution-tunnel', headers})).body).tokenSet, false);
+});
+
+test('console tunnel start is refused without a running supervisor and exposes the expected status shape', async (t) => {
+  const {post, headers, port} = await consoleSession(t);
+  const status = JSON.parse((await request(port, {path: '/api/execution-tunnel', headers})).body);
+  assert.equal(status.ok, true);
+  assert.equal(status.desired, 'off');
+  assert.equal(status.status, 'stopped');
+  assert.equal(typeof status.armed, 'boolean');
+  assert.equal(typeof status.tokenSet, 'boolean');
+  assert.ok(status.cloudflared && typeof status.cloudflared.available === 'boolean');
+  assert.ok(status.execution && typeof status.execution.running === 'boolean');
+  assert.equal(status.supervisorRunning, false);
+
+  const start = await post('/api/execution-tunnel/start', {});
+  assert.equal(start.status, 409);
+  assert.equal(JSON.parse(start.body).code, 'supervisor-not-running');
+});

@@ -150,6 +150,15 @@ Rules:
   let executionServiceData = null;
   let executionServiceLoading = false;
   let executionServiceBusy = '';
+  let executionTunnelData = null;
+  // After a tunnel-field edit, background status refreshes must not overwrite
+  // the form with slightly older saved values while the save is in flight.
+  let executionTunnelFormDirtyUntil = 0;
+  let executionTunnelBusy = '';
+  let executionTunnelInstallTimer = null;
+  let executionTunnelPoll = null;
+  let executionKeyPanelOpen = false;
+  let executionRevealKeys = new Set();
   let modelNamesFilled = false;
   let modelNamesLoading = false;
   let modelNamesRetryAt = 0;
@@ -865,69 +874,143 @@ Rules:
 
   // 远程控制 card: the page itself runs on a separate service
   // (control/execution-server.js, bound to 0.0.0.0 by default for LAN access);
-  // the console only stores the local port and the reserved remote link and
-  // opens the configured target in a browser.
+  // the console stores the connection keys, tunnel provider and port, and
+  // opens the configured target (with the default key as a #k= fragment).
   function executionValues(values) {
     const rawPort = Number(values?.executionPort);
     const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 3590;
     const remote = typeof values?.executionRemoteUrl === 'string' ? values.executionRemoteUrl.trim() : '';
-    return {port, remote};
+    const keys = Array.isArray(values?.executionAccessKeys) ? values.executionAccessKeys : [];
+    const required = values?.executionAccessRequired === true;
+    const enabled = keys.filter((entry) => entry && entry.enabled === true);
+    const defaultKey = required ? (enabled.find((entry) => entry.id === values?.executionDefaultKeyId) || enabled[0] || null) : null;
+    const tunnelOn = values?.executionTunnel === 'on';
+    const provider = ['quick', 'named-token', 'named-config'].includes(values?.executionTunnelProvider) ? values.executionTunnelProvider : 'quick';
+    const hostname = typeof values?.executionTunnelHostname === 'string' ? values.executionTunnelHostname : '';
+    const configPath = typeof values?.executionTunnelConfigPath === 'string' ? values.executionTunnelConfigPath : '';
+    return {port, remote, keys, required, enabled, defaultKey, tunnelOn, provider, hostname, configPath};
+  }
+
+  function executionUrlValidHttps(value) {
+    if (!value) return false;
+    try { return new URL(value).protocol === 'https:'; } catch { return false; }
+  }
+
+  function executionWithKey(url, values, overrideKey = null) {
+    const key = overrideKey || executionValues(values).defaultKey;
+    if (!key) return url;
+    try {
+      const parsed = new URL(url);
+      parsed.hash = `k=${key.key}`;
+      return parsed.toString();
+    } catch { return url; }
+  }
+
+  function executionBaseLink(values) {
+    const state = executionValues(values);
+    if (executionUrlValidHttps(state.remote)) return state.remote;
+    const lanUrls = Array.isArray(executionServiceData?.lanUrls) ? executionServiceData.lanUrls.filter(Boolean) : [];
+    if (lanUrls.length) return lanUrls[0];
+    return `http://127.0.0.1:${state.port}/`;
   }
 
   function applyExecutionSettings(values, {force = false} = {}) {
-    const {port, remote} = executionValues(values);
+    const state = executionValues(values);
     const card = $('executionCard');
-    const state = $('executionState');
-    if (state) {
-      const label = remote ? '公网链接已预留' : '';
-      state.textContent = label ? (card?.open ? label : `${label} · 展开编辑`) : '';
-      state.hidden = !state.textContent;
+    const summary = $('executionState');
+    if (summary) {
+      let label = '';
+      if (state.tunnelOn) label = '公网隧道已开启';
+      else if (state.remote) label = '已配置公网入口';
+      summary.textContent = label ? (card?.open ? label : `${label} · 展开编辑`) : '';
+      summary.hidden = !summary.textContent;
     }
     const openButton = $('executionOpen');
     if (openButton) {
-      const betaNote = 'Beta：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现';
-      openButton.title = remote
-        ? `在浏览器打开预留的公网远程控制链接：${remote}（${betaNote}）`
-        : `在浏览器打开远程控制页：http://127.0.0.1:${port}/（${betaNote}）`;
+      openButton.title = state.remote
+        ? `在浏览器打开远程控制页：${state.remote}`
+        : `在浏览器打开远程控制页：http://127.0.0.1:${state.port}/`;
     }
     const localHint = $('executionLocalHint');
-    if (localHint && executionServiceData && Number(executionServiceData.port) !== port) {
-      localHint.textContent = `输入端口 ${port} 尚未生效：保存后点「重启服务」切换到新端口`;
+    if (localHint && executionServiceData && Number(executionServiceData.port) !== state.port) {
+      localHint.textContent = `输入端口 ${state.port} 尚未生效：保存后点「重启服务」切换到新端口`;
     }
     if (force || !executionDirty) {
       const portInput = $('executionPort');
-      if (portInput && (force || document.activeElement !== portInput)) portInput.value = String(port);
+      if (portInput && (force || document.activeElement !== portInput)) portInput.value = String(state.port);
+      if (force || document.activeElement !== $('executionRemoteUrl')) {
+        const remoteInput = $('executionRemoteUrl');
+        if (remoteInput) remoteInput.value = state.remote;
+      }
       const remoteInput = $('executionRemoteUrl');
-      if (remoteInput && (force || document.activeElement !== remoteInput)) remoteInput.value = remote;
+      if (remoteInput) remoteInput.disabled = state.tunnelOn;
+      const tunnelFormProtected = !force && Date.now() < executionTunnelFormDirtyUntil;
+      const providerSelect = $('executionTunnelProvider');
+      if (!tunnelFormProtected && providerSelect && (force || document.activeElement !== providerSelect)) providerSelect.value = state.provider;
+      const hostInput = $('executionTunnelHostname');
+      if (!tunnelFormProtected && hostInput && (force || document.activeElement !== hostInput)) hostInput.value = state.hostname;
+      const configInput = $('executionTunnelConfigPath');
+      if (!tunnelFormProtected && configInput && (force || document.activeElement !== configInput)) configInput.value = state.configPath;
     }
+    applyExecutionTunnelFields(values);
+    renderExecutionKeys(values);
+    if (executionServiceData && $('executionCard')?.open) renderExecutionService(executionServiceData);
   }
 
-  async function saveExecutionSettings() {
+  async function saveExecutionSettings({silent = false} = {}) {
     const hint = $('executionHint');
     const port = Number($('executionPort')?.value);
-    const remote = $('executionRemoteUrl')?.value.trim() || '';
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
       if (hint) hint.textContent = '服务端口需为 1024–65535 的整数';
-      return;
+      return false;
     }
-    if (remote && (!/^https?:\/\/\S+$/i.test(remote) || remote.length > 500)) {
-      if (hint) hint.textContent = '公网远程控制链接需为 http:// 或 https:// 开头的地址（≤500 字符）';
-      return;
+    const current = lastOverview?.settings?.values || {};
+    const tunnelOn = current.executionTunnel === 'on';
+    const remote = tunnelOn ? '' : ($('executionRemoteUrl')?.value.trim() || '');
+    if (remote && (!executionUrlValidHttps(remote) || remote.length > 500)) {
+      if (hint) hint.textContent = '公网远程控制链接需为 https:// 开头的地址（≤500 字符）';
+      return false;
     }
+    const payload = {
+      executionPort: port,
+      executionTunnelProvider: $('executionTunnelProvider')?.value || 'quick',
+      executionTunnelHostname: $('executionTunnelHostname')?.value.trim() || '',
+      executionTunnelConfigPath: $('executionTunnelConfigPath')?.value.trim() || ''
+    };
+    if (!tunnelOn) payload.executionRemoteUrl = remote;
     const button = $('executionSave');
     if (button) button.disabled = true;
     try {
-      const result = await api('/api/settings', {method: 'POST', body: {executionPort: port, executionRemoteUrl: remote}});
+      const result = await api('/api/settings', {method: 'POST', body: payload});
       if (lastOverview?.settings) lastOverview.settings.values = result.settings;
       executionDirty = false;
       applyExecutionSettings(result.settings, {force: true});
-      if (hint) hint.textContent = '已保存；若服务正在运行，点「重启服务」切换到新端口';
+      if (hint) hint.textContent = silent ? '' : '已保存；若服务正在运行，点「重启服务」切换到新端口';
       loadStatus({quiet: true});
-      if ($('executionCard')?.open) loadExecutionService({quiet: true});
+      if ($('executionCard')?.open) { loadExecutionService({quiet: true}); loadExecutionTunnel({quiet: true}); }
+      return true;
     } catch (error) {
       if (hint) hint.textContent = `保存失败：${error.message}`;
+      return false;
     } finally {
       if (button) button.disabled = false;
+    }
+  }
+
+  async function saveExecutionTunnelField(patch) {
+    const hint = $('executionTunnelHint');
+    try {
+      const result = await api('/api/settings', {method: 'POST', body: patch});
+      if (lastOverview?.settings) lastOverview.settings.values = result.settings;
+      executionTunnelFormDirtyUntil = 0;
+      applyExecutionSettings(result.settings, {force: true});
+      applyExecutionTunnelFields(result.settings);
+      renderExecutionKeys(result.settings);
+      if ($('executionCard')?.open) loadExecutionTunnel({quiet: true});
+      return result.settings;
+    } catch (error) {
+      if (hint) { hint.hidden = false; hint.textContent = `保存失败：${error.message}`; }
+      return null;
     }
   }
 
@@ -935,7 +1018,7 @@ Rules:
   // 由桥接后台监管进程托管，控制台只记录意图并等待状态文件/健康检查。
   let executionQrTarget = '';
 
-  function renderExecutionQr(url) {
+  function renderExecutionQr(url, captionText = '手机扫码访问') {
     const wrap = $('executionQrWrap');
     const box = $('executionQr');
     if (!wrap || !box) return;
@@ -983,7 +1066,7 @@ Rules:
       box.append(svg);
       box.title = `手机扫码打开 ${url}`;
       const caption = $('executionQrCaption');
-      if (caption) caption.textContent = '手机扫码访问';
+      if (caption) caption.textContent = captionText;
       wrap.hidden = false;
       executionQrTarget = url;
     } catch {
@@ -1061,18 +1144,50 @@ Rules:
     if (metaNode) metaNode.textContent = meta;
     const localHint = $('executionLocalHint');
     if (localHint) localHint.textContent = detail;
+    const values = lastOverview?.settings?.values || {};
     const access = $('executionAccess');
     if (access) access.hidden = false;
     const localUrlNode = $('executionLocalUrl');
-    if (localUrlNode) localUrlNode.textContent = `http://127.0.0.1:${port}/`;
+    if (localUrlNode) localUrlNode.textContent = executionWithKey(`http://127.0.0.1:${port}/`, values);
     const lanUrlNode = $('executionLanUrl');
     if (lanUrlNode) {
       const hasLan = lanUrls.length > 0;
-      lanUrlNode.textContent = hasLan ? lanUrls.join('  ·  ') : '未检测到可用局域网 IPv4 地址';
+      lanUrlNode.textContent = hasLan ? lanUrls.map((url) => executionWithKey(url, values)).join('  ·  ') : '未检测到可用局域网 IPv4 地址';
       lanUrlNode.dataset.empty = hasLan ? '0' : '1';
       lanUrlNode.title = hasLan ? lanUrls.join('\n') : '请确认已连接 Wi-Fi 或有线局域网';
     }
-    renderExecutionQr(running && lanUrls.length ? lanUrls[0] : '');
+    const publicLine = $('executionPublicLine');
+    const publicUrlNode = $('executionPublicUrl');
+    const remote = executionValues(values).remote;
+    const hasRemote = executionUrlValidHttps(remote);
+    if (publicLine && publicUrlNode) {
+      publicLine.hidden = !hasRemote;
+      publicUrlNode.textContent = hasRemote ? executionWithKey(remote, values) : '—';
+    }
+    // QR target: the public entry first (reachable from anywhere), else the
+    // first LAN address; both carry the default connection key as #k=.
+    let qrTarget = '';
+    let qrCaption = '手机扫码访问';
+    let qrTooLong = false;
+    if (running) {
+      if (hasRemote) {
+        qrCaption = '手机扫码访问（公网）';
+        qrTarget = executionWithKey(remote, values);
+      } else if (lanUrls.length) {
+        qrCaption = '手机扫码访问（局域网）';
+        qrTarget = executionWithKey(lanUrls[0], values);
+      }
+    }
+    if (qrTarget && new TextEncoder().encode(qrTarget).length > 213) {
+      qrTooLong = true;
+      qrTarget = '';
+    }
+    const qrNote = $('executionQrNote');
+    if (qrNote) {
+      qrNote.hidden = !qrTooLong;
+      qrNote.textContent = qrTooLong ? '链接过长，无法生成二维码；请改用复制链接。' : '';
+    }
+    renderExecutionQr(qrTarget, qrCaption);
     if (start) {
       start.disabled = Boolean(busy) || running || supervisorDown;
       start.title = supervisorDown ? '请先启动桥接后台服务' : '';
@@ -1097,6 +1212,7 @@ Rules:
     try {
       const data = await api('/api/execution-service');
       renderExecutionService(data);
+      if ($('executionCard')?.open) loadExecutionTunnel({quiet: true});
     } catch (error) {
       const stateNode = $('executionServiceState');
       const cardNode = $('executionStatusCard');
@@ -1154,6 +1270,525 @@ Rules:
 
   function restartExecutionServiceAction() {
     return executionServiceAction('restart');
+  }
+
+  // ---------- connection keys (multi-key list, default key, revoke on disable/delete) ----------
+  function renderExecutionKeys(values) {
+    const state = executionValues(values);
+    const summary = $('executionKeySummary');
+    const empty = $('executionKeyEmpty');
+    const manage = $('executionKeyManage');
+    const panel = $('executionKeyPanel');
+    const list = $('executionKeyList');
+    const toggle = $('executionAccessRequired');
+    if (!summary || !empty || !list) return;
+    const enabledCount = state.enabled.length;
+    if (!state.required) summary.textContent = state.keys.length ? '访问控制已关闭' : '未启用';
+    else if (!enabledCount) summary.textContent = '没有可用密钥（所有访问会被拒绝）';
+    else summary.textContent = `已启用 · ${enabledCount} 个可用${state.defaultKey ? ` · 默认：${state.defaultKey.name || '未命名设备'}` : ''}`;
+    empty.hidden = enabledCount > 0;
+    if (manage) {
+      manage.hidden = state.keys.length === 0;
+      manage.textContent = executionKeyPanelOpen ? '收起 ▴' : '管理 ▾';
+    }
+    const showPanel = executionKeyPanelOpen && state.keys.length > 0;
+    if (panel) panel.hidden = !showPanel;
+    if (toggle) toggle.checked = state.required;
+    list.textContent = '';
+    if (!showPanel) return;
+    for (const entry of state.keys) list.append(buildExecutionKeyRow(entry, state));
+  }
+
+  function buildExecutionKeyRow(entry, state) {
+    const row = document.createElement('div');
+    row.className = 'execution-key-row';
+    row.dataset.id = entry.id;
+    row.dataset.disabled = entry.enabled ? '0' : '1';
+    const head = document.createElement('div');
+    head.className = 'execution-key-head';
+    const name = document.createElement('span');
+    name.className = 'execution-key-name';
+    name.textContent = entry.name || '未命名设备';
+    head.append(name);
+    if (state.defaultKey && state.defaultKey.id === entry.id) {
+      const badge = document.createElement('span');
+      badge.className = 'execution-key-badge';
+      badge.textContent = '默认';
+      head.append(badge);
+    }
+    if (!entry.enabled) {
+      const off = document.createElement('span');
+      off.className = 'execution-key-off';
+      off.textContent = '已禁用';
+      head.append(off);
+    }
+    const toggleLabel = document.createElement('label');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = entry.enabled === true;
+    checkbox.dataset.action = 'toggle';
+    checkbox.dataset.id = entry.id;
+    checkbox.setAttribute('aria-label', `${entry.name || '未命名设备'} 启用`);
+    toggleLabel.append(checkbox, document.createTextNode(entry.enabled ? ' 启用' : ' 禁用'));
+    head.append(toggleLabel);
+    row.append(head);
+
+    const secretLine = document.createElement('div');
+    secretLine.className = 'execution-key-secret';
+    const code = document.createElement('code');
+    code.textContent = executionRevealKeys.has(entry.id) ? entry.key : '••••••••••••••••';
+    secretLine.append(code);
+    const reveal = document.createElement('button');
+    reveal.type = 'button';
+    reveal.className = 'ghost';
+    reveal.dataset.action = 'reveal';
+    reveal.dataset.id = entry.id;
+    reveal.textContent = executionRevealKeys.has(entry.id) ? '隐藏' : '显示';
+    secretLine.append(reveal);
+    const copyKey = document.createElement('button');
+    copyKey.type = 'button';
+    copyKey.className = 'ghost';
+    copyKey.dataset.action = 'copy-key';
+    copyKey.dataset.id = entry.id;
+    copyKey.textContent = '复制密钥';
+    secretLine.append(copyKey);
+    row.append(secretLine);
+
+    const actions = document.createElement('div');
+    actions.className = 'execution-key-actions';
+    const addAction = (action, labelText) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ghost';
+      button.dataset.action = action;
+      button.dataset.id = entry.id;
+      button.textContent = labelText;
+      actions.append(button);
+    };
+    addAction('copy-link', '复制链接');
+    if (!state.defaultKey || state.defaultKey.id !== entry.id) addAction('set-default', '设为默认');
+    addAction('regenerate', '重新生成');
+    addAction('delete', '删除');
+    row.append(actions);
+    return row;
+  }
+
+  async function executionKeysAction(payload, {message = ''} = {}) {
+    const hint = $('executionHint');
+    try {
+      const result = await api('/api/execution-keys', {method: 'POST', body: payload});
+      if (lastOverview?.settings) lastOverview.settings.values = result.settings;
+      applyExecutionSettings(result.settings, {force: true});
+      if (hint && message) hint.textContent = message;
+      loadStatus({quiet: true});
+      if ($('executionCard')?.open) {
+        loadExecutionService({quiet: true});
+        loadExecutionTunnel({quiet: true});
+      }
+      return result;
+    } catch (error) {
+      if (hint) hint.textContent = `操作失败：${error.message}`;
+      return null;
+    }
+  }
+
+  async function handleExecutionKeyClick(event) {
+    const target = event.target.closest?.('button[data-action]');
+    if (!target) return;
+    const action = target.dataset.action;
+    const id = target.dataset.id;
+    const values = lastOverview?.settings?.values || {};
+    const keys = Array.isArray(values.executionAccessKeys) ? values.executionAccessKeys : [];
+    const entry = keys.find((item) => item.id === id);
+    if (!entry) return;
+    if (action === 'reveal') {
+      if (executionRevealKeys.has(id)) executionRevealKeys.delete(id);
+      else executionRevealKeys.add(id);
+      renderExecutionKeys(values);
+      return;
+    }
+    if (action === 'copy-key') {
+      await copyExecutionText(entry.key, '密钥已复制');
+      return;
+    }
+    if (action === 'copy-link') {
+      await copyExecutionText(executionWithKey(executionBaseLink(values), values, entry), '链接已复制');
+      return;
+    }
+    if (action === 'set-default') {
+      await executionKeysAction({action: 'set-default', id}, {message: '已设为默认密钥'});
+      return;
+    }
+    if (action === 'regenerate') {
+      const confirmed = await confirmExecutionAction({
+        title: '重新生成密钥',
+        text: `将为「${entry.name || '未命名设备'}」生成新的连接密钥；旧密钥和已登录设备立即失效。`,
+        confirmLabel: '重新生成'
+      });
+      if (!confirmed) return;
+      executionRevealKeys.delete(id);
+      await executionKeysAction({action: 'regenerate', id}, {message: '已重新生成密钥'});
+      return;
+    }
+    if (action === 'delete') {
+      const confirmed = await confirmExecutionAction({
+        title: '删除连接密钥',
+        text: `删除「${entry.name || '未命名设备'}」后，该设备立即无法访问。`,
+        confirmLabel: '删除'
+      });
+      if (!confirmed) return;
+      executionRevealKeys.delete(id);
+      await executionKeysAction({action: 'remove', id}, {message: '已删除密钥'});
+    }
+  }
+
+  async function handleExecutionKeyChange(event) {
+    const box = event.target.closest?.('input[data-action="toggle"]');
+    if (!box) return;
+    const result = await executionKeysAction({action: 'update', id: box.dataset.id, enabled: box.checked}, {
+      message: box.checked ? '已启用密钥' : '已禁用密钥'
+    });
+    if (!result) {
+      box.checked = !box.checked;
+      return;
+    }
+    if (!box.checked) {
+      const enabled = (result.settings.executionAccessKeys || []).filter((entry) => entry.enabled).length;
+      if (enabled === 0) {
+        const hint = $('executionHint');
+        if (hint) hint.textContent = result.settings.executionTunnel === 'off' ? '已禁用最后一个密钥；公网隧道已停止' : '已禁用密钥';
+      }
+    }
+  }
+
+  async function addExecutionKey({name = '', key = ''} = {}) {
+    const result = await executionKeysAction({action: 'add', name, key}, {message: '已新增连接密钥'});
+    if (!result) return;
+    executionKeyPanelOpen = true;
+    if ($('executionKeyName')) $('executionKeyName').value = '';
+    if ($('executionKeyManual')) $('executionKeyManual').value = '';
+    renderExecutionKeys(lastOverview?.settings?.values || {});
+  }
+
+  function toggleExecutionKeyPanel() {
+    executionKeyPanelOpen = !executionKeyPanelOpen;
+    renderExecutionKeys(lastOverview?.settings?.values || {});
+  }
+
+  async function handleAccessRequiredChange(event) {
+    const box = event.target;
+    const want = Boolean(box.checked);
+    if (!want) {
+      const confirmed = await confirmExecutionAction({
+        title: '关闭连接密钥校验',
+        text: '关闭后，任何能访问远程控制页的人都能查看并控制会话；公网隧道会一并停止。',
+        confirmLabel: '关闭校验'
+      });
+      if (!confirmed) {
+        box.checked = true;
+        return;
+      }
+    }
+    const result = await executionKeysAction({action: 'set-required', required: want}, {
+      message: want ? '已启用连接密钥校验' : '已关闭连接密钥校验，隧道已停止'
+    });
+    if (!result) box.checked = !want;
+  }
+
+  // ---------- public tunnel (quick / fixed domain token / fixed domain local config) ----------
+  function executionTunnelHelpSteps(provider) {
+    if (provider === 'named-token') {
+      return [
+        '在 Cloudflare Zero Trust 后台创建命名隧道，复制 Token，填入上方并点「保存 Token」。',
+        '为该隧道添加 Public Hostname（如 cursor.example.com），Service 选择 HTTP 并填写上方回源地址。',
+        '在上方填写主机名，然后点「开启远程访问」。'
+      ];
+    }
+    if (provider === 'named-config') {
+      return [
+        '在本机完成 cloudflared tunnel login → tunnel create → tunnel route dns。',
+        '在 config.yml 的 ingress 中把 hostname 指向上方回源地址（service: http://127.0.0.1:<端口>）。',
+        '在上方填写主机名与 config.yml 路径，然后点「开启远程访问」。'
+      ];
+    }
+    return [
+      '快速隧道无需账号，点击「开启远程访问」后自动分配 https://<随机>.trycloudflare.com 地址。',
+      '隧道重启后地址会变化，手机需要重新扫码。',
+      '需要固定地址时，可改用固定域名（Token 或本地配置）。'
+    ];
+  }
+
+  function applyExecutionTunnelFields(values) {
+    const state = executionValues(values);
+    const provider = $('executionTunnelProvider');
+    if (provider && provider.value !== state.provider && Date.now() >= executionTunnelFormDirtyUntil) provider.value = state.provider;
+    const named = state.provider !== 'quick';
+    const namedFields = $('executionTunnelNamedFields');
+    if (namedFields) namedFields.hidden = !named;
+    const tokenRow = $('executionTunnelTokenRow');
+    if (tokenRow) tokenRow.hidden = state.provider !== 'named-token';
+    const configRow = $('executionTunnelConfigRow');
+    if (configRow) configRow.hidden = state.provider !== 'named-config';
+    const originWrap = $('executionTunnelOriginWrap');
+    if (originWrap) originWrap.hidden = !named;
+    const origin = $('executionTunnelOrigin');
+    if (origin) origin.textContent = `http://127.0.0.1:${state.port}`;
+    const remoteInput = $('executionRemoteUrl');
+    if (remoteInput) remoteInput.disabled = state.tunnelOn;
+    const helpList = $('executionTunnelHelpList');
+    if (helpList) {
+      helpList.textContent = '';
+      for (const text of executionTunnelHelpSteps(state.provider)) {
+        const li = document.createElement('li');
+        li.textContent = text;
+        helpList.append(li);
+      }
+    }
+    const tokenState = $('executionTunnelTokenState');
+    const tokenClear = $('executionTunnelTokenClear');
+    const tokenInput = $('executionTunnelToken');
+    const tokenSet = Boolean(executionTunnelData?.tokenSet);
+    if (tokenState) tokenState.textContent = tokenSet ? 'Token 已保存（留空保持不变）' : '尚未保存 Token';
+    if (tokenInput) tokenInput.placeholder = tokenSet ? '已保存（留空保持不变）' : 'cloudflared 命名隧道 Token';
+    if (tokenClear) tokenClear.hidden = !tokenSet;
+  }
+
+  function renderExecutionTunnel(data) {
+    if (data) executionTunnelData = data;
+    const info = data || executionTunnelData || {};
+    const stateNode = $('executionTunnelState');
+    const hint = $('executionTunnelHint');
+    const warning = $('executionTunnelWarning');
+    const start = $('executionTunnelStart');
+    const stop = $('executionTunnelStop');
+    const restart = $('executionTunnelRestart');
+    const install = $('executionTunnelInstall');
+    if (!stateNode) return;
+    const values = lastOverview?.settings?.values || {};
+    const state = executionValues(values);
+    const status = String(info.status || 'stopped');
+    const desiredOn = info.desired === 'on';
+    const busy = executionTunnelBusy;
+    const labels = {stopped: '未开启', waiting: '等待执行服务', starting: '启动中…', running: '运行中', error: '启动失败'};
+    stateNode.textContent = desiredOn ? (labels[status] || status) : '未开启';
+    const armed = info.armed === undefined ? (state.required && state.enabled.length > 0) : info.armed === true;
+    const cloudflared = info.cloudflared || {};
+    const installing = Boolean(info.install?.running);
+    const execRunning = Boolean(info.execution?.running);
+    if (start) {
+      start.hidden = desiredOn;
+      const reasons = [];
+      if (!armed) reasons.push('请先添加并启用连接密钥');
+      if (!execRunning) reasons.push('执行服务尚未运行（开启时会自动启动）');
+      if (cloudflared.available === false) reasons.push('未检测到 cloudflared');
+      start.disabled = Boolean(busy) || !armed || cloudflared.available === false;
+      start.title = reasons.join('；');
+      start.textContent = busy === 'start' ? '开启中…' : '开启远程访问';
+    }
+    if (stop) {
+      stop.hidden = !desiredOn;
+      stop.disabled = Boolean(busy);
+      stop.textContent = busy === 'stop' ? '停止中…' : '停止隧道';
+    }
+    if (restart) {
+      restart.hidden = !desiredOn;
+      restart.disabled = Boolean(busy);
+      restart.textContent = busy === 'restart' ? '重启中…' : '重启隧道';
+    }
+    if (install) {
+      const missing = cloudflared.available === false;
+      install.hidden = !(missing || installing || info.install?.error);
+      install.disabled = installing || Boolean(busy);
+      install.textContent = installing ? '安装 cloudflared 中…' : '安装 cloudflared';
+    }
+    const messages = [];
+    if (info.lastError) messages.push(info.lastError);
+    if (info.install?.error) messages.push(`cloudflared 安装失败：${info.install.error}`);
+    if (!armed && !desiredOn) messages.push('先在上方「连接密钥」新增并启用密钥，才能开启公网隧道');
+    if (cloudflared.available === false && !desiredOn && !info.install?.error) messages.push('未检测到 cloudflared：点「安装 cloudflared」自动下载并校验');
+    if (hint) {
+      hint.hidden = messages.length === 0;
+      hint.textContent = messages.join(' · ');
+    }
+    if (warning) {
+      warning.hidden = !info.warning;
+      warning.textContent = info.warning || '';
+    }
+    const origin = $('executionTunnelOrigin');
+    if (origin) origin.textContent = `http://127.0.0.1:${Number(info.execution?.port) || state.port}`;
+    applyExecutionTunnelFields(values);
+    if (installing && !executionTunnelInstallTimer) {
+      executionTunnelInstallTimer = setTimeout(() => {
+        executionTunnelInstallTimer = null;
+        if ($('executionCard')?.open) loadExecutionTunnel({quiet: true});
+      }, 2000);
+    }
+  }
+
+  async function loadExecutionTunnel({quiet = true} = {}) {
+    try {
+      const data = await api('/api/execution-tunnel');
+      renderExecutionTunnel(data);
+      if (!quiet) notice('已刷新隧道状态', 'ok');
+    } catch (error) {
+      const hint = $('executionTunnelHint');
+      if (hint) {
+        hint.hidden = false;
+        hint.textContent = `读取隧道状态失败：${error.message}`;
+      }
+    }
+  }
+
+  async function executionTunnelAction(kind) {
+    if (executionTunnelBusy) return;
+    const hint = $('executionTunnelHint');
+    executionTunnelBusy = kind;
+    renderExecutionTunnel(executionTunnelData || {});
+    if (hint) {
+      hint.hidden = false;
+      hint.textContent = kind === 'start' ? '正在开启隧道…' : kind === 'stop' ? '正在停止隧道…' : kind === 'restart' ? '正在重启隧道…' : '正在安装 cloudflared…';
+    }
+    try {
+      if (kind === 'install') {
+        await api('/api/execution-tunnel/install', {method: 'POST', body: {}});
+        executionTunnelBusy = '';
+        loadExecutionTunnel({quiet: true});
+        return;
+      }
+      if (kind === 'start') {
+        const values = lastOverview?.settings?.values || {};
+        if (values.executionTunnel !== 'on' && String(values.executionRemoteUrl || '').trim()) {
+          const confirmed = await confirmExecutionAction({
+            title: '开启托管隧道',
+            text: '开启托管隧道会替换当前手动填写的公网远程链接（原地址将被清除）。',
+            confirmLabel: '继续开启'
+          });
+          if (!confirmed) {
+            executionTunnelBusy = '';
+            renderExecutionTunnel(executionTunnelData || {});
+            if (hint) { hint.hidden = true; hint.textContent = ''; }
+            return;
+          }
+        }
+        const provider = $('executionTunnelProvider')?.value || 'quick';
+        const hostname = $('executionTunnelHostname')?.value.trim() || '';
+        const configPath = $('executionTunnelConfigPath')?.value.trim() || '';
+        if (provider !== values.executionTunnelProvider || hostname !== (values.executionTunnelHostname || '') || configPath !== (values.executionTunnelConfigPath || '')) {
+          const saved = await saveExecutionTunnelField({executionTunnelProvider: provider, executionTunnelHostname: hostname, executionTunnelConfigPath: configPath});
+          if (!saved) {
+            executionTunnelBusy = '';
+            return;
+          }
+        }
+      }
+      const data = await api(`/api/execution-tunnel/${kind}`, {method: 'POST', body: {}});
+      executionTunnelBusy = '';
+      renderExecutionTunnel(data);
+      if (hint) {
+        hint.hidden = true;
+        hint.textContent = '';
+      }
+      loadExecutionTunnel({quiet: true});
+      loadExecutionService({quiet: true});
+      loadStatus({quiet: true});
+    } catch (error) {
+      executionTunnelBusy = '';
+      if (hint) {
+        hint.hidden = false;
+        hint.textContent = String(error?.message || error);
+      }
+      loadExecutionTunnel({quiet: true});
+    }
+  }
+
+  async function saveExecutionTunnelToken() {
+    const input = $('executionTunnelToken');
+    const hint = $('executionTunnelHint');
+    const token = input?.value.trim() || '';
+    if (!token) {
+      if (hint) { hint.hidden = false; hint.textContent = '请输入命名隧道 Token'; }
+      return;
+    }
+    try {
+      await api('/api/execution-tunnel/token', {method: 'POST', body: {token}});
+      if (input) input.value = '';
+      if (hint) { hint.hidden = false; hint.textContent = 'Token 已保存'; }
+      loadExecutionTunnel({quiet: true});
+    } catch (error) {
+      if (hint) { hint.hidden = false; hint.textContent = `保存 Token 失败：${error.message}`; }
+    }
+  }
+
+  async function clearExecutionTunnelToken() {
+    const hint = $('executionTunnelHint');
+    try {
+      await api('/api/execution-tunnel/token', {method: 'DELETE'});
+      if (hint) { hint.hidden = false; hint.textContent = 'Token 已清除'; }
+      loadExecutionTunnel({quiet: true});
+    } catch (error) {
+      if (hint) { hint.hidden = false; hint.textContent = `清除 Token 失败：${error.message}`; }
+    }
+  }
+
+  function confirmExecutionAction({title = '确认', text = '', hint = '', confirmLabel = '确认'} = {}) {
+    const dialog = $('executionConfirmDialog');
+    if (!dialog || typeof dialog.showModal !== 'function') return Promise.resolve(true);
+    const titleNode = $('executionConfirmTitle');
+    const hintNode = $('executionConfirmHint');
+    const textNode = $('executionConfirmText');
+    const okNode = $('executionConfirmOk');
+    const cancelNode = $('executionConfirmCancel');
+    if (!titleNode || !hintNode || !textNode || !okNode || !cancelNode) return Promise.resolve(true);
+    titleNode.textContent = title;
+    hintNode.textContent = hint;
+    textNode.textContent = text;
+    okNode.textContent = confirmLabel;
+    return new Promise((resolve) => {
+      const done = (value) => {
+        cancelNode.removeEventListener('click', onCancel);
+        okNode.removeEventListener('click', onOk);
+        dialog.removeEventListener('cancel', onCancel);
+        if (dialog.open) dialog.close();
+        resolve(value);
+      };
+      const onCancel = () => done(false);
+      const onOk = () => done(true);
+      cancelNode.addEventListener('click', onCancel);
+      okNode.addEventListener('click', onOk);
+      dialog.addEventListener('cancel', onCancel);
+      dialog.showModal();
+    });
+  }
+
+  async function copyExecutionText(text, message = '已复制') {
+    const hint = $('executionHint');
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.append(area);
+        area.select();
+        document.execCommand('copy');
+        area.remove();
+      }
+      if (hint) {
+        hint.textContent = message;
+        setTimeout(() => {
+          if (hint.textContent === message) hint.textContent = '';
+        }, 1500);
+      }
+    } catch {
+      if (hint) hint.textContent = '复制失败，请手动选择文本复制';
+    }
+  }
+
+  function openRemoteDocs() {
+    const dialog = $('remoteDocsDialog');
+    if (dialog && typeof dialog.showModal === 'function') dialog.showModal();
   }
 
   function fillAgentReview(value) {
@@ -4416,16 +5051,12 @@ Rules:
       const button = $('executionOpen');
       button.disabled = true;
       try {
-        const values = lastOverview?.settings?.values || {};
-        const hasRemote = Boolean(String(values.executionRemoteUrl || '').trim());
-        if (!hasRemote) {
-          // One click should work: start the standalone service when needed,
-          // then hand the target URL to the browser.
-          const status = await api('/api/execution-service');
-          if (!status.running) {
-            const started = await api('/api/execution-service/start', {method: 'POST', body: {}});
-            if ($('executionCard')?.open) renderExecutionService(started);
-          }
+        // One click should work: start the standalone service when needed
+        // (remote links need it too), then hand the target URL to the browser.
+        const status = await api('/api/execution-service');
+        if (!status.running) {
+          const started = await api('/api/execution-service/start', {method: 'POST', body: {}});
+          if ($('executionCard')?.open) renderExecutionService(started);
         }
         await api('/api/open', {method: 'POST', body: {target: 'execution'}});
       } catch (error) {
@@ -4438,12 +5069,81 @@ Rules:
     $('executionCard')?.addEventListener('toggle', () => {
       executionDirty = false;
       applyExecutionSettings(lastOverview?.settings?.values, {force: true});
-      if ($('executionCard')?.open) loadExecutionService({quiet: true});
+      if ($('executionCard')?.open) {
+        loadExecutionService({quiet: true});
+        loadExecutionTunnel({quiet: true});
+        if (!executionTunnelPoll) {
+          executionTunnelPoll = setInterval(() => {
+            if ($('executionCard')?.open) {
+              loadExecutionTunnel({quiet: true});
+            } else {
+              clearInterval(executionTunnelPoll);
+              executionTunnelPoll = null;
+            }
+          }, 4000);
+        }
+      }
     });
     $('executionStart')?.addEventListener('click', startExecutionServiceAction);
     $('executionStop')?.addEventListener('click', stopExecutionServiceAction);
     $('executionRestart')?.addEventListener('click', restartExecutionServiceAction);
-    $('executionRefresh')?.addEventListener('click', () => loadExecutionService({quiet: false}));
+    $('executionRefresh')?.addEventListener('click', () => {
+      loadExecutionService({quiet: false});
+      loadExecutionTunnel({quiet: false});
+    });
+    $('executionDocs')?.addEventListener('click', (event) => {
+      // The button lives inside <summary>; stop the card from toggling.
+      event.preventDefault();
+      event.stopPropagation();
+      openRemoteDocs();
+    });
+    $('remoteDocsClose')?.addEventListener('click', () => $('remoteDocsDialog')?.close());
+    $('remoteDocsOk')?.addEventListener('click', () => $('remoteDocsDialog')?.close());
+    $('remoteDocsExternal')?.addEventListener('click', async () => {
+      try {
+        await api('/api/open', {method: 'POST', body: {target: 'docs-remote'}});
+      } catch (error) {
+        notice(`打开完整说明失败：${error.message}`, 'error');
+      }
+    });
+    $('executionKeyManage')?.addEventListener('click', toggleExecutionKeyPanel);
+    $('executionKeyAddQuick')?.addEventListener('click', () => addExecutionKey());
+    $('executionKeyAdd')?.addEventListener('click', () => addExecutionKey({name: $('executionKeyName')?.value || ''}));
+    $('executionKeyAddManual')?.addEventListener('click', () => addExecutionKey({
+      name: $('executionKeyName')?.value || '',
+      key: $('executionKeyManual')?.value || ''
+    }));
+    $('executionKeyList')?.addEventListener('click', handleExecutionKeyClick);
+    $('executionKeyList')?.addEventListener('change', handleExecutionKeyChange);
+    $('executionAccessRequired')?.addEventListener('change', handleAccessRequiredChange);
+    $('executionTunnelProvider')?.addEventListener('change', async () => {
+      executionTunnelFormDirtyUntil = Date.now() + 5000;
+      await saveExecutionTunnelField({executionTunnelProvider: $('executionTunnelProvider')?.value || 'quick'});
+    });
+    $('executionTunnelHostname')?.addEventListener('change', () => {
+      executionTunnelFormDirtyUntil = Date.now() + 5000;
+      return saveExecutionTunnelField({executionTunnelHostname: $('executionTunnelHostname')?.value.trim() || ''});
+    });
+    $('executionTunnelConfigPath')?.addEventListener('change', () => {
+      executionTunnelFormDirtyUntil = Date.now() + 5000;
+      return saveExecutionTunnelField({executionTunnelConfigPath: $('executionTunnelConfigPath')?.value.trim() || ''});
+    });
+    $('executionTunnelTokenSave')?.addEventListener('click', saveExecutionTunnelToken);
+    $('executionTunnelTokenClear')?.addEventListener('click', clearExecutionTunnelToken);
+    $('executionTunnelStart')?.addEventListener('click', () => executionTunnelAction('start'));
+    $('executionTunnelStop')?.addEventListener('click', () => executionTunnelAction('stop'));
+    $('executionTunnelRestart')?.addEventListener('click', () => executionTunnelAction('restart'));
+    $('executionTunnelInstall')?.addEventListener('click', () => executionTunnelAction('install'));
+    document.addEventListener('click', (event) => {
+      const button = event.target.closest?.('.execution-copy-btn[data-copy-target]');
+      if (!button) return;
+      const target = $(button.dataset.copyTarget);
+      if (!target) return;
+      let text = (target.textContent || '').trim();
+      // Multiple LAN addresses are displayed joined with '  ·  '; copy the first.
+      if (button.dataset.copyTarget === 'executionLanUrl') text = text.split('  ·  ')[0] || text;
+      copyExecutionText(text);
+    });
     for (const id of ['executionPort', 'executionRemoteUrl']) {
       $(id)?.addEventListener('input', () => {
         executionDirty = true;

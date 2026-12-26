@@ -5,7 +5,7 @@ import http from 'node:http';
 import {execFile, spawn} from 'node:child_process';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {read as readBridgeSettings, write as writeBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile} from '../lib/bridge-settings.js';
+import {read as readBridgeSettings, patch as patchBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile, generateExecutionAccessKey, generateExecutionKeyId, redactSettingsForLog, resolveDefaultExecutionKey, validExecutionHostname, EXECUTION_ACCESS_KEY_PATTERN, EXECUTION_ACCESS_KEY_MAX, EXECUTION_ACCESS_NAME_LIMIT} from '../lib/bridge-settings.js';
 import {gatewayModels, magpieGatewayBase, chooseConnection} from '../lib/config.js';
 import {atomic, document, restoreProxy} from '../lib/settings.js';
 import {cursorCompatibility, compareVersions} from '../lib/compatibility.js';
@@ -19,6 +19,7 @@ import {readDatabase, readRecentCalls, readOccupancy, previewCleanup} from './da
 import {pruneCapacity, capacitySummaryLine} from '../lib/capacity.js';
 import {buildRunReport} from './run-report.js';
 import {readExecutionServiceStatus, setExecutionServiceDesired, findPortPid} from '../lib/execution-service.js';
+import {readExecutionTunnelStatus, setExecutionTunnelDesired, executionTunnelArmed, writeTunnelToken, clearTunnelToken, hasTunnelToken, findCloudflaredExecutable, probeCloudflaredVersion, installCloudflared} from '../lib/execution-tunnel.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
 import {readTimeline} from '../lib/timeline.js';
@@ -1503,20 +1504,36 @@ async function supervisorProcessAlive(p) {
   return command.includes('bridge.js');
 }
 
+// Append the default connection key as a URL fragment. The fragment never
+// reaches the server/Cloudflare access logs; the execution page reads it once
+// and swaps it for an HttpOnly session cookie.
+export function withExecutionAccessKey(target, settings = {}) {
+  const key = resolveDefaultExecutionKey(settings);
+  if (!key) return target;
+  try {
+    const url = new URL(target);
+    url.hash = `k=${key.key}`;
+    return url.toString();
+  } catch {
+    return target;
+  }
+}
+
 // Target of the console's 实时执行 button. The execution page lives in its own
 // loopback service (control/execution-server.js); a saved remote link wins
-// (reserved for remote access/control), otherwise the configured local port.
+// (managed tunnel or manual external entry), otherwise the configured local
+// port. The default connection key rides along as a #k= fragment.
 export function executionOpenUrl(settings = {}) {
   const remote = typeof settings?.executionRemoteUrl === 'string' ? settings.executionRemoteUrl.trim() : '';
   if (remote && !/\s/.test(remote)) {
     try {
       const url = new URL(remote);
-      if (url.protocol === 'http:' || url.protocol === 'https:') return remote;
+      if (url.protocol === 'http:' || url.protocol === 'https:') return withExecutionAccessKey(remote, settings);
     } catch { /* malformed remote link falls back to the local port */ }
   }
   const rawPort = Number(settings?.executionPort);
   const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 3590;
-  return `http://127.0.0.1:${port}/`;
+  return withExecutionAccessKey(`http://127.0.0.1:${port}/`, settings);
 }
 
 // Diagnostics exports share the capacity budget with logs and temp dumps;
@@ -1737,6 +1754,31 @@ export function createControlServer({
   // one snapshot without making the panel feel stale.
   let overviewCache = {at: 0, data: null, pending: null};
   let settingsQueue = Promise.resolve();
+  // Cloudflare tunnel helper state for this console process: the one-shot
+  // cloudflared install job and a small cache of the probed binary version.
+  let cloudflaredInstall = {running: false, error: ''};
+  let cloudflaredVersionCache = {path: '', version: '', at: 0};
+
+  async function cloudflaredStatusFor(p, settings) {
+    const binary = findCloudflaredExecutable({root: p.root, settings, environment: process.env, home: p.home});
+    if (!binary.available) return {...binary, version: ''};
+    const stamp = Date.now();
+    if (cloudflaredVersionCache.path !== binary.path || stamp - cloudflaredVersionCache.at > 60000) {
+      cloudflaredVersionCache = {path: binary.path, version: await probeCloudflaredVersion(binary.path), at: stamp};
+    }
+    return {...binary, version: cloudflaredVersionCache.version};
+  }
+
+  async function waitForTunnel(p, predicate, timeoutMs) {
+    const began = Date.now();
+    let status = null;
+    while (Date.now() - began < timeoutMs) {
+      status = readExecutionTunnelStatus({root: p.root});
+      if (predicate(status)) return status;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return status || readExecutionTunnelStatus({root: p.root});
+  }
   let updateCache = {at: 0, data: null};
   // 「检查更新」forces a GitHub lookup, but a held-down button must not burn
   // the unauthenticated 60/hour quota: reuse the last forced answer for a
@@ -2093,7 +2135,17 @@ export function createControlServer({
             // current file so one form never resets the other's values, while
             // an explicitly posted {} still clears a list.
             const p = paths(repoRoot);
-            const saved = writeBridgeSettings(p.root, {...readBridgeSettings(p.root), ...body});
+            // Locked read-modify-write: a corrupt settings file is rejected by
+            // patch() (no silent write-back of defaults), and concurrent key /
+            // tunnel backfill writers cannot drop each other's fields.
+            const saved = patchBridgeSettings(p.root, (current) => {
+              const incoming = {...body};
+              // While the supervised tunnel owns executionRemoteUrl (and stays
+              // on after this save), ignore manual edits from the generic form.
+              const tunnelAfter = incoming.executionTunnel !== undefined ? incoming.executionTunnel === 'on' : current.executionTunnel === 'on';
+              if (tunnelAfter) delete incoming.executionRemoteUrl;
+              return {...current, ...incoming};
+            });
             // The overview snapshot embeds the saved settings; drop the cache so
             // the status call that follows a save never echoes the old values.
             overviewCache = {at: 0, data: null, pending: null};
@@ -2113,7 +2165,7 @@ export function createControlServer({
                 installGrokConfig({home: p.home, connection, preferences: saved});
               }
             } catch { /* a grok write must never fail the settings save */ }
-            log(`bridge settings saved: ${JSON.stringify(saved)}`);
+            log(`bridge settings saved: ${JSON.stringify(redactSettingsForLog(saved))}`);
             return {status: 200, body: {ok: true, settings: saved, orca}};
           } catch (error) {
             return {status: 400, body: {ok: false, error: String(error.message || error)}};
@@ -2122,6 +2174,265 @@ export function createControlServer({
         settingsQueue = job.then(() => {}, () => {});
         const result = await job;
         return sendJson(res, result.status, result.body);
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-keys') {
+        const p = paths(repoRoot);
+        let body;
+        try { body = await readBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const action = String(body.action || '').trim();
+        const job = settingsQueue.then(() => {
+          let created = null;
+          try {
+            const saved = patchBridgeSettings(p.root, (current) => {
+              const keys = Array.isArray(current.executionAccessKeys) ? [...current.executionAccessKeys] : [];
+              const findIndex = (id) => keys.findIndex((entry) => entry && entry.id === id);
+              const bad = (status, message) => {
+                const error = new Error(message);
+                error.statusCode = status;
+                return error;
+              };
+              if (action === 'add') {
+                if (keys.length >= EXECUTION_ACCESS_KEY_MAX) throw bad(400, `连接密钥最多 ${EXECUTION_ACCESS_KEY_MAX} 个`);
+                const manual = typeof body.key === 'string' ? body.key.trim() : '';
+                let value = manual;
+                if (value) {
+                  if (!EXECUTION_ACCESS_KEY_PATTERN.test(value)) throw bad(400, '连接密钥需为 16–64 位字母、数字、下划线或连字符');
+                  if (keys.some((entry) => entry.key === value)) throw bad(400, '连接密钥不能重复');
+                } else {
+                  value = generateExecutionAccessKey();
+                }
+                let id = generateExecutionKeyId();
+                while (keys.some((entry) => entry.id === id)) id = generateExecutionKeyId();
+                let name = typeof body.name === 'string' ? body.name.trim() : '';
+                if (name.length > EXECUTION_ACCESS_NAME_LIMIT) throw bad(400, `连接密钥名称不能超过 ${EXECUTION_ACCESS_NAME_LIMIT} 个字符`);
+                if (!name) name = `设备 ${keys.length + 1}`;
+                created = {id, name, key: value, enabled: true, createdAt: Date.now()};
+                keys.push(created);
+                return {
+                  ...current,
+                  executionAccessKeys: keys,
+                  executionAccessRequired: true,
+                  executionDefaultKeyId: current.executionDefaultKeyId || id
+                };
+              }
+              if (action === 'update') {
+                const id = String(body.id || '').trim();
+                const index = findIndex(id);
+                if (index < 0) throw bad(404, '未找到该连接密钥');
+                const next = {...keys[index]};
+                if (body.name !== undefined) {
+                  const name = String(body.name ?? '').trim();
+                  if (name.length > EXECUTION_ACCESS_NAME_LIMIT) throw bad(400, `连接密钥名称不能超过 ${EXECUTION_ACCESS_NAME_LIMIT} 个字符`);
+                  next.name = name;
+                }
+                if (body.enabled !== undefined) {
+                  if (typeof body.enabled !== 'boolean') throw bad(400, '连接密钥启用状态需为开关值');
+                  next.enabled = body.enabled;
+                }
+                keys[index] = next;
+                const armedAfter = current.executionAccessRequired === true && keys.some((entry) => entry.enabled === true);
+                return {...current, executionAccessKeys: keys, ...(armedAfter ? {} : {executionTunnel: 'off'})};
+              }
+              if (action === 'regenerate') {
+                const index = findIndex(String(body.id || '').trim());
+                if (index < 0) throw bad(404, '未找到该连接密钥');
+                let value = generateExecutionAccessKey();
+                while (keys.some((entry) => entry.key === value)) value = generateExecutionAccessKey();
+                keys[index] = {...keys[index], key: value};
+                return {...current, executionAccessKeys: keys};
+              }
+              if (action === 'remove') {
+                const id = String(body.id || '').trim();
+                const index = findIndex(id);
+                if (index < 0) throw bad(404, '未找到该连接密钥');
+                keys.splice(index, 1);
+                const armedAfter = current.executionAccessRequired === true && keys.some((entry) => entry.enabled === true);
+                return {
+                  ...current,
+                  executionAccessKeys: keys,
+                  executionDefaultKeyId: current.executionDefaultKeyId === id ? '' : current.executionDefaultKeyId,
+                  ...(armedAfter ? {} : {executionTunnel: 'off'})
+                };
+              }
+              if (action === 'set-default') {
+                const id = String(body.id || '').trim();
+                if (findIndex(id) < 0) throw bad(404, '未找到该连接密钥');
+                return {...current, executionDefaultKeyId: id};
+              }
+              if (action === 'set-required') {
+                if (typeof body.required !== 'boolean') throw bad(400, '连接密钥校验开关需为开关值');
+                const armedAfter = body.required === true && keys.some((entry) => entry.enabled === true);
+                return {
+                  ...current,
+                  executionAccessRequired: body.required,
+                  ...(armedAfter ? {} : {executionTunnel: 'off'})
+                };
+              }
+              throw bad(400, '未知操作');
+            });
+            overviewCache = {at: 0, data: null, pending: null};
+            log(`execution keys updated: action=${action} count=${saved.executionAccessKeys.length} required=${saved.executionAccessRequired}`);
+            return {status: 200, body: {ok: true, settings: saved, ...(created ? {key: created} : {})}};
+          } catch (error) {
+            return {status: Number(error?.statusCode) || 400, body: {ok: false, error: String(error?.message || error)}};
+          }
+        });
+        settingsQueue = job.then(() => {}, () => {});
+        const result = await job;
+        return sendJson(res, result.status, result.body);
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution-tunnel') {
+        const p = paths(repoRoot);
+        try {
+          const settings = readBridgeSettings(p.root);
+          const tunnel = readExecutionTunnelStatus({root: p.root, settings});
+          let execution = {running: false, port: settings.executionPort};
+          try {
+            const execStatus = await readExecutionServiceStatus({root: p.root, settings});
+            execution = {running: Boolean(execStatus.running), port: execStatus.port};
+          } catch { /* the tunnel status still renders without the service probe */ }
+          return sendJson(res, 200, {
+            ...tunnel,
+            cloudflared: await cloudflaredStatusFor(p, settings),
+            install: {...cloudflaredInstall},
+            execution,
+            supervisorRunning: await supervisorProcessAlive(p)
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取隧道状态失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-tunnel/start') {
+        const p = paths(repoRoot);
+        try {
+          const settings = readBridgeSettings(p.root);
+          if (!(await supervisorProcessAlive(p))) {
+            return sendJson(res, 409, {ok: false, code: 'supervisor-not-running', supervisorRunning: false, error: '桥接后台服务未运行：请先在控制台顶部点「启动」'});
+          }
+          if (!executionTunnelArmed(settings)) {
+            return sendJson(res, 409, {ok: false, code: 'access-key-required', error: '请先添加并启用至少一个连接密钥，再开启公网隧道'});
+          }
+          const provider = settings.executionTunnelProvider || 'quick';
+          if ((provider === 'named-token' || provider === 'named-config') && !validExecutionHostname(settings.executionTunnelHostname || '')) {
+            return sendJson(res, 400, {ok: false, error: '请填写有效的固定域名（示例：cursor.example.com）'});
+          }
+          if (provider === 'named-token' && !hasTunnelToken(p.root)) {
+            return sendJson(res, 400, {ok: false, error: '请先保存命名隧道 Token'});
+          }
+          if (provider === 'named-config') {
+            const raw = String(settings.executionTunnelConfigPath || '').trim();
+            const expanded = raw === '~'
+              ? p.home
+              : (raw.startsWith('~/') || raw.startsWith('~\\')
+                ? path.join(p.home, raw.slice(2))
+                : (path.isAbsolute(raw) ? raw : path.join(p.home, raw)));
+            let isFile = false;
+            try { isFile = Boolean(raw) && fs.statSync(expanded).isFile(); } catch { isFile = false; }
+            if (!isFile) return sendJson(res, 400, {ok: false, error: '请填写存在的隧道配置文件路径（config.yml）'});
+          }
+          const binary = findCloudflaredExecutable({root: p.root, settings, environment: process.env, home: p.home});
+          if (!binary.available) {
+            return sendJson(res, 409, {ok: false, code: 'cloudflared-missing', error: '未找到 cloudflared：请先点「安装 cloudflared」'});
+          }
+          const execStatus = await readExecutionServiceStatus({root: p.root, settings});
+          if (!execStatus.running) {
+            setExecutionServiceDesired(p.root, 'on');
+            const began = Date.now();
+            let ready = null;
+            while (Date.now() - began < 12000) {
+              ready = await readExecutionServiceStatus({root: p.root});
+              if (ready.running) break;
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+            if (!ready?.running) {
+              return sendJson(res, 500, {ok: false, code: 'execution-not-running', error: '执行服务尚未启动，无法开启隧道'});
+            }
+          }
+          setExecutionTunnelDesired(p.root, 'on');
+          overviewCache = {at: 0, data: null, pending: null};
+          const status = await waitForTunnel(p, (item) => item.status === 'running' || item.status === 'error', 25000);
+          if (status?.status === 'running') {
+            log(`execution tunnel started by bridge supervisor (${status.provider})`);
+            return sendJson(res, 200, {...status, ok: true, requested: true});
+          }
+          if (status?.status === 'error') {
+            return sendJson(res, 500, {...status, ok: false, code: 'start-failed', error: status.lastError || '隧道启动失败'});
+          }
+          return sendJson(res, 202, {...(status || {}), ok: true, requested: true, pending: true});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `启动隧道失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-tunnel/stop') {
+        const p = paths(repoRoot);
+        try {
+          setExecutionTunnelDesired(p.root, 'off');
+          overviewCache = {at: 0, data: null, pending: null};
+          const status = await waitForTunnel(p, (item) => item.status === 'stopped' || item.status === 'error', 12000);
+          if (status && (status.status === 'running' || status.status === 'starting' || status.status === 'waiting')) {
+            return sendJson(res, 500, {...status, ok: false, code: 'stop-timeout', error: '桥接后台尚未停止隧道，请稍后再试'});
+          }
+          return sendJson(res, 200, {...(status || {}), ok: true, requested: true});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `停止隧道失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-tunnel/restart') {
+        const p = paths(repoRoot);
+        try {
+          if (!(await supervisorProcessAlive(p))) {
+            return sendJson(res, 409, {ok: false, code: 'supervisor-not-running', supervisorRunning: false, error: '桥接后台服务未运行：请先在控制台顶部点「启动」'});
+          }
+          setExecutionTunnelDesired(p.root, 'off');
+          await waitForTunnel(p, (item) => item.status === 'stopped', 10000);
+          setExecutionTunnelDesired(p.root, 'on');
+          overviewCache = {at: 0, data: null, pending: null};
+          const status = await waitForTunnel(p, (item) => item.status === 'running' || item.status === 'error', 25000);
+          if (status?.status === 'running') return sendJson(res, 200, {...status, ok: true, requested: true, restarted: true});
+          if (status?.status === 'error') return sendJson(res, 500, {...status, ok: false, code: 'restart-failed', error: status.lastError || '隧道重启失败'});
+          return sendJson(res, 202, {...(status || {}), ok: true, requested: true, pending: true});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `重启隧道失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-tunnel/install') {
+        const p = paths(repoRoot);
+        if (cloudflaredInstall.running) return sendJson(res, 202, {ok: true, installing: true, install: {...cloudflaredInstall}});
+        cloudflaredInstall = {running: true, error: ''};
+        installCloudflared({root: p.root, log: (line) => log(line)})
+          .then((installed) => {
+            cloudflaredInstall = {running: false, error: '', path: installed.path, version: installed.version};
+            cloudflaredVersionCache = {path: '', version: '', at: 0};
+          })
+          .catch((error) => {
+            cloudflaredInstall = {running: false, error: String(error?.message || error)};
+            log(`cloudflared install failed: ${error?.message || error}`);
+          });
+        return sendJson(res, 202, {ok: true, installing: true, install: {...cloudflaredInstall}});
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-tunnel/token') {
+        const p = paths(repoRoot);
+        let body;
+        try { body = await readBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        try {
+          writeTunnelToken(p.root, body.token);
+          return sendJson(res, 200, {ok: true, tokenSet: true});
+        } catch (error) {
+          return sendJson(res, 400, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'DELETE' && url.pathname === '/api/execution-tunnel/token') {
+        const p = paths(repoRoot);
+        clearTunnelToken(p.root);
+        return sendJson(res, 200, {ok: true, tokenSet: false});
       }
 
       if (req.method === 'GET' && url.pathname === '/api/execution-service') {
@@ -2999,7 +3310,7 @@ export function createControlServer({
             }
             // Persist the intent before touching config.toml: the supervisor
             // re-applies it on every reconnect, so the switch must survive.
-            const saved = writeBridgeSettings(p.root, {...readBridgeSettings(p.root), grokTakeover: 'on'});
+            const saved = patchBridgeSettings(p.root, (current) => ({...current, grokTakeover: 'on'}));
             const result = installGrokConfig({home: p.home, connection, preferences: saved});
             if (!result.ok) {
               const error = result.reason === 'conflict'
@@ -3011,7 +3322,7 @@ export function createControlServer({
             return sendGrokChange(res, 200, {ok: true, ...result});
           }
           if (body.action === 'remove') {
-            writeBridgeSettings(p.root, {...readBridgeSettings(p.root), grokTakeover: 'off'});
+            patchBridgeSettings(p.root, (current) => ({...current, grokTakeover: 'off'}));
             const result = removeGrokConfig({home: p.home});
             log(`grok models restored: ${result.path}`);
             return sendGrokChange(res, 200, {ok: true, ...result});
@@ -3035,12 +3346,13 @@ export function createControlServer({
           if (action === 'enable' || action === 'disable') {
             if (!validRemoteHost(body.host)) return sendJson(res, 400, {ok: false, error: 'SSH 主机名格式无效'});
             const job = settingsQueue.then(() => {
-              const current = readBridgeSettings(p.root);
-              const remote = normalizeRemoteSsh(current.remoteSsh);
-              const hosts = action === 'enable'
-                ? normalizeRemoteSsh({...remote, hosts: [...remote.hosts, body.host]}).hosts
-                : remote.hosts.filter((host) => host !== body.host);
-              const saved = writeBridgeSettings(p.root, {...current, remoteSsh: {...remote, hosts}});
+              const saved = patchBridgeSettings(p.root, (current) => {
+                const remote = normalizeRemoteSsh(current.remoteSsh);
+                const hosts = action === 'enable'
+                  ? normalizeRemoteSsh({...remote, hosts: [...remote.hosts, body.host]}).hosts
+                  : remote.hosts.filter((host) => host !== body.host);
+                return {...current, remoteSsh: {...remote, hosts}};
+              });
               overviewCache = {at: 0, data: null, pending: null};
               log(`remote ssh ${action}: ${body.host}`);
               return saved;
@@ -3053,9 +3365,10 @@ export function createControlServer({
             const port = validRemotePort(body.port);
             if (port === null) return sendJson(res, 400, {ok: false, error: '远端代理端口需为 1024–65535 的整数'});
             const job = settingsQueue.then(() => {
-              const current = readBridgeSettings(p.root);
-              const remote = normalizeRemoteSsh(current.remoteSsh);
-              const saved = writeBridgeSettings(p.root, {...current, remoteSsh: {...remote, port}});
+              const saved = patchBridgeSettings(p.root, (current) => {
+                const remote = normalizeRemoteSsh(current.remoteSsh);
+                return {...current, remoteSsh: {...remote, port}};
+              });
               overviewCache = {at: 0, data: null, pending: null};
               log(`remote ssh port: ${port}`);
               return saved;
@@ -3194,7 +3507,7 @@ export function createControlServer({
             }
             // Persist the intent before touching Orca's file: while Orca runs
             // the panel reports "pending" and the supervisor finishes later.
-            const saved = writeBridgeSettings(p.root, {...readBridgeSettings(p.root), orcaTakeover: want});
+            const saved = patchBridgeSettings(p.root, (current) => ({...current, orcaTakeover: want}));
             const result = reconcileOrca({home: p.home, root: p.root, running: status.running, takeover: saved.orcaTakeover});
             log(`orca cursor override ${want === 'on' ? 'requested' : 'removal requested'}: ${result.path}`);
             return sendCursorAgentChange(res, 200, {ok: true, ...result});
@@ -3233,6 +3546,11 @@ export function createControlServer({
             return sendJson(res, 400, {ok: false, error: '无效的 Release 地址'});
           }
           target = urlText;
+        } else if (body.target === 'docs-remote') {
+          // Fixed documentation page of this repository only (same allow-list
+          // spirit as the release target): never an arbitrary URL.
+          if (!repoUrl) return sendJson(res, 400, {ok: false, error: 'package.json 未配置 GitHub 仓库地址'});
+          target = `${repoUrl.replace(/\/+$/, '')}/blob/HEAD/docs/remote-control.md`;
         } else if (body.target === 'execution') {
           // The saved port / remote link resolves here so the console button
           // never builds an arbitrary URL itself.

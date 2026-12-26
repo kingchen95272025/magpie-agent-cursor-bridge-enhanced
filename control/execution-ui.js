@@ -13,8 +13,13 @@
   // tab) inside the main conversation. Every database string is written
   // through textContent or DOM nodes — tool output can contain arbitrary
   // HTML/Markdown.
-  const TOKEN = window.__BRIDGE_TOKEN__ || '';
+  // Per-process token is exchanged at POST /api/execution/auth (never inlined
+  // into the HTML). Access control, when enabled, is proven by the #k=
+  // connection key (swapped once for the HttpOnly session cookie) or the
+  // x-magpiebridge-key header; the key is never written to localStorage.
+  let TOKEN = '';
   const TOKEN_HEADER = 'x-magpiebridge-token';
+  const ACCESS_KEY_HEADER = 'x-magpiebridge-key';
   // Served at the standalone service's root, so API paths are root-relative.
   const apiPath = (pathname) => '/' + String(pathname).replace(/^\/+/, '');
   const $ = (id) => document.getElementById(id);
@@ -647,6 +652,7 @@
     fileViewer: null,
     error: '',
     tokenStale: false,
+    awaitingAccess: false,
     settingsVersion: null,
     serverSettingsVersion: 0,
     settingsSynced: false,
@@ -656,6 +662,117 @@
     pendingNewSessionPrefs: null
   };
 
+  // ---------- access session: #k= → POST /api/execution/auth → in-memory token ----------
+  function authHeaders(extra = {}) {
+    return {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json', ...extra};
+  }
+
+  function hashAccessKey() {
+    try {
+      const raw = location.hash.startsWith('#') ? location.hash.slice(1) : location.hash;
+      if (!raw) return '';
+      const value = new URLSearchParams(raw).get('k') || '';
+      return /^[A-Za-z0-9_-]{16,64}$/.test(value) ? value : '';
+    } catch { return ''; }
+  }
+
+  function clearAccessHash() {
+    try {
+      if (!location.hash) return;
+      history.replaceState(history.state, '', location.pathname + location.search);
+    } catch { /* history is optional */ }
+  }
+
+  async function requestToken(accessKey) {
+    const headers = {'content-type': 'application/json'};
+    if (accessKey) headers[ACCESS_KEY_HEADER] = accessKey;
+    const response = await fetch(apiPath('api/execution/auth'), {method: 'POST', headers, cache: 'no-store'});
+    let data = null;
+    try { data = await response.json(); } catch { /* handled below */ }
+    if (response.ok && data && data.ok && typeof data.token === 'string') {
+      TOKEN = data.token;
+      return data;
+    }
+    const error = new Error(data?.error || ('HTTP ' + response.status));
+    error.status = response.status;
+    throw error;
+  }
+
+  function setAccessGate(message = '') {
+    const gate = $('accessGate');
+    if (!gate) return;
+    gate.hidden = false;
+    const note = $('accessGateNote');
+    if (note) note.textContent = message;
+    const input = $('accessGateInput');
+    if (input) { try { input.focus(); } catch { /* ignore */ } }
+  }
+
+  function hideAccessGate() {
+    const gate = $('accessGate');
+    if (gate) gate.hidden = true;
+  }
+
+  function noteAccessRequired() {
+    state.awaitingAccess = true;
+    clearTimeout(state.pollTimer);
+    setAccessGate('请输入连接密钥');
+  }
+
+  async function submitAccessGate(event) {
+    if (event) event.preventDefault();
+    const input = $('accessGateInput');
+    const note = $('accessGateNote');
+    const button = $('accessGateSubmit');
+    const value = String(input?.value || '').trim();
+    if (!value) {
+      if (note) note.textContent = '请输入连接密钥';
+      return;
+    }
+    if (note) note.textContent = '正在验证…';
+    if (button) button.disabled = true;
+    try {
+      await requestToken(value);
+      state.awaitingAccess = false;
+      state.error = '';
+      state.tokenStale = false;
+      hideAccessGate();
+      if (note) note.textContent = '';
+      poll();
+    } catch (error) {
+      const status = Number(error?.status) || 0;
+      if (note) note.textContent = status === 429 ? '尝试过于频繁，请稍后再试' : (status === 503 ? String(error.message || '读取访问控制配置失败，请稍后重试') : '连接密钥无效');
+      if (input) { try { input.focus(); input.select(); } catch { /* ignore */ } }
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function startSession() {
+    const hashKey = hashAccessKey();
+    clearAccessHash();
+    try {
+      await requestToken(hashKey);
+      hideAccessGate();
+      state.awaitingAccess = false;
+      poll();
+    } catch (error) {
+      const status = Number(error?.status) || 0;
+      if (status === 401) {
+        setAccessGate(hashKey ? '连接密钥无效，请重新输入' : '请输入连接密钥');
+      } else if (status === 429) {
+        setAccessGate('尝试过于频繁，请稍后再试');
+      } else if (status === 503) {
+        setAccessGate('读取访问控制配置失败，请稍后重试');
+      } else {
+        state.error = String(error?.message || error);
+        state.tokenStale = true;
+        renderNotice(null);
+        updateLiveHeader();
+      }
+    }
+  }
+
   // ---------- fetching / polling ----------
   async function fetchState() {
     const params = new URLSearchParams();
@@ -663,13 +780,19 @@
     if (state.etag) params.set('etag', state.etag);
     const query = params.toString();
     const response = await fetch(apiPath('api/execution/state') + (query ? `?${query}` : ''), {
-      headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+      headers: authHeaders(),
       cache: 'no-store'
     });
     let data = null;
     try { data = await response.json(); } catch { /* handled below */ }
+    if (response.status === 401) {
+      const error = new Error(data?.error || '需要连接密钥');
+      error.status = 401;
+      throw error;
+    }
     if (response.status === 403) {
       const error = new Error('控制口令已过期：请返回控制台后重新进入');
+      error.status = 403;
       error.stale = true;
       throw error;
     }
@@ -686,6 +809,7 @@
       state.clockOffset = (Number(data.now) || Date.now()) - Date.now();
       state.error = '';
       state.tokenStale = false;
+      state.awaitingAccess = false;
       state.serverSettingsVersion = Number(data.settingsVersion) || 0;
       if (!state.settingsSynced || state.settingsVersion !== state.serverSettingsVersion) checkSettingsRevision();
       if (data.unchanged) {
@@ -698,12 +822,37 @@
         render(data);
       }
     } catch (error) {
+      const status = Number(error?.status) || 0;
+      if (status === 401 || status === 403) {
+        // The process token may have rotated (service restart) while the
+        // session cookie is still valid: exchange it for a new token first;
+        // only when that fails show the access gate and stop polling.
+        try {
+          await requestToken('');
+          state.error = '';
+          state.tokenStale = false;
+          state.queued = true;
+          return;
+        } catch (authError) {
+          const code = Number(authError?.status) || 0;
+          state.error = '';
+          state.tokenStale = false;
+          state.awaitingAccess = true;
+          renderNotice(state.data);
+          updateLiveHeader();
+          if (code === 401 || code === 403) setAccessGate('请输入连接密钥');
+          else if (code === 429) setAccessGate('尝试过于频繁，请稍后再试');
+          else setAccessGate(String(authError?.message || authError));
+          return;
+        }
+      }
       state.error = String(error?.message || error);
       state.tokenStale = Boolean(error?.stale);
       renderNotice(state.data);
       updateLiveHeader();
     } finally {
       state.loading = false;
+      if (state.awaitingAccess) return;
       if (state.queued) {
         state.queued = false;
         state.pollTimer = setTimeout(poll, 30);
@@ -1024,12 +1173,18 @@
   async function apiJson(pathname, {method = 'GET', body} = {}) {
     const response = await fetch(apiPath(pathname), {
       method,
-      headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+      headers: authHeaders(),
       cache: 'no-store',
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     let data = null;
     try { data = await response.json(); } catch { /* handled below */ }
+    if (response.status === 401) {
+      noteAccessRequired();
+      const error = new Error('需要连接密钥');
+      error.status = 401;
+      throw error;
+    }
     if (response.status === 403) {
       const error = new Error('控制口令已过期：请重新加载页面');
       error.stale = true;
@@ -3951,11 +4106,12 @@
     renderSessions(state.data);
     try {
       const response = await fetch(apiPath(`api/execution/sessions?project=${encodeURIComponent(projectKey)}&offset=${visible.length}&limit=${PROJECT_PAGE_SIZE}`), {
-        headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+        headers: authHeaders(),
         cache: 'no-store'
       });
       let result = null;
       try { result = await response.json(); } catch { /* handled below */ }
+      if (response.status === 401) { noteAccessRequired(); throw new Error('需要连接密钥'); }
       if (response.status === 403) throw new Error('控制口令已过期：请重新加载页面');
       if (!response.ok || !result || result.ok === false) throw new Error(result?.error || `HTTP ${response.status}`);
       const known = new Set(visible.map((session) => session.id));
@@ -6431,11 +6587,12 @@ ${session.projectName}` : ''}`;
   async function fetchFilePreview(conversation, filePath) {
     const params = new URLSearchParams({conversation, path: filePath});
     const response = await fetch(apiPath(`api/execution/file?${params.toString()}`), {
-      headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+      headers: authHeaders(),
       cache: 'no-store'
     });
     let data = null;
     try { data = await response.json(); } catch { /* handled below */ }
+    if (response.status === 401) noteAccessRequired();
     return {response, data};
   }
 
@@ -7898,7 +8055,7 @@ ${session.projectName}` : ''}`;
         try {
           fetch(apiPath('api/execution/settings'), {
             method: 'PUT',
-            headers: {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json'},
+            headers: authHeaders(),
             body: JSON.stringify({key, value}),
             cache: 'no-store',
             keepalive: true
@@ -8282,6 +8439,7 @@ ${session.projectName}` : ''}`;
       }
     });
     $('composerFullscreenSend').addEventListener('click', sendFullscreenMessage);
+    $('accessGateForm')?.addEventListener('submit', submitAccessGate);
     $('fileViewerClose').addEventListener('click', closeFileViewer);
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !state.fileViewer) return;
@@ -8313,5 +8471,5 @@ ${session.projectName}` : ''}`;
   applyTheme();
   wire();
   renderNotice(null);
-  poll();
+  startSession();
 })();

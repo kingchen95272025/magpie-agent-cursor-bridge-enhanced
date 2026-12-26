@@ -657,3 +657,59 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .execution-qr-code { border-radius: 14px; padding: 5px; box-shadow: var(--shadow-1); }
 .execution-actions button { height: 34px; padding: 0 14px; border-radius: 999px; font-weight: 600; }
 .execution-port-inline input { border-radius: 9px; }
+
+/* ---------- 远程控制：连接密钥 / 公网隧道 / 使用说明 ---------- */
+.execution-inline-cta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; border: 1px dashed var(--line-2); background: var(--surface-2); }
+.execution-inline-cta .hint { margin: 0; flex: 1 1 220px; }
+.execution-inline-cta button { height: 32px; padding: 0 14px; font-size: 12.5px; border-radius: 999px; }
+.execution-inline-cta[hidden] { display: none; }
+.execution-key-panel { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.execution-key-panel[hidden] { display: none; }
+.execution-key-list { display: flex; flex-direction: column; gap: 8px; }
+.execution-key-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--surface-2); }
+.execution-key-row[data-disabled="1"] { opacity: .68; }
+.execution-key-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.execution-key-name { font-size: 13px; font-weight: 600; color: var(--magpie-fg, var(--fg)); }
+.execution-key-badge { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; background: var(--accent-wash); color: var(--accent-solid); border: 1px solid var(--accent-line); }
+.execution-key-off { padding: 1px 7px; border-radius: 999px; font-size: 10.5px; background: var(--surface-3); color: var(--muted); }
+.execution-key-head label { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; font-size: 12px; color: var(--muted); }
+.execution-key-secret { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.execution-key-secret code { padding: 4px 8px; border-radius: 8px; background: var(--magpie-card, var(--card)); border: 1px solid var(--line-2); font-family: var(--code); font-size: 12px; color: var(--muted); word-break: break-all; }
+.execution-key-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.execution-key-actions button, .execution-copy-btn, .execution-key-add button { height: 28px; padding: 0 10px; font-size: 11.5px; border-radius: 8px; }
+.execution-key-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.execution-key-add input { flex: 1 1 200px; min-width: 0; height: 32px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); font: inherit; font-size: 12.5px; }
+.execution-key-manual > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.execution-key-manual .execution-key-add { margin-top: 8px; }
+.execution-access-toggle { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--magpie-fg, var(--fg)); }
+.execution-access-toggle .hint { font-weight: 400; }
+.execution-tunnel-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+.execution-field-inline { display: flex; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 0; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.execution-field-inline input, .execution-field-inline select { flex: 1 1 auto; min-width: 0; height: 32px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); font: inherit; font-size: 12.5px; }
+.execution-tunnel-row button { height: 32px; padding: 0 12px; font-size: 12px; border-radius: 9px; }
+.execution-tunnel-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; font-size: 12px; }
+.execution-tunnel-origin code { padding: 4px 8px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line-2); font-family: var(--code); }
+.execution-tunnel-help, .execution-remote-advanced, .execution-key-manual { margin-top: 6px; }
+.execution-tunnel-help > summary, .execution-remote-advanced > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.execution-tunnel-help ol { margin: 8px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; color: var(--muted); }
+.execution-tunnel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.execution-tunnel-actions button { height: 34px; padding: 0 14px; border-radius: 999px; font-size: 12.5px; font-weight: 600; }
+.execution-tunnel-actions button[hidden] { display: none; }
+.execution-tunnel-hint, .execution-tunnel-warning { margin: 6px 0 0; }
+.execution-tunnel-warning { color: var(--amber); }
+.execution-qr-note { margin-top: 4px; color: var(--amber); }
+.execution-copy-btn { border: 1px solid var(--line-2); background: var(--magpie-card, var(--card)); color: var(--muted); cursor: pointer; }
+.execution-copy-btn:hover { border-color: var(--line-strong); color: var(--magpie-fg, var(--fg)); }
+.execution-url-line .execution-copy-btn { flex: 0 0 auto; }
+.execution-url-value { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.execution-keys-group .settings-group-head, .execution-tunnel-group .settings-group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.execution-keys-group .settings-group-head button, .execution-tunnel-group .settings-group-head button { margin-left: auto; }
+.remote-docs-body { font-size: 13px; line-height: 1.65; }
+.remote-docs-steps { margin: 0 0 8px; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+.remote-docs-dialog .store-dialog-foot { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* The generic `.settings label` stacks label + control vertically; the remote
+   control rows keep their labels inline with the control. */
+.execution-settings .execution-field-inline { display: flex; flex-direction: row; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 0; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.execution-settings .execution-access-toggle { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--magpie-fg, var(--fg)); white-space: normal; }
+.execution-settings .execution-key-head label { display: inline-flex; flex-direction: row; align-items: center; gap: 4px; margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }

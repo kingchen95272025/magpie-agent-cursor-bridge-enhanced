@@ -19,7 +19,7 @@
     <div class="head-actions">
       <span class="port">127.0.0.1:<span id="port">…</span></span>
       <button id="refresh" class="ghost" type="button" title="重新读取运行状态，不重新加载页面">刷新状态</button>
-      <button id="executionOpen" class="ghost" type="button" title="在浏览器打开远程控制页（Beta：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现）">远程控制<span class="beta-badge">Beta</span></button>
+      <button id="executionOpen" class="ghost" type="button" title="在浏览器打开远程控制页（链接自带连接密钥）">远程控制<span class="beta-badge">Beta</span></button>
       <button id="updateCheck" class="ghost" type="button" title="检查 GitHub 最新版本">检查更新</button>
       <button id="reload" class="ghost" type="button" title="重新加载控制台页面，获取当前控制口令">刷新页面</button>
       <a id="github" class="link-button" href="#" target="_blank" rel="noreferrer" title="在浏览器中打开项目 GitHub 仓库" hidden>GitHub</a>
@@ -223,20 +223,21 @@
 
   <details id="executionCard" class="card settings-card">
     <summary>
-      <span class="settings-title"><h2>远程控制</h2><span class="beta-badge">Beta</span><span class="hint">仅局域网远程控制测试 · 公网后续版本实现</span></span>
+      <span class="settings-title"><h2>远程控制</h2><span class="beta-badge">Beta</span><span class="hint">连接密钥 · 公网隧道 · 手机扫码</span></span>
       <span class="execution-head-actions">
+        <button id="executionDocs" class="ghost link" type="button">使用说明</button>
         <span id="executionState" class="hint settings-state" hidden></span>
         <span class="execution-port-inline" id="executionPortWrap">
           <label class="execution-port-label" for="executionPort">端口</label>
           <input id="executionPort" type="number" min="1024" max="65535" step="1" inputmode="numeric" aria-label="远程控制服务端口">
-          <span class="tip" role="button" tabindex="0" aria-label="远程控制服务端口说明" data-tip="独立执行服务（control/execution-server.js，Beta 测试）默认监听 0.0.0.0（仅局域网访问），默认端口 3590；本机可打开 http://127.0.0.1:该端口/，同局域网设备打开 http://<本机局域网IP>:该端口/。页头「远程控制」按钮在未配置公网远程控制链接时打开本机地址。端口范围 1024–65535。保存后需重启执行服务（或按其默认端口启动）才会在新端口监听。">?</span>
+          <span class="tip" role="button" tabindex="0" aria-label="远程控制服务端口说明" data-tip="独立执行服务（control/execution-server.js）默认监听 0.0.0.0，端口范围 1024–65535。本机打开 http://127.0.0.1:该端口/，同局域网设备打开 http://<本机局域网IP>:该端口/。保存后需重启执行服务（或引擎按新端口启动）才会在新端口监听。">?</span>
         </span>
       </span>
     </summary>
     <form id="executionForm" class="settings settings-grouped execution-settings">
-      <p class="hint settings-intro"><span class="execution-beta-note"><strong>Beta 测试版</strong>：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。</span>远程控制页是独立的本机服务（不在控制台内展示），默认监听 0.0.0.0，同一局域网的手机/电脑可通过本机局域网 IP 或扫码访问（页面含控制口令，请仅在可信局域网使用）；页头「远程控制」按钮会在浏览器打开本机地址（未启动时会自动启动）。服务由桥接后台托管，可在下方启动、停止或重启；修改端口保存后需重启服务才会在新端口监听。</p>
+      <p class="hint settings-intro">远程控制页是独立的本机服务（不在控制台内展示）。配置连接密钥后可安全开放到公网；链接和二维码会自动携带密钥。</p>
       <div class="settings-group execution-service-group">
-        <div class="settings-group-head"><span>执行服务</span><span class="hint">桥接后台托管 · 独立进程 · 仅局域网访问（Beta 测试）</span></div>
+        <div class="settings-group-head"><span>执行服务</span><span class="hint">桥接后台托管 · 独立进程</span></div>
         <div class="execution-status" id="executionStatusCard" data-state="idle" aria-live="polite">
           <div class="execution-status-main">
             <span class="execution-status-dot" aria-hidden="true"></span>
@@ -251,16 +252,24 @@
               <div class="execution-url-line">
                 <span class="execution-url-label">本机</span>
                 <code class="execution-url-value" id="executionLocalUrl">—</code>
+                <button type="button" class="execution-copy-btn" data-copy-target="executionLocalUrl">复制</button>
               </div>
               <div class="execution-url-line">
                 <span class="execution-url-label">局域网</span>
                 <code class="execution-url-value" id="executionLanUrl">—</code>
+                <button type="button" class="execution-copy-btn" data-copy-target="executionLanUrl">复制</button>
+              </div>
+              <div class="execution-url-line" id="executionPublicLine" hidden>
+                <span class="execution-url-label">公网</span>
+                <code class="execution-url-value" id="executionPublicUrl">—</code>
+                <button type="button" class="execution-copy-btn" data-copy-target="executionPublicUrl">复制</button>
               </div>
             </div>
             <div class="execution-qr" id="executionQrWrap" hidden>
               <div class="execution-qr-code" id="executionQr" aria-hidden="true"></div>
               <span class="execution-qr-caption" id="executionQrCaption">手机扫码访问</span>
             </div>
+            <p class="hint execution-qr-note" id="executionQrNote" hidden></p>
           </div>
         </div>
         <div class="execution-actions" role="group" aria-label="远程控制服务操作">
@@ -270,16 +279,96 @@
           <button id="executionRefresh" class="ghost link" type="button">刷新状态</button>
         </div>
       </div>
-      <div class="settings-group">
-        <div class="settings-group-head"><span>公网远程控制</span><span class="hint">后续版本 · 本期未启用</span></div>
-        <div class="settings-row">
-          <div class="setting">
-            <span class="label">公网远程控制链接<span class="tip" role="button" tabindex="0" aria-label="公网远程控制链接说明" data-tip="预留的公网远程访问/控制地址（http:// 或 https:// 开头）。本期仅实现局域网远程控制（用于测试），公网远程控制将在后续版本实现；当前仅保存该地址并在配置后让页头「远程控制」按钮优先打开它，尚不提供公网访问与控制能力。留空则打开本机 http://127.0.0.1:<服务端口>/。">?</span></span>
-            <label class="field" for="executionRemoteUrl"><input id="executionRemoteUrl" class="execution-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…（预留，后续版本接入）" aria-label="公网远程控制链接"></label>
-          </div>
+
+      <div class="settings-group execution-keys-group">
+        <div class="settings-group-head">
+          <span>① 连接密钥</span>
+          <span class="hint" id="executionKeySummary">未启用</span>
+          <button type="button" id="executionKeyManage" class="ghost link" hidden>管理 ▾</button>
         </div>
-        <p class="hint">预留的公网远程控制链接（后续版本接入）：本期仅实现局域网远程控制，用于测试；填写后页头按钮优先打开该链接，留空则打开本机服务地址。保存即时生效，不需要重启桥接。</p>
+        <div id="executionKeyEmpty" class="execution-inline-cta">
+          <p class="hint">配置连接密钥后，页面、链接和二维码都会自动带上密钥；本机、局域网、公网访问都需要它。</p>
+          <button type="button" id="executionKeyAddQuick" class="primary">新增连接密钥</button>
+        </div>
+        <div id="executionKeyPanel" class="execution-key-panel" hidden>
+          <div id="executionKeyList" class="execution-key-list"></div>
+          <div class="execution-key-add">
+            <input id="executionKeyName" type="text" maxlength="40" placeholder="名称（可留空，如：我的手机）" aria-label="连接密钥名称">
+            <button type="button" id="executionKeyAdd" class="primary">新增连接密钥</button>
+          </div>
+          <details class="execution-key-manual">
+            <summary>手动输入已有密钥</summary>
+            <div class="execution-key-add">
+              <input id="executionKeyManual" type="text" maxlength="64" placeholder="16–64 位字母、数字、下划线或连字符" autocomplete="off" spellcheck="false" aria-label="手动输入的连接密钥">
+              <button type="button" id="executionKeyAddManual" class="ghost">添加</button>
+            </div>
+          </details>
+          <label class="execution-access-toggle">
+            <input id="executionAccessRequired" type="checkbox">
+            <span>启用连接密钥校验 <span class="hint">（关闭后任何能访问页面的人都能控制会话，并会停止公网隧道）</span></span>
+          </label>
+        </div>
       </div>
+
+      <div class="settings-group execution-tunnel-group">
+        <div class="settings-group-head"><span>② 公网访问</span><span class="hint" id="executionTunnelState">未开启</span></div>
+        <div class="execution-tunnel-row">
+          <label class="execution-field-inline" for="executionTunnelProvider">方式
+            <select id="executionTunnelProvider" aria-label="公网访问方式">
+              <option value="quick">快速隧道（免账号，地址重启会变）</option>
+              <option value="named-token">固定域名 · Token</option>
+              <option value="named-config">固定域名 · 本地配置</option>
+            </select>
+          </label>
+        </div>
+        <div id="executionTunnelNamedFields" hidden>
+          <div class="execution-tunnel-row">
+            <label class="execution-field-inline" for="executionTunnelHostname">主机名
+              <input id="executionTunnelHostname" type="text" placeholder="cursor.example.com" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <div class="execution-tunnel-row" id="executionTunnelTokenRow" hidden>
+            <label class="execution-field-inline" for="executionTunnelToken">Token
+              <input id="executionTunnelToken" type="password" placeholder="cloudflared 命名隧道 Token" autocomplete="off" spellcheck="false">
+            </label>
+            <button type="button" id="executionTunnelTokenSave" class="ghost">保存 Token</button>
+            <button type="button" id="executionTunnelTokenClear" class="ghost link" hidden>清除</button>
+            <span class="hint" id="executionTunnelTokenState"></span>
+          </div>
+          <div class="execution-tunnel-row" id="executionTunnelConfigRow" hidden>
+            <label class="execution-field-inline" for="executionTunnelConfigPath">配置文件
+              <input id="executionTunnelConfigPath" type="text" placeholder="~/cloudflared/config.yml" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <div class="execution-tunnel-origin" id="executionTunnelOriginWrap" hidden>
+            <span class="hint">当前应在 Cloudflare / 配置文件中配置的回源地址：</span>
+            <code id="executionTunnelOrigin">—</code>
+            <button type="button" class="execution-copy-btn" data-copy-target="executionTunnelOrigin">复制</button>
+          </div>
+          <details class="execution-tunnel-help" id="executionTunnelHelp">
+            <summary>查看配置步骤</summary>
+            <ol id="executionTunnelHelpList"></ol>
+          </details>
+        </div>
+        <div class="execution-tunnel-actions">
+          <button type="button" id="executionTunnelStart" class="primary">开启远程访问</button>
+          <button type="button" id="executionTunnelStop" class="danger" hidden>停止隧道</button>
+          <button type="button" id="executionTunnelRestart" class="ghost" hidden>重启隧道</button>
+          <button type="button" id="executionTunnelInstall" class="ghost" hidden>安装 cloudflared</button>
+        </div>
+        <p class="hint execution-tunnel-hint" id="executionTunnelHint" hidden></p>
+        <p class="hint execution-tunnel-warning" id="executionTunnelWarning" hidden></p>
+        <details class="execution-remote-advanced" id="executionRemoteAdvanced">
+          <summary>高级：已有自己的隧道或反代</summary>
+          <div class="settings-row">
+            <div class="setting">
+              <label class="field" for="executionRemoteUrl"><input id="executionRemoteUrl" class="execution-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://…（外部入口）" aria-label="公网远程控制链接"></label>
+              <p class="hint">托管隧道开启期间由隧道自动管理（不可编辑）。自己运行 cloudflared 或反代时，填写其 https 地址。</p>
+            </div>
+          </div>
+        </details>
+      </div>
+
       <div class="form-actions">
         <button id="executionSave" class="primary" type="button">保存</button>
         <span id="executionHint" class="hint"></span>
@@ -976,6 +1065,44 @@
     <button id="updateRun" class="primary" type="button" hidden>立即升级并重启</button>
   </div>
 </dialog>
+  <dialog id="remoteDocsDialog" class="store-dialog remote-docs-dialog">
+    <div class="store-dialog-head">
+      <div class="store-dialog-title">
+        <strong>远程控制使用说明</strong>
+        <span class="hint">连接密钥 · 公网隧道 · 手机扫码</span>
+      </div>
+      <button id="remoteDocsClose" class="ghost model-endpoint-close" type="button" aria-label="关闭" title="关闭">×</button>
+    </div>
+    <div class="store-dialog-body remote-docs-body">
+      <ol class="remote-docs-steps">
+        <li><strong>配置连接密钥</strong>：在「① 连接密钥」点「新增连接密钥」；本机、局域网与公网访问都会校验它。</li>
+        <li><strong>启动执行服务</strong>：在「执行服务」点「启动服务」，下方会出现访问链接与二维码。</li>
+        <li><strong>选择公网方式</strong>：「② 公网访问」可选快速隧道（免账号，地址重启会变）或固定域名（Token / 本地配置）。</li>
+        <li><strong>手机扫码</strong>：扫描「手机扫码访问」二维码或复制链接；密钥自动带上，无需手动输入。</li>
+        <li><strong>管理设备</strong>：每个设备一个密钥，可单独禁用、删除或重新生成；吊销后立即失效。</li>
+      </ol>
+      <p class="hint">请勿把带密钥的链接转发给不可信的人；公网流量经 Cloudflare 边缘（可见明文）；隧道 Token 与连接密钥请妥善保管。</p>
+    </div>
+    <div class="store-dialog-foot">
+      <button id="remoteDocsExternal" class="ghost" type="button">完整说明</button>
+      <button id="remoteDocsOk" class="primary" type="button">知道了</button>
+    </div>
+  </dialog>
+  <dialog id="executionConfirmDialog" class="store-dialog store-confirm-dialog">
+    <div class="store-dialog-head">
+      <div class="store-dialog-title">
+        <strong id="executionConfirmTitle">确认</strong>
+        <span class="hint" id="executionConfirmHint"></span>
+      </div>
+    </div>
+    <div class="store-dialog-body">
+      <p id="executionConfirmText"></p>
+    </div>
+    <div class="store-dialog-foot">
+      <button id="executionConfirmCancel" class="ghost" type="button">取消</button>
+      <button id="executionConfirmOk" class="primary" type="button">确认</button>
+    </div>
+  </dialog>
 </main>
 <script>window.__BRIDGE_TOKEN__="__CONTROL_TOKEN__";window.__BRIDGE_PORT__=__CONTROL_PORT__;window.__BRIDGE_REPO__=__REPO_URL__;</script>
 <script src="qr.js"></script>

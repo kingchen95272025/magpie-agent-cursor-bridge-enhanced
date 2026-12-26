@@ -128,13 +128,22 @@
 
 ## 远程控制（独立页入口与配置）
 
-> **Beta 测试版**：本期仅实现局域网远程控制，用于测试；公网远程控制将在后续版本实现。控制台页头「远程控制」按钮与卡片标题均带 Beta 徽标，卡片顶部有 Beta 说明条。
+> **Beta**：远程控制已支持**连接密钥**与**公网访问**（Cloudflare 快速隧道 / 固定域名 Token / 固定域名本地配置），控制台页头「远程控制」按钮与卡片标题保留 Beta 徽标。使用步骤与排障见 [远程控制使用说明](remote-control.md)，实现与安全设计见 [远程控制实现技术方案](remote-control-design.md)；当前行为见下方「0.3.37 远程控制升级」。
 >
 > **0.3.28 远程控制页 UI 与交互更新（方案 C「通透浮岛」）**：双主题 Bento 卡片化视觉（浅色 `#F1F4F9`+钴蓝 / 暗黑 `#101217`+冰蓝）、桌面两行面包屑、侧栏品牌区与实心蓝「新建会话」、搜索框与状态筛选胶囊（不污染持久化布局）、手机会话卡左滑钉住/删除、输入行 44px 上下文圆环与内嵌透明全屏钮、运行中红底白方块停止圆钮、Ask 面板可最小化为胶囊、底部留白由 `--cx-composer-h` 动态计算、新建会话运行模式大网格卡。详见 CHANGELOG 0.3.28。
 >
 > 远程控制页本身由独立服务（`control/execution-server.js`，默认监听 `0.0.0.0:3590`，局域网可访问）提供，**不在控制台内渲染**；控制台只保留入口按钮与配置。
 
-- **页头「远程控制」按钮（带 Beta 徽标）**：未配置公网远程控制链接且本机服务未运行时，先调用 `POST /api/execution-service/start` 交给桥接后台托管启动，再调用 `POST /api/open`（`target: execution`）用系统默认浏览器打开执行页；配置了预留的「公网远程控制链接」时直接打开该链接（仅作为外部地址打开，不代表已接入公网远程控制能力）。启动或打开失败（桥接后台未运行、端口被占用、无可用打开命令等）会在顶部提示。
+### 0.3.37 远程控制升级：连接密钥、公网隧道与文档入口
+
+- **连接密钥与访问控制**：`bridge-settings.json` 新增 `executionAccessRequired`（总开关，首次新增密钥自动开启）、`executionAccessKeys`（多密钥列表，上限 20，条目 `{id,name,key,enabled,createdAt}`）、`executionDefaultKeyId`（默认密钥，缺省回退首个启用项）。执行服务所有 `/api/*` 统一校验：开启后先验证连接密钥/会话 Cookie（`POST /api/execution/auth`，`X-MagpieBridge-Key` 头或 `bridge_exec_session` HttpOnly Cookie），再验证 per-process 页面令牌；`executionAccessRequired=true` 且无启用密钥时所有 API 401（fail-closed），配置损坏/不可读返回 503。禁用、删除、重新生成密钥下一请求即失效；按来源限流（远程 `CF-Connecting-IP`、其它 socket 地址）；HTML 不再内联 token（鉴权后下发，CSP 改为 `script-src 'self'`，加 `Referrer-Policy: no-referrer`）。
+- **链接与二维码**：`#k=<默认密钥>` 以 URL fragment 拼接（不进服务器/Cloudflare 日志）；控制台本机/局域网/公网地址行、复制按钮、二维码（优先公网地址、否则首个局域网地址）、页头「远程控制」按钮（`executionOpenUrl`）统一携带；拼装后超过 213 字节隐藏二维码并提示改用复制链接。
+- **公网隧道**：`executionTunnel`（off/on 意图）+ `executionTunnelProvider`（`quick` / `named-token` / `named-config`）+ `executionTunnelHostname` + `executionTunnelConfigPath` + `executionTunnelBinary`；新模块 `lib/execution-tunnel.js` 由桥接监管器托管（`reconcileExecutionTunnel`），状态写 `execution-tunnel.json`、日志 `execution-tunnel.log`。开启前置：访问控制已启用且有启用密钥（否则不启动）、执行服务健康、cloudflared 可用；禁用/删除全部密钥、关闭访问控制会自动停止隧道。快速隧道抓取随机 `trycloudflare.com` 地址并回填 `executionRemoteUrl`；固定域名写 `https://<hostname>`；崩溃退避重启并换址；固定域名端口变化给出告警；停止时清空自动回填值。命名隧道 Token 存 `<config>/execution-tunnel.token`（0600），经 `TUNNEL_TOKEN_FILE` 传给 cloudflared（不进 argv），接口只回 `tokenSet`。
+- **cloudflared 获取**：优先级 `CURSOR_BRIDGE_CLOUDFLARED` 环境变量 → `executionTunnelBinary` 设置 → `<config>/tools/cloudflared`（下载位置）→ PATH；控制台「安装 cloudflared」按平台从 GitHub Release API 取资产，**必须**取得 `digest: sha256:…` 才下载，`defaultDownload`（curl/代理/续传）后校验 sha256、安全解包/复制、`--version` 探测并原子落盘（0700）。
+- **放行与安全**：`executionRemoteUrl` 仅接受 https（拒绝凭据与 `#`）；`armed` 时才把该 origin 加入 Host/Origin 白名单（Host 支持无端口 443）；拒绝 `Origin: null`；非回环 `/healthz` 只返回 `{ok:true}`；保存设置日志脱敏（`key` → `***`）；设置写入统一跨进程锁（`patch`）；执行页无有效会话时显示「需要连接密钥」遮罩，输入密钥后解锁。
+- **控制台交互与文档入口**：「远程控制」卡片重排为三步渐进式（① 连接密钥 → ② 公网访问 → ③ 手机访问）；字段与提示按条件出现；「管理」面板支持新增/手动输入/启用开关/显示/复制密钥/复制链接/设为默认/重新生成/删除（二次确认）；新增可复用确认弹窗（`#executionConfirmDialog`）；卡片右上角「使用说明」打开内置 `#remoteDocsDialog`（快速上手 5 步 + 安全提示），「完整说明」经 `POST /api/open` 的 `docs-remote` 目标打开本仓库 `docs/remote-control.md`；密钥管理 API `POST /api/execution-keys`（`add/update/regenerate/remove/set-default/set-required`，关闭访问控制同时 `executionTunnel=off`）；隧道 API `GET /api/execution-tunnel`、`POST /api/execution-tunnel/start|stop|restart|install`、`POST/DELETE /api/execution-tunnel/token`。详见 [远程控制使用说明](remote-control.md) 与 [实现技术方案](remote-control-design.md)。
+
+- **页头「远程控制」按钮（带 Beta 徽标）**：未配置公网远程控制链接且本机服务未运行时，先调用 `POST /api/execution-service/start` 交给桥接后台托管启动，再调用 `POST /api/open`（`target: execution`）用系统默认浏览器打开执行页；配置了公网远程控制链接（托管隧道或外部入口）时直接打开该链接；链接自动带上默认连接密钥的 `#k=` 片段。启动或打开失败（桥接后台未运行、端口被占用、无可用打开命令等）会在顶部提示。
 - **折叠卡片「远程控制」（Beta）**：
   - **服务状态与启停（由桥接后台托管）**：卡片内状态卡展示当前状态（运行中 / 启动中… / 未启动 / 桥接后台未运行）、监听地址、PID、托管方式（由桥接后台托管 / 外部启动）、自动重启次数与最近错误；操作按钮提供「启动服务」「停止服务」「重启服务」「刷新状态」：
     - 启动：写入持久意图 `executionService: on`，由桥接后台监管进程在配置端口拉起（`/healthz` 现在同时返回 `pid`，供状态显示与外部进程定位）；桥接后台未运行时禁用并提示先恢复桥接后台；
@@ -148,9 +157,9 @@
     - 状态由监管器发布到 `execution-service.json`（`managedBy: bridge-supervisor`、`desired`、`running`、`pid`、`port`、`restarts`、`lastError`、`updatedAt`），重启后可接管仍在运行的既有子进程。
   - 展开卡片自动探测状态并显示 `运行中 · 0.0.0.0:<端口> · PID` / `启动中…` / `未启动` / `桥接后台未运行`，并在状态卡提示本机与局域网访问地址（`本机：http://127.0.0.1:<端口>/ · 局域网：http://<本机局域网IP>:<端口>/`）；提供「启动服务」「停止服务」「重启服务」「刷新状态」按钮。**桥接后台未运行时**（`supervisorRunning: false`）启动按钮禁用并提示先在顶部点「启动」，启动/停止接口返回 `supervisor-not-running`，不会拉出无人看管的进程；外部手动启动的服务标记为「外部启动」且不提供停止。修改端口并保存后，桥接后台会在下一轮 reconcile 自动把托管服务切到新端口。
   - **服务端口**：默认 `3590`，范围 1024–65535；写入 `bridge-settings.json` 的 `executionPort`。端口设置在卡片标题右上角内联输入（`#executionPort`，点击/聚焦自动展开卡片，Enter 直接保存），提示气泡说明端口范围与生效方式；保存按钮位于卡片底部右侧（提示文本在左、按钮靠右）。控制台启动服务时按该端口传入 `--port`；命令行手动运行 `node control/execution-server.js` 且未显式指定 `--port`（或环境变量 `CURSOR_BRIDGE_EXECUTION_PORT`）时也读取此端口。
-  - **局域网访问（Beta 本期唯一入口）**：执行服务默认绑定 `0.0.0.0`，同一 Wi-Fi 下的手机/电脑打开状态卡显示的局域网地址或扫码即可访问（页面通过相对路径访问 API，不依赖 localhost）。状态卡将「本机」与「局域网」地址分两行展示（URL 可整段选中复制）；服务运行且存在局域网 IPv4 地址时，中间自动生成对应的二维码（`control/qr.js` 纯前端字节模式 M 级编码，版本 1–10，无外部依赖、离线可用，SVG 内联渲染），手机扫码即可打开执行页；无可用地址或服务未运行时显示提示/隐藏二维码。`readExecutionServiceStatus` 额外返回 `lanUrls`（物理网卡优先的可用 IPv4 地址，排除 `169.254.*` 链路本地地址与常见虚拟网桥/隧道）；`--host 127.0.0.1` 或环境变量 `CURSOR_BRIDGE_EXECUTION_HOST=127.0.0.1` 可收紧为仅本机回环。Host/Origin 校验保留：只接受 `localhost` / `127.0.0.1` / `[::1]`、本机网卡地址、`os.hostname()`（含 `.local`）及显式绑定地址，`evil.example` 等公共域名仍返回 421/403 以防 DNS rebinding；每进程令牌与 CSP 也保持不变。**安全提示**：页面内联控制口令，同一局域网内能访问该端口的人即可查看并控制会话（输入、停止、回答提问），请仅在可信局域网开启；后续远程访问会再引入独立鉴权。
-  - **公网远程控制链接（预留，后续版本接入）**：`executionRemoteUrl`，可为空；非空时必须是 `http://` 或 `https://` 地址（≤500 字符）。卡片分组标题标注「公网远程控制 · 后续版本 · 本期未启用」，明确本期只实现局域网远程控制用于测试；该字段目前仅保存预留地址并在配置后让页头按钮优先打开它，尚不提供公网访问与控制能力。留空打开本机地址。
-  - 保存通过 `POST /api/settings` 即时写入，不需要重启桥接；卡片标题右侧为端口输入（配置了公网远程控制链接时旁边显示「公网链接已预留」），卡片内显示本机/局域网地址与启动命令提示。
+  - **局域网访问**：执行服务默认绑定 `0.0.0.0`，同一 Wi-Fi 下的手机/电脑打开状态卡显示的局域网地址或扫码即可访问（页面通过相对路径访问 API，不依赖 localhost）。状态卡将「本机」与「局域网」地址分两行展示（URL 可整段选中复制）；服务运行且存在局域网 IPv4 地址时，中间自动生成对应的二维码（`control/qr.js` 纯前端字节模式 M 级编码，版本 1–10，无外部依赖、离线可用，SVG 内联渲染），手机扫码即可打开执行页；无可用地址或服务未运行时显示提示/隐藏二维码。`readExecutionServiceStatus` 额外返回 `lanUrls`（物理网卡优先的可用 IPv4 地址，排除 `169.254.*` 链路本地地址与常见虚拟网桥/隧道）；`--host 127.0.0.1` 或环境变量 `CURSOR_BRIDGE_EXECUTION_HOST=127.0.0.1` 可收紧为仅本机回环。Host/Origin 校验保留：只接受 `localhost` / `127.0.0.1` / `[::1]`、本机网卡地址、`os.hostname()`（含 `.local`）及显式绑定地址，`evil.example` 等公共域名仍返回 421/403 以防 DNS rebinding；每进程令牌不再内联到页面（改为鉴权通过后经 `/api/execution/auth` 下发）；配置连接密钥后本机/局域网/公网访问统一校验（详见 0.3.37 小节与 [远程控制使用说明](remote-control.md)）。
+  - **公网远程控制**：`executionRemoteUrl` 仅接受 `https://` 地址（≤500 字符，拒绝用户名密码与 `#`）；托管隧道开启期间由监管器自动回填并锁定输入（快速隧道为随机 `trycloudflare.com` 地址，固定域名为 `https://<hostname>`），外部入口可在停止隧道后手动填写；停止隧道时清空自动回填值。详细步骤见 [远程控制使用说明](remote-control.md)。
+  - **保存**：`POST /api/settings` 即时写入（不需要重启桥接）；端口设置位于卡片标题右侧；卡片内显示本机/局域网/公网地址（带默认连接密钥）与二维码。
 
 ### 实时执行页：输入、停止与提问回答（第二阶段）
 
