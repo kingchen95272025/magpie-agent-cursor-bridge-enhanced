@@ -578,6 +578,8 @@ withAccessKey(base, settings):
 | POST | `/api/execution-tunnel/start` / `stop` / `restart` | 写入 `executionTunnel` 意图并等待状态（对齐 execution-service 端点语义） |
 | POST | `/api/execution-tunnel/install` | 启动 cloudflared 下载安装（单飞，异步；状态经 GET 读取） |
 | POST / DELETE | `/api/execution-tunnel/token` | 保存/清除命名隧道 Token（写入/删除 0600 文件；永不回显） |
+| POST / DELETE | `/api/execution-tunnel/mail-password` | 保存/清除 SMTP 授权码（写入/删除 `<config>/execution-tunnel-mail.json` 0600；永不回显） |
+| POST | `/api/execution-tunnel/test-mail` | 用当前已保存的通知设置即时发送测试邮件（配置不完整 400；投递失败 502） |
 | POST | `/api/open` | 现有 target 基础上新增 `docs-remote`（固定指向本仓库 `docs/remote-control.md` 的 GitHub 页面） |
 
 **`POST /api/execution-keys`**（在 `settingsQueue` + `patchBridgeSettings` 锁内执行；全部经控制台 Host/Origin 校验）：
@@ -616,6 +618,11 @@ withAccessKey(base, settings):
   "warning": "",
   "armed": true,                    // required && 启用密钥 > 0
   "tokenSet": false,
+  "notify": {
+    "enabled": true, "passwordSet": true, "problem": "",
+    "lastNotifiedUrl": "https://xxxx.trycloudflare.com", "lastNotifyAt": "2026-12-27T10:00:00.000Z",
+    "lastNotifyError": "", "pendingNotifyUrl": ""
+  },
   "cloudflared": {"available": true, "source": "path", "path": "/opt/homebrew/bin/cloudflared", "version": "2026.12.2"},
   "install": {"running": false, "error": ""},
   "execution": {"running": true, "port": 13590}
@@ -762,4 +769,13 @@ withAccessKey(base, settings):
 - 手填弱密钥会降低安全性（有内联强度提示）；自动生成 192-bit 为推荐路径。
 - 非多用户系统：能拿到任一启用密钥的人拥有与控制台相同的会话控制权。
 - 项目未实现对旧 `http://` 远程链接的兼容（该字段此前为预留，无存量）。
+
+## 20. 快速隧道地址变化邮件通知（0.3.39）
+
+- **分层**：`lib/mail-notify.js` 只负责「配置校验 → 正文模板 → MIME → curl 投递」；`lib/execution-tunnel.js` 只负责「何时通知」（触发、去重、冷却、重试、状态持久化）；控制台只负责配置与展示。
+- **投递**：本机 `curl --config -`，配置经 stdin 传入（`url`/`user`/`login-options`/`mail-from`/`mail-rcpt`/`upload-file`），授权码不出现于 argv 与持久文件；固定 `login-options = "AUTH=LOGIN"`（QQ SMTP 对 curl 默认协商的 AUTH PLAIN 答复异常，AUTH LOGIN 在 QQ/163/Gmail 均可用）；465 用 `smtps://`，其它端口 `smtp://` + `ssl-reqd`；临时邮件文件在 `os.tmpdir()` 的私有目录（0600），发送后清理；15s 超时。主题 RFC 2047、正文 base64、CRLF 头；邮箱字段经 `bridge-settings.js` 严格校验，杜绝头注入。
+- **触发**：quick 隧道 `handleOutput` 抓到新 URL 时与每轮 `reconcileOnce` 调用 `flushUrlNotify()`（fire-and-forget）；`pendingNotifyUrl` 始终是当前 `running` 状态下的 live `url`，不使用上一进程遗留的地址；固定域名 provider 不触发。
+- **去重与节流**：`lastNotifiedUrl` 相同跳过；`lastNotifyAt + 10min` 冷却窗口内只记录 `pendingNotifyUrl`，窗口结束后由 reconcile 补发；失败记录 `lastNotifyError`，60s 后重试最多 3 次，新地址到达重置失败计数；配置不完整只记录错误不发送。状态字段全部写入 `execution-tunnel.json`（不含授权码）。
+- **密钥**：`<config>/execution-tunnel-mail.json`（0600）仅存 `{password}`；`GET /api/execution-tunnel` 只回 `notify.passwordSet`，`POST /api/execution-tunnel/mail-password` 写入、`DELETE` 清除、`POST /api/execution-tunnel/test-mail` 做即时测试。
+- **安全取舍**：邮件正文固定不含 `#k=` 连接密钥，只给裸地址；冷却窗口同时抑制崩溃循环导致的邮件轰炸；发送失败不改变隧道状态机。
 

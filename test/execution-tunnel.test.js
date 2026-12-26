@@ -24,6 +24,7 @@ import {
   readExecutionTunnelStatus
 } from '../lib/execution-tunnel.js';
 import {createControlServer} from '../control/server.js';
+import {hasNotifyMailPassword, writeNotifyMailPassword} from '../lib/mail-notify.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const KEY_A = 'A'.repeat(32);
@@ -38,6 +39,20 @@ function armedSettings(extra = {}) {
   return normalizeBridgeSettings({
     executionAccessRequired: true,
     executionAccessKeys: [{id: 'ek_a', name: '手机', key: KEY_A, enabled: true, createdAt: 1}],
+    ...extra
+  });
+}
+
+function notifySettings(extra = {}) {
+  return armedSettings({
+    executionTunnel: 'on',
+    executionTunnelProvider: 'quick',
+    executionPort: 13590,
+    executionNotifyEmail: 'on',
+    executionNotifySmtpHost: 'smtp.qq.com',
+    executionNotifySmtpPort: 465,
+    executionNotifySmtpUser: 'me@qq.com',
+    executionNotifyEmailTo: 'dest@example.com',
     ...extra
   });
 }
@@ -385,6 +400,10 @@ test('readExecutionTunnelStatus exposes state without secrets', (t) => {
   assert.equal(status.armed, true);
   assert.equal(status.tokenSet, true);
   assert.equal(JSON.stringify(status).includes('T'.repeat(60)), false, 'the token is never returned');
+  assert.equal(status.notify.enabled, false);
+  assert.equal(status.notify.passwordSet, false);
+  assert.equal(status.notify.problem, '');
+  assert.equal(status.notify.lastNotifiedUrl, '');
 });
 
 // ---------- control console API ----------
@@ -432,9 +451,9 @@ function request(port, {method = 'GET', path: pathname = '/', headers = {}, body
   });
 }
 
-async function consoleSession(t, logs = []) {
+async function consoleSession(t, logs = [], serverOptions = {}) {
   const layout = fakeHome(t);
-  const {server, port} = await createControlServer({repoRoot, port: 0, log: (line) => logs.push(line)});
+  const {server, port} = await createControlServer({repoRoot, port: 0, log: (line) => logs.push(line), ...serverOptions});
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const page = await request(port, {path: '/'});
   const token = page.body.match(/__BRIDGE_TOKEN__="([0-9a-f]{64})"/)?.[1];
@@ -629,4 +648,271 @@ test('console tunnel start is refused without a running supervisor and exposes t
   const start = await post('/api/execution-tunnel/start', {});
   assert.equal(start.status, 409);
   assert.equal(JSON.parse(start.body).code, 'supervisor-not-running');
+});
+
+// ---------- email notification on quick-tunnel URL changes ----------
+
+test('quick tunnel URL changes are emailed once each; a cooldown keeps only the newest address', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const sent = [];
+  const {manager, advance} = makeManager(root, spawner, {
+    sendMailNotice: async (payload) => {
+      sent.push(payload);
+      return {ok: true};
+    }
+  });
+  const settings = notifySettings();
+  writeBridgeSettings(root, settings);
+  writeNotifyMailPassword(root, 'abcd efg hijk lmnop');
+
+  await manager.reconcile(settings);
+  const child = spawner.children[0];
+  child.stdout.emit('data', Buffer.from('INF Your quick Tunnel has been created! Visit it at https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].url, 'https://first-tunnel.trycloudflare.com');
+  assert.equal(sent[0].previousUrl, '');
+  assert.equal(sent[0].password, 'abcdefghijklmnop');
+  assert.equal(sent[0].settings.executionNotifySmtpHost, 'smtp.qq.com');
+  let state = readExecutionTunnelState(root);
+  assert.equal(state.lastNotifiedUrl, 'https://first-tunnel.trycloudflare.com');
+  assert.ok(state.lastNotifyAt);
+  assert.equal(state.lastNotifyError, '');
+  assert.equal(state.pendingNotifyUrl, '');
+
+  // Re-printing the same URL (reconnect logs) never resends.
+  child.stdout.emit('data', Buffer.from('INF https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  await manager.reconcile(settings);
+  await tick();
+  assert.equal(sent.length, 1);
+
+  // A change inside the cooldown window is only queued.
+  advance(1000);
+  child.stdout.emit('data', Buffer.from('INF https://second-tunnel.trycloudflare.com\n'));
+  await tick();
+  await manager.reconcile(settings);
+  await tick();
+  assert.equal(sent.length, 1);
+  state = readExecutionTunnelState(root);
+  assert.equal(state.pendingNotifyUrl, 'https://second-tunnel.trycloudflare.com');
+
+  // Another change still inside the window replaces the queued address.
+  advance(1000);
+  child.stdout.emit('data', Buffer.from('INF https://third-tunnel.trycloudflare.com\n'));
+  await tick();
+  state = readExecutionTunnelState(root);
+  assert.equal(state.pendingNotifyUrl, 'https://third-tunnel.trycloudflare.com');
+
+  // Once the cooldown elapses, a reconcile tick sends exactly the newest one.
+  advance(10 * 60 * 1000);
+  await manager.reconcile(settings);
+  await tick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].url, 'https://third-tunnel.trycloudflare.com');
+  assert.equal(sent[1].previousUrl, 'https://first-tunnel.trycloudflare.com');
+  state = readExecutionTunnelState(root);
+  assert.equal(state.lastNotifiedUrl, 'https://third-tunnel.trycloudflare.com');
+  assert.equal(state.pendingNotifyUrl, '');
+  assert.equal(state.lastNotifyError, '');
+  await manager.shutdown();
+});
+
+test('a failed URL notification is recorded and retried after the retry window', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const sent = [];
+  let failing = true;
+  const {manager, advance} = makeManager(root, spawner, {
+    sendMailNotice: async (payload) => {
+      if (failing) throw new Error('smtp unavailable');
+      sent.push(payload);
+      return {ok: true};
+    }
+  });
+  const settings = notifySettings();
+  writeBridgeSettings(root, settings);
+  writeNotifyMailPassword(root, 'abcd efg hijk lmnop');
+
+  await manager.reconcile(settings);
+  spawner.children[0].stdout.emit('data', Buffer.from('INF https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 0);
+  let state = readExecutionTunnelState(root);
+  assert.match(state.lastNotifyError, /邮件通知发送失败：smtp unavailable/);
+  assert.equal(state.pendingNotifyUrl, 'https://first-tunnel.trycloudflare.com');
+  assert.equal(state.lastNotifiedUrl, '');
+
+  failing = false;
+  advance(61_000);
+  await manager.reconcile(settings);
+  await tick();
+  assert.equal(sent.length, 1);
+  state = readExecutionTunnelState(root);
+  assert.equal(state.lastNotifiedUrl, 'https://first-tunnel.trycloudflare.com');
+  assert.equal(state.lastNotifyError, '');
+  assert.equal(state.pendingNotifyUrl, '');
+  await manager.shutdown();
+});
+
+test('three failed sends pause the retry until the notification config changes', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  let attempts = 0;
+  let failing = true;
+  const {manager, advance} = makeManager(root, spawner, {
+    sendMailNotice: async () => {
+      attempts += 1;
+      if (failing) throw new Error('smtp down');
+      return {ok: true};
+    }
+  });
+  const settings = notifySettings();
+  writeBridgeSettings(root, settings);
+  writeNotifyMailPassword(root, 'abcdefghijklmnop');
+  await manager.reconcile(settings);
+  spawner.children[0].stdout.emit('data', Buffer.from('INF https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  assert.equal(attempts, 1);
+
+  advance(61_000);
+  await manager.reconcile(settings);
+  await tick();
+  assert.equal(attempts, 2);
+  advance(61_000);
+  await manager.reconcile(settings);
+  await tick();
+  assert.equal(attempts, 3);
+
+  // Paused: later ticks with the same configuration do not retry.
+  advance(61_000);
+  await manager.reconcile(settings);
+  await tick();
+  assert.equal(attempts, 3);
+  assert.match(readExecutionTunnelState(root).lastNotifyError, /smtp down/);
+
+  // Changing the SMTP host lifts the pause and delivers the pending URL.
+  failing = false;
+  const changed = notifySettings({executionNotifySmtpHost: 'smtp.163.com'});
+  writeBridgeSettings(root, changed);
+  await manager.reconcile(changed);
+  await tick();
+  assert.equal(attempts, 4);
+  const state = readExecutionTunnelState(root);
+  assert.equal(state.lastNotifiedUrl, 'https://first-tunnel.trycloudflare.com');
+  assert.equal(state.lastNotifyError, '');
+  assert.equal(state.pendingNotifyUrl, '');
+  await manager.shutdown();
+});
+
+test('URL notifications stay off unless enabled and configured; fixed-domain tunnels never notify', async (t) => {
+  // Disabled (the default): URL changes never send.
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const sent = [];
+  const {manager} = makeManager(root, spawner, {sendMailNotice: async (payload) => { sent.push(payload); return {ok: true}; }});
+  const off = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  writeBridgeSettings(root, off);
+  await manager.reconcile(off);
+  spawner.children[0].stdout.emit('data', Buffer.from('INF https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  await manager.reconcile(off);
+  await tick();
+  assert.equal(sent.length, 0);
+  assert.equal(readExecutionTunnelState(root).lastNotifiedUrl, '');
+  await manager.shutdown();
+
+  // Enabled but the SMTP auth code is missing: no send, state shows the gap.
+  const root2 = tempRoot(t);
+  const spawner2 = makeSpawner();
+  const sent2 = [];
+  const {manager: manager2} = makeManager(root2, spawner2, {sendMailNotice: async (payload) => { sent2.push(payload); return {ok: true}; }});
+  const on = notifySettings();
+  writeBridgeSettings(root2, on);
+  await manager2.reconcile(on);
+  spawner2.children[0].stdout.emit('data', Buffer.from('INF https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent2.length, 0);
+  const state2 = readExecutionTunnelState(root2);
+  assert.match(state2.lastNotifyError, /配置不完整/);
+  assert.match(state2.lastNotifyError, /授权码/);
+  await manager2.shutdown();
+
+  // Named tunnel: fixed domain, so even a configured notification stays quiet.
+  const root3 = tempRoot(t);
+  writeTunnelToken(root3, 'Z'.repeat(90));
+  const spawner3 = makeSpawner();
+  const sent3 = [];
+  const {manager: manager3} = makeManager(root3, spawner3, {sendMailNotice: async (payload) => { sent3.push(payload); return {ok: true}; }});
+  const fixed = notifySettings({executionTunnelProvider: 'named-token', executionTunnelHostname: 'cursor.example.com'});
+  writeBridgeSettings(root3, fixed);
+  writeNotifyMailPassword(root3, 'abcd efg hijk lmnop');
+  await manager3.reconcile(fixed);
+  spawner3.children[0].stderr.emit('data', Buffer.from('INF Registered tunnel connection connIndex=0\n'));
+  await tick();
+  await manager3.reconcile(fixed);
+  await tick();
+  assert.equal(sent3.length, 0);
+  assert.equal(readExecutionTunnelState(root3).lastNotifiedUrl, '');
+  await manager3.shutdown();
+});
+
+test('console mail notification API stores the SMTP code without echoing it and sends a test mail', async (t) => {
+  const sent = [];
+  let failing = false;
+  const {layout, post, headers, port} = await consoleSession(t, [], {
+    sendTestMail: async (args) => {
+      if (failing) throw new Error('smtp denied');
+      sent.push(args);
+      return {ok: true, to: 'dest@example.com', host: args.settings.executionNotifySmtpHost, port: args.settings.executionNotifySmtpPort};
+    }
+  });
+  const incomplete = await post('/api/execution-tunnel/test-mail', {});
+  assert.equal(incomplete.status, 400);
+  assert.match(JSON.parse(incomplete.body).error, /发件邮箱/);
+
+  const saved = await post('/api/settings', {
+    executionNotifyEmail: 'on',
+    executionNotifySmtpHost: 'smtp.qq.com',
+    executionNotifySmtpPort: 465,
+    executionNotifySmtpUser: 'me@qq.com',
+    executionNotifyEmailTo: 'dest@example.com'
+  });
+  assert.equal(saved.status, 200, saved.body);
+  const noPassword = await post('/api/execution-tunnel/test-mail', {});
+  assert.equal(noPassword.status, 400);
+  assert.match(JSON.parse(noPassword.body).error, /授权码/);
+
+  const code = 'abcd efg hijk lmnop';
+  const savedCode = await post('/api/execution-tunnel/mail-password', {password: code});
+  assert.equal(savedCode.status, 200, savedCode.body);
+  assert.equal(savedCode.body.includes('abcdefghijklmnop'), false);
+  assert.equal(hasNotifyMailPassword(layout.root), true);
+  const status = JSON.parse((await request(port, {path: '/api/execution-tunnel', headers})).body);
+  assert.equal(status.notify.enabled, true);
+  assert.equal(status.notify.passwordSet, true);
+  assert.equal(status.notify.problem, '');
+  assert.equal(JSON.stringify(status).includes('abcdefghijklmnop'), false, 'the SMTP code is never returned');
+
+  const ok = await post('/api/execution-tunnel/test-mail', {});
+  assert.equal(ok.status, 200, ok.body);
+  assert.deepEqual(JSON.parse(ok.body), {ok: true, to: 'dest@example.com', host: 'smtp.qq.com', port: 465});
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].password, 'abcdefghijklmnop');
+  assert.equal(sent[0].settings.executionNotifySmtpHost, 'smtp.qq.com');
+  assert.equal(sent[0].url, '');
+
+  failing = true;
+  const broken = await post('/api/execution-tunnel/test-mail', {});
+  assert.equal(broken.status, 502);
+  assert.match(JSON.parse(broken.body).error, /发送测试邮件失败：smtp denied/);
+
+  const badCode = await post('/api/execution-tunnel/mail-password', {password: 'x'});
+  assert.equal(badCode.status, 400);
+  assert.match(JSON.parse(badCode.body).error, /授权码格式无效/);
+
+  const cleared = await request(port, {method: 'DELETE', path: '/api/execution-tunnel/mail-password', headers});
+  assert.equal(cleared.status, 200);
+  assert.equal(hasNotifyMailPassword(layout.root), false);
 });

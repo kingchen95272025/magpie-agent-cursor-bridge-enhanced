@@ -87,7 +87,7 @@ test('missing or malformed bridge settings fall back to defaults', (t) => {
 test('out-of-range values fall back per key when read', (t) => {
   const root = setup(t);
   fs.writeFileSync(settingsFile(root), JSON.stringify({refreshSeconds: 30, gatewayGraceSeconds: 9999, logLimitMB: 8}));
-  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', executionNotifyEmail: 'off', executionNotifyEmailTo: '', executionNotifySmtpHost: '', executionNotifySmtpPort: 465, executionNotifySmtpUser: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
 });
 
 test('official models are off by default and validated strictly', (t) => {
@@ -143,7 +143,7 @@ test('writes validate strictly, round-trip and keep the file private', (t) => {
   const root = setup(t);
   assert.throws(() => write(root, {refreshSeconds: 1}), /5–300/);
   const saved = write(root, {runMode: 'lite', subagentMode: 'sync', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8});
-  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', executionNotifyEmail: 'off', executionNotifyEmailTo: '', executionNotifySmtpHost: '', executionNotifySmtpPort: 465, executionNotifySmtpUser: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
   assert.deepEqual(read(root), saved);
   if (process.platform !== 'win32') assert.equal(fs.statSync(settingsFile(root)).mode & 0o777, 0o600);
   assert.deepEqual(normalize({}), defaults);
@@ -527,4 +527,40 @@ test('redactSettingsForLog hides access keys and tunnel tokens', () => {
   assert.equal(redacted.executionAccessKeys[0].name, '我的手机');
   assert.equal(settings.executionAccessKeys[0].key, 'A'.repeat(32), 'the original is untouched');
   assert.equal(redactSettingsForLog({executionTunnelToken: 'secret'}).executionTunnelToken, '***');
+});
+
+test('mail notification settings default off and validate address, host and port', (t) => {
+  const root = setup(t);
+  assert.equal(defaults.executionNotifyEmail, 'off');
+  assert.equal(defaults.executionNotifySmtpPort, 465);
+  assert.equal(normalize({}).executionNotifyEmail, 'off');
+  assert.equal(normalize({}).executionNotifySmtpHost, '');
+  assert.equal(normalize({}).executionNotifySmtpPort, 465);
+  assert.equal(normalize({}).executionNotifySmtpUser, '');
+  assert.equal(normalize({}).executionNotifyEmailTo, '');
+
+  const saved = write(root, {
+    executionNotifyEmail: 'on',
+    executionNotifySmtpHost: ' SMTP.QQ.COM ',
+    executionNotifySmtpPort: 465,
+    executionNotifySmtpUser: ' me@qq.com ',
+    executionNotifyEmailTo: 'dest@example.com'
+  });
+  assert.equal(saved.executionNotifyEmail, 'on');
+  assert.equal(saved.executionNotifySmtpHost, 'smtp.qq.com');
+  assert.equal(saved.executionNotifySmtpUser, 'me@qq.com');
+  assert.equal(saved.executionNotifyEmailTo, 'dest@example.com');
+  assert.equal(read(root).executionNotifySmtpHost, 'smtp.qq.com');
+
+  assert.throws(() => write(root, {...saved, executionNotifyEmail: 'yes'}), /邮件通知需为 on 或 off/);
+  assert.throws(() => write(root, {...saved, executionNotifySmtpUser: 'not-an-email'}), /发件邮箱格式无效/);
+  assert.throws(() => write(root, {...saved, executionNotifyEmailTo: 'a@b'}), /收件邮箱格式无效/);
+  assert.throws(() => write(root, {...saved, executionNotifySmtpHost: 'bad host'}), /SMTP 服务器格式无效/);
+  assert.throws(() => write(root, {...saved, executionNotifySmtpPort: 70000}), /邮件通知 SMTP 端口需为 1–65535/);
+
+  // Non-strict reads fall back to the safe defaults instead of throwing.
+  assert.equal(normalize({executionNotifySmtpUser: 'not-an-email'}).executionNotifySmtpUser, '');
+  assert.equal(normalize({executionNotifySmtpHost: 'bad host'}).executionNotifySmtpHost, '');
+  assert.equal(normalize({executionNotifySmtpPort: 70000}).executionNotifySmtpPort, 465);
+  assert.equal(normalize({executionNotifyEmail: 'yes'}).executionNotifyEmail, 'off');
 });

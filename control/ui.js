@@ -154,6 +154,9 @@ Rules:
   // After a tunnel-field edit, background status refreshes must not overwrite
   // the form with slightly older saved values while the save is in flight.
   let executionTunnelFormDirtyUntil = 0;
+  // The notify form saves through its own button, so background refreshes
+  // leave its inputs alone once the user has typed into them.
+  let executionNotifyDirty = false;
   let executionTunnelBusy = '';
   let executionTunnelInstallTimer = null;
   let executionTunnelPoll = null;
@@ -888,7 +891,13 @@ Rules:
     const provider = ['quick', 'named-token', 'named-config'].includes(values?.executionTunnelProvider) ? values.executionTunnelProvider : 'quick';
     const hostname = typeof values?.executionTunnelHostname === 'string' ? values.executionTunnelHostname : '';
     const configPath = typeof values?.executionTunnelConfigPath === 'string' ? values.executionTunnelConfigPath : '';
-    return {port, remote, keys, required, enabled, defaultKey, tunnelOn, provider, hostname, configPath};
+    const notifyEmail = values?.executionNotifyEmail === 'on';
+    const notifySmtpHost = typeof values?.executionNotifySmtpHost === 'string' ? values.executionNotifySmtpHost : '';
+    const rawNotifyPort = Number(values?.executionNotifySmtpPort);
+    const notifySmtpPort = Number.isInteger(rawNotifyPort) && rawNotifyPort >= 1 && rawNotifyPort <= 65535 ? rawNotifyPort : 465;
+    const notifySmtpUser = typeof values?.executionNotifySmtpUser === 'string' ? values.executionNotifySmtpUser : '';
+    const notifyEmailTo = typeof values?.executionNotifyEmailTo === 'string' ? values.executionNotifyEmailTo : '';
+    return {port, remote, keys, required, enabled, defaultKey, tunnelOn, provider, hostname, configPath, notifyEmail, notifySmtpHost, notifySmtpPort, notifySmtpUser, notifyEmailTo};
   }
 
   function executionUrlValidHttps(value) {
@@ -952,7 +961,7 @@ Rules:
       const configInput = $('executionTunnelConfigPath');
       if (!tunnelFormProtected && configInput && (force || document.activeElement !== configInput)) configInput.value = state.configPath;
     }
-    applyExecutionTunnelFields(values);
+    applyExecutionTunnelFields(values, {force});
     renderExecutionKeys(values);
     if (executionServiceData && $('executionCard')?.open) renderExecutionService(executionServiceData);
   }
@@ -997,8 +1006,8 @@ Rules:
     }
   }
 
-  async function saveExecutionTunnelField(patch) {
-    const hint = $('executionTunnelHint');
+  async function saveExecutionTunnelField(patch, hintNode = $('executionTunnelHint')) {
+    const hint = hintNode;
     try {
       const result = await api('/api/settings', {method: 'POST', body: patch});
       if (lastOverview?.settings) lastOverview.settings.values = result.settings;
@@ -1514,11 +1523,12 @@ Rules:
     return [
       '快速隧道无需账号，点击「开启远程访问」后自动分配 https://<随机>.trycloudflare.com 地址。',
       '隧道重启后地址会变化，手机需要重新扫码。',
+      '开启「地址变化邮件通知」后，新地址会发送到你的邮箱（邮件只含裸地址，不含连接密钥）。',
       '需要固定地址时，可改用固定域名（Token 或本地配置）。'
     ];
   }
 
-  function applyExecutionTunnelFields(values) {
+  function applyExecutionTunnelFields(values, {force = false} = {}) {
     const state = executionValues(values);
     const provider = $('executionTunnelProvider');
     if (provider && provider.value !== state.provider && Date.now() >= executionTunnelFormDirtyUntil) provider.value = state.provider;
@@ -1551,6 +1561,27 @@ Rules:
     if (tokenState) tokenState.textContent = tokenSet ? 'Token 已保存（留空保持不变）' : '尚未保存 Token';
     if (tokenInput) tokenInput.placeholder = tokenSet ? '已保存（留空保持不变）' : 'cloudflared 命名隧道 Token';
     if (tokenClear) tokenClear.hidden = !tokenSet;
+    const notifyCheck = $('executionNotifyEmail');
+    if (notifyCheck && document.activeElement !== notifyCheck) notifyCheck.checked = state.notifyEmail;
+    const notifyInputs = {
+      executionNotifySmtpHost: state.notifySmtpHost,
+      executionNotifySmtpPort: String(state.notifySmtpPort),
+      executionNotifySmtpUser: state.notifySmtpUser,
+      executionNotifyEmailTo: state.notifyEmailTo
+    };
+    const notifyLocked = executionNotifyDirty;
+    for (const [id, value] of Object.entries(notifyInputs)) {
+      const input = $(id);
+      if (!notifyLocked && input && document.activeElement !== input) input.value = value;
+    }
+    const notifyData = executionTunnelData?.notify || {};
+    const passwordState = $('executionNotifyMailPasswordState');
+    const passwordClear = $('executionNotifyMailPasswordClear');
+    const passwordInput = $('executionNotifyMailPassword');
+    const passwordSet = Boolean(notifyData.passwordSet);
+    if (passwordState) passwordState.textContent = passwordSet ? '授权码已保存（留空保持不变）' : '尚未保存授权码';
+    if (passwordInput) passwordInput.placeholder = passwordSet ? '已保存（留空保持不变）' : '邮箱 SMTP 授权码 / 应用专用密码';
+    if (passwordClear) passwordClear.hidden = !passwordSet;
   }
 
   function renderExecutionTunnel(data) {
@@ -1616,6 +1647,23 @@ Rules:
     }
     const origin = $('executionTunnelOrigin');
     if (origin) origin.textContent = `http://127.0.0.1:${Number(info.execution?.port) || state.port}`;
+    const notify = info.notify || {};
+    const notifyStatus = $('executionNotifyEmailStatus');
+    if (notifyStatus) {
+      const parts = [];
+      if (notify.lastNotifyError) parts.push(notify.lastNotifyError);
+      else if (notify.enabled && notify.problem) parts.push(`配置不完整：${notify.problem}`);
+      if (notify.lastNotifiedUrl) {
+        const when = notify.lastNotifyAt ? new Date(notify.lastNotifyAt) : null;
+        const stamp = when && !Number.isNaN(when.getTime()) ? `（${when.toLocaleString()}）` : '';
+        parts.push(`最近已通知：${notify.lastNotifiedUrl}${stamp}`);
+      } else if (notify.enabled && !notify.problem) {
+        parts.push('尚未发送过通知');
+      }
+      if (notify.pendingNotifyUrl && notify.pendingNotifyUrl !== notify.lastNotifiedUrl) parts.push(`冷却中待发送：${notify.pendingNotifyUrl}`);
+      notifyStatus.hidden = parts.length === 0;
+      notifyStatus.textContent = parts.join(' · ');
+    }
     applyExecutionTunnelFields(values);
     if (installing && !executionTunnelInstallTimer) {
       executionTunnelInstallTimer = setTimeout(() => {
@@ -1727,6 +1775,68 @@ Rules:
       loadExecutionTunnel({quiet: true});
     } catch (error) {
       if (hint) { hint.hidden = false; hint.textContent = `清除 Token 失败：${error.message}`; }
+    }
+  }
+
+  async function saveExecutionNotifySettings() {
+    const hint = $('executionNotifyEmailHint');
+    const port = Number($('executionNotifySmtpPort')?.value || 465);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      if (hint) { hint.hidden = false; hint.textContent = 'SMTP 端口需为 1–65535 的整数'; }
+      return;
+    }
+    const saved = await saveExecutionTunnelField({
+      executionNotifySmtpHost: $('executionNotifySmtpHost')?.value.trim() || '',
+      executionNotifySmtpPort: port,
+      executionNotifySmtpUser: $('executionNotifySmtpUser')?.value.trim() || '',
+      executionNotifyEmailTo: $('executionNotifyEmailTo')?.value.trim() || ''
+    }, hint);
+    if (!saved) return;
+    executionNotifyDirty = false;
+    if (hint) { hint.hidden = false; hint.textContent = '通知设置已保存'; }
+    loadExecutionTunnel({quiet: true});
+  }
+
+  async function saveExecutionNotifyPassword() {
+    const input = $('executionNotifyMailPassword');
+    const hint = $('executionNotifyEmailHint');
+    const password = input?.value.trim() || '';
+    if (!password) {
+      if (hint) { hint.hidden = false; hint.textContent = '请输入 SMTP 授权码'; }
+      return;
+    }
+    try {
+      await api('/api/execution-tunnel/mail-password', {method: 'POST', body: {password}});
+      if (input) input.value = '';
+      if (hint) { hint.hidden = false; hint.textContent = '授权码已保存'; }
+      loadExecutionTunnel({quiet: true});
+    } catch (error) {
+      if (hint) { hint.hidden = false; hint.textContent = `保存授权码失败：${error.message}`; }
+    }
+  }
+
+  async function clearExecutionNotifyPassword() {
+    const hint = $('executionNotifyEmailHint');
+    try {
+      await api('/api/execution-tunnel/mail-password', {method: 'DELETE'});
+      if (hint) { hint.hidden = false; hint.textContent = '授权码已清除'; }
+      loadExecutionTunnel({quiet: true});
+    } catch (error) {
+      if (hint) { hint.hidden = false; hint.textContent = `清除授权码失败：${error.message}`; }
+    }
+  }
+
+  async function sendExecutionNotifyTestMail() {
+    const hint = $('executionNotifyEmailHint');
+    if (hint) { hint.hidden = false; hint.textContent = '正在发送测试邮件…'; }
+    try {
+      const result = await api('/api/execution-tunnel/test-mail', {method: 'POST', body: {}});
+      if (hint) {
+        hint.hidden = false;
+        hint.textContent = `测试邮件已发送到 ${result.to || '收件邮箱'}（${result.host || 'SMTP'}${result.port ? `:${result.port}` : ''}），请查收`;
+      }
+    } catch (error) {
+      if (hint) { hint.hidden = false; hint.textContent = `发送测试邮件失败：${error.message}`; }
     }
   }
 
@@ -5130,6 +5240,24 @@ Rules:
     });
     $('executionTunnelTokenSave')?.addEventListener('click', saveExecutionTunnelToken);
     $('executionTunnelTokenClear')?.addEventListener('click', clearExecutionTunnelToken);
+    $('executionNotifyEmail')?.addEventListener('change', async () => {
+      const want = $('executionNotifyEmail')?.checked === true;
+      const hint = $('executionNotifyEmailHint');
+      const saved = await saveExecutionTunnelField({executionNotifyEmail: want ? 'on' : 'off'}, hint);
+      if (!saved) {
+        if ($('executionNotifyEmail')) $('executionNotifyEmail').checked = !want;
+        return;
+      }
+      if (hint) { hint.hidden = false; hint.textContent = want ? '已开启地址变化邮件通知' : '已关闭地址变化邮件通知'; }
+      loadExecutionTunnel({quiet: true});
+    });
+    $('executionNotifyEmailSave')?.addEventListener('click', saveExecutionNotifySettings);
+    $('executionNotifyMailPasswordSave')?.addEventListener('click', saveExecutionNotifyPassword);
+    $('executionNotifyMailPasswordClear')?.addEventListener('click', clearExecutionNotifyPassword);
+    $('executionNotifyEmailTest')?.addEventListener('click', sendExecutionNotifyTestMail);
+    for (const id of ['executionNotifySmtpHost', 'executionNotifySmtpPort', 'executionNotifySmtpUser', 'executionNotifyEmailTo']) {
+      $(id)?.addEventListener('input', () => { executionNotifyDirty = true; });
+    }
     $('executionTunnelStart')?.addEventListener('click', () => executionTunnelAction('start'));
     $('executionTunnelStop')?.addEventListener('click', () => executionTunnelAction('stop'));
     $('executionTunnelRestart')?.addEventListener('click', () => executionTunnelAction('restart'));

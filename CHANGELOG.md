@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.39（引擎 0.2.69 不变：快速隧道地址变化邮件通知）
+
+- **背景**：Cloudflare 快速隧道每次重启（崩溃自动重启、桥接重启、重新开启、端口变更）都会分配新的随机 `trycloudflare.com` 地址；不在电脑旁时无法及时获知新地址。本批为快速隧道加入「地址变化邮件通知」，把新地址发送到用户自己的邮箱。
+- **配置与密钥**：`bridge-settings.json` 新增 `executionNotifyEmail`（off/on）、`executionNotifyEmailTo`（收件邮箱，留空发给发件邮箱）、`executionNotifySmtpHost`、`executionNotifySmtpPort`（默认 465，1–65535）、`executionNotifySmtpUser`（发件邮箱/SMTP 账号）；设置严格校验邮箱、主机与端口（非法值读取回退默认、保存拒绝）。SMTP 授权码/应用专用密码存 `<config>/execution-tunnel-mail.json`（0600），不进设置 JSON、不进日志、接口只回 `passwordSet`。
+- **投递（`lib/mail-notify.js`，零新依赖）**：用本机 `curl` 发信——465 端口走 `smtps://` 隐式 TLS，其它端口走 `smtp://` + `ssl-reqd`（强制 STARTTLS）；固定 `login-options = "AUTH=LOGIN"`（实测 QQ SMTP 对 curl 默认协商的 AUTH PLAIN 答复异常而拒绝，AUTH LOGIN 返回 235 并可正常投递）；配置经 stdin（`--config -`）交给 curl，授权码不进 argv 也不落持久文件；RFC 2047 编码 UTF-8 主题、base64 正文、CRLF 头与 Message-ID；临时邮件文件在私有临时目录（0600）并于发送后清理；15 秒超时与简明失败信息（截取 curl 退出码与 stderr 尾部）。邮件正文只含裸地址、原地址、变更时间、隧道重启次数，**不含 `#k=` 连接密钥**。
+- **触发与去重（`lib/execution-tunnel.js`）**：仅快速隧道触发（固定域名不变，不通知）；首次拿到地址与每次换址都通知；`execution-tunnel.json` 持久化 `lastNotifiedUrl`/`lastNotifyAt`/`lastNotifyError`/`pendingNotifyUrl`，同址重打不重发、跨桥接重启不重复；**10 分钟冷却窗口**内多次换址只保留最新待发地址，冷却结束由下一轮 reconcile 补发；发送失败约 60 秒后重试、最多 3 次（新地址到达重置），连续失败后暂停自动重试、修改通知配置（服务器/端口/账号/收件/授权码）后恢复；未开启/未启用访问控制/停止时不发送，配置不完整或未保存授权码时记录明确错误；发送 fire-and-forget，不阻塞隧道状态机。
+- **控制台**：「② 公网访问」新增「地址变化邮件通知（快速隧道）」折叠区：开关、SMTP 服务器（QQ/163/Gmail 候选）与端口、发件/收件邮箱、「保存授权码/清除」、保存通知设置、发送测试邮件，并显示配置不完整、最近已通知地址与时间、冷却中待发送地址、最近错误；快速隧道步骤说明补充邮件通知。`GET /api/execution-tunnel` 增加 `notify` 对象；新增 `POST/DELETE /api/execution-tunnel/mail-password`、`POST /api/execution-tunnel/test-mail`。
+- **测试**：新增 `test/mail-notify.test.js`（8 项：授权码文件与 0600、配置校验、新旧地址正文与无密钥、MIME 编码与防头注入、curl 配置/授权码不进 argv/STARTTLS/失败与超时/临时文件清理、通知与测试邮件文案）；`test/execution-tunnel.test.js` 新增 5 项（首次与换址通知 + 冷却合并最新地址、失败记录与重试、连续失败暂停与配置变更恢复、默认关闭/缺配置/固定域名不通知、邮件 API 保存不回显与测试邮件）并补充状态断言；`test/bridge-settings.test.js` 新增 1 项（默认值、归一化与严格校验）。全量 `node --test test/*.test.js` **614 项：585 通过、29 平台跳过（macOS 本机）、0 失败**；真实 QQ 邮箱实测投递成功（`smtp.qq.com:465` + QQ 授权码，AUTH LOGIN 235 / 250 收件；实测中发现并修复 curl 默认 AUTH PLAIN 被 QQ 拒绝的问题）；隔离 `CURSOR_BRIDGE_HOME` 启动控制台并用真实浏览器冒烟（字段回显、保存与非法输入拒绝、授权码 0600 写入、开关切换、最近通知/冷却中待发送状态显示）。
+- 版本号升至 0.3.39（引擎仍为 0.2.69，引擎资产指向不变）。
+
 ## 0.3.38（引擎 0.2.69 win32-x64 重新构建：修复 issue #67 Windows 0.3.36/0.3.37 升级后后台初始化失败）
 
 - **现象**（issue #67）：Windows 升级到 0.3.36 / 0.3.37 后后台初始化失败，控制台提示「命令退出码 1：原生引擎已下载并通过校验（win32-x64）」；手动导入报 `cursor-magpie-bridge-0.2.69-win32-x64.exe failed:`；卸载重装、改端口均无效；0.3.35（引擎 0.2.68）正常。

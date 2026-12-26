@@ -20,6 +20,7 @@ import {pruneCapacity, capacitySummaryLine} from '../lib/capacity.js';
 import {buildRunReport} from './run-report.js';
 import {readExecutionServiceStatus, setExecutionServiceDesired, findPortPid} from '../lib/execution-service.js';
 import {readExecutionTunnelStatus, setExecutionTunnelDesired, executionTunnelArmed, writeTunnelToken, clearTunnelToken, hasTunnelToken, findCloudflaredExecutable, probeCloudflaredVersion, installCloudflared} from '../lib/execution-tunnel.js';
+import {writeNotifyMailPassword, clearNotifyMailPassword, readNotifyMailPassword, notifyMailProblem, sendTunnelTestMail} from '../lib/mail-notify.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
 import {readTimeline} from '../lib/timeline.js';
@@ -1555,7 +1556,9 @@ export function createControlServer({
   now = Date.now,
   // Tests replace the blocking readers to observe cache behaviour; production
   // always uses the real status functions.
-  statusProbes = {}
+  statusProbes = {},
+  // Tests inject a fake sender for POST /api/execution-tunnel/test-mail.
+  sendTestMail = sendTunnelTestMail
 }) {
   const readGrokStatus = statusProbes.grok || grokCliStatus;
   const readAgentStatus = statusProbes.agent || agentStatus;
@@ -2433,6 +2436,41 @@ export function createControlServer({
         const p = paths(repoRoot);
         clearTunnelToken(p.root);
         return sendJson(res, 200, {ok: true, tokenSet: false});
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-tunnel/mail-password') {
+        const p = paths(repoRoot);
+        let body;
+        try { body = await readBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        try {
+          writeNotifyMailPassword(p.root, body.password);
+          return sendJson(res, 200, {ok: true, passwordSet: true});
+        } catch (error) {
+          return sendJson(res, 400, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'DELETE' && url.pathname === '/api/execution-tunnel/mail-password') {
+        const p = paths(repoRoot);
+        clearNotifyMailPassword(p.root);
+        return sendJson(res, 200, {ok: true, passwordSet: false});
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-tunnel/test-mail') {
+        const p = paths(repoRoot);
+        try {
+          const settings = readBridgeSettings(p.root);
+          const password = readNotifyMailPassword(p.root);
+          const problem = notifyMailProblem(settings, {passwordSet: Boolean(password)});
+          if (problem) return sendJson(res, 400, {ok: false, error: problem});
+          const tunnel = readExecutionTunnelStatus({root: p.root, settings});
+          const result = await sendTestMail({settings, password, url: tunnel.url || ''});
+          log(`execution tunnel test mail sent (${result?.host || 'smtp'})`);
+          return sendJson(res, 200, {ok: true, to: result?.to || '', host: result?.host || '', port: result?.port || 0});
+        } catch (error) {
+          log(`execution tunnel test mail failed: ${error?.message || error}`);
+          return sendJson(res, 502, {ok: false, error: `发送测试邮件失败：${String(error?.message || error)}`});
+        }
       }
 
       if (req.method === 'GET' && url.pathname === '/api/execution-service') {

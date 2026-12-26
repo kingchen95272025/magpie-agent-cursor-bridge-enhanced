@@ -358,6 +358,48 @@
         </div>
         <p class="hint execution-tunnel-hint" id="executionTunnelHint" hidden></p>
         <p class="hint execution-tunnel-warning" id="executionTunnelWarning" hidden></p>
+        <details class="execution-mail-notify" id="executionMailNotify">
+          <summary>地址变化邮件通知（快速隧道）</summary>
+          <label class="execution-access-toggle">
+            <input id="executionNotifyEmail" type="checkbox">
+            <span>地址变化时发送邮件通知 <span class="hint">（快速隧道重启换址后，新地址会发送到你的邮箱；固定域名不需要）</span></span>
+          </label>
+          <div class="execution-tunnel-row">
+            <label class="execution-field-inline" for="executionNotifySmtpHost">SMTP 服务器
+              <input id="executionNotifySmtpHost" type="text" list="executionNotifySmtpHostList" placeholder="smtp.qq.com" autocomplete="off" spellcheck="false">
+              <datalist id="executionNotifySmtpHostList">
+                <option value="smtp.qq.com"></option>
+                <option value="smtp.163.com"></option>
+                <option value="smtp.gmail.com"></option>
+              </datalist>
+            </label>
+            <label class="execution-field-inline execution-notify-port" for="executionNotifySmtpPort">端口
+              <input id="executionNotifySmtpPort" type="number" min="1" max="65535" step="1" placeholder="465" inputmode="numeric" autocomplete="off">
+            </label>
+          </div>
+          <div class="execution-tunnel-row">
+            <label class="execution-field-inline" for="executionNotifySmtpUser">发件邮箱（SMTP 账号）
+              <input id="executionNotifySmtpUser" type="email" placeholder="you@qq.com" autocomplete="off" spellcheck="false">
+            </label>
+            <label class="execution-field-inline" for="executionNotifyEmailTo">收件邮箱
+              <input id="executionNotifyEmailTo" type="email" placeholder="留空则发给发件邮箱" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <div class="execution-tunnel-row">
+            <label class="execution-field-inline" for="executionNotifyMailPassword">SMTP 授权码
+              <input id="executionNotifyMailPassword" type="password" placeholder="邮箱 SMTP 授权码 / 应用专用密码" autocomplete="off" spellcheck="false">
+            </label>
+            <button type="button" id="executionNotifyMailPasswordSave" class="ghost">保存授权码</button>
+            <button type="button" id="executionNotifyMailPasswordClear" class="ghost link" hidden>清除</button>
+            <span class="hint" id="executionNotifyMailPasswordState"></span>
+          </div>
+          <div class="execution-tunnel-actions">
+            <button type="button" id="executionNotifyEmailSave" class="ghost">保存通知设置</button>
+            <button type="button" id="executionNotifyEmailTest" class="ghost">发送测试邮件</button>
+          </div>
+          <p class="hint" id="executionNotifyEmailStatus" hidden></p>
+          <p class="hint execution-tunnel-hint" id="executionNotifyEmailHint" hidden></p>
+        </details>
         <details class="execution-remote-advanced" id="executionRemoteAdvanced">
           <summary>高级：已有自己的隧道或反代</summary>
           <div class="settings-row">
