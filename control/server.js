@@ -175,7 +175,7 @@ export function lastLogLine(text) {
     .filter((line) => !/^[#\s]*\d+(?:\.\d+)?%?$/.test(line)
       && !/^#+$/.test(line)
       && !/^#{2,}\s/.test(line));
-  const failure = lines.slice().reverse().find((line) => /(失败|错误|不匹配|未受信任|未加入|未完成|无法|缺少|找不到|不存在|超时|timed out|ECONN|ENOTFOUND|EAI_AGAIN|curl 退出码|HTTP\s+\d{3}|校验|异常|error|executable not found|not found|ENOENT|spawn)/i.test(line));
+  const failure = lines.slice().reverse().find((line) => /(失败|错误|不匹配|未受信任|未加入|未完成|无法|缺少|找不到|不存在|超时|timed out|ECONN|ENOTFOUND|EAI_AGAIN|curl 退出码|HTTP\s+\d{3}|校验|异常|failed|error|executable not found|not found|ENOENT|spawn)/i.test(line));
   return (failure || lines.slice(-1)[0] || '').slice(0, 300);
 }
 

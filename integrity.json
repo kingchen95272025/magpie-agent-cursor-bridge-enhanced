@@ -1,5 +1,5 @@
 {
-  "version": "0.3.37",
+  "version": "0.3.38",
   "engineVersion": "0.2.69",
   "engineAssets": {
     "baseUrl": "https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/releases/download",
@@ -13,7 +13,7 @@
         "name": "cursor-magpie-bridge-0.2.69-darwin-x64.gz"
       },
       "win32-x64": {
-        "release": "v0.3.36",
+        "release": "v0.3.38",
         "name": "cursor-magpie-bridge-0.2.69-win32-x64.exe.gz"
       },
       "linux-x64": {
@@ -32,6 +32,6 @@
     "darwin-x64": "226808f79a5be1bce0e172049b8f6a3527461b1cab9c43195f4059b79297965d",
     "linux-x64": "664524809751e10f38008c2183a9cce77e4eb876c622538ef701030db8b1e67f",
     "linux-arm64": "3c3e536858f025e4504cfa673dc98dc7514034125b9280ba01ebac286180ed27",
-    "win32-x64": "f3578ef644bf1b1658fc916ee820b6d3ea676d70b38dc040c5bec520ca9cecce"
+    "win32-x64": "ea670d8dbd5549bd9a71d9aa2449587ba05e11a4611dc539dcf256bb049bd7f0"
   }
 }

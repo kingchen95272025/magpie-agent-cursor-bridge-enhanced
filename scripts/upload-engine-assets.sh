@@ -21,7 +21,7 @@ trap 'rm -rf -- "$work"' EXIT
 # An asset name ending in .gz is uploaded gzip-compressed; the pinned digest
 # still covers the plain executable inside the archive.
 python3 - "$bridge_package" "$tag" "$work" <<'PY' > "$work/plan.tsv"
-import gzip,hashlib,json,pathlib,sys
+import gzip,hashlib,json,pathlib,platform as host_platform,subprocess,sys
 package=pathlib.Path(sys.argv[1]);tag=sys.argv[2];work=pathlib.Path(sys.argv[3])
 integrity=json.loads((package/'integrity.json').read_text())
 paths={
@@ -31,6 +31,11 @@ paths={
     'linux-arm64':'bin/linux-arm64/cursor-magpie-bridge',
     'win32-x64':'bin/win32-x64/cursor-magpie-bridge.exe',
 }
+machine=host_platform.machine().lower()
+arch='arm64' if machine in ('arm64','aarch64') else 'x64' if machine in ('x86_64','amd64') else ''
+host_key=('win32-x64' if sys.platform.startswith('win') and arch in ('x64','arm64')
+          else f'linux-{arch}' if sys.platform.startswith('linux') and arch
+          else f'darwin-{arch}' if sys.platform=='darwin' and arch else '')
 files=integrity.get('engineAssets',{}).get('files',{})
 upload_root=work/'upload'
 upload_root.mkdir(exist_ok=True)
@@ -46,6 +51,19 @@ for key,entry in files.items():
     actual=hashlib.sha256(data).hexdigest()
     if not expected or actual!=expected:
         raise SystemExit(f'{key}: {local} 的 SHA-256 与 integrity.json 不一致')
+    # A checksum-valid binary can still crash before main (issue #67: the
+    # Win32 x64 engine built by the Ubuntu mingw CI job exited 0xC0000005 on
+    # --version). Run the binary natively whenever this host can execute it so
+    # a broken engine can never be uploaded again.
+    if key==host_key:
+        wanted=(integrity.get('platformEngineVersions') or {}).get(key) or integrity.get('engineVersion') or integrity.get('version')
+        try:
+            probe=subprocess.run([str(local),'--version'],capture_output=True,text=True,timeout=30)
+        except OSError as error:
+            raise SystemExit(f'{key}: 无法在本机执行引擎自检：{error}')
+        reported=probe.stdout.strip()
+        if probe.returncode!=0 or reported!=wanted:
+            raise SystemExit(f'{key}: 引擎自检失败（--version 退出码 {probe.returncode}，输出 {reported!r}，期望 {wanted!r}）：{local} 无法在本机运行，请改用可运行的工具链重新构建（Windows 主机用 scripts/build-native-windows-docker.sh），不要上传该产物')
     upload=local
     if name.endswith('.gz'):
         upload=upload_root/name

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.38（引擎 0.2.69 win32-x64 重新构建：修复 issue #67 Windows 0.3.36/0.3.37 升级后后台初始化失败）
+
+- **现象**（issue #67）：Windows 升级到 0.3.36 / 0.3.37 后后台初始化失败，控制台提示「命令退出码 1：原生引擎已下载并通过校验（win32-x64）」；手动导入报 `cursor-magpie-bridge-0.2.69-win32-x64.exe failed:`；卸载重装、改端口均无效；0.3.35（引擎 0.2.68）正常。
+- **根因**：0.3.36 上传的 `cursor-magpie-bridge-0.2.69-win32-x64.exe.gz` 是 GitHub Actions 的 ubuntu-22.04 mingw 交叉构建产物（linker 2.38）；该二进制在本机 Windows 启动即崩溃（`--version` 退出码 3221225477 / 0xC0000005 ACCESS_VIOLATION，stdout/stderr 均为空），但其 SHA-256 与 `integrity.json` 一致，所以下载校验通过后 `verifyEngine()` 运行 `--version` 失败。0.2.67/0.2.68 发布时已确认该 CI 工作流的 Windows 产物不可用并改用 Docker builder / 本机交叉构建，本次 0.2.69 又误用了 CI 产物。旧安装器在进程无输出时只抛 `…exe failed: `，控制台 `lastLogLine` 又把失败行略过、显示了上一行「已下载并通过校验」。
+- **修复**：
+  - **win32-x64 引擎资产**：用 Windows 主机 Docker builder（Debian bookworm mingw-w64 / Rust 1.100.1，与 0.2.68 可用产物一致的工具链）从 `engine-0.2.69`（`f856091`）重新构建；新产物 `--version` 输出 `0.2.69`、`--init-ca` 与最小连接启动到迁移完成正常。`integrity.json` 的 `platforms.win32-x64` 更新为 `ea670d8d…`，`engineAssets.files['win32-x64'].release` 指向 `v0.3.38`；其余四平台资产仍指向 `v0.3.36`，摘要不变。
+  - **安装器诊断（`lib/install.js`）**：`run()` 失败信息改为 `… 执行失败（退出码/NTSTATUS）`，如 `退出码 3221225477（0xC0000005 ACCESS_VIOLATION）`，保留输出并带明确的「失败」关键字；`verifyEngine()` 对 `--version` 无法运行时明确报「原生引擎无法在本机运行（…）」，版本不符时给出期望/实际值（`exitStatusText()` 覆盖信号与 spawn 错误）。
+  - **控制台错误归类（`control/server.js`）**：`lastLogLine` 关键字补充 `failed`，旧版本英文 `…exe failed:` 日志与新的中文失败行都会优先于下载成功行展示。
+  - **上传自检（`scripts/upload-engine-assets.sh`）**：生成上传计划时对当前宿主机可直接执行的平台运行 `--version` 自检（Windows 主机检查 win32-x64），崩溃或版本不符直接拒绝上传；`docs/development.md`、`docs/faq.md`、`docs/capabilities.md` 同步补充说明与排障条目。
+- **验证**：本机 Windows 10 x64 复现 0.2.69 原资产 `--version` 退出 3221225477（0xC0000005）且无输出、0.3.37 的 setup 报「命令退出码 1：原生引擎已下载并通过校验（win32-x64）」；重建后的 0.2.69 win32-x64 `--version` 输出 `0.2.69`、`--init-ca` 与最小连接启动正常；上传自检对崩溃产物返回「引擎自检失败」拒绝上传、对新产物通过。`node --test test/*.test.js` **600 项：517 通过、83 平台跳过（Windows 本机）、0 失败**（新增 `verifyEngine`/`run` 崩溃诊断 2 项、`lastLogLine` 引擎崩溃归因 1 项）。本机由 0.3.35 自动初始化升级到 0.3.38 成功（`status.json` connected，运行中的 win32-x64 引擎摘要与 `integrity.json` 一致）。
+- 版本号升至 0.3.38（引擎仍为 0.2.69）。
+
 ## 0.3.37（引擎 0.2.69 不变：远程控制——连接密钥、公网隧道与使用说明）
 
 - **背景**：执行页此前只有页面内嵌的 per-process token 与局域网 Host/Origin 白名单——token 对任何能打开页面的人可见，无法安全地开放到公网。本批为远程控制加入连接密钥、HttpOnly 会话、公网隧道托管与使用说明。

@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import zlib from 'node:zlib';
-import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,trustWindowsCertificateDetailed,windowsTrustElevationScript,powershellCandidates,powershellExecutable,machineRootTrusted,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot,repositorySlug,pluginRegistration,writeActivationJournal,clearActivationJournal,recoverInterruptedActivation} from '../lib/install.js';
+import {paths,payload,verifyPackage,verifyPackageFiles,verifyEngine,initializeCertificate,trustWindowsCertificateDetailed,windowsTrustElevationScript,powershellCandidates,powershellExecutable,machineRootTrusted,stage,pruneReleases,activate,plistText,systemdUnitText,windowsLauncherScript,installWindowsAutostart,removeWindowsAutostart,windowsRunCommand,windowsAutostartRegistered,windowsAutostartLeft,writeCursorAuthority,cursorAuthority,trustLinuxNss,writeLinuxTrustMarker,nssNickname,bootstrap,stopJob,acquireInstallerLock,releaseInstallerLock,installerLockOwner,windowsSuperviseTaskName,windowsSuperviseTaskXml,windowsTaskLauncherScript,windowsTaskLauncherFile,registerWindowsTask,deleteWindowsTask,windowsScriptBuffer,activationRollbackFor,restoreWindowsActivation,restoreLinuxUnit,systemdUnitEnabled,windowsActivationSnapshot,repositorySlug,pluginRegistration,writeActivationJournal,clearActivationJournal,recoverInterruptedActivation,run,exitStatusText} from '../lib/install.js';
 import {ensureEngine,pruneEngineCache,defaultDownload,engineAssetName,engineAssetCompression,engineBinaryName,engineAssetUrl,engineCachePath} from '../lib/engine-assets.js';
 import platformModule from '../lib/platform.js';
 import {version} from '../version.js';
@@ -94,6 +94,33 @@ test('verifyPackage validates a downloaded engine against integrity.json',t=>{
  assert.throws(()=>verifyPackage(fixture.dir,fakeExec('0.2.23')),/版本不一致/);
  fs.writeFileSync(fixture.engine,'tampered');
  assert.throws(()=>verifyPackage(fixture.dir,fakeExec()),/校验失败/);
+});
+test('engine verification explains a native engine that crashes before writing output',t=>{
+ const fixture=packageFixture(t);
+ // Issue #67: a checksum-valid win32-x64 engine exited 0xC0000005 on
+ // --version with empty stdout/stderr; the old error was only
+ // "cursor-magpie-bridge-*.exe failed: ".
+ const crash=new Error('cursor-magpie-bridge-0.2.24-win32-x64.exe 执行失败（退出码 3221225477（0xC0000005 ACCESS_VIOLATION））');
+ assert.throws(
+  ()=>verifyEngine(fixture.dir,fixture.engine,()=>{throw crash;},fixture.integrity),
+  error=>/原生引擎无法在本机运行（[^）]+）/.test(error.message)&&/0xC0000005 ACCESS_VIOLATION/.test(error.message));
+ assert.throws(
+  ()=>verifyEngine(fixture.dir,fixture.engine,()=>({status:1,stdout:'',stderr:''}),fixture.integrity),
+  /原生引擎无法在本机运行.*退出码 1/);
+ assert.equal(verifyEngine(fixture.dir,fixture.engine,fakeExec(),fixture.integrity),undefined);
+});
+test('run failures include exit status and keep the explicit failure keyword',()=>{
+ assert.equal(exitStatusText({status:3221225477}),'退出码 3221225477（0xC0000005 ACCESS_VIOLATION）');
+ assert.equal(exitStatusText({status:-1073741819}),'退出码 3221225477（0xC0000005 ACCESS_VIOLATION）');
+ assert.equal(exitStatusText({status:null,signal:'SIGTERM'}),'信号 SIGTERM');
+ assert.equal(exitStatusText({status:null,error:Object.assign(new Error('spawn cmd ENOENT'),{code:'ENOENT'})}),'启动失败（ENOENT）');
+ assert.equal(exitStatusText({status:2}),'退出码 2');
+ assert.throws(()=>run(process.execPath,['-e','process.exit(3)']),error=>{
+  assert.match(error.message,/执行失败（退出码 3）/);
+  assert.doesNotMatch(error.message,/failed:/);
+  return true;
+ });
+ assert.throws(()=>run(process.execPath,['-e','process.stderr.write("engine boom\\n");process.exit(2)']),/执行失败（退出码 2）：engine boom/);
 });
 test('certificate trust uses SSL policy and argument arrays, and refuses failed authorization',{skip:!IS_DARWIN},t=>{
  const p=fakePaths(t),calls=[];let trusted=false;

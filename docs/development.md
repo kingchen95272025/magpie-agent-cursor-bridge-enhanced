@@ -162,6 +162,8 @@ GITHUB_TOKEN_kingchen95272025=... bash scripts/upload-engine-assets.sh vX.Y.Z
 
 脚本只上传 `integrity.json.engineAssets.files[key].release == vX.Y.Z` 的平台，逐个校验 SHA-256，同名资产存在时先删除。上传完成后用户运行 `setup.command` 才能自动下载新引擎；引擎未重建的版本可不执行。
 
+上传前脚本还会对**当前宿主可直接执行的平台**（Windows 主机上的 win32-x64，或 macOS/Linux 主机上的本机平台）运行 `--version` 自检：退出码非 0 或输出与 `engineVersion` 不符时拒绝上传（issue #67：`engine-assets.yml` 在 ubuntu-22.04 用 mingw 交叉构建的 win32-x64 曾在 Windows 上启动即 0xC0000005，但 SHA-256 校验完全通过；Windows 产物须用 `scripts/build-native-windows-docker.sh` 或 macOS 上的 `scripts/build-native-windows.sh` 构建并在 Windows 上验证）。
+
 推荐先建**草稿** Release（draft）再上传、最后发布：
 
 ```sh

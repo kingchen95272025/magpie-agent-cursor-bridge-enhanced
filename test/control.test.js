@@ -1936,6 +1936,23 @@ test('lastLogLine surfaces PowerShell lookup failures instead of the download va
   assert.match(lastLogLine(tail), /证书未加入本机受信任的根证书/);
 });
 
+test('lastLogLine surfaces a crashing engine instead of the download validation line', () => {
+  const tail = [
+    '正在下载原生引擎（win32-x64，cursor-magpie-bridge-0.2.69-win32-x64.exe.gz）…',
+    '原生引擎已下载并通过校验（win32-x64）',
+    '原生引擎无法在本机运行（cursor-magpie-bridge-0.2.69-win32-x64.exe）：cursor-magpie-bridge-0.2.69-win32-x64.exe 执行失败（退出码 3221225477（0xC0000005 ACCESS_VIOLATION））'
+  ].join('\n');
+  assert.match(lastLogLine(tail), /原生引擎无法在本机运行/);
+  assert.doesNotMatch(lastLogLine(tail), /已下载并通过校验/);
+  // Older installer builds logged the English line without an exit code; it
+  // must still win over the download-success line when users paste old logs.
+  const legacy = [
+    '原生引擎已下载并通过校验（win32-x64）',
+    'cursor-magpie-bridge-0.2.69-win32-x64.exe failed: '
+  ].join('\n');
+  assert.match(lastLogLine(legacy), /exe failed/);
+});
+
 test('console 安装证书 endpoint runs the installer under the shared busy lock', async (t) => {
   const home = fakeHome(t);
   const previous = process.env.CURSOR_BRIDGE_HOME;
