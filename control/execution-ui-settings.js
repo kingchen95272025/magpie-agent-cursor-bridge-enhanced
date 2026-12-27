@@ -15,9 +15,13 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom'
 ]);
 export const EXECUTION_UI_MODES = Object.freeze(['agent', 'plan', 'debug', 'multitask', 'ask']);
+// 远程控制页显示缩放：字体大小与缩放比例都是「整体界面缩放」，两者相乘生效。
+// 存整数百分比，按 5% 步进归一，范围以外钳制、非数字拒绝。
+export const EXECUTION_UI_FONT_SIZE_RANGE = Object.freeze({min: 80, max: 160, step: 5, fallback: 100});
+export const EXECUTION_UI_ZOOM_RANGE = Object.freeze({min: 50, max: 200, step: 5, fallback: 100});
 const SETTING_JSON_LIMIT = 128 * 1024;
 
 function invalid(message) {
@@ -53,6 +57,14 @@ function boundedNumber(value, min, max) {
   const number = Number(value);
   if (!Number.isFinite(number)) return null;
   return Math.min(max, Math.max(min, number));
+}
+
+function percentSetting(value, range, label) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') throw invalid(`${label}无效`);
+  const number = Number(value);
+  if (!Number.isFinite(number)) throw invalid(`${label}无效`);
+  const clamped = Math.min(range.max, Math.max(range.min, number));
+  return Math.round(clamped / range.step) * range.step;
 }
 
 export function normalizeExecutionUiLayout(raw) {
@@ -199,6 +211,10 @@ export function sanitizeExecutionUiSetting(key, value) {
       return normalizeNewSession(value);
     case 'conversationModes':
       return normalizeConversationModes(value);
+    case 'fontSize':
+      return percentSetting(value, EXECUTION_UI_FONT_SIZE_RANGE, '字体大小');
+    case 'zoom':
+      return percentSetting(value, EXECUTION_UI_ZOOM_RANGE, '缩放比例');
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }

@@ -31,7 +31,16 @@
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
   const NEW_SESSION_STORAGE = 'bridge-execution-new-session';
   const CONVERSATION_MODES_STORAGE = 'bridge-execution-conversation-modes';
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes'];
+  const FONT_SIZE_STORAGE = 'bridge-execution-font-size';
+  const ZOOM_STORAGE = 'bridge-execution-zoom';
+  const FONT_SIZE_DEFAULT = 100;
+  const FONT_SIZE_MIN = 80;
+  const FONT_SIZE_MAX = 160;
+  const ZOOM_DEFAULT = 100;
+  const ZOOM_MIN = 50;
+  const ZOOM_MAX = 200;
+  const SIZE_STEP = 5;
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom'];
   let composerSlash = null;
   let composerFullscreenSlash = null;
   let newSessionSlash = null;
@@ -109,6 +118,167 @@
       } catch { /* history is optional */ }
     }
     paintTheme(next);
+  }
+
+  // ---------- display scale: 字体大小 + 缩放比例（两者均为整体界面缩放，相乘生效） ----------
+  // 最终倍率写入 html 的 --cx-zoom，CSS 里 html { zoom: var(--cx-zoom, 1) }。
+  // 视口单位（dvh/vh/vw）与 fixed 定位坐标需按同一倍率换算，见 toLayoutPx 与 CSS calc(... / var(--cx-zoom, 1))。
+  function clampSizePercent(value, min, max) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return 100;
+    const clamped = Math.min(max, Math.max(min, numeric));
+    return Math.round(clamped / SIZE_STEP) * SIZE_STEP;
+  }
+
+  function clampFontSize(value) { return clampSizePercent(value, FONT_SIZE_MIN, FONT_SIZE_MAX); }
+  function clampZoom(value) { return clampSizePercent(value, ZOOM_MIN, ZOOM_MAX); }
+
+  function displayTotalZoom() {
+    const total = (state.fontSize / 100) * (state.zoom / 100);
+    return Math.round(Math.min(3.2, Math.max(0.4, total)) * 10000) / 10000;
+  }
+
+  // 视觉坐标（getBoundingClientRect / clientX）→ 布局坐标（CSS px，写入 style 前除以缩放倍率）
+  function toLayoutPx(visualPx) {
+    return Number(visualPx) / displayTotalZoom();
+  }
+
+  function updateDisplayControls() {
+    const font = $('displayFontSize');
+    if (font && font.value !== String(state.fontSize)) font.value = String(state.fontSize);
+    const zoom = $('displayZoom');
+    if (zoom && zoom.value !== String(state.zoom)) zoom.value = String(state.zoom);
+    const fontValue = $('displayFontSizeValue');
+    if (fontValue) fontValue.textContent = `${state.fontSize}%`;
+    const zoomValue = $('displayZoomValue');
+    if (zoomValue) zoomValue.textContent = `${state.zoom}%`;
+    const summary = $('displayScaleSummary');
+    if (summary) summary.textContent = `当前总缩放：${Math.round(displayTotalZoom() * 100)}%（字体大小 × 缩放比例）`;
+  }
+
+  function applyDisplayScale({relayout = true} = {}) {
+    const root = document.documentElement;
+    root.style.setProperty('--cx-zoom', String(displayTotalZoom()));
+    root.dataset.fontSize = String(state.fontSize);
+    root.dataset.zoom = String(state.zoom);
+    updateCompactMode();
+    updateDisplayControls();
+    if (!relayout) return;
+    // 缩放改变后，依赖视口/视觉坐标的布局重新钳制与测量
+    applySidebarWidth();
+    applyJumpPosition();
+    syncComposerOffset();
+    updateCloseListButton();
+    scheduleJump();
+  }
+
+  // 桌面端按「有效宽度 = 视口宽 / 总缩放」复用 860px 响应式断点：
+  // 放大后有效宽度不足时进入紧凑模式（隐藏侧栏，菜单按钮呼出浮层侧栏），
+  // 避免两栏布局在窄有效宽度下挤压顶栏与输入框。
+  function isCompactMode() {
+    return document.documentElement.dataset.compact === '1';
+  }
+
+  function updateCompactMode() {
+    const root = document.documentElement;
+    const app = $('app');
+    const effectiveWidth = Number(window.innerWidth) / displayTotalZoom();
+    const compact = !isMobileView() && effectiveWidth <= 860;
+    if (compact) {
+      root.dataset.compact = '1';
+      if (app && !app.dataset.compactSidebar) app.dataset.compactSidebar = 'hidden';
+    } else {
+      delete root.dataset.compact;
+      if (app) delete app.dataset.compactSidebar;
+    }
+    // 有效宽度极窄时（手机高倍率捏合/滑块放大）分层收紧布局：
+    // tight（≤340px）收起次要信息与多列、ultra（≤210px）让位输入行与弹窗按钮
+    if (effectiveWidth <= 340) root.dataset.zoomTight = '1';
+    else delete root.dataset.zoomTight;
+    if (effectiveWidth <= 210) root.dataset.zoomUltra = '1';
+    else delete root.dataset.zoomUltra;
+    return compact;
+  }
+
+  function compactSidebarOpen() {
+    return isCompactMode() && $('app')?.dataset.compactSidebar === 'shown';
+  }
+
+  function closeCompactSidebar() {
+    const app = $('app');
+    if (app && app.dataset.compactSidebar === 'shown') {
+      app.dataset.compactSidebar = 'hidden';
+      updateCloseListButton();
+    }
+  }
+
+  function saveDisplayLocal() {
+    try {
+      localStorage.setItem(FONT_SIZE_STORAGE, String(state.fontSize));
+      localStorage.setItem(ZOOM_STORAGE, String(state.zoom));
+    } catch { /* storage is optional */ }
+  }
+
+  function readStoredSize(key, min, max) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null || raw === '') return null;
+      const numeric = Number(raw);
+      if (!Number.isFinite(numeric)) return null;
+      return clampSizePercent(numeric, min, max);
+    } catch { return null; }
+  }
+
+  function initDisplaySettings() {
+    const storedFont = readStoredSize(FONT_SIZE_STORAGE, FONT_SIZE_MIN, FONT_SIZE_MAX);
+    if (storedFont !== null) state.fontSize = storedFont;
+    const storedZoom = readStoredSize(ZOOM_STORAGE, ZOOM_MIN, ZOOM_MAX);
+    if (storedZoom !== null) state.zoom = storedZoom;
+    for (const button of document.querySelectorAll('.cx-display-toggle')) {
+      if (button.firstChild) continue;
+      button.append(svgIcon('sliders'));
+    }
+    applyDisplayScale({relayout: false});
+  }
+
+  // 本地即时应用（滑块拖动 / 双指捏合）；sync=true 时才写入服务端
+  function applyDisplayValue(key, raw, {sync = false} = {}) {
+    const next = key === 'fontSize' ? clampFontSize(raw) : clampZoom(raw);
+    const changed = state[key] !== next;
+    if (changed) {
+      state[key] = next;
+      saveDisplayLocal();
+      applyDisplayScale();
+    } else {
+      updateDisplayControls();
+    }
+    if (sync) queueSettingSync(key, next);
+    return changed;
+  }
+
+  function resetDisplaySettings() {
+    let changed = false;
+    if (state.fontSize !== FONT_SIZE_DEFAULT) { state.fontSize = FONT_SIZE_DEFAULT; changed = true; }
+    if (state.zoom !== ZOOM_DEFAULT) { state.zoom = ZOOM_DEFAULT; changed = true; }
+    if (changed) {
+      saveDisplayLocal();
+      applyDisplayScale();
+    }
+    queueSettingSync('fontSize', state.fontSize);
+    queueSettingSync('zoom', state.zoom);
+  }
+
+  function openDisplaySettings() {
+    closeSelectPicker();
+    const modal = $('displaySettingsModal');
+    if (!modal) return;
+    updateDisplayControls();
+    modal.hidden = false;
+  }
+
+  function closeDisplaySettings() {
+    const modal = $('displaySettingsModal');
+    if (modal) modal.hidden = true;
   }
 
   // ---------- formatting ----------
@@ -269,6 +439,10 @@
     } else if (name === 'sun') {
       add('circle', {cx: '8', cy: '8', r: '3'});
       add('path', {d: 'M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1'});
+    } else if (name === 'sliders') {
+      add('path', {d: 'M2.2 5h6.3M11.5 5h2.3M2.2 11h2.3M6.5 11h7.3'});
+      add('circle', {cx: '10', cy: '5', r: '1.6'});
+      add('circle', {cx: '5', cy: '11', r: '1.6'});
     } else if (name === 'trash') {
       add('path', {d: 'M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.2h5.8l.6-8.2M6.8 7v3.6M9.2 7v3.6'});
     } else {
@@ -647,6 +821,8 @@
     queueBusy: '',
     queueError: '',
     jumpPosition: null,
+    fontSize: FONT_SIZE_DEFAULT,
+    zoom: ZOOM_DEFAULT,
     mdPreview: new Set(),
     fileChanges: new Map(),
     fileViewer: null,
@@ -1131,11 +1307,12 @@
   function updateCloseListButton() {
     const button = $('closeList');
     if (button) {
-      const visible = isMobileView() && state.pane === 'list' && Boolean(closeListTarget());
+      const compactOpen = compactSidebarOpen();
+      const visible = compactOpen || (isMobileView() && state.pane === 'list' && Boolean(closeListTarget()));
       button.hidden = !visible;
       if (visible) {
-        const title = state.data?.trace?.conversation?.title || '';
-        button.title = title ? `关闭侧栏并返回会话：${title}` : '关闭侧栏并返回刚才查看的会话';
+        const title = compactOpen ? '' : (state.data?.trace?.conversation?.title || '');
+        button.title = compactOpen ? '关闭侧栏' : title ? `关闭侧栏并返回会话：${title}` : '关闭侧栏并返回刚才查看的会话';
       }
     }
     const toggle = $('sidebarToggle');
@@ -1147,7 +1324,9 @@
         toggle.append(svgIcon(wanted));
         toggle.dataset.icon = wanted;
       }
-      const label = mobile ? '返回项目与会话列表' : (state.sidebarVisible ? '隐藏项目会话栏' : '显示项目会话栏');
+      const compact = isCompactMode();
+      const shown = compact ? compactSidebarOpen() : state.sidebarVisible;
+      const label = mobile ? '返回项目与会话列表' : (shown ? '隐藏项目会话栏' : '显示项目会话栏');
       toggle.title = label;
       toggle.setAttribute('aria-label', label);
     }
@@ -1212,6 +1391,7 @@
     if (isMobileView()) {
       try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
     }
+    if (isCompactMode()) closeCompactSidebar();
   }
 
   // From a subagent, returning to its main conversation should land on the
@@ -1261,7 +1441,7 @@
   const JUMP_POSITION_STORAGE = 'bridge-execution-jump-position';
 
   function sidebarWidthBounds() {
-    const viewport = Number(window.innerWidth) || 0;
+    const viewport = toLayoutPx(Number(window.innerWidth) || 0);
     const max = Math.max(SIDEBAR_WIDTH_MIN, Math.min(SIDEBAR_WIDTH_MAX, viewport - SIDEBAR_MAIN_MIN));
     return {min: SIDEBAR_WIDTH_MIN, max};
   }
@@ -1315,7 +1495,7 @@
         if (moveEvent.pointerId !== pointerId) return;
         moveEvent.preventDefault();
         moved = true;
-        state.sidebarWidth = clampSidebarWidth(startWidth + moveEvent.clientX - startX);
+        state.sidebarWidth = clampSidebarWidth(startWidth + toLayoutPx(moveEvent.clientX - startX));
         applySidebarWidth();
       };
       const finish = (finishEvent) => {
@@ -1399,6 +1579,8 @@
     if (projectGroupClose && !projectGroupClose.firstChild) projectGroupClose.append(svgIcon('close'));
     const confirmClose = $('confirmClose');
     if (confirmClose && !confirmClose.firstChild) confirmClose.append(svgIcon('close'));
+    const displaySettingsClose = $('displaySettingsClose');
+    if (displaySettingsClose && !displaySettingsClose.firstChild) displaySettingsClose.append(svgIcon('close'));
     setupSidebarResize();
     applySidebarWidth();
     applySidebar();
@@ -1408,6 +1590,14 @@
     if (isMobileView()) {
       if (state.pane === 'list') resumeDetail();
       else showList();
+      return;
+    }
+    if (isCompactMode()) {
+      const app = $('app');
+      if (app) {
+        app.dataset.compactSidebar = app.dataset.compactSidebar === 'shown' ? 'hidden' : 'shown';
+        updateCloseListButton();
+      }
       return;
     }
     toggleSidebar();
@@ -1521,6 +1711,18 @@
         const value = localStorage.getItem(THEME_STORAGE);
         return value === 'dark' || value === 'light' ? value : undefined;
       }
+      if (key === 'fontSize') {
+        const raw = localStorage.getItem(FONT_SIZE_STORAGE);
+        if (raw === null || raw === '') return undefined;
+        const numeric = Number(raw);
+        return Number.isFinite(numeric) ? clampFontSize(numeric) : undefined;
+      }
+      if (key === 'zoom') {
+        const raw = localStorage.getItem(ZOOM_STORAGE);
+        if (raw === null || raw === '') return undefined;
+        const numeric = Number(raw);
+        return Number.isFinite(numeric) ? clampZoom(numeric) : undefined;
+      }
       if (key === 'sidebar') {
         const value = localStorage.getItem(SIDEBAR_STORAGE);
         return value === '0' ? false : value === '1' ? true : undefined;
@@ -1605,6 +1807,23 @@
       const shownDark = document.documentElement.dataset.theme === 'dark';
       if (wantDark !== shownDark) paintTheme(wantDark);
       return previous !== next || wantDark !== shownDark;
+    }
+    if (key === 'fontSize' || key === 'zoom') {
+      const next = key === 'fontSize' ? clampFontSize(value) : clampZoom(value);
+      const storage = key === 'fontSize' ? FONT_SIZE_STORAGE : ZOOM_STORAGE;
+      let changed = false;
+      try {
+        if (localStorage.getItem(storage) !== String(next)) {
+          localStorage.setItem(storage, String(next));
+          changed = true;
+        }
+      } catch { /* optional */ }
+      if (state[key] !== next) {
+        state[key] = next;
+        changed = true;
+      }
+      if (changed) applyDisplayScale();
+      return changed;
     }
     if (key === 'sidebar') {
       const next = Boolean(value);
@@ -1977,12 +2196,14 @@
   function positionFloatingMenu(menu, anchor) {
     if (!menu || !anchor || menu.hidden) return;
     if (menu.classList.contains('cx-slash-dock')) return;
-    const rect = anchor.getBoundingClientRect();
+    const z = displayTotalZoom();
+    const visual = anchor.getBoundingClientRect();
+    const rect = {top: visual.top / z, bottom: visual.bottom / z, left: visual.left / z, width: visual.width / z};
     const vv = window.visualViewport;
-    const viewTop = vv && vv.height ? vv.offsetTop : 0;
-    const viewBottom = vv && vv.height ? vv.offsetTop + vv.height : window.innerHeight;
+    const viewTop = vv && vv.height ? vv.offsetTop / z : 0;
+    const viewBottom = vv && vv.height ? (vv.offsetTop + vv.height) / z : window.innerHeight / z;
     const viewHeight = Math.max(240, viewBottom - viewTop);
-    const viewWidth = Math.max(240, window.innerWidth);
+    const viewWidth = Math.max(240, window.innerWidth / z);
     const gap = 6;
     const margin = 8;
     const above = Math.max(0, rect.top - viewTop - margin - gap);
@@ -1999,7 +2220,7 @@
     menu.style.maxHeight = `${Math.round(maxHeight)}px`;
     if (upward) {
       menu.style.top = 'auto';
-      menu.style.bottom = `${Math.round(Math.max(0, window.innerHeight - rect.top + gap))}px`;
+      menu.style.bottom = `${Math.round(Math.max(0, window.innerHeight / z - rect.top + gap))}px`;
     } else {
       menu.style.bottom = 'auto';
       menu.style.top = `${Math.round(rect.bottom + gap)}px`;
@@ -2378,17 +2599,21 @@
       selectPicker.pop.style.removeProperty('width');
       return;
     }
-    const rect = selectPicker.trigger.getBoundingClientRect();
+    const z = displayTotalZoom();
+    const visual = selectPicker.trigger.getBoundingClientRect();
+    const rect = {width: visual.width / z, left: visual.left / z, top: visual.top / z, bottom: visual.bottom / z};
+    const viewWidth = window.innerWidth / z;
+    const viewHeight = window.innerHeight / z;
     const width = Math.max(rect.width, 190);
-    const left = Math.min(window.innerWidth - width - 8, Math.max(8, rect.left));
+    const left = Math.min(viewWidth - width - 8, Math.max(8, rect.left));
     selectPicker.pop.style.width = `${width}px`;
     selectPicker.pop.style.left = `${left}px`;
     selectPicker.pop.style.removeProperty('top');
     const height = selectPicker.pop.offsetHeight;
-    const below = window.innerHeight - rect.bottom - 6;
+    const below = viewHeight - rect.bottom - 6;
     const above = rect.top - 6;
     const top = below >= height || below >= above
-      ? Math.min(window.innerHeight - height - 8, rect.bottom + 6)
+      ? Math.min(viewHeight - height - 8, rect.bottom + 6)
       : Math.max(8, rect.top - height - 6);
     selectPicker.pop.style.top = `${Math.max(8, top)}px`;
   }
@@ -3181,8 +3406,21 @@
   function syncComposerOffset() {
     const box = $('composer');
     if (!box) return;
-    const h = box.hidden ? 0 : Math.ceil(box.getBoundingClientRect().height || box.offsetHeight || 0);
-    document.documentElement.style.setProperty('--cx-composer-h', `${h}px`);
+    const root = document.documentElement;
+    // offsetHeight 是未缩放的布局高度（与下方 padding 的布局坐标系一致）；
+    // getBoundingClientRect().height 在 html zoom 下是视觉高度，会双重放大。
+    if (box.hidden) {
+      root.style.setProperty('--cx-composer-h', '0px');
+      root.style.removeProperty('--cx-jump-bottom');
+      if (typeof scheduleJump === 'function') scheduleJump();
+      return;
+    }
+    const h = Math.ceil(box.offsetHeight || 0);
+    root.style.setProperty('--cx-composer-h', `${h}px`);
+    // 跳转按钮始终浮在输入岛上方（同时避开桌面/缩放后输入框撑满发现的遮挡）
+    const top = box.getBoundingClientRect().top;
+    const jumpBottom = Math.ceil((window.innerHeight - top) / displayTotalZoom() + 10);
+    root.style.setProperty('--cx-jump-bottom', `${Math.max(22, jumpBottom)}px`);
     if (typeof scheduleJump === 'function') scheduleJump();
   }
 
@@ -4872,15 +5110,21 @@ ${session.projectName}` : ''}`;
       panel.append(button);
     }
     projectMenuUi.layer.hidden = false;
-    const rect = anchor?.getBoundingClientRect?.() || {left: 12, bottom: 12, top: 12};
+    const z = displayTotalZoom();
+    const visual = anchor?.getBoundingClientRect?.();
+    const rect = visual
+      ? {left: visual.left / z, bottom: visual.bottom / z, top: visual.top / z}
+      : {left: 12, bottom: 12, top: 12};
+    const viewWidth = window.innerWidth / z;
+    const viewHeight = window.innerHeight / z;
     panel.style.removeProperty('left');
     panel.style.removeProperty('top');
     const width = panel.offsetWidth || 220;
     const height = panel.offsetHeight || 200;
     const margin = 8;
-    const left = Math.max(margin, Math.min(window.innerWidth - width - margin, rect.left));
+    const left = Math.max(margin, Math.min(viewWidth - width - margin, rect.left));
     const below = rect.bottom + 6;
-    const top = below + height <= window.innerHeight - margin ? below : Math.max(margin, rect.top - height - 6);
+    const top = below + height <= viewHeight - margin ? below : Math.max(margin, rect.top - height - 6);
     panel.style.left = `${left}px`;
     panel.style.top = `${top}px`;
     requestAnimationFrame(() => { try { firstEnabled?.focus({preventScroll: true}); } catch { /* optional */ } });
@@ -5188,8 +5432,9 @@ ${session.projectName}` : ''}`;
         }
         moveEvent.preventDefault();
         if (ghost) {
-          ghost.style.left = `${Math.min(window.innerWidth - 40, moveEvent.clientX + 12)}px`;
-          ghost.style.top = `${Math.min(window.innerHeight - 36, moveEvent.clientY + 12)}px`;
+          const z = displayTotalZoom();
+          ghost.style.left = `${Math.min(window.innerWidth / z - 40, (moveEvent.clientX + 12) / z)}px`;
+          ghost.style.top = `${Math.min(window.innerHeight / z - 36, (moveEvent.clientY + 12) / z)}px`;
         }
         clearProjectDropMarks();
         target = resolveProjectDrop(project.key, moveEvent.clientX, moveEvent.clientY);
@@ -5311,11 +5556,31 @@ ${session.projectName}` : ''}`;
     }
   }
 
+  // 双指捏合等场景需要立即终止进行中的左滑，避免残留偏移或误触
+  function cancelSessionSwipe() {
+    if (swipeUi.row) {
+      const row = swipeUi.row;
+      const track = swipeUi.track;
+      if (track) {
+        track.style.transition = '';
+        track.style.transform = '';
+        row.classList.remove('is-swiping');
+      }
+      swipeUi.row = null;
+      swipeUi.track = null;
+      swipeUi.axis = '';
+    }
+  }
+
   function bindSessionSwipe() {
     const list = $('sessionList');
     if (!list) return;
     list.addEventListener('pointerdown', (event) => {
       if (!isMobileView() || (event.pointerType === 'mouse' && event.button !== 0)) return;
+      if (event.isPrimary === false) {
+        cancelSessionSwipe();
+        return;
+      }
       const row = event.target.closest('.cx-session');
       if (!row || event.target.closest('.cx-swipe-actions')) return;
       if (!row.classList.contains('is-swiped')) closeSwipedSessions(row);
@@ -5330,6 +5595,7 @@ ${session.projectName}` : ''}`;
     });
     list.addEventListener('pointermove', (event) => {
       if (!swipeUi.row || !swipeUi.track) return;
+      if (event.isPrimary === false) return;
       const dx = event.clientX - swipeUi.startX;
       const dy = event.clientY - swipeUi.startY;
       if (!swipeUi.axis) {
@@ -5346,7 +5612,8 @@ ${session.projectName}` : ''}`;
       if (event.cancelable) event.preventDefault();
       const base = swipeUi.wasSwiped ? -136 : 0;
       swipeUi.dx = dx;
-      swipeUi.pos = Math.max(-148, Math.min(0, base + dx));
+      // translateX 的长度在 html zoom 下会被放大，写入前换算成布局 px
+      swipeUi.pos = Math.max(-148, Math.min(0, base + toLayoutPx(dx)));
       swipeUi.track.style.transform = `translateX(${swipeUi.pos}px)`;
     });
     const endSwipe = () => {
@@ -6772,7 +7039,7 @@ ${session.projectName}` : ''}`;
             if (!row) return;
             const rect = row.getBoundingClientRect();
             const box = body.getBoundingClientRect();
-            body.scrollTop += rect.top - box.top - Math.max(0, (box.height - rect.height) / 2);
+            body.scrollTop += toLayoutPx(rect.top - box.top - Math.max(0, (box.height - rect.height) / 2));
           });
         }
       }
@@ -7949,7 +8216,7 @@ ${session.projectName}` : ''}`;
     const rect = card.getBoundingClientRect();
     if (scroller && scroller.scrollHeight > scroller.clientHeight + 8) {
       const box = scroller.getBoundingClientRect();
-      const target = scroller.scrollTop + rect.top - box.top - 12;
+      const target = scroller.scrollTop + toLayoutPx(rect.top - box.top) - 12;
       scroller.scrollTop = Math.max(0, target);
       return;
     }
@@ -7988,12 +8255,15 @@ ${session.projectName}` : ''}`;
       stack.style.removeProperty('bottom');
       return;
     }
+    const z = displayTotalZoom();
     const rect = stack.getBoundingClientRect();
-    const width = rect.width || 40;
-    const height = rect.height || 86;
+    const width = rect.width / z || 40;
+    const height = rect.height / z || 86;
     const margin = 8;
-    const left = Math.max(margin, Math.min(window.innerWidth - width - margin, state.jumpPosition.left));
-    const top = Math.max(margin, Math.min(window.innerHeight - height - margin, state.jumpPosition.top));
+    const viewWidth = window.innerWidth / z;
+    const viewHeight = window.innerHeight / z;
+    const left = Math.max(margin, Math.min(viewWidth - width - margin, state.jumpPosition.left));
+    const top = Math.max(margin, Math.min(viewHeight - height - margin, state.jumpPosition.top));
     state.jumpPosition = {left: Math.round(left), top: Math.round(top)};
     stack.style.left = `${state.jumpPosition.left}px`;
     stack.style.top = `${state.jumpPosition.top}px`;
@@ -8008,8 +8278,9 @@ ${session.projectName}` : ''}`;
     let suppressClick = false;
     const onMove = (event) => {
       if (!drag || event.pointerId !== drag.pointerId) return;
-      const dx = event.clientX - drag.startX;
-      const dy = event.clientY - drag.startY;
+      const z = displayTotalZoom();
+      const dx = toLayoutPx(event.clientX - drag.startX);
+      const dy = toLayoutPx(event.clientY - drag.startY);
       if (!drag.moved && Math.hypot(dx, dy) < 6) return;
       if (!drag.moved) {
         drag.moved = true;
@@ -8020,8 +8291,8 @@ ${session.projectName}` : ''}`;
       stack.dataset.dragging = '1';
       event.preventDefault();
       const margin = 8;
-      const left = Math.max(margin, Math.min(window.innerWidth - drag.width - margin, drag.left + dx));
-      const top = Math.max(margin, Math.min(window.innerHeight - drag.height - margin, drag.top + dy));
+      const left = Math.max(margin, Math.min(window.innerWidth / z - drag.width - margin, drag.left + dx));
+      const top = Math.max(margin, Math.min(window.innerHeight / z - drag.height - margin, drag.top + dy));
       stack.style.left = `${Math.round(left)}px`;
       stack.style.top = `${Math.round(top)}px`;
       stack.style.right = 'auto';
@@ -8037,8 +8308,9 @@ ${session.projectName}` : ''}`;
       window.removeEventListener('pointercancel', finish);
       try { stack.releasePointerCapture?.(event.pointerId); } catch { /* optional */ }
       if (!moved) return;
+      const z = displayTotalZoom();
       const rect = stack.getBoundingClientRect();
-      state.jumpPosition = {left: Math.round(rect.left), top: Math.round(rect.top)};
+      state.jumpPosition = {left: Math.round(rect.left / z), top: Math.round(rect.top / z)};
       try { localStorage.setItem(JUMP_POSITION_STORAGE, JSON.stringify(state.jumpPosition)); } catch { /* storage is optional */ }
       queueSettingSync('jumpPosition', state.jumpPosition);
       suppressClick = true;
@@ -8046,15 +8318,16 @@ ${session.projectName}` : ''}`;
     };
     stack.addEventListener('pointerdown', (event) => {
       if (event.button !== undefined && event.button !== 0) return;
+      const z = displayTotalZoom();
       const rect = stack.getBoundingClientRect();
       drag = {
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
-        left: rect.left,
-        top: rect.top,
-        width: rect.width || 40,
-        height: rect.height || 86,
+        left: rect.left / z,
+        top: rect.top / z,
+        width: rect.width / z || 40,
+        height: rect.height / z || 86,
         moved: false
       };
       window.addEventListener('pointermove', onMove, {passive: false});
@@ -8296,6 +8569,99 @@ ${session.projectName}` : ''}`;
     }
   }
 
+  // ---------- 手机端双指捏合缩放（调整「缩放比例」设置） ----------
+  // 与左滑/拖拽手势共存：只在两指触摸时接管，开始捏合先取消进行中的会话左滑；
+  // 松手后吸附到 5% 步进并写入服务端同步。iOS Safari 的 gesture 事件一并阻止，
+  // 避免系统级页面缩放与页面内缩放同时发生。
+  const pinchUi = {active: false, startDist: 0, startZoom: ZOOM_DEFAULT, frame: 0, pending: null};
+
+  function touchDistance(touches) {
+    const a = touches[0];
+    const b = touches[1];
+    if (!a || !b) return 0;
+    return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  }
+
+  function setPinchZoom(next) {
+    if (!Number.isFinite(next) || state.zoom === next) return;
+    state.zoom = next;
+    saveDisplayLocal();
+    applyDisplayScale();
+  }
+
+  function schedulePinchApply(value) {
+    pinchUi.pending = value;
+    if (pinchUi.frame) return;
+    pinchUi.frame = requestAnimationFrame(() => {
+      pinchUi.frame = 0;
+      const next = pinchUi.pending;
+      pinchUi.pending = null;
+      if (next !== null) setPinchZoom(next);
+    });
+  }
+
+  function finishPinchZoom({sync = true} = {}) {
+    if (!pinchUi.active) return;
+    pinchUi.active = false;
+    if (pinchUi.frame) {
+      cancelAnimationFrame(pinchUi.frame);
+      pinchUi.frame = 0;
+    }
+    const pending = pinchUi.pending;
+    pinchUi.pending = null;
+    if (pending !== null) setPinchZoom(pending);
+    const snapped = clampZoom(state.zoom);
+    if (snapped !== state.zoom) setPinchZoom(snapped);
+    if (sync && state.zoom !== pinchUi.startZoom) queueSettingSync('zoom', state.zoom);
+  }
+
+  function startPinchZoom(touches) {
+    cancelSessionSwipe();
+    pinchUi.active = true;
+    pinchUi.startDist = Math.max(1, touchDistance(touches));
+    pinchUi.startZoom = state.zoom;
+    pinchUi.pending = null;
+  }
+
+  // 手机与触屏设备（平板/横屏等粗指针设备）启用页面内捏合缩放
+  function pinchZoomEnabled() {
+    if (isMobileView()) return true;
+    try { return window.matchMedia('(pointer: coarse)').matches; } catch { return false; }
+  }
+
+  function setupPinchZoom() {
+    document.addEventListener('touchstart', (event) => {
+      if (!pinchZoomEnabled()) return;
+      if (event.touches.length !== 2) return;
+      startPinchZoom(event.touches);
+      if (event.cancelable) event.preventDefault();
+    }, {passive: false});
+    document.addEventListener('touchmove', (event) => {
+      if (!pinchUi.active) return;
+      if (event.touches.length < 2) {
+        finishPinchZoom();
+        return;
+      }
+      if (event.cancelable) event.preventDefault();
+      const ratio = touchDistance(event.touches) / pinchUi.startDist;
+      const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(pinchUi.startZoom * ratio)));
+      schedulePinchApply(next);
+    }, {passive: false});
+    const endTouch = (event) => {
+      if (!pinchUi.active) return;
+      if (event.touches && event.touches.length >= 2) return;
+      finishPinchZoom();
+    };
+    document.addEventListener('touchend', endTouch);
+    document.addEventListener('touchcancel', endTouch);
+    for (const name of ['gesturestart', 'gesturechange', 'gestureend']) {
+      document.addEventListener(name, (event) => {
+        if (!pinchZoomEnabled()) return;
+        if (event.cancelable !== false) event.preventDefault();
+      }, {passive: false});
+    }
+  }
+
   // ---------- wiring ----------
   function wire() {
     setupSelectPickers();
@@ -8345,13 +8711,39 @@ ${session.projectName}` : ''}`;
       scheduleJump();
       setTimeout(scheduleJump, 380);
     });
-    $('closeList').addEventListener('click', resumeDetail);
+    $('closeList').addEventListener('click', () => {
+      if (compactSidebarOpen()) {
+        closeCompactSidebar();
+        return;
+      }
+      resumeDetail();
+    });
     $('switchMain').addEventListener('click', () => {
       const nav = state.data?.trace?.navigation;
       if (nav?.parent?.conversationId) returnToMain(nav);
     });
     $('sidebarToggle').addEventListener('click', handleSidebarToggle);
     for (const button of document.querySelectorAll('.cx-theme-toggle')) button.addEventListener('click', toggleTheme);
+    for (const button of document.querySelectorAll('.cx-display-toggle')) button.addEventListener('click', openDisplaySettings);
+    $('displaySettingsClose')?.addEventListener('click', closeDisplaySettings);
+    $('displaySettingsDone')?.addEventListener('click', closeDisplaySettings);
+    $('displaySettingsBackdrop')?.addEventListener('click', closeDisplaySettings);
+    $('displaySettingsModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeDisplaySettings();
+    });
+    $('displaySettingsReset')?.addEventListener('click', resetDisplaySettings);
+    const fontRange = $('displayFontSize');
+    if (fontRange) {
+      fontRange.addEventListener('input', () => applyDisplayValue('fontSize', fontRange.value));
+      fontRange.addEventListener('change', () => queueSettingSync('fontSize', state.fontSize));
+    }
+    const zoomRange = $('displayZoom');
+    if (zoomRange) {
+      zoomRange.addEventListener('input', () => applyDisplayValue('zoom', zoomRange.value));
+      zoomRange.addEventListener('change', () => queueSettingSync('zoom', state.zoom));
+    }
+    setupPinchZoom();
     $('sidebarLogout')?.addEventListener('click', logoutConnection);
     $('logoutBtn')?.addEventListener('click', logoutConnection);
     state.jumpPosition = loadJumpPosition();
@@ -8741,6 +9133,7 @@ ${session.projectName}` : ''}`;
 
     setInterval(updateTimers, 250);
     addEventListener('resize', () => {
+      updateCompactMode();
       applySidebarWidth();
       syncComposerHeight();
       updateCloseListButton();
@@ -8752,6 +9145,7 @@ ${session.projectName}` : ''}`;
 
   initSidebar();
   initLocationState();
+  initDisplaySettings();
   applyTheme();
   wire();
   renderNotice(null);

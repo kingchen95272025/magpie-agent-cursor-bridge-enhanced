@@ -768,6 +768,59 @@ test('execution UI settings store persists normalized values and migrates per ke
   assert.equal(broken.set('sidebar', false).version, 1);
 });
 
+test('execution UI settings normalize display scale font size and zoom', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-scale-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const store = createExecutionUiSettingsStore({root, now: () => 1});
+  assert.equal(store.set('fontSize', 123).settings.fontSize, 125);
+  assert.equal(store.set('fontSize', 40).settings.fontSize, 80);
+  assert.equal(store.set('fontSize', 999).settings.fontSize, 160);
+  assert.equal(store.set('zoom', 51).settings.zoom, 50);
+  assert.equal(store.set('zoom', 198).settings.zoom, 200);
+  assert.equal(store.set('zoom', '120').settings.zoom, 120);
+  assert.equal(store.set('zoom', 120).changed, false);
+  for (const bad of [null, undefined, 'abc', true, {}]) {
+    assert.throws(() => store.set('fontSize', bad), (error) => error.statusCode === 400);
+    assert.throws(() => store.set('zoom', bad), (error) => error.statusCode === 400);
+  }
+  const reloaded = createExecutionUiSettingsStore({root});
+  assert.equal(reloaded.snapshot().settings.fontSize, 160);
+  assert.equal(reloaded.snapshot().settings.zoom, 120);
+
+  const migrateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-scale-migrate-'));
+  t.after(() => fs.rmSync(migrateRoot, {recursive: true, force: true}));
+  const fresh = createExecutionUiSettingsStore({root: migrateRoot});
+  const adopted = fresh.migrate({fontSize: 130, zoom: 95, theme: 'dark'});
+  assert.equal(adopted.changed, true);
+  assert.deepEqual(adopted.adopted, ['theme', 'fontSize', 'zoom']);
+  assert.equal(adopted.settings.fontSize, 130);
+  assert.equal(adopted.settings.zoom, 95);
+  assert.equal(fresh.migrate({fontSize: 10}).changed, false, 'existing keys are not overwritten by later devices');
+});
+
+test('execution settings endpoints persist display scale values', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => {
+    if (!server.listening) return resolve();
+    server.close(() => resolve());
+  }));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const putFont = JSON.parse((await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'fontSize', value: 135})})).body);
+  assert.equal(putFont.ok, true);
+  assert.equal(putFont.changed, true);
+  assert.equal(putFont.settings.fontSize, 135);
+  const putZoom = JSON.parse((await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'zoom', value: 90})})).body);
+  assert.equal(putZoom.ok, true);
+  assert.equal(putZoom.settings.fontSize, 135);
+  assert.equal(putZoom.settings.zoom, 90);
+  assert.equal((await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'fontSize', value: 'big'})})).status, 400);
+  const own = JSON.parse((await request(port, {path: '/api/execution/settings', headers})).body);
+  assert.equal(own.settings.fontSize, 135);
+  assert.equal(own.settings.zoom, 90);
+});
+
 test('execution settings endpoints persist per-key updates and expose the revision', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const first = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
@@ -1800,7 +1853,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function scrollToTaskCard/);
   assert.match(script, /markTaskCardLocated/);
   assert.match(script, /returnToMain\(nav\)/);
-  assert.match(script, /\$\('closeList'\)\.addEventListener\('click', resumeDetail\)/);
+  assert.match(script, /\$\('closeList'\)\.addEventListener\('click', \(\) => \{/);
+  assert.match(script, /if \(compactSidebarOpen\(\)\) \{\n\s+closeCompactSidebar\(\);/);
   assert.match(script, /\$\('sidebarToggle'\)\.addEventListener\('click', handleSidebarToggle\)/);
   assert.match(script, /function handleSidebarToggle/);
   assert.match(script, /function resumeDetail/);
@@ -2065,9 +2119,9 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-session-subagents-list \{/);
   assert.match(css, /\.cx-mention-item \{/);
   assert.match(css, /\.cx-mention-path \{/);
-  assert.match(css, /#newSessionModal \.cx-modal-card \{ width: min\(760px, 100%\); max-height: min\(88dvh, 860px\); \}/);
+  assert.match(css, /#newSessionModal \.cx-modal-card \{ width: min\(760px, 100%\); max-height: min\(calc\(88dvh \/ var\(--cx-zoom, 1\)\), 860px\); \}/);
   assert.match(css, /#newSessionModal \.cx-prompt-input \{ min-height: 164px;/);
-  assert.match(css, /#newSessionModal \.cx-modal-card \{ width: 100%; max-height: 92dvh; \}/);
+  assert.match(css, /#newSessionModal \.cx-modal-card \{ width: 100%; max-height: calc\(92dvh \/ var\(--cx-zoom, 1\)\); \}/);
   assert.match(css, /\.cx-stat \{/);
   assert.match(css, /\.cx-stat-label \{/);
   assert.match(css, /\.cx-stat-value \{/);
@@ -2095,7 +2149,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-picker-block \.cx-picker-trigger/);
   assert.match(css, /\.cx-prompt-expand \{/);
   assert.match(css, /\.cx-ask-dock \{/);
-  assert.match(css, /\.cx-ask-dock \{ max-height: 46dvh;/);
+  assert.match(css, /\.cx-ask-dock \{ max-height: calc\(46dvh \/ var\(--cx-zoom, 1\)\);/);
   assert.match(css, /data-pane="list"\] \.cx-main/);
   assert.match(css, /data-pane="detail"\] \.cx-sidebar/);
   assert.match(css, /data-sidebar="hidden"/);
@@ -2170,6 +2224,43 @@ test('console keeps an execution entry and settings card while the page stays st
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {
     assert.ok(script.includes(adapter), `missing adapter: ${adapter}`);
   }
+
+  // 显示设置：字体大小 / 缩放比例（整体界面缩放）+ 手机双指捏合
+  assert.match(page, /id="displaySettingsOpen"/);
+  assert.match(page, /id="sidebarDisplaySettings"/);
+  assert.match(page, /id="displaySettingsModal"/);
+  assert.match(page, /id="displayFontSize"[^>]*min="80" max="160" step="5"/);
+  assert.match(page, /id="displayZoom"[^>]*min="50" max="200" step="5"/);
+  assert.match(page, /id="displaySettingsReset"/);
+  assert.match(css, /html \{ zoom: var\(--cx-zoom, 1\); \}/);
+  assert.match(css, /\.cx-app \{[^}]*height: calc\(100dvh \/ var\(--cx-zoom, 1\)\);/);
+  assert.match(css, /\.cx-display-toggle \{ appearance: none;/);
+  assert.match(css, /\.cx-range \{/);
+  assert.match(script, /fontSize: FONT_SIZE_DEFAULT/);
+  assert.match(script, /function applyDisplayScale/);
+  assert.match(script, /function toLayoutPx/);
+  assert.match(script, /function setupPinchZoom/);
+  assert.match(script, /touchstart/);
+  assert.match(script, /touchmove/);
+  assert.match(script, /gesturestart/);
+  assert.match(script, /function openDisplaySettings/);
+  assert.match(script, /function resetDisplaySettings/);
+  assert.match(script, /'fontSize', 'zoom'\]/);
+  assert.match(script, /function cancelSessionSwipe/);
+  assert.match(script, /function updateCompactMode/);
+  assert.match(css, /html\[data-compact="1"\] \.cx-app/);
+  assert.match(css, /html\[data-zoom-tight="1"\] \.cx-context-ring \{ display: none; \}/);
+  assert.match(script, /function syncComposerOffset[\s\S]*?--cx-jump-bottom/);
+  // 缩放自适应分层（tight ≤ 340px / ultra ≤ 210px）：摘要、侧栏、项目行、弹窗等随有效宽度收紧
+  assert.match(script, /effectiveWidth <= 340/);
+  assert.match(script, /effectiveWidth <= 210/);
+  assert.match(css, /html\[data-zoom-tight="1"\] \.cx-summary-stats \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+  assert.match(css, /html\[data-zoom-tight="1"\] \.cx-summary-ws \{[^}]*text-overflow: ellipsis;/);
+  assert.match(css, /html\[data-zoom-tight="1"\] \.cx-project-handle/);
+  assert.match(css, /html\[data-zoom-ultra="1"\] \.cx-project-pin/);
+  assert.match(css, /html\[data-zoom-ultra="1"\] \.cx-modal-foot \.cx-btn \{ flex: 1 1 100%; \}/);
+  assert.match(css, /\.cx-modal-title \{[^}]*text-overflow: ellipsis;/);
+  assert.match(css, /\.cx-session\.is-swiped \.cx-swipe-actions \{ display: flex; \}/);
 });
 
 test('execution state carries a custom host label and falls back to the OS hostname', {skip: SKIP}, async (t) => {

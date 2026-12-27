@@ -21,6 +21,7 @@
       <div class="cx-side-head-actions">
         <button id="projectCollapseAll" class="cx-collapse-all" type="button" title="收起所有项目与会话分组">全部收起</button>
         <label class="cx-follow" title="自动跟随最近活跃的主会话；点选主会话或子代理后暂停跟随"><input id="followToggle" type="checkbox" checked> 跟随活跃</label>
+        <button id="sidebarDisplaySettings" class="cx-display-toggle cx-side-display-toggle" type="button" aria-label="显示设置" title="显示设置"></button>
         <button id="sidebarLogout" class="cx-logout-btn cx-side-logout" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
         <button id="sidebarThemeToggle" class="cx-theme-toggle cx-side-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
         <button id="closeList" class="cx-close-list" type="button" hidden aria-label="关闭侧栏并返回会话"></button>
@@ -61,6 +62,7 @@
         <div class="cx-top-right">
           <span class="cx-host-tag cx-top-host" id="topHostTag" hidden></span>
           <span class="cx-live" id="liveStatus"><span class="cx-dot" id="liveDot" data-state="idle"></span><span id="liveText">读取中…</span></span>
+          <button id="displaySettingsOpen" class="cx-display-toggle" type="button" aria-label="显示设置" title="显示设置"></button>
           <button id="logoutBtn" class="cx-logout-btn" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
           <button id="themeToggle" class="cx-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
         </div>
@@ -241,6 +243,39 @@
     </div>
     <footer class="cx-modal-foot">
       <button id="composerSettingsDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="displaySettingsModal" hidden>
+  <div class="cx-modal-backdrop" id="displaySettingsBackdrop"></div>
+  <section class="cx-modal-card" role="dialog" aria-modal="true" aria-labelledby="displaySettingsTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="displaySettingsTitle">显示设置</span>
+      <button id="displaySettingsClose" class="cx-icon-btn" type="button" aria-label="关闭显示设置"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-field">
+        <div class="cx-range-head">
+          <label class="cx-field-label" for="displayFontSize">字体大小</label>
+          <output class="cx-range-value" id="displayFontSizeValue" for="displayFontSize">100%</output>
+        </div>
+        <input id="displayFontSize" class="cx-range" type="range" min="80" max="160" step="5" value="100" aria-label="字体大小">
+        <div class="cx-range-scale"><span>80%</span><span>160%</span></div>
+      </div>
+      <div class="cx-field">
+        <div class="cx-range-head">
+          <label class="cx-field-label" for="displayZoom">缩放比例</label>
+          <output class="cx-range-value" id="displayZoomValue" for="displayZoom">100%</output>
+        </div>
+        <input id="displayZoom" class="cx-range" type="range" min="50" max="200" step="5" value="100" aria-label="缩放比例">
+        <div class="cx-range-scale"><span>50%</span><span>200%</span></div>
+      </div>
+      <p class="cx-field-hint cx-display-hint" id="displayScaleSummary">当前总缩放：100%（字体大小 × 缩放比例）</p>
+      <p class="cx-field-hint cx-display-hint">字体大小与缩放比例均为整体界面缩放，两者叠加生效；手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。</p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="displaySettingsReset" class="cx-btn" type="button">恢复默认</button>
+      <button id="displaySettingsDone" class="cx-btn cx-btn-primary" type="button">完成</button>
     </footer>
   </section>
 </div>
