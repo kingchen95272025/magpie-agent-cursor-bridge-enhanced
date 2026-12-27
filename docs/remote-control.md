@@ -29,7 +29,7 @@
 
 ## 2. 快速上手（三步）
 
-![控制台远程控制卡片：执行服务地址、① 连接密钥、② 公网访问、二维码](images/remote-control/console-remote-card.png)
+![控制台远程控制卡片：本机主机名、执行服务地址与二维码（纯地址）、① 连接密钥（认证方式与动态密码）、② 公网访问](images/remote-control/console-remote-card.png)
 
 1. **配置连接密钥**：展开「远程控制」卡片 → 「① 连接密钥」→ 点「新增连接密钥」（自动生成 32 位随机密钥，可改名称，如「我的手机」）。已有密钥可展开「手动输入已有密钥」粘贴（16–64 位字母、数字、`_` 或 `-`）。
 2. **启动执行服务**：在「执行服务」点「启动服务」，下方出现本机 / 局域网链接与二维码。
@@ -41,7 +41,7 @@
 
 展开「① 连接密钥」的「管理」面板：
 
-![密钥管理：显示/复制/链接/默认/重新生成/删除，以及启用校验开关](images/remote-control/console-remote-card.png)
+![密钥管理：认证方式分段切换与动态密码绑定状态、显示/复制/默认/重新生成/删除，以及启用校验开关](images/remote-control/console-remote-card.png)
 
 - **新增**：输入名称（可留空，自动「设备 N」）点「新增连接密钥」，自动生成 192-bit 随机密钥；也可展开「手动输入已有密钥」粘贴已有密钥。
 - **每行操作**：
@@ -66,6 +66,10 @@
 2. 弹出二维码与「手动密钥」：在手机 Microsoft Authenticator 中点「添加账户」→「其他账户」→「扫描 QR 码」（扫不了时选手动输入密钥）。
 3. 输入 App 中当前显示的 6 位代码 → 点「确认绑定」。
 4. 绑定成功后**一次性**显示 8 个恢复码（`XXXX-XXXX`），请立即保存：手机丢失或换机时，每个恢复码可代替动态码登录一次。
+
+![绑定动态密码：本地生成的二维码、手动密钥与 6 位确认输入框](images/remote-control/console-totp-dialog.png)
+
+![绑定成功：一次性展示 8 个恢复码](images/remote-control/console-totp-recovery.png)
 
 **认证方式（每个密钥独立选择）**：
 
@@ -160,9 +164,13 @@ ingress:
 
 ## 5. 手机端使用
 
-| 列表（一级页） | 详情（二级页） | 需要连接密钥 |
+| 列表（一级页） | 详情（二级页） | 登录遮罩（连接密钥模式） |
 |---|---|---|
-| ![执行页手机列表](images/remote-control/execution-mobile-list.png) | ![执行页手机详情](images/remote-control/execution-mobile-detail.png) | ![访问密钥输入遮罩](images/remote-control/execution-access-gate.png) |
+| ![执行页手机列表](images/remote-control/execution-mobile-list.png) | ![执行页手机详情](images/remote-control/execution-mobile-detail.png) | ![登录遮罩：连接密钥模式（顶部三种模式切换）](images/remote-control/execution-access-gate.png) |
+
+| 登录遮罩（动态密码模式） | 登录遮罩（连接密钥 + 动态密码模式） |
+|---|---|
+| ![登录遮罩：动态密码模式](images/remote-control/execution-access-code.png) | ![登录遮罩：连接密钥 + 动态密码模式](images/remote-control/execution-access-both.png) |
 
 - **扫码 / 打开链接**：链接与二维码都不含密钥；页面显示登录遮罩：先选模式——「动态密码」直接输入 6 位动态码（仅动态密码设备），「连接密钥」输入控制台里的密钥（双因素设备会自动切到「连接密钥 + 动态密码」再补动态码）。登录后换取会话 Cookie 并加载内容，刷新无需再次登录。
 - **没有密钥时**：页面只显示登录遮罩（不加载会话数据）；输入控制台里的密钥即可进入；错误密钥、被禁用的密钥或限流时会给出对应提示。
