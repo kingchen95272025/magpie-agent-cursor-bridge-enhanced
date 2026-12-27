@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.45（引擎 0.2.71：Statsig bootstrap 按客户端类型过滤，后台 CLI worker 的 false 不再污染 gate memory；local 回退以桌面 gateMirror 兜底，修复 issue #64 第四次被踢回旧窗口）
+
+- **现象**（issue #64 第四次跟进）：升级到 0.3.43/0.3.44（引擎 0.2.70）后真机再次复现被踢回内置 Agents Window：
+  - 桌面端 `BootstrapStatsig`（`user_id=auth0|user_0…`）把 `molten_agents_window` / `molten_agents_window_open_beta` 评估为 `true` 并写回 `statsig-gate-memory.json`；仅 10 秒后台批处理进程（先 10 次匿名 `user_id=-`，再连续 8 次同一主账号）返回 `false` 触发 60 秒防抖挂起，96 秒后下一波同账号 `false` 正式确认，记忆被覆写为 `false`；
+  - 随后网络瞬时失败触发 `local` 回退，7ms 后客户端记录 `Agents Window opens the built-in Agents Window` 并关闭 Molten；而同一时刻 `state.vscdb` 的 `cursor.agentsWindow.gateMirror` 与 `workbench.experiments.statsigBootstrap` 始终为 `true`。
+- **根因**：上游对 Molten gates 的评估依赖客户端类型：桌面端（Windows IDE `x-cursor-client-type: ide`、Molten `molten-glass` / Statsig user `clientType: "glass"`）评估为 `true`；本机后台常驻的 `cursor-agent` CLI worker（`index.js` / `connect-pool-worker.js` 的 `BootstrapStatsig` 请求固定带 `x-cursor-client-type: cli`，Statsig user 固定 `custom.clientType = "cli"`）携带同一主账号时评估为 `false`。引擎 0.2.70 的写入准入不检查客户端类型，CLI worker 每 1–3 分钟的周期性 `false` 满足全部准入条件（真实 Authorization、主账号 `userID`、`hash_used=djb2`、非空 gate），间隔 >60 秒的第二轮 `false` 即击穿确认防抖。
+- **修复（引擎 0.2.71 / `cursor-byok-enhanced` `8ef9092`）**：
+  - **客户端类型准入（`cursor/services/analytics.rs`）**：`GateMemoryContext` 新增 `client_type`（入站请求头 `x-cursor-client-type`，trim + 小写）；请求头或响应 `user.custom.clientType` 任一为 `cli` 的 bootstrap 不写记忆、不记 `pending_false_since_ms`、不确认 `false`；缺失/未知客户端类型保持 fail-open，桌面端与未来桌面类型不受影响。
+  - **日志**：`serving Cursor Statsig bootstrap` 增加 `client_type`（响应 `user.custom.clientType`，本地回退 `-`）；`updated Statsig gate memory` / `delaying unconfirmed false Statsig gate update` 同时输出 `client_type`。
+  - **`local` 回退 gateMirror 兜底（`local_app/account.rs` + `analytics.rs`）**：`local_response` 改为异步并读取 `cursor.agentsWindow.gateMirror`；`primary_agents_window_gate_mirror()` 只读校验 mirror `authId` 与主账号一致（`gate` 必须为布尔、缺省 `openBeta` 按桌面解析语义视为 `false`，busy timeout 500ms，失败返回 `None`）；同账号时 `mirror=true` 纠正记忆中缺失或已污染的 `false`，`mirror=false` 不覆盖已记住的 `true`（保留 60 秒二次确认防抖）；记忆缺失或其他账号以 mirror 为准；无 mirror / 主账号不可读保持原行为；`local_config()`（虚拟账号缓存）不读 mirror。
+- **构建与资产**：四个构建脚本与 CI 固定 `engine-0.2.71`（commit `8ef90926e4cf989c74a3c0f1414de796d53dfaf3`），五平台引擎重建（darwin arm64/x64 来自 engine-assets 工作流 run 52114495599 产物，linux x64/arm64 与 win32-x64 本机 Docker builder 构建并校验）；`integrity.json` `engineVersion` 0.2.71、各平台摘要与 `engineAssets` 更新指向 `v0.3.45`。
+- **验证**：引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（**542 passed / 0 failed / 7 ignored**，新增 analytics 3 + account 1 + statsig 集成 2）；隔离引擎真机实测（0.2.71 win32-x64 真实二进制 + 回环模拟上游 + 临时 `state.vscdb` 主账号夹具）**54/54 检查通过**，覆盖桌面 `glass` 种子、CLI 批次（请求头/响应 `cli`）不改记忆不记 pending、单一信号也拦截、桌面 `false` pending 与过期间隔确认、回拨后 CLI 仍不能确认、`local` 回退 JSON 编码 + mirror 纠正/保留/他账号忽略/缺失填充、proto 路径与日志 `client_type` 字段；桥接 `node --test test/*.test.js` **656 项：562 通过、94 平台跳过（Windows 本机）、0 失败**；DRY_RUN 五平台资产校验通过。
+- 版本号升至 0.3.45（引擎 0.2.71）。
+
 ## 0.3.44（引擎 0.2.70 不变：兼容 Magpie 0.1.7837+ Bun 运行时目录迁移，修复控制台升级/重启报「找不到 Magpie 的运行环境」）
 
 - **现象**（issue #68）：macOS 将 Magpie 升级到 0.1.7837 后，从控制台重启/升级桥接插件（v0.3.41 → v0.3.42）时旧桥先被停止，安装任务以退出码 1 结束（`install-job.log` 报「找不到 Magpie 的运行环境」），更新与启动同时失败；手动 `ln -s "$HOME/.config/magpie/runtimes/bun" "$HOME/.cache/magpie/bun"` 后可正常完成安装。
