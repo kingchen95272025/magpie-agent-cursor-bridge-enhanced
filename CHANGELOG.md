@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.43（引擎 0.2.70：BootstrapStatsig gate memory 写入准入、账号隔离与 false 确认防抖，修复 issue #64 再次被踢回旧窗口）
+
+- **现象**（issue #64 再跟进）：升级到 0.3.36（引擎 0.2.69）后 Connect-JSON 解码报错消失、Molten 窗口正常走 `source="upstream"`，但仍复现被踢回旧版内置 Agents Window（审核者 48 小时内 3 次）：
+  - `statsig-gate-memory.json` 被覆写为 `{"molten_agents_window":false,"molten_agents_window_open_beta":false}`，而同一时刻 Cursor 自己落盘的 `~/.grok/build-desktop/cloud-blobs/statsig-bootstrap.json` 与 `state.vscdb` 的 `cursor.agentsWindow.gateMirror` 均为 `true`；
+  - `engine.log` 在 4 秒内捕获 12 次 `BootstrapStatsig` 突发响应（`hash_used="djb2"` 全量 gate）把两个 Molten gate 评估为 `false`，另有多次 `hash_used=""` 仅剩引擎 6 个补丁 gate 的空表响应；网络抖动触发 `local` 回退后 9ms 客户端记录 `Agents Window opens the built-in Agents Window` 并关闭 Molten。
+- **根因**：引擎 `cursor/services/analytics.rs::remember_molten_gates` 对任意成功解码的 2xx 上游 bootstrap 无条件覆写 gate memory：空表响应两个 Molten gate 为 `None` 被写成 `{}` 清空记忆；不同评估上下文/账号的 `false` 响应可直接覆盖已确认的 `true`，随后 `local` 回退读到空记忆或 `false` 把客户端切回内置窗口。
+- **修复（引擎 0.2.70 / `cursor-byok-enhanced` `6dce921`）**：
+  - **写入准入（`analytics.rs`）**：仅当请求带真实 `Authorization`（非本地虚拟账号 token）、响应 `hash_used` 非空且非 `none`、`user.userID` 非空且非 `local_ultra`/匿名，并可读取主账号时与 `state.vscdb` 的 `authId` 一致才更新记忆；缺失的 gate 保留旧值、空表/无 Molten gate 响应完全不更新。
+  - **账号隔离**：`GateMemory` 增加账号指纹（SHA-256 前 16 位，不落盘明文 userID），账号切换时重置为新账号记忆。
+  - **false 确认防抖**：任何 `false` 观察先记录 `pending_false_since_ms`，间隔 ≥60 秒再次观察到 `false` 才写入；期间保持已确认的 `true`，收到 `true` 立即清除 pending；突发响应只算一次待确认。
+  - **主账号识别（`local_app/account.rs`）**：新增只读 `primary_account_auth_id()`（依次读取 `cursorAuth/cachedScopedProfile` → `cursor.agentsWindow.gateMirror` → `cursor.agentsWindow.requestAccount` 的 `authId`，busy timeout 500ms，缺失/被占用/损坏安全返回 `None`）；`CURSOR_BYOK_CURSOR_STATE_DB` 仅用于测试隔离。
+  - **日志可见性**：`serving Cursor Statsig bootstrap` 增加 `molten_agents_window`、`molten_agents_window_open_beta` 实际布尔值与脱敏 `user_id` 前缀（前 12 字符 + `…`）；记忆更新、延迟未确认 `false`、忽略非主账号响应输出结构化日志。
+- **构建与资产**：四个构建脚本与 CI 固定 `engine-0.2.70`（commit `6dce92121495f2e6ec9c3c2460efbcde76e5041e`），五平台引擎重建；`integrity.json` `engineVersion` 0.2.70、各平台摘要与 `engineAssets` 更新指向 `v0.3.43`。
+- **验证**：引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（**536 passed / 0 failed / 7 ignored**，新增 analytics 6 + account 1 + statsig 集成 1）；隔离引擎真机实测（0.2.70 win32-x64 真实二进制 + 回环模拟上游 + 临时 `state.vscdb` 主账号夹具）**40/40 检查通过**，覆盖真实账号 `true` 种子、空表不清空、他账号/未认证 `false` 忽略、主账号突发 `false` 保持 `true` 并记 pending、网络失败 JSON local 回退仍返回 `molten=true`、过期间隔后二次 `false` 确认写入；桥接 `node --test test/*.test.js` **645 项：560 通过、85 平台跳过（Windows 本机）、0 失败**；DRY_RUN 五平台资产校验通过。
+- 版本号升至 0.3.43（引擎 0.2.70）。
+
 ## 0.3.42（引擎 0.2.69 不变：远程控制显示设置、字体/缩放比例与双指捏合缩放，全档位样式适配）
 
 - **背景**：远程控制页此前只有主题切换，手机上查看长会话时无法按需放大或缩小界面；本批新增显示设置入口、字体大小与缩放比例两个偏好，以及手机双指捏合缩放，并让 50%–320% 各档位下的排版保持可读、可控。
