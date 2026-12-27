@@ -1820,7 +1820,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /每项目默认 5 个/);
   assert.doesNotMatch(page, /backLink/);
   assert.doesNotMatch(page, /__CONTROL_TOKEN__|__BRIDGE_TOKEN__/);
-  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
   // Every database string must go through textContent/DOM nodes; innerHTML
   // would execute HTML/Markdown copied from tool output.
   assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
