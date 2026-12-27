@@ -6,8 +6,8 @@ import path from 'node:path';
 import {EventEmitter} from 'node:events';
 import {
   EXECUTION_NOTIFY_MAIL_FILE,
-  TUNNEL_TEST_SUBJECT,
-  TUNNEL_URL_SUBJECT,
+  TUNNEL_TEST_TITLE,
+  TUNNEL_URL_TITLE,
   buildNoticeMailMessage,
   clearNotifyMailPassword,
   composeTunnelTestMail,
@@ -19,6 +19,8 @@ import {
   sendTunnelMail,
   sendTunnelTestMail,
   sendTunnelUrlNoticeMail,
+  tunnelTestSubject,
+  tunnelUrlSubject,
   validNotifyMailPassword,
   writeNotifyMailPassword
 } from '../lib/mail-notify.js';
@@ -121,8 +123,11 @@ test('notifyMailProblem reports each missing setting and accepts a complete one'
 });
 
 test('URL change mail names the new and previous address without any connection key', () => {
-  const first = composeTunnelUrlMail({url: 'https://first-tunnel.trycloudflare.com', at: new Date(2026, 11, 27, 20, 0, 0)});
-  assert.equal(first.subject, TUNNEL_URL_SUBJECT);
+  const systemHostname = 'office-mac.local';
+  const first = composeTunnelUrlMail({url: 'https://first-tunnel.trycloudflare.com', at: new Date(2026, 11, 27, 20, 0, 0), systemHostname});
+  assert.equal(first.subject, '【Grok Build 桥接】office-mac.local · 快速隧道地址已更新');
+  assert.equal(first.subject, tunnelUrlSubject({systemHostname}));
+  assert.match(first.text, /主机：office-mac\.local/);
   assert.match(first.text, /新地址：https:\/\/first-tunnel\.trycloudflare\.com/);
   assert.match(first.text, /首次开启/);
   assert.doesNotMatch(first.text, /#k=/);
@@ -130,23 +135,53 @@ test('URL change mail names the new and previous address without any connection 
     url: 'https://second-tunnel.trycloudflare.com',
     previousUrl: 'https://first-tunnel.trycloudflare.com',
     restarts: 2,
-    at: new Date(2026, 11, 27, 20, 0, 0)
+    at: new Date(2026, 11, 27, 20, 0, 0),
+    systemHostname
   });
   assert.match(changed.text, /新地址：https:\/\/second-tunnel\.trycloudflare\.com/);
   assert.match(changed.text, /原地址：https:\/\/first-tunnel\.trycloudflare\.com/);
   assert.match(changed.text, /隧道重启次数：2/);
   assert.match(changed.text, /不包含连接密钥/);
   assert.match(changed.text, /2026-12-27 20:00:00/);
-  const same = composeTunnelUrlMail({url: 'https://same.trycloudflare.com', previousUrl: 'https://same.trycloudflare.com'});
+  const same = composeTunnelUrlMail({url: 'https://same.trycloudflare.com', previousUrl: 'https://same.trycloudflare.com', systemHostname});
   assert.doesNotMatch(same.text, /原地址：https:\/\/same/);
+});
+
+test('mail subjects and bodies identify the host with a custom label or the OS hostname', () => {
+  const systemHostname = 'office-mac.local';
+  const custom = composeTunnelUrlMail({url: 'https://a.trycloudflare.com', hostLabel: ' 办公室 Mac ', systemHostname});
+  assert.equal(custom.subject, '【Grok Build 桥接】办公室 Mac · 快速隧道地址已更新');
+  assert.equal(custom.subject, tunnelUrlSubject({hostLabel: '办公室 Mac', systemHostname}));
+  assert.match(custom.text, /主机：办公室 Mac（office-mac\.local）/);
+  assert.equal(TUNNEL_URL_TITLE, '快速隧道地址已更新');
+
+  const fallback = composeTunnelUrlMail({url: 'https://a.trycloudflare.com', hostLabel: '', systemHostname});
+  assert.equal(fallback.subject, '【Grok Build 桥接】office-mac.local · 快速隧道地址已更新');
+  assert.match(fallback.text, /主机：office-mac\.local\n/);
+
+  // A custom label equal to the system hostname is only shown once.
+  const duplicate = composeTunnelUrlMail({url: 'https://a.trycloudflare.com', hostLabel: systemHostname, systemHostname});
+  assert.match(duplicate.text, /主机：office-mac\.local\n/);
+  assert.doesNotMatch(duplicate.text, /（office-mac\.local）/);
+
+  const testMail = composeTunnelTestMail({hostLabel: '办公室 Mac', systemHostname});
+  assert.equal(testMail.subject, '【Grok Build 桥接】办公室 Mac · 邮件通知测试');
+  assert.equal(testMail.subject, tunnelTestSubject({hostLabel: '办公室 Mac', systemHostname}));
+  assert.match(testMail.text, /主机：办公室 Mac（office-mac\.local）/);
+  assert.equal(TUNNEL_TEST_TITLE, '邮件通知测试');
+
+  // No hostname at all (rare: empty hostname passed explicitly) drops the prefix.
+  assert.equal(tunnelUrlSubject({hostLabel: '  ', systemHostname: ''}), '【Grok Build 桥接】快速隧道地址已更新');
+  assert.equal(tunnelTestSubject({hostLabel: '', systemHostname: ''}), '【Grok Build 桥接】邮件通知测试');
 });
 
 test('MIME message encodes UTF-8 subject/body with CRLF headers and no header injection', () => {
   const text = '新地址：https://tunnel.trycloudflare.com\n第二行';
+  const subject = tunnelUrlSubject({hostLabel: '办公室 Mac', systemHostname: 'office-mac.local'});
   const message = buildNoticeMailMessage({
     from: 'me@qq.com',
     to: 'dest@example.com',
-    subject: TUNNEL_URL_SUBJECT,
+    subject,
     text,
     at: new Date(0)
   });
@@ -155,7 +190,7 @@ test('MIME message encodes UTF-8 subject/body with CRLF headers and no header in
   assert.match(headers, /Message-ID: <[0-9a-f]{24}@qq\.com>/);
   assert.match(headers, /Date: Thu, 01 Jan 1970 00:00:00 GMT/);
   assert.match(headers, /Content-Transfer-Encoding: base64/);
-  assert.equal(decodeSubject(message), TUNNEL_URL_SUBJECT);
+  assert.equal(decodeSubject(message), subject);
   assert.equal(decodeBody(message), text);
   assert.ok(!headers.split('\r\n').some((line) => line === '' || line.startsWith('\n')));
   assert.equal(Buffer.from(body.replace(/\r\n/g, ''), 'base64').toString('utf8'), text);
@@ -163,10 +198,11 @@ test('MIME message encodes UTF-8 subject/body with CRLF headers and no header in
 
 test('sendTunnelMail hands the auth code to curl via stdin config, never argv, and cleans up', async (t) => {
   const fake = makeFakeCurl();
+  const subject = tunnelUrlSubject({systemHostname: 'office-mac.local'});
   const result = await sendTunnelMail({
     settings: notifySettings(),
     password: 'abcd efgh ijkl mnop',
-    subject: TUNNEL_URL_SUBJECT,
+    subject,
     text: '新地址：https://new-tunnel.trycloudflare.com\n',
     at: new Date(0),
     curlPath: '/fake/curl',
@@ -185,7 +221,8 @@ test('sendTunnelMail hands the auth code to curl via stdin config, never argv, a
   assert.match(call.config, /^mail-rcpt = "me@qq\.com"$/m);
   assert.doesNotMatch(call.config, /^ssl-reqd$/m);
   assert.match(call.message, /^From: me@qq\.com\r\nTo: me@qq\.com\r\n/m);
-  assert.equal(decodeSubject(call.message), TUNNEL_URL_SUBJECT);
+  assert.equal(decodeSubject(call.message), subject);
+  assert.equal(decodeSubject(call.message), '【Grok Build 桥接】office-mac.local · 快速隧道地址已更新');
   assert.match(decodeBody(call.message), /https:\/\/new-tunnel\.trycloudflare\.com/);
   assert.equal(fs.existsSync(call.messageFile), false, 'the message temp file is removed');
   assert.equal(fs.existsSync(path.dirname(call.messageFile)), false, 'the temp directory is removed');
@@ -235,26 +272,31 @@ test('sendTunnelMail reports curl failures, timeouts and missing settings', asyn
 
 test('sendTunnelUrlNoticeMail and sendTunnelTestMail compose the bodies they deliver', async (t) => {
   const fake = makeFakeCurl();
+  const systemHostname = 'office-mac.local';
   await sendTunnelUrlNoticeMail({
-    settings: notifySettings(),
+    settings: notifySettings({hostLabel: '办公室 Mac'}),
     password: 'abcd1234',
     url: 'https://next-tunnel.trycloudflare.com',
     previousUrl: 'https://old-tunnel.trycloudflare.com',
     restarts: 1,
+    systemHostname,
     curlPath: '/fake/curl',
     spawnImpl: fake.spawnImpl
   });
-  assert.equal(decodeSubject(fake.calls[0].message), TUNNEL_URL_SUBJECT);
+  assert.equal(decodeSubject(fake.calls[0].message), '【Grok Build 桥接】办公室 Mac · 快速隧道地址已更新');
+  assert.match(decodeBody(fake.calls[0].message), /主机：办公室 Mac（office-mac\.local）/);
   assert.match(decodeBody(fake.calls[0].message), /原地址：https:\/\/old-tunnel\.trycloudflare\.com/);
 
   await sendTunnelTestMail({
     settings: notifySettings(),
     password: 'abcd1234',
     url: 'https://live-tunnel.trycloudflare.com',
+    systemHostname,
     curlPath: '/fake/curl',
     spawnImpl: fake.spawnImpl
   });
-  assert.equal(decodeSubject(fake.calls[1].message), TUNNEL_TEST_SUBJECT);
+  assert.equal(decodeSubject(fake.calls[1].message), '【Grok Build 桥接】office-mac.local · 邮件通知测试');
+  assert.match(decodeBody(fake.calls[1].message), /主机：office-mac\.local/);
   assert.match(decodeBody(fake.calls[1].message), /当前远程访问地址：https:\/\/live-tunnel\.trycloudflare\.com/);
   assert.match(composeTunnelTestMail({}).text, /测试邮件/);
 });

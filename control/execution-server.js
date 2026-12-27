@@ -8,7 +8,7 @@ import {isIP} from 'node:net';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform, {localNetworkUrls} from '../lib/platform.js';
-import {read as readBridgeSettings, readForEnforcement} from '../lib/bridge-settings.js';
+import {read as readBridgeSettings, readForEnforcement, hostIdentity} from '../lib/bridge-settings.js';
 import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, readExecutionWorkspace, executionEtag, deleteExecutionConversations} from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
@@ -740,6 +740,11 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         const stamp = now();
         const mode = readJson(statusFile)?.mode || null;
         const settingsVersion = settingsStore.snapshot().version;
+        // Machine identity for the page header (custom label or OS hostname).
+        // Included in every response, including the unchanged (etag) replies,
+        // so a label change made in the console reaches open pages without
+        // invalidating the transcript cache.
+        const host = hostIdentity(enforcement.settings);
         const emptyWatch = {interactions: [], version: 0, error: ''};
         const queueFor = async (id) => {
           if (!id || typeof control.listQueuedTurns !== 'function') return {turns: [], queueRevision: 0};
@@ -763,14 +768,14 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           if (etagParam && memo && memo.etag === etagParam && memo.signature === signature
             && memo.mode === mode && memo.watchKey === previewKey && memo.queueKey === previewQueueKey
             && stamp - memo.at < EXECUTION_MEMO_TTL) {
-            return sendJson(res, 200, {ok: true, unchanged: true, etag: etagParam, now: stamp, mode, settingsVersion});
+            return sendJson(res, 200, {ok: true, unchanged: true, etag: etagParam, now: stamp, mode, settingsVersion, host});
           }
           const state = await readExecutionState(database, {conversation, now: stamp});
           const watchId = state.selected || previewId || '';
           const watch = watchId === previewId ? preview : (watchId ? control.interactionsFor(watchId) : emptyWatch);
           const queue = watchId === previewId ? previewQueue : await queueFor(watchId);
           const interactions = watch.interactions || [];
-          const full = {...state, mode, interactions, queue, settingsVersion};
+          const full = {...state, mode, interactions, queue, settingsVersion, host};
           const etag = executionEtag(full);
           memo = {
             signature, etag, mode, at: stamp,
@@ -779,7 +784,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
             selected: state.selected || ''
           };
           if (etagParam && etagParam === etag) {
-            return sendJson(res, 200, {ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion});
+            return sendJson(res, 200, {ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion, host});
           }
           return sendJson(res, 200, {ok: true, etag, ...full});
         } catch (error) {

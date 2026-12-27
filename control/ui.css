@@ -247,6 +247,8 @@ a.link-button:hover { border-color: var(--line-strong); background: var(--surfac
 .tip::before { content: ""; position: absolute; left: 3.5px; bottom: calc(100% + 4px); width: 8px; height: 8px; border-right: 1px solid var(--magpie-line, var(--line)); border-bottom: 1px solid var(--magpie-line, var(--line)); background: var(--magpie-card, var(--card)); transform: rotate(45deg); display: none; pointer-events: none; z-index: 41; }
 .tip:hover::before, .tip:focus-visible::before, .tip.open::before { display: block; }
 .head-tip { margin-left: 7px; }
+.host-badge { display: inline-flex; align-items: center; height: 20px; margin-left: 8px; padding: 0 8px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line-2); color: var(--muted); font-size: 11.5px; font-weight: 600; vertical-align: 1px; white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.host-badge[hidden] { display: none; }
 /* The title sits at the top of the panel; its bubble must open downwards. */
 .head-tip::after { top: calc(100% + 9px); bottom: auto; }
 .head-tip::before { top: calc(100% + 4px); bottom: auto; transform: rotate(225deg); }
@@ -706,7 +708,7 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .execution-copy-btn:hover { border-color: var(--line-strong); color: var(--magpie-fg, var(--fg)); }
 .execution-url-line .execution-copy-btn { flex: 0 0 auto; }
 .execution-url-value { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.execution-keys-group .settings-group-head, .execution-tunnel-group .settings-group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.execution-keys-group .settings-group-head, .execution-tunnel-group .settings-group-head, .execution-host-group .settings-group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .execution-keys-group .settings-group-head button, .execution-tunnel-group .settings-group-head button { margin-left: auto; }
 .remote-docs-body { font-size: 13px; line-height: 1.65; }
 .remote-docs-steps { margin: 0 0 8px; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }

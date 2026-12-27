@@ -636,12 +636,16 @@ test('standalone execution server serves the page and state API on its own port'
   assert.deepEqual(state.active.map((session) => session.id), ['conv-model', 'conv-run']);
   assert.equal(state.trace.conversation.id, 'conv-model');
   assert.ok(state.etag);
+  assert.equal(state.host.system, os.hostname());
+  assert.equal(state.host.name, os.hostname());
+  assert.equal(state.host.custom, false);
 
   const unchanged = JSON.parse((await request(port, {path: `/api/execution/state?etag=${state.etag}`, headers})).body);
   assert.equal(unchanged.ok, true);
   assert.equal(unchanged.unchanged, true);
   assert.equal(unchanged.etag, state.etag);
   assert.equal(unchanged.trace, undefined);
+  assert.equal(unchanged.host.name, os.hostname());
 
   const picked = JSON.parse((await request(port, {path: '/api/execution/state?conversation=conv-run', headers})).body);
   assert.equal(picked.selected, 'conv-run');
@@ -2167,4 +2171,25 @@ test('console keeps an execution entry and settings card while the page stays st
   for (const adapter of ['renderTodoCall', 'renderStepCall', 'renderMcpCall', 'renderDatetimeCall', 'renderComputerCall', 'appendJsonRows', 'scrollToLatest']) {
     assert.ok(script.includes(adapter), `missing adapter: ${adapter}`);
   }
+});
+
+test('execution state carries a custom host label and falls back to the OS hostname', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  fs.writeFileSync(path.join(layout.root, 'bridge-settings.json'), JSON.stringify({hostLabel: '办公室 Mac'}));
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token};
+
+  const first = JSON.parse((await request(port, {path: '/api/execution/state', headers})).body);
+  assert.deepEqual(first.host, {name: '办公室 Mac', system: os.hostname(), custom: true});
+  const unchanged = JSON.parse((await request(port, {path: `/api/execution/state?etag=${first.etag}`, headers})).body);
+  assert.equal(unchanged.unchanged, true);
+  assert.deepEqual(unchanged.host, first.host, 'unchanged replies still carry the host identity');
+
+  // Removing the label is picked up on the next request without a restart.
+  fs.writeFileSync(path.join(layout.root, 'bridge-settings.json'), JSON.stringify({hostLabel: ''}));
+  const fallback = JSON.parse((await request(port, {path: '/api/execution/state', headers})).body);
+  assert.equal(fallback.host.name, os.hostname());
+  assert.equal(fallback.host.custom, false);
 });

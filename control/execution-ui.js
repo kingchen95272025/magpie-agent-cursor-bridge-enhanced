@@ -806,6 +806,7 @@
     state.loading = true;
     try {
       const data = await fetchState();
+      if (data?.host) updateHostIdentity(data.host);
       state.clockOffset = (Number(data.now) || Date.now()) - Date.now();
       state.error = '';
       state.tokenStale = false;
@@ -5654,6 +5655,23 @@ ${session.projectName}` : ''}`;
         });
       }
     }
+  }
+
+  function updateHostIdentity(host) {
+    const name = String(host?.name || '').trim();
+    const system = String(host?.system || '').trim();
+    for (const id of ['sideHostTag', 'topHostTag']) {
+      const node = $(id);
+      if (!node) continue;
+      node.textContent = name;
+      node.hidden = !name;
+      node.title = name
+        ? (system && system !== name ? `主机名称：${name}（系统主机名：${system}）` : `主机名称：${name}`)
+        : '';
+    }
+    document.title = name
+      ? `${name} · 远程控制 · Grok Build（Cursor）· Magpie Bridge`
+      : '远程控制 · Grok Build（Cursor）· Magpie Bridge';
   }
 
   function updateLiveHeader() {

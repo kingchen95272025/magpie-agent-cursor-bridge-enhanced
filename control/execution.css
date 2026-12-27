@@ -1360,6 +1360,10 @@ body.cx-fullscreen-open { overflow: hidden; }
 .cx-side-brand { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 100%; }
 .cx-side-brand-line { display: flex; align-items: center; gap: 7px; }
 .cx-brand-name { font-size: 15px; font-weight: 800; letter-spacing: -.01em; color: var(--cx-fg); line-height: 1.25; }
+.cx-host-tag { display: inline-flex; align-items: center; max-width: 180px; height: 20px; padding: 0 8px; border-radius: 999px; background: var(--cx-accent-wash); color: var(--cx-accent); font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; }
+.cx-host-tag[hidden] { display: none; }
+.cx-side-brand-line .cx-host-tag { max-width: 140px; }
+.cx-top-host { max-width: 24vw; }
 .cx-beta-tag { display: inline-flex; align-items: center; height: 17px; padding: 0 6px; border-radius: 5px; background: var(--cx-warn-wash); color: var(--amber); font: 700 9.5px/1 var(--font); letter-spacing: .04em; }
 .cx-brand-sub { font-size: 11px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cx-side-head-actions { width: 100%; justify-content: flex-start; gap: 6px; }

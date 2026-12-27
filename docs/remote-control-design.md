@@ -778,4 +778,13 @@ withAccessKey(base, settings):
 - **去重与节流**：`lastNotifiedUrl` 相同跳过；`lastNotifyAt + 10min` 冷却窗口内只记录 `pendingNotifyUrl`，窗口结束后由 reconcile 补发；失败记录 `lastNotifyError`，60s 后重试最多 3 次，新地址到达重置失败计数；配置不完整只记录错误不发送。状态字段全部写入 `execution-tunnel.json`（不含授权码）。
 - **密钥**：`<config>/execution-tunnel-mail.json`（0600）仅存 `{password}`；`GET /api/execution-tunnel` 只回 `notify.passwordSet`，`POST /api/execution-tunnel/mail-password` 写入、`DELETE` 清除、`POST /api/execution-tunnel/test-mail` 做即时测试。
 - **安全取舍**：邮件正文固定不含 `#k=` 连接密钥，只给裸地址；冷却窗口同时抑制崩溃循环导致的邮件轰炸；发送失败不改变隧道状态机。
+- **启动超时兜底（0.3.40）**：快速隧道子进程启动后 `QUICK_START_TIMEOUT_MS`（45s）内仍未抓到 URL 时，`reconcileOnce` 终止该进程（`restarts+1`、`lastError` 记「快速隧道启动超时（45 秒内未分配到地址），正在自动重启」），按崩溃退避（1s→30s）重新拉起；针对真机实测中 cloudflared 通过 precheck 后卡死无输出、进程存活但 0% CPU、长期停在 `starting` 的情况；不适用于固定域名 provider（启动即有固定 URL）。
+
+## 21. 多主机识别与主机名称（0.3.40）
+
+- **配置**：`bridge-settings.json` 新增 `hostLabel`（trim、≤60 字符、拒绝控制字符，严格保存 / 非严格读取回退 `''`）。留空表示跟随 `os.hostname()`；每台电脑各自维护自己的设置与自定义名称。`bridge-settings.js` 导出 `validHostLabel()` 与 `hostIdentity(settings, systemHostname = os.hostname()) -> {name, system, custom}`，作为控制台、执行页与邮件唯一的主机身份来源。
+- **控制台**：`overview()` 返回 `host`；前端 `renderHostIdentity()` 更新页头徽标 `#hostBadge`、`document.title`（`<主机名> · Grok Build（Cursor）· Magpie Bridge 控制台`）与「远程控制」卡片顶部「本机主机名」表单（显示系统主机名、输入框 placeholder、自定义时标注）。保存走既有 `PATCH /api/settings` 风格的 `saveExecutionTunnelField({hostLabel})`，成功后本地更新 `lastOverview.host` 并即时重绘，不等 `/api/status` 的 2 秒缓存；`hostLabelDirty` 防止状态轮询覆盖未保存输入。
+- **执行页**：`GET /api/execution/state` 在完整响应与 `unchanged`（etag 命中）响应中都附带 `host`；`host` 不进入 `executionEtag` 的稳定缓存判定（unchanged 也回传 host），因此控制台改主机名后已打开的手机页面在下一轮轮询（1.2s）即可更新徽标与标题，无需刷新或重启执行服务。页面在侧栏品牌行（`#sideHostTag`）和详情顶栏（`#topHostTag`）各显示一个徽标，标题同步为 `<主机名> · 远程控制 · Grok Build（Cursor）· Magpie Bridge`。
+- **邮件**：`tunnelUrlSubject()/tunnelTestSubject()` 在 `【Grok Build 桥接】` 后插入 `<主机名> · `；正文新增 `主机：<自定义名>（<系统主机名>）` 行，自定义名与系统主机名相同或未设置时只展示一次。`sendTunnelUrlNoticeMail/sendTunnelTestMail` 从 `settings.hostLabel` 取自定义名称，`systemHostname` 可注入（测试用）。通知管理器的 `notifyConfigSignature` 不包含 `hostLabel`（改名称不影响投递成败，不必解除失败暂停）。
+- **测试**：`bridge-settings` 覆盖 `hostLabel` 校验与 `hostIdentity` 回退；`mail-notify` 覆盖主题/正文主机名、自定义名与系统名去重、无主机名退化；`execution` 覆盖状态 `host`（含 unchanged 与清除回退）；`execution-tunnel` 覆盖 `/api/status` 的 `overview.host` 与自定义保存/清除。
 

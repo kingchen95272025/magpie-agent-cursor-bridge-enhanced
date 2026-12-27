@@ -5,7 +5,7 @@ import http from 'node:http';
 import {execFile, spawn} from 'node:child_process';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {read as readBridgeSettings, patch as patchBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile, generateExecutionAccessKey, generateExecutionKeyId, redactSettingsForLog, resolveDefaultExecutionKey, validExecutionHostname, EXECUTION_ACCESS_KEY_PATTERN, EXECUTION_ACCESS_KEY_MAX, EXECUTION_ACCESS_NAME_LIMIT} from '../lib/bridge-settings.js';
+import {read as readBridgeSettings, patch as patchBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile, generateExecutionAccessKey, generateExecutionKeyId, redactSettingsForLog, resolveDefaultExecutionKey, validExecutionHostname, hostIdentity, EXECUTION_ACCESS_KEY_PATTERN, EXECUTION_ACCESS_KEY_MAX, EXECUTION_ACCESS_NAME_LIMIT} from '../lib/bridge-settings.js';
 import {gatewayModels, magpieGatewayBase, chooseConnection} from '../lib/config.js';
 import {atomic, document, restoreProxy} from '../lib/settings.js';
 import {cursorCompatibility, compareVersions} from '../lib/compatibility.js';
@@ -742,6 +742,9 @@ async function overview(repoRoot, port) {
   const installJobState = readInstallJobState(p);
   return {
     now: new Date().toISOString(),
+    // Display identity of this machine (custom label or OS hostname); the
+    // console header/tab title and the execution page read it from here.
+    host: hostIdentity(settings),
     // `version` stays the installed backend version for older callers; the
     // console also receives the plugin package version so an unfinished
     // upgrade is visible instead of showing only the old 0.2.x number.

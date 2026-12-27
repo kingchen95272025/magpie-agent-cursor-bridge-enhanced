@@ -12,7 +12,7 @@
     <div class="identity">
       <span class="dot" id="dot" data-state="unknown"></span>
       <div>
-        <h1>Grok Build（Cursor）· Magpie Bridge<span class="tip head-tip" role="button" tabindex="0" aria-label="控制台说明" data-tip="控制台只监听 127.0.0.1；macOS 与 Linux 的「启动」「重启」「状态」调用 bash setup.command，Windows 通过宿主运行时调用 install.js（登录自启写入启动文件夹，无需管理员权限；首次安装证书会弹出一次管理员确认）。Linux 使用 systemd 用户单元，无 systemd 用户实例时回退为分离进程；证书写入 Grok Build（Cursor）的 argv.json 与用户 NSS 库，无需管理员权限。">?</span></h1>
+        <h1>Grok Build（Cursor）· Magpie Bridge<span class="host-badge" id="hostBadge" hidden></span><span class="tip head-tip" role="button" tabindex="0" aria-label="控制台说明" data-tip="控制台只监听 127.0.0.1；macOS 与 Linux 的「启动」「重启」「状态」调用 bash setup.command，Windows 通过宿主运行时调用 install.js（登录自启写入启动文件夹，无需管理员权限；首次安装证书会弹出一次管理员确认）。Linux 使用 systemd 用户单元，无 systemd 用户实例时回退为分离进程；证书写入 Grok Build（Cursor）的 argv.json 与用户 NSS 库，无需管理员权限。">?</span></h1>
         <p class="sub" id="stateText">读取状态…</p>
       </div>
     </div>
@@ -236,6 +236,17 @@
     </summary>
     <form id="executionForm" class="settings settings-grouped execution-settings">
       <p class="hint settings-intro">远程控制页是独立的本机服务（不在控制台内展示）。配置连接密钥后可安全开放到公网；链接和二维码会自动携带密钥。</p>
+      <div class="settings-group execution-host-group">
+        <div class="settings-group-head"><span>本机主机名</span><span class="hint" id="executionHostSystem"></span></div>
+        <div class="execution-tunnel-row">
+          <label class="execution-field-inline" for="hostLabel">主机名称
+            <input id="hostLabel" type="text" maxlength="60" placeholder="留空使用系统主机名" autocomplete="off" spellcheck="false">
+          </label>
+          <button type="button" id="hostLabelSave" class="ghost">保存</button>
+          <span class="hint" id="hostLabelHint" hidden></span>
+        </div>
+        <p class="hint">用于控制台页头、浏览器标签页、执行页顶部与地址变化邮件；多台电脑可分别设置不同名称便于区分。</p>
+      </div>
       <div class="settings-group execution-service-group">
         <div class="settings-group-head"><span>执行服务</span><span class="hint">桥接后台托管 · 独立进程</span></div>
         <div class="execution-status" id="executionStatusCard" data-state="idle" aria-live="polite">

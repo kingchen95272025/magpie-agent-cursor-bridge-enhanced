@@ -719,6 +719,49 @@ test('quick tunnel URL changes are emailed once each; a cooldown keeps only the 
   await manager.shutdown();
 });
 
+test('a quick tunnel that never prints a URL is killed and restarted after the start timeout', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const {manager, advance} = makeManager(root, spawner, {quickStartTimeoutMs: 45_000});
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  writeBridgeSettings(root, settings);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+  const first = spawner.children[0];
+  assert.equal(readExecutionTunnelState(root).status, 'starting');
+
+  // Still inside the timeout window: nothing is killed or restarted.
+  advance(44_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+  assert.equal(spawner.alive.has(first.pid), true);
+  assert.equal(readExecutionTunnelState(root).status, 'starting');
+
+  // Past the deadline: the stuck child is killed and a backoff restart is scheduled.
+  advance(2_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+  assert.equal(spawner.alive.has(first.pid), false);
+  let state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'error');
+  assert.equal(state.pid, null);
+  assert.equal(state.restarts, 1);
+  assert.match(state.lastError, /快速隧道启动超时（45 秒内未分配到地址）/);
+
+  // The crash backoff respawns a fresh cloudflared, which then receives a URL.
+  advance(1100);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 2);
+  state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'starting');
+  spawner.children[1].stdout.emit('data', Buffer.from('INF https://recovered-tunnel.trycloudflare.com\n'));
+  await tick();
+  state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'running');
+  assert.equal(state.url, 'https://recovered-tunnel.trycloudflare.com');
+  await manager.shutdown();
+});
+
 test('a failed URL notification is recorded and retried after the retry window', async (t) => {
   const root = tempRoot(t);
   const spawner = makeSpawner();
@@ -915,4 +958,29 @@ test('console mail notification API stores the SMTP code without echoing it and 
   const cleared = await request(port, {method: 'DELETE', path: '/api/execution-tunnel/mail-password', headers});
   assert.equal(cleared.status, 200);
   assert.equal(hasNotifyMailPassword(layout.root), false);
+});
+
+test('console status exposes the host identity and accepts a custom host label', async (t) => {
+  const {post, headers, port} = await consoleSession(t);
+  const before = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.ok(before.overview.host.system, 'the OS hostname is reported');
+  assert.equal(before.overview.host.name, before.overview.host.system);
+  assert.equal(before.overview.host.custom, false);
+
+  const saved = await post('/api/settings', {hostLabel: ' 办公室 Mac '});
+  assert.equal(saved.status, 200, saved.body);
+  assert.equal(JSON.parse(saved.body).settings.hostLabel, '办公室 Mac');
+  const after = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.deepEqual(after.overview.host, {name: '办公室 Mac', system: before.overview.host.system, custom: true});
+
+  // Clearing the label falls back to the OS hostname again.
+  const cleared = await post('/api/settings', {hostLabel: ''});
+  assert.equal(cleared.status, 200, cleared.body);
+  const fallback = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.equal(fallback.overview.host.name, before.overview.host.system);
+  assert.equal(fallback.overview.host.custom, false);
+
+  const bad = await post('/api/settings', {hostLabel: 'x'.repeat(61)});
+  assert.equal(bad.status, 400);
+  assert.match(JSON.parse(bad.body).error, /主机名称/);
 });

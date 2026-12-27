@@ -157,6 +157,7 @@ Rules:
   // The notify form saves through its own button, so background refreshes
   // leave its inputs alone once the user has typed into them.
   let executionNotifyDirty = false;
+  let hostLabelDirty = false;
   let executionTunnelBusy = '';
   let executionTunnelInstallTimer = null;
   let executionTunnelPoll = null;
@@ -631,6 +632,7 @@ Rules:
 
   function render(overview, {quiet = false} = {}) {
     lastOverview = overview;
+    if (overview.host) renderHostIdentity(overview.host);
     const runtime = overview.runtime;
     const state = STATES[runtime?.state] || {label: runtime?.state || '未运行', kind: 'idle'};
     $('dot').dataset.state = state.kind === 'idle' ? 'unknown' : state.kind;
@@ -1504,6 +1506,36 @@ Rules:
     if (!result) box.checked = !want;
   }
 
+  // ---------- host identity (header badge, tab title, custom label form) ----------
+  // Servers report {name, system, custom}: a custom label when configured,
+  // otherwise the OS hostname. The badge and tab title make multiple consoles
+  // in separate tabs easy to tell apart; the same identity signs change emails.
+  function renderHostIdentity(host) {
+    const name = typeof host?.name === 'string' ? host.name.trim() : '';
+    const system = typeof host?.system === 'string' ? host.system.trim() : '';
+    const custom = host?.custom === true;
+    const badge = $('hostBadge');
+    if (badge) {
+      badge.textContent = name;
+      badge.hidden = !name;
+      badge.title = name
+        ? (system && system !== name ? `主机名称：${name}（系统主机名：${system}）` : `主机名称：${name}`)
+        : '';
+    }
+    document.title = name ? `${name} · Grok Build（Cursor）· Magpie Bridge 控制台` : 'Grok Build（Cursor）· Magpie Bridge 控制台';
+    const systemNode = $('executionHostSystem');
+    if (systemNode) {
+      systemNode.textContent = system
+        ? (custom ? `系统主机名：${system} · 当前使用自定义名称` : `系统主机名：${system}`)
+        : '';
+    }
+    const input = $('hostLabel');
+    if (input) {
+      if (!hostLabelDirty && document.activeElement !== input) input.value = custom ? name : '';
+      input.placeholder = system ? `留空使用系统主机名：${system}` : '留空使用系统主机名';
+    }
+  }
+
   // ---------- public tunnel (quick / fixed domain token / fixed domain local config) ----------
   function executionTunnelHelpSteps(provider) {
     if (provider === 'named-token') {
@@ -1775,6 +1807,24 @@ Rules:
       loadExecutionTunnel({quiet: true});
     } catch (error) {
       if (hint) { hint.hidden = false; hint.textContent = `清除 Token 失败：${error.message}`; }
+    }
+  }
+
+  async function saveHostLabel() {
+    const input = $('hostLabel');
+    const hint = $('hostLabelHint');
+    const value = input?.value.trim() || '';
+    const saved = await saveExecutionTunnelField({hostLabel: value}, hint);
+    if (!saved) return;
+    hostLabelDirty = false;
+    const system = lastOverview?.host?.system || '';
+    const custom = typeof saved.hostLabel === 'string' ? saved.hostLabel : '';
+    const host = {name: custom || system, system, custom: Boolean(custom)};
+    if (lastOverview) lastOverview.host = host;
+    renderHostIdentity(host);
+    if (hint) {
+      hint.hidden = false;
+      hint.textContent = custom ? `主机名称已保存：${custom}` : '已恢复使用系统主机名';
     }
   }
 
@@ -5252,6 +5302,8 @@ Rules:
       loadExecutionTunnel({quiet: true});
     });
     $('executionNotifyEmailSave')?.addEventListener('click', saveExecutionNotifySettings);
+    $('hostLabelSave')?.addEventListener('click', saveHostLabel);
+    $('hostLabel')?.addEventListener('input', () => { hostLabelDirty = true; });
     $('executionNotifyMailPasswordSave')?.addEventListener('click', saveExecutionNotifyPassword);
     $('executionNotifyMailPasswordClear')?.addEventListener('click', clearExecutionNotifyPassword);
     $('executionNotifyEmailTest')?.addEventListener('click', sendExecutionNotifyTestMail);
