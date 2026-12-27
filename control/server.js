@@ -276,7 +276,7 @@ export function startInstallJob({repoRoot, p = paths(repoRoot), action = 'setup'
   // restart from an old Magpie plugin host downgrades the service.
   const source = resolveSetupSource(repoRoot, p);
   if (source !== repoRoot) log(`install job uses installed source ${source} (console copy ${repoRoot})`);
-  const {command, args} = installerCommand(source, 'setup');
+  const {command, args, env: installerEnv = {}} = installerCommand(source, 'setup', {environment});
   if (!fs.existsSync(args[0])) throw new Error(`找不到 ${args[0]}`);
   const worker = path.join(here, 'update-worker.js');
   if (!fs.existsSync(worker)) throw new Error('缺少 update-worker.js，无法在后台初始化；请重新安装插件');
@@ -290,7 +290,7 @@ export function startInstallJob({repoRoot, p = paths(repoRoot), action = 'setup'
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
-    env: {...environment, TERM: 'dumb', BRIDGE_WORKER_TIMEOUT_MS: String(INSTALL_WORKER_TIMEOUT_MS)}
+    env: {...environment, TERM: 'dumb', BRIDGE_WORKER_TIMEOUT_MS: String(INSTALL_WORKER_TIMEOUT_MS), ...installerEnv}
   });
   child.on('error', (error) => log(`install worker spawn failed: ${error.message}`));
   child.unref();
@@ -844,15 +844,32 @@ async function overview(repoRoot, port) {
   };
 }
 
-function installerCommand(repoRoot, action) {
+// The console host is already running on the runtime Magpie provides (its
+// managed Bun, or node for a source checkout). Handing that executable to
+// setup.command through MAGPIE_BUN keeps start/upgrade working when Magpie
+// moves its runtime directory (0.1.7837 moved it to <config>/magpie/runtimes/bun),
+// while an explicit MAGPIE_BUN from the user or service still wins.
+export function installerHostEnv(environment = process.env) {
+  if (String(environment.MAGPIE_BUN || '').trim()) return {};
+  const runtime = String(process.execPath || '');
+  if (!runtime) return {};
+  try {
+    fs.accessSync(runtime, fs.constants.X_OK);
+    return {MAGPIE_BUN: runtime};
+  } catch {
+    return {};
+  }
+}
+
+export function installerCommand(repoRoot, action, {environment = process.env, windows = platform.IS_WIN} = {}) {
   const p = paths(repoRoot);
-  if (!platform.IS_WIN) {
+  if (!windows) {
     // macOS and Linux share setup.command, which resolves Magpie's own Bun
     // runtime; Windows has no bash and runs install.js through the host.
     const bash = platform.current.bash() || '/bin/bash';
-    return {command: bash, args: [p.setup, action]};
+    return {command: bash, args: [p.setup, action], env: installerHostEnv(environment)};
   }
-  return {command: process.execPath, args: [path.join(repoRoot, 'install.js'), action]};
+  return {command: process.execPath, args: [path.join(repoRoot, 'install.js'), action], env: {}};
 }
 
 // Start (or attach to) the detached install job and wait for its state file.
@@ -1034,7 +1051,7 @@ export function readUpdateState(p) {
   };
 }
 function startDetachedSetup({source, p, from, to}) {
-  const {command, args} = installerCommand(source, 'setup');
+  const {command, args, env: installerEnv = {}} = installerCommand(source, 'setup');
   if (!fs.existsSync(args[0])) throw new Error(`找不到 ${args[0]}`);
   const worker = path.join(source, 'control/update-worker.js');
   if (!fs.existsSync(worker)) throw new Error('缺少 update-worker.js，无法在后台升级；请重新安装插件');
@@ -1047,7 +1064,7 @@ function startDetachedSetup({source, p, from, to}) {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
-    env: {...process.env, TERM: 'dumb'}
+    env: {...process.env, TERM: 'dumb', ...installerEnv}
   });
   child.unref();
   const state = {
@@ -1071,14 +1088,14 @@ function runStatus(repoRoot) {
     const text = fs.existsSync(p.status) ? fs.readFileSync(p.status, 'utf8') : '未安装或尚未运行';
     return Promise.resolve({ok: true, code: 0, stdout: text, stderr: '', error: ''});
   }
-  const {command, args} = installerCommand(repoRoot, 'status');
+  const {command, args, env: installerEnv = {}} = installerCommand(repoRoot, 'status');
   if (!fs.existsSync(args[0])) {
     return Promise.resolve({ok: false, code: null, stdout: '', stderr: '', error: `找不到 ${args[0]}`});
   }
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd: repoRoot,
-      env: {...process.env, TERM: 'dumb'},
+      env: {...process.env, TERM: 'dumb', ...installerEnv},
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true
     });

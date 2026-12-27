@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge, installBridgeCertificate, lastLogLine, startInstallJob, resolveSetupSource, choosePackageSource, isPackageSource} from '../control/server.js';
+import {createControlServer, createTtlCache, paths, readConnection, resetBridge, parseBridgeProcesses, readUpdateState, readInstallJobState, stopBridge, installBridgeCertificate, lastLogLine, startInstallJob, resolveSetupSource, choosePackageSource, isPackageSource, installerHostEnv, installerCommand} from '../control/server.js';
 import {certificateThumbprint} from '../lib/install.js';
 import {version} from '../version.js';
 import {HOOK_BEGIN, envFileFor} from '../lib/cursor-agent.js';
@@ -1223,6 +1223,60 @@ test('detached install jobs run from the installed newer source, not the console
   }
   assert.equal(fs.existsSync(path.join(installedSource, 'installed-ran')), true, 'the newer installed source ran setup');
   assert.equal(fs.existsSync(path.join(staleConsole, 'console-ran')), false, 'the stale console copy did not run setup');
+});
+
+test('installerHostEnv forwards the host runtime unless MAGPIE_BUN is pinned', () => {
+  assert.deepEqual(installerHostEnv({}), {MAGPIE_BUN: process.execPath});
+  assert.deepEqual(installerHostEnv({MAGPIE_BUN: ''}), {MAGPIE_BUN: process.execPath});
+  assert.deepEqual(installerHostEnv({MAGPIE_BUN: '  '}), {MAGPIE_BUN: process.execPath});
+  assert.deepEqual(installerHostEnv({MAGPIE_BUN: '/opt/custom/magpie-bun'}), {});
+});
+
+test('installerCommand hands the host runtime to setup.command off Windows only', () => {
+  const repo = path.join(os.tmpdir(), 'cursor-bridge-installer-command');
+  const posix = installerCommand(repo, 'setup', {environment: {}, windows: false});
+  assert.equal(posix.args[0], path.join(repo, 'setup.command'));
+  assert.equal(posix.args[1], 'setup');
+  assert.deepEqual(posix.env, {MAGPIE_BUN: process.execPath});
+  const pinned = installerCommand(repo, 'status', {environment: {MAGPIE_BUN: '/opt/custom/magpie-bun'}, windows: false});
+  assert.deepEqual(pinned.env, {});
+  const win = installerCommand(repo, 'setup', {environment: {}, windows: true});
+  assert.equal(win.command, process.execPath);
+  assert.equal(win.args[0], path.join(repo, 'install.js'));
+  assert.deepEqual(win.env, {});
+});
+
+// Issue #68: Magpie 0.1.7837+ moved the managed Bun directory; the install
+// worker must carry the runtime the console host already runs on so
+// setup.command does not have to guess, while an explicit MAGPIE_BUN wins.
+test('install jobs hand the console host runtime to setup.command through MAGPIE_BUN', {
+  skip: process.platform === 'win32' ? 'setup.command 仅在 macOS/Linux 运行' : false
+}, async (t) => {
+  const {p} = resetHome(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-installer-env-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const root = path.join(dir, 'repo');
+  fs.mkdirSync(root, {recursive: true});
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({name: 'magpie-agent-cursor-bridge', version: '0.3.44'}));
+  fs.writeFileSync(path.join(root, 'install.js'), 'process.exit(0);\n');
+  fs.writeFileSync(path.join(root, 'setup.command'), '#!/bin/sh\nprintf "MAGPIE_BUN=%s\\n" "${MAGPIE_BUN:-}"\nexit 0\n', {mode: 0o755});
+
+  const runJob = async (environment) => {
+    startInstallJob({repoRoot: root, p, action: 'setup', log: () => {}, environment});
+    const until = Date.now() + 8000;
+    while (Date.now() < until && !fs.existsSync(p.installExit)) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(fs.existsSync(p.installExit), true, 'the install worker finished');
+    return fs.readFileSync(p.installLog, 'utf8').split('\n').map((line) => line.trim());
+  };
+
+  const base = {...process.env};
+  delete base.MAGPIE_BUN;
+  const inherited = await runJob(base);
+  assert.ok(inherited.includes(`MAGPIE_BUN=${process.execPath}`), `setup.command saw the host runtime: ${inherited.join(' | ')}`);
+
+  const pinned = await runJob({...base, MAGPIE_BUN: '/opt/custom/magpie-bun'});
+  assert.ok(pinned.includes('MAGPIE_BUN=/opt/custom/magpie-bun'), `explicit MAGPIE_BUN was preserved: ${pinned.join(' | ')}`);
+  assert.ok(!pinned.includes(`MAGPIE_BUN=${process.execPath}`), 'the host runtime did not override an explicit MAGPIE_BUN');
 });
 
 test('busy state is visible on /api/status and later actions get a structured 409', async (t) => {

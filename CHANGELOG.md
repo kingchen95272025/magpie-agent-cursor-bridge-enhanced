@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.44（引擎 0.2.70 不变：兼容 Magpie 0.1.7837+ Bun 运行时目录迁移，修复控制台升级/重启报「找不到 Magpie 的运行环境」）
+
+- **现象**（issue #68）：macOS 将 Magpie 升级到 0.1.7837 后，从控制台重启/升级桥接插件（v0.3.41 → v0.3.42）时旧桥先被停止，安装任务以退出码 1 结束（`install-job.log` 报「找不到 Magpie 的运行环境」），更新与启动同时失败；手动 `ln -s "$HOME/.config/magpie/runtimes/bun" "$HOME/.cache/magpie/bun"` 后可正常完成安装。
+- **根因**：Magpie 0.1.7837 将托管 Bun 运行时从 `~/.cache/magpie/bun` 迁至 `~/.config/magpie/runtimes/bun`（`<版本>/magpie-bun` 与 `state.json` 的布局不变）；0.3.43 及以前 `setup.command` 只探测旧目录，`control/server.js` 的 `installerCommand()` 也没有把控制台宿主正在使用的 `process.execPath` 通过 `MAGPIE_BUN` 透传给 `setup.command`；控制台升级链路（分离 worker）先停旧桥再启动安装器，找不到运行时后服务即不可用。
+- **修复**：
+  - `setup.command`：按 `${XDG_CONFIG_HOME:-$HOME/.config}/magpie/runtimes/bun` → `$HOME/.config/magpie/runtimes/bun` → `${XDG_CACHE_HOME:-$HOME/.cache}/magpie/bun` → `$HOME/.cache/magpie/bun` 顺序探测托管 Bun（每个目录取首个可执行 `*/magpie-bun`，选中目录交给 `state.json current` 解析版本），`MAGPIE_BUN` 与包内 `bin/runtime` 的优先级不变；保持 macOS 自带 bash 3.2 兼容。
+  - `control/server.js`：新增 `installerHostEnv()`；`installerCommand()` 在非 Windows、未显式设置 `MAGPIE_BUN` 且 `process.execPath` 可执行时返回 `{MAGPIE_BUN: process.execPath}`；`startInstallJob`、`startDetachedSetup` 与状态探测 `runStatus` 的 spawn 环境合并该变量（显式 `MAGPIE_BUN` 优先），`update-worker.js` 原样继承。
+- **测试与文档**：新增 `test/setup-command.test.js` 8 项（bash 语法、新版目录命中并按 `state.json current` 选版本、旧版目录回退、新旧并存新优先、新目录无可执行文件时回退旧目录、XDG 未设置时 `~/.config` 兜底、两者皆无报原文错误、显式 `MAGPIE_BUN` 优先；无 bash 的平台自动跳过，macOS/Ubuntu CI 执行）；`test/control.test.js` 新增 `installerHostEnv` / `installerCommand` 透传与优先规则、非 Windows 安装任务环境透传用例；本机 Git Bash 对 7 个目录布局场景实测通过（修复前「仅新版布局」复现退出码 1）；`docs/faq.md` 增加排障条目与临时软链绕过说明。
+- 版本号升至 0.3.44（引擎 0.2.70 不变，引擎资产仍指向既有 v0.3.43 Release）。
+
 ## 0.3.43（引擎 0.2.70：BootstrapStatsig gate memory 写入准入、账号隔离与 false 确认防抖，修复 issue #64 再次被踢回旧窗口）
 
 - **现象**（issue #64 再跟进）：升级到 0.3.36（引擎 0.2.69）后 Connect-JSON 解码报错消失、Molten 窗口正常走 `source="upstream"`，但仍复现被踢回旧版内置 Agents Window（审核者 48 小时内 3 次）：
