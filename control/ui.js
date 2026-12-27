@@ -163,6 +163,18 @@ Rules:
   let executionTunnelPoll = null;
   let executionKeyPanelOpen = false;
   let executionRevealKeys = new Set();
+  // Secret-free TOTP binding status per connection key ({keyId: {bound,
+  // boundAt, recoveryRemaining, pending}}); comes from the overview snapshot
+  // and from every /api/execution-totp response. Secrets never live here.
+  let executionTotpState = {};
+  let executionTotpEntry = null;
+  // Dialog lifecycle guards: a request generation (stale responses are
+  // dropped), the pending cancel (the next begin waits for it so the server
+  // sees cancel → begin in order), and a busy flag so closing / Esc / Enter
+  // cannot race an in-flight confirm that is about to reveal recovery codes.
+  let executionTotpSeq = 0;
+  let executionTotpCancelInFlight = Promise.resolve();
+  let executionTotpBusy = false;
   let modelNamesFilled = false;
   let modelNamesLoading = false;
   let modelNamesRetryAt = 0;
@@ -632,6 +644,7 @@ Rules:
 
   function render(overview, {quiet = false} = {}) {
     lastOverview = overview;
+    if (overview.executionTotp?.keys) executionTotpState = overview.executionTotp.keys;
     if (overview.host) renderHostIdentity(overview.host);
     const runtime = overview.runtime;
     const state = STATES[runtime?.state] || {label: runtime?.state || '未运行', kind: 'idle'};
@@ -880,7 +893,8 @@ Rules:
   // 远程控制 card: the page itself runs on a separate service
   // (control/execution-server.js, bound to 0.0.0.0 by default for LAN access);
   // the console stores the connection keys, tunnel provider and port, and
-  // opens the configured target (with the default key as a #k= fragment).
+  // opens the configured target. Links and QR codes stay plain — the gate
+  // asks for the connection key or the dynamic code in an input box.
   function executionValues(values) {
     const rawPort = Number(values?.executionPort);
     const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 3590;
@@ -905,24 +919,6 @@ Rules:
   function executionUrlValidHttps(value) {
     if (!value) return false;
     try { return new URL(value).protocol === 'https:'; } catch { return false; }
-  }
-
-  function executionWithKey(url, values, overrideKey = null) {
-    const key = overrideKey || executionValues(values).defaultKey;
-    if (!key) return url;
-    try {
-      const parsed = new URL(url);
-      parsed.hash = `k=${key.key}`;
-      return parsed.toString();
-    } catch { return url; }
-  }
-
-  function executionBaseLink(values) {
-    const state = executionValues(values);
-    if (executionUrlValidHttps(state.remote)) return state.remote;
-    const lanUrls = Array.isArray(executionServiceData?.lanUrls) ? executionServiceData.lanUrls.filter(Boolean) : [];
-    if (lanUrls.length) return lanUrls[0];
-    return `http://127.0.0.1:${state.port}/`;
   }
 
   function applyExecutionSettings(values, {force = false} = {}) {
@@ -1029,32 +1025,20 @@ Rules:
   // 由桥接后台监管进程托管，控制台只记录意图并等待状态文件/健康检查。
   let executionQrTarget = '';
 
-  function renderExecutionQr(url, captionText = '手机扫码访问') {
-    const wrap = $('executionQrWrap');
-    const box = $('executionQr');
-    if (!wrap || !box) return;
-    if (!url) {
-      if (executionQrTarget) {
-        box.textContent = '';
-        executionQrTarget = '';
-      }
-      wrap.hidden = true;
-      return;
-    }
-    if (executionQrTarget === url && box.firstChild) {
-      wrap.hidden = false;
-      return;
-    }
+  // Shared QR rendering (access link + TOTP binding dialog): a plain SVG built
+  // from the dependency-free encoder in qr.js. Returns null when the text is
+  // too long for the encoder or the module is missing.
+  function buildQrSvg(text, ariaLabel = '二维码') {
     try {
-      const qr = window.CxQr && typeof window.CxQr.encode === 'function' ? window.CxQr.encode(url) : null;
-      if (!qr) throw new Error('二维码模块未加载');
+      const qr = window.CxQr && typeof window.CxQr.encode === 'function' ? window.CxQr.encode(text) : null;
+      if (!qr) return null;
       const quiet = 4;
       const dim = qr.size + quiet * 2;
       const ns = 'http://www.w3.org/2000/svg';
       const svg = document.createElementNS(ns, 'svg');
       svg.setAttribute('viewBox', `0 0 ${dim} ${dim}`);
       svg.setAttribute('role', 'img');
-      svg.setAttribute('aria-label', `扫码访问 ${url}`);
+      svg.setAttribute('aria-label', ariaLabel);
       svg.setAttribute('shape-rendering', 'crispEdges');
       const background = document.createElementNS(ns, 'rect');
       background.setAttribute('width', String(dim));
@@ -1073,18 +1057,40 @@ Rules:
         path.setAttribute('fill', '#111827');
         svg.append(path);
       }
-      box.textContent = '';
-      box.append(svg);
-      box.title = `手机扫码打开 ${url}`;
-      const caption = $('executionQrCaption');
-      if (caption) caption.textContent = captionText;
+      return svg;
+    } catch { return null; }
+  }
+
+  function renderExecutionQr(url, captionText = '手机扫码访问') {
+    const wrap = $('executionQrWrap');
+    const box = $('executionQr');
+    if (!wrap || !box) return;
+    if (!url) {
+      if (executionQrTarget) {
+        box.textContent = '';
+        executionQrTarget = '';
+      }
+      wrap.hidden = true;
+      return;
+    }
+    if (executionQrTarget === url && box.firstChild) {
       wrap.hidden = false;
-      executionQrTarget = url;
-    } catch {
+      return;
+    }
+    const svg = buildQrSvg(url, `扫码访问 ${url}`);
+    if (!svg) {
       box.textContent = '';
       executionQrTarget = '';
       wrap.hidden = true;
+      return;
     }
+    box.textContent = '';
+    box.append(svg);
+    box.title = `手机扫码打开 ${url}`;
+    const caption = $('executionQrCaption');
+    if (caption) caption.textContent = captionText;
+    wrap.hidden = false;
+    executionQrTarget = url;
   }
 
   function renderExecutionService(data) {
@@ -1159,11 +1165,11 @@ Rules:
     const access = $('executionAccess');
     if (access) access.hidden = false;
     const localUrlNode = $('executionLocalUrl');
-    if (localUrlNode) localUrlNode.textContent = executionWithKey(`http://127.0.0.1:${port}/`, values);
+    if (localUrlNode) localUrlNode.textContent = `http://127.0.0.1:${port}/`;
     const lanUrlNode = $('executionLanUrl');
     if (lanUrlNode) {
       const hasLan = lanUrls.length > 0;
-      lanUrlNode.textContent = hasLan ? lanUrls.map((url) => executionWithKey(url, values)).join('  ·  ') : '未检测到可用局域网 IPv4 地址';
+      lanUrlNode.textContent = hasLan ? lanUrls.join('  ·  ') : '未检测到可用局域网 IPv4 地址';
       lanUrlNode.dataset.empty = hasLan ? '0' : '1';
       lanUrlNode.title = hasLan ? lanUrls.join('\n') : '请确认已连接 Wi-Fi 或有线局域网';
     }
@@ -1173,20 +1179,20 @@ Rules:
     const hasRemote = executionUrlValidHttps(remote);
     if (publicLine && publicUrlNode) {
       publicLine.hidden = !hasRemote;
-      publicUrlNode.textContent = hasRemote ? executionWithKey(remote, values) : '—';
+      publicUrlNode.textContent = hasRemote ? remote : '—';
     }
     // QR target: the public entry first (reachable from anywhere), else the
-    // first LAN address; both carry the default connection key as #k=.
+    // first LAN address. The URL carries no key — the page asks for it.
     let qrTarget = '';
     let qrCaption = '手机扫码访问';
     let qrTooLong = false;
     if (running) {
       if (hasRemote) {
         qrCaption = '手机扫码访问（公网）';
-        qrTarget = executionWithKey(remote, values);
+        qrTarget = remote;
       } else if (lanUrls.length) {
         qrCaption = '手机扫码访问（局域网）';
-        qrTarget = executionWithKey(lanUrls[0], values);
+        qrTarget = lanUrls[0];
       }
     }
     if (qrTarget && new TextEncoder().encode(qrTarget).length > 213) {
@@ -1376,11 +1382,84 @@ Rules:
       button.textContent = labelText;
       actions.append(button);
     };
-    addAction('copy-link', '复制链接');
-    if (!state.defaultKey || state.defaultKey.id !== entry.id) addAction('set-default', '设为默认');
+    addAction('set-default', '设为默认');
     addAction('regenerate', '重新生成');
     addAction('delete', '删除');
     row.append(actions);
+
+    // Login mode for this key: connection key only (default), TOTP only, or
+    // both factors. A compact segmented switch keeps all three choices
+    // visible (a native <select> looked out of place and hid the states);
+    // the TOTP modes stay disabled until a binding exists.
+    const totpInfo = executionTotpState[entry.id] || {};
+    const bound = totpInfo.bound === true;
+    const validModes = ['key', 'totp', 'key+totp'];
+    // The selected mode follows the saved setting even when the binding cannot
+    // be read (corrupt store): the console must still be able to switch back
+    // to key-only, and the server enforces fail-closed on its own.
+    const currentMode = validModes.includes(entry.authMode) ? entry.authMode : 'key';
+    const authRow = document.createElement('div');
+    authRow.className = 'execution-key-auth';
+    const authLabel = document.createElement('span');
+    authLabel.className = 'execution-key-auth-label';
+    authLabel.textContent = '认证方式';
+    const seg = document.createElement('div');
+    seg.className = 'execution-mode-seg';
+    seg.setAttribute('role', 'group');
+    seg.setAttribute('aria-label', `${entry.name || '未命名设备'} 认证方式`);
+    for (const [value, label, tip] of [
+      ['key', '仅连接密钥', '只输入连接密钥（现状）'],
+      ['totp', '仅动态密码', '登录只验 6 位动态码（无需输入连接密钥）'],
+      ['key+totp', '连接密钥 + 动态密码', '连接密钥与 6 位动态码都要（双因素）']
+    ]) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.action = 'authMode';
+      button.dataset.id = entry.id;
+      button.dataset.mode = value;
+      button.textContent = label;
+      button.setAttribute('aria-pressed', value === currentMode ? 'true' : 'false');
+      if (bound || value === 'key') {
+        button.title = tip;
+      } else {
+        // Not bound yet: the switch stays clickable and opens the binding
+        // dialog directly (a disabled button cannot explain why it is off).
+        button.dataset.unbound = '1';
+        button.title = '尚未绑定动态密码：点击开始绑定';
+      }
+      seg.append(button);
+    }
+    authRow.append(authLabel, seg);
+    row.append(authRow);
+
+    const totpRow = document.createElement('div');
+    totpRow.className = 'execution-key-totp';
+    const totpText = document.createElement('span');
+    totpText.className = 'execution-key-totp-state';
+    totpText.dataset.bound = bound ? '1' : '0';
+    totpText.textContent = bound
+      ? `动态密码已绑定 · 剩余恢复码 ${Number(totpInfo.recoveryRemaining) || 0} 个`
+      : '动态密码未绑定';
+    totpText.title = bound
+      ? 'Authenticator App 每 30 秒生成 6 位动态码；恢复码仅在手机丢失或换机时使用'
+      : '绑定后可用 Microsoft Authenticator 等 App 扫描二维码生成 6 位动态码';
+    totpRow.append(totpText);
+    const totpButton = (action, labelText) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ghost';
+      button.dataset.action = action;
+      button.dataset.id = entry.id;
+      button.textContent = labelText;
+      totpRow.append(button);
+    };
+    if (bound) {
+      totpButton('totp-rebind', '重新绑定');
+      totpButton('totp-remove', '解绑');
+    } else {
+      totpButton('totp-bind', '绑定动态密码');
+    }
+    row.append(totpRow);
     return row;
   }
 
@@ -1412,6 +1491,21 @@ Rules:
     const keys = Array.isArray(values.executionAccessKeys) ? values.executionAccessKeys : [];
     const entry = keys.find((item) => item.id === id);
     if (!entry) return;
+    if (action === 'authMode') {
+      const want = target.dataset.mode;
+      const labels = {key: '仅连接密钥', totp: '仅动态密码', 'key+totp': '连接密钥 + 动态密码'};
+      if (!labels[want]) return;
+      const current = labels[entry.authMode] ? entry.authMode : 'key';
+      if (want === current) return;
+      const info = executionTotpState[id] || {};
+      if (want !== 'key' && info.bound !== true) {
+        // Not bound yet: jump straight into the binding flow.
+        openExecutionTotpDialog(entry);
+        return;
+      }
+      await executionKeysAction({action: 'update', id, authMode: want}, {message: `认证方式已改为「${labels[want]}」`});
+      return;
+    }
     if (action === 'reveal') {
       if (executionRevealKeys.has(id)) executionRevealKeys.delete(id);
       else executionRevealKeys.add(id);
@@ -1420,10 +1514,6 @@ Rules:
     }
     if (action === 'copy-key') {
       await copyExecutionText(entry.key, '密钥已复制');
-      return;
-    }
-    if (action === 'copy-link') {
-      await copyExecutionText(executionWithKey(executionBaseLink(values), values, entry), '链接已复制');
       return;
     }
     if (action === 'set-default') {
@@ -1450,6 +1540,20 @@ Rules:
       if (!confirmed) return;
       executionRevealKeys.delete(id);
       await executionKeysAction({action: 'remove', id}, {message: '已删除密钥'});
+      return;
+    }
+    if (action === 'totp-bind' || action === 'totp-rebind') {
+      openExecutionTotpDialog(entry);
+      return;
+    }
+    if (action === 'totp-remove') {
+      const confirmed = await confirmExecutionAction({
+        title: '解绑动态密码',
+        text: `解绑「${entry.name || '未命名设备'}」的动态密码后，该设备的认证方式会回到「仅连接密钥」。`,
+        confirmLabel: '解绑'
+      });
+      if (!confirmed) return;
+      await executionTotpAction({action: 'remove', id}, {message: '已解绑动态密码'});
     }
   }
 
@@ -1484,6 +1588,164 @@ Rules:
   function toggleExecutionKeyPanel() {
     executionKeyPanelOpen = !executionKeyPanelOpen;
     renderExecutionKeys(lastOverview?.settings?.values || {});
+  }
+
+  // ---------- TOTP dynamic password binding (Microsoft Authenticator et al) ----------
+  async function executionTotpAction(payload, {message = ''} = {}) {
+    const hint = $('executionHint');
+    try {
+      const result = await api('/api/execution-totp', {method: 'POST', body: payload});
+      if (result.totp) executionTotpState = result.totp;
+      if (result.settings && lastOverview?.settings) lastOverview.settings.values = result.settings;
+      if (result.settings) applyExecutionSettings(result.settings, {force: true});
+      else renderExecutionKeys(lastOverview?.settings?.values || {});
+      if (hint && message) hint.textContent = message;
+      loadStatus({quiet: true});
+      return result;
+    } catch (error) {
+      if (hint) hint.textContent = `操作失败：${error.message}`;
+      return null;
+    }
+  }
+
+  function renderExecutionTotpStep(step) {
+    const dialog = $('executionTotpDialog');
+    const bindStep = $('executionTotpBindStep');
+    const doneStep = $('executionTotpDoneStep');
+    const cancel = $('executionTotpCancel');
+    if (dialog) dialog.dataset.step = step;
+    if (bindStep) bindStep.hidden = step !== 'bind';
+    if (doneStep) doneStep.hidden = step !== 'done';
+    if (cancel) cancel.hidden = step === 'done';
+  }
+
+  async function openExecutionTotpDialog(entry) {
+    const dialog = $('executionTotpDialog');
+    if (!dialog || !entry) return;
+    const title = $('executionTotpTitle');
+    const subtitle = $('executionTotpSubtitle');
+    const note = $('executionTotpNote');
+    const secretNode = $('executionTotpSecret');
+    const copySecret = $('executionTotpCopySecret');
+    const codeInput = $('executionTotpCode');
+    const confirmBtn = $('executionTotpConfirm');
+    const qrBox = $('executionTotpQr');
+    const qrNote = $('executionTotpQrNote');
+    const seq = ++executionTotpSeq;
+    if (title) title.textContent = '绑定动态密码';
+    if (subtitle) subtitle.textContent = entry.name || '未命名设备';
+    if (note) note.textContent = '';
+    if (secretNode) secretNode.textContent = '—';
+    if (copySecret) copySecret.disabled = true;
+    if (codeInput) { codeInput.value = ''; codeInput.disabled = true; }
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (qrBox) qrBox.textContent = '';
+    if (qrNote) { qrNote.hidden = true; qrNote.textContent = ''; }
+    executionTotpEntry = {...entry, secret: '', uri: ''};
+    renderExecutionTotpStep('bind');
+    if (typeof dialog.showModal === 'function' && !dialog.open) dialog.showModal();
+    if (note) note.textContent = '正在生成绑定二维码…';
+    try {
+      // A cancel fired by the previous dialog must land before this begin,
+      // otherwise it could remove the new pending secret on the server.
+      await executionTotpCancelInFlight;
+      if (seq !== executionTotpSeq || !executionTotpEntry) return; // superseded meanwhile
+      const result = await api('/api/execution-totp', {method: 'POST', body: {action: 'begin', id: entry.id}});
+      if (seq !== executionTotpSeq || !executionTotpEntry) return; // closed or reopened meanwhile
+      if (result.totp) executionTotpState = result.totp;
+      executionTotpEntry = {...executionTotpEntry, secret: result.secret || '', uri: result.uri || ''};
+      if (secretNode) secretNode.textContent = result.secret || '—';
+      if (copySecret) copySecret.disabled = !result.secret;
+      const svg = buildQrSvg(result.uri || '', '动态密码绑定二维码');
+      if (svg) {
+        if (qrBox) { qrBox.textContent = ''; qrBox.append(svg); }
+      } else {
+        if (qrBox) qrBox.textContent = '';
+        if (qrNote) { qrNote.hidden = false; qrNote.textContent = '二维码生成失败（名称过长或二维码模块未加载），请改用下方手动密钥。'; }
+      }
+      if (note) note.textContent = '';
+      if (codeInput) codeInput.disabled = false;
+      if (confirmBtn) confirmBtn.disabled = false;
+      if (codeInput) { try { codeInput.focus(); } catch { /* ignore */ } }
+    } catch (error) {
+      if (seq === executionTotpSeq && note) note.textContent = `生成失败：${error.message}`;
+    }
+  }
+
+  async function confirmExecutionTotpBinding() {
+    const entry = executionTotpEntry;
+    if (!entry || !entry.id || executionTotpBusy) return;
+    const input = $('executionTotpCode');
+    const note = $('executionTotpNote');
+    const button = $('executionTotpConfirm');
+    const code = String(input?.value || '').replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(code)) {
+      if (note) note.textContent = '请输入 App 中显示的 6 位数字代码';
+      if (input) { try { input.focus(); } catch { /* ignore */ } }
+      return;
+    }
+    const seq = executionTotpSeq;
+    executionTotpBusy = true;
+    if (note) note.textContent = '正在校验…';
+    if (button) button.disabled = true;
+    const cancelBtn = $('executionTotpCancel');
+    if (cancelBtn) cancelBtn.disabled = true;
+    try {
+      const result = await api('/api/execution-totp', {method: 'POST', body: {action: 'confirm', id: entry.id, code}});
+      if (seq !== executionTotpSeq || !executionTotpEntry) return; // dialog closed meanwhile
+      if (result.totp) executionTotpState = result.totp;
+      if (result.settings && lastOverview?.settings) lastOverview.settings.values = result.settings;
+      if (result.settings) applyExecutionSettings(result.settings, {force: true});
+      const codes = Array.isArray(result.recoveryCodes) ? result.recoveryCodes : [];
+      const box = $('executionTotpRecovery');
+      if (box) {
+        box.textContent = '';
+        for (const value of codes) {
+          const item = document.createElement('code');
+          item.textContent = value;
+          box.append(item);
+        }
+      }
+      renderExecutionTotpStep('done');
+      const savedMode = (result.settings?.executionAccessKeys || []).find((item) => item && item.id === entry.id)?.authMode || 'key';
+      const modeLabels = {key: '仅连接密钥', totp: '仅动态密码', 'key+totp': '连接密钥 + 动态密码'};
+      if (note) note.textContent = '绑定成功，请保存恢复码';
+      const hint = $('executionHint');
+      if (hint) hint.textContent = `已绑定动态密码（认证方式：${modeLabels[savedMode] || modeLabels.key}）`;
+      loadStatus({quiet: true});
+      const doneButton = $('executionTotpDone');
+      if (doneButton) { try { doneButton.focus(); } catch { /* ignore */ } }
+    } catch (error) {
+      if (seq === executionTotpSeq && note) note.textContent = String(error.message || '动态码校验失败');
+      if (input) { try { input.select(); } catch { /* ignore */ } }
+    } finally {
+      executionTotpBusy = false;
+      if (button) button.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+    }
+  }
+
+  function closeExecutionTotpDialog({cancel = false} = {}) {
+    // While a confirm is in flight its response still carries the one-time
+    // recovery codes: keep the dialog open until it answers.
+    if (executionTotpBusy) return;
+    const dialog = $('executionTotpDialog');
+    const entry = executionTotpEntry;
+    executionTotpEntry = null;
+    executionTotpSeq += 1;
+    if (dialog?.open) dialog.close();
+    if (cancel && entry?.id) {
+      // Drop only the pending secret; a previously confirmed binding stays.
+      const seq = executionTotpSeq;
+      executionTotpCancelInFlight = api('/api/execution-totp', {method: 'POST', body: {action: 'cancel', id: entry.id}})
+        .then((result) => {
+          if (seq === executionTotpSeq && result?.totp) {
+            executionTotpState = result.totp;
+            renderExecutionKeys(lastOverview?.settings?.values || {});
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   async function handleAccessRequiredChange(event) {
@@ -1920,8 +2182,10 @@ Rules:
     });
   }
 
-  async function copyExecutionText(text, message = '已复制') {
-    const hint = $('executionHint');
+  async function copyExecutionText(text, message = '已复制', feedback = null) {
+    // Modal dialogs cover #executionHint: their copy buttons pass the dialog's
+    // own status line so the confirmation is visible where the user looks.
+    const hint = feedback || $('executionHint');
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
@@ -5275,6 +5539,32 @@ Rules:
     }));
     $('executionKeyList')?.addEventListener('click', handleExecutionKeyClick);
     $('executionKeyList')?.addEventListener('change', handleExecutionKeyChange);
+    $('executionTotpConfirm')?.addEventListener('click', confirmExecutionTotpBinding);
+    $('executionTotpDone')?.addEventListener('click', () => closeExecutionTotpDialog());
+    $('executionTotpCancel')?.addEventListener('click', () => closeExecutionTotpDialog({cancel: true}));
+    $('executionTotpCode')?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        confirmExecutionTotpBinding();
+      }
+    });
+    $('executionTotpDialog')?.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      const bindStep = $('executionTotpBindStep');
+      closeExecutionTotpDialog({cancel: Boolean(bindStep && !bindStep.hidden)});
+    });
+    $('executionTotpCopyRecovery')?.addEventListener('click', async () => {
+      const codes = [...document.querySelectorAll('#executionTotpRecovery code')].map((node) => node.textContent).filter(Boolean);
+      if (!codes.length) return;
+      const note = $('executionTotpNote');
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+        await navigator.clipboard.writeText(codes.join('\n'));
+        if (note) note.textContent = '恢复码已复制';
+      } catch {
+        if (note) note.textContent = '复制失败，请手动记录恢复码';
+      }
+    });
     $('executionAccessRequired')?.addEventListener('change', handleAccessRequiredChange);
     $('executionTunnelProvider')?.addEventListener('change', async () => {
       executionTunnelFormDirtyUntil = Date.now() + 5000;
@@ -5322,7 +5612,8 @@ Rules:
       let text = (target.textContent || '').trim();
       // Multiple LAN addresses are displayed joined with '  ·  '; copy the first.
       if (button.dataset.copyTarget === 'executionLanUrl') text = text.split('  ·  ')[0] || text;
-      copyExecutionText(text);
+      const inTotpDialog = Boolean(button.closest('#executionTotpDialog'));
+      copyExecutionText(text, inTotpDialog ? '已复制到剪贴板' : '已复制', inTotpDialog ? $('executionTotpNote') : null);
     });
     for (const id of ['executionPort', 'executionRemoteUrl']) {
       $(id)?.addEventListener('input', () => {

@@ -5,7 +5,8 @@ import http from 'node:http';
 import {execFile, spawn} from 'node:child_process';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {read as readBridgeSettings, patch as patchBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile, generateExecutionAccessKey, generateExecutionKeyId, redactSettingsForLog, resolveDefaultExecutionKey, validExecutionHostname, hostIdentity, EXECUTION_ACCESS_KEY_PATTERN, EXECUTION_ACCESS_KEY_MAX, EXECUTION_ACCESS_NAME_LIMIT} from '../lib/bridge-settings.js';
+import {read as readBridgeSettings, patch as patchBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile, generateExecutionAccessKey, generateExecutionKeyId, redactSettingsForLog, validExecutionHostname, hostIdentity, EXECUTION_ACCESS_KEY_PATTERN, EXECUTION_ACCESS_KEY_MAX, EXECUTION_ACCESS_NAME_LIMIT, EXECUTION_AUTH_MODES} from '../lib/bridge-settings.js';
+import {beginExecutionTotp, cancelExecutionTotp, confirmExecutionTotp, executionTotpStatus, readExecutionTotpStore, removeExecutionTotp} from '../lib/execution-totp.js';
 import {gatewayModels, magpieGatewayBase, chooseConnection} from '../lib/config.js';
 import {atomic, document, restoreProxy} from '../lib/settings.js';
 import {cursorCompatibility, compareVersions} from '../lib/compatibility.js';
@@ -823,6 +824,9 @@ async function overview(repoRoot, port) {
       httpProtocols: bridgeHttpProtocols,
       file: p.settings
     },
+    // Secret-free TOTP binding status per connection key (bound / recovery
+    // codes left / pending bind). Secrets never leave execution-totp.json.
+    executionTotp: executionTotpStatus(p.root, (settings.executionAccessKeys || []).map((entry) => entry.id)),
     paths: {
       configDir: p.root,
       installDir: p.share,
@@ -1508,36 +1512,22 @@ async function supervisorProcessAlive(p) {
   return command.includes('bridge.js');
 }
 
-// Append the default connection key as a URL fragment. The fragment never
-// reaches the server/Cloudflare access logs; the execution page reads it once
-// and swaps it for an HttpOnly session cookie.
-export function withExecutionAccessKey(target, settings = {}) {
-  const key = resolveDefaultExecutionKey(settings);
-  if (!key) return target;
-  try {
-    const url = new URL(target);
-    url.hash = `k=${key.key}`;
-    return url.toString();
-  } catch {
-    return target;
-  }
-}
-
 // Target of the console's 实时执行 button. The execution page lives in its own
 // loopback service (control/execution-server.js); a saved remote link wins
 // (managed tunnel or manual external entry), otherwise the configured local
-// port. The default connection key rides along as a #k= fragment.
+// port. Links stay plain: the connection key is typed into the page's access
+// gate (or its dynamic code is), never embedded as a URL fragment.
 export function executionOpenUrl(settings = {}) {
   const remote = typeof settings?.executionRemoteUrl === 'string' ? settings.executionRemoteUrl.trim() : '';
   if (remote && !/\s/.test(remote)) {
     try {
       const url = new URL(remote);
-      if (url.protocol === 'http:' || url.protocol === 'https:') return withExecutionAccessKey(remote, settings);
+      if (url.protocol === 'http:' || url.protocol === 'https:') return remote;
     } catch { /* malformed remote link falls back to the local port */ }
   }
   const rawPort = Number(settings?.executionPort);
   const port = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 3590;
-  return withExecutionAccessKey(`http://127.0.0.1:${port}/`, settings);
+  return `http://127.0.0.1:${port}/`;
 }
 
 // Diagnostics exports share the capacity budget with logs and temp dumps;
@@ -2236,6 +2226,15 @@ export function createControlServer({
                   if (typeof body.enabled !== 'boolean') throw bad(400, '连接密钥启用状态需为开关值');
                   next.enabled = body.enabled;
                 }
+                if (body.authMode !== undefined) {
+                  if (!EXECUTION_AUTH_MODES.includes(body.authMode)) throw bad(400, '认证方式需为 key、totp 或 key+totp');
+                  if (body.authMode !== 'key') {
+                    // The totp modes need a confirmed binding in execution-totp.json.
+                    const store = readExecutionTotpStore(p.root);
+                    if (!store.ok || !store.keys?.[id]?.secret) throw bad(400, '请先为该密钥绑定动态密码');
+                  }
+                  next.authMode = body.authMode;
+                }
                 keys[index] = next;
                 const armedAfter = current.executionAccessRequired === true && keys.some((entry) => entry.enabled === true);
                 return {...current, executionAccessKeys: keys, ...(armedAfter ? {} : {executionTunnel: 'off'})};
@@ -2277,9 +2276,102 @@ export function createControlServer({
               }
               throw bad(400, '未知操作');
             });
+            if (action === 'remove') {
+              // Drop the deleted key's TOTP binding too; orphan records would
+              // otherwise linger in the 0600 file forever.
+              try { removeExecutionTotp(p.root, String(body.id || '').trim()); } catch { /* status filters by live key ids */ }
+            }
             overviewCache = {at: 0, data: null, pending: null};
             log(`execution keys updated: action=${action} count=${saved.executionAccessKeys.length} required=${saved.executionAccessRequired}`);
             return {status: 200, body: {ok: true, settings: saved, ...(created ? {key: created} : {})}};
+          } catch (error) {
+            return {status: Number(error?.statusCode) || 400, body: {ok: false, error: String(error?.message || error)}};
+          }
+        });
+        settingsQueue = job.then(() => {}, () => {});
+        const result = await job;
+        return sendJson(res, result.status, result.body);
+      }
+
+      // Per-key TOTP dynamic-password bindings (Microsoft Authenticator et al).
+      // Secrets only travel console -> browser once during the binding dialog
+      // and never come back from this API; status carries booleans only.
+      if (req.method === 'GET' && url.pathname === '/api/execution-totp') {
+        const p = paths(repoRoot);
+        try {
+          const settings = readBridgeSettings(p.root);
+          const ids = (settings.executionAccessKeys || []).map((entry) => entry.id);
+          return sendJson(res, 200, {ok: true, ...executionTotpStatus(p.root, ids)});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution-totp') {
+        const p = paths(repoRoot);
+        let body;
+        try { body = await readBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const action = String(body.action || '').trim();
+        const id = String(body.id || '').trim();
+        const job = settingsQueue.then(() => {
+          try {
+            const settings = readBridgeSettings(p.root);
+            const keys = Array.isArray(settings.executionAccessKeys) ? settings.executionAccessKeys : [];
+            const entry = keys.find((item) => item && item.id === id);
+            const bad = (status, message) => {
+              const error = new Error(message);
+              error.statusCode = status;
+              return error;
+            };
+            if (!entry) throw bad(404, '未找到该连接密钥');
+            const totpState = () => executionTotpStatus(p.root, keys.map((item) => item.id)).keys;
+            if (action === 'begin') {
+              // Label only: Microsoft Authenticator shows "issuer (account)";
+              // keeping the account short keeps the otpauth URI inside the
+              // console's QR encoder (byte mode up to version 10, 213 bytes).
+              const account = entry.name || '设备';
+              const started = beginExecutionTotp(p.root, id, {issuer: 'Grok Build Bridge', account, now: Date.now()});
+              log(`execution totp begin: id=${id}`);
+              return {status: 200, body: {ok: true, secret: started.secret, uri: started.uri, account, totp: totpState()}};
+            }
+            if (action === 'confirm') {
+              const code = String(body.code ?? '').trim();
+              const result = confirmExecutionTotp(p.root, id, code, {now: Date.now()});
+              if (!result.ok) throw bad(400, result.error || '动态码校验失败');
+              let saved = settings;
+              if ((entry.authMode || 'key') === 'key') {
+                // Freshly bound: turn on two-factor by default; the console can
+                // switch to TOTP-only or back to key-only at any time.
+                saved = patchBridgeSettings(p.root, (current) => {
+                  const nextKeys = (current.executionAccessKeys || []).map((item) => (item.id === id ? {...item, authMode: 'key+totp'} : item));
+                  return {...current, executionAccessKeys: nextKeys};
+                });
+              }
+              overviewCache = {at: 0, data: null, pending: null};
+              log(`execution totp confirmed: id=${id}`);
+              return {status: 200, body: {ok: true, recoveryCodes: result.recoveryCodes, settings: saved, totp: totpState()}};
+            }
+            if (action === 'cancel') {
+              const result = cancelExecutionTotp(p.root, id);
+              if (!result.ok) throw bad(500, result.error || '取消失败');
+              overviewCache = {at: 0, data: null, pending: null};
+              return {status: 200, body: {ok: true, settings, totp: totpState()}};
+            }
+            if (action === 'remove') {
+              const result = removeExecutionTotp(p.root, id);
+              if (!result.ok) throw bad(500, result.error || '解绑失败');
+              let saved = settings;
+              if ((entry.authMode || 'key') !== 'key') {
+                saved = patchBridgeSettings(p.root, (current) => {
+                  const nextKeys = (current.executionAccessKeys || []).map((item) => (item.id === id ? {...item, authMode: 'key'} : item));
+                  return {...current, executionAccessKeys: nextKeys};
+                });
+              }
+              overviewCache = {at: 0, data: null, pending: null};
+              log(`execution totp removed: id=${id}`);
+              return {status: 200, body: {ok: true, settings: saved, totp: totpState()}};
+            }
+            throw bad(400, '未知操作');
           } catch (error) {
             return {status: Number(error?.statusCode) || 400, body: {ok: false, error: String(error?.message || error)}};
           }

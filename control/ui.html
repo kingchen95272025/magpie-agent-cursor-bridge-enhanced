@@ -235,9 +235,9 @@
       </span>
     </summary>
     <form id="executionForm" class="settings settings-grouped execution-settings">
-      <p class="hint settings-intro">远程控制页是独立的本机服务（不在控制台内展示）。配置连接密钥后可安全开放到公网；链接和二维码会自动携带密钥。</p>
+      <p class="hint settings-intro">远程控制页是独立的本机服务（不在控制台内展示）。配置连接密钥后可安全开放到公网；链接和二维码不含密钥，扫码后在页面输入连接密钥或动态密码登录。</p>
       <div class="settings-group execution-host-group">
-        <div class="settings-group-head"><span>本机主机名</span><span class="hint" id="executionHostSystem"></span></div>
+        <div class="settings-group-head"><span>本机主机名<span class="tip" role="button" tabindex="0" aria-label="本机主机名说明" data-tip="用于控制台页头、浏览器标签页、执行页顶部与地址变化邮件；多台电脑可分别设置不同名称便于区分。">?</span></span><span class="hint" id="executionHostSystem"></span></div>
         <div class="execution-tunnel-row">
           <label class="execution-field-inline" for="hostLabel">主机名称
             <input id="hostLabel" type="text" maxlength="60" placeholder="留空使用系统主机名" autocomplete="off" spellcheck="false">
@@ -245,7 +245,6 @@
           <button type="button" id="hostLabelSave" class="ghost">保存</button>
           <span class="hint" id="hostLabelHint" hidden></span>
         </div>
-        <p class="hint">用于控制台页头、浏览器标签页、执行页顶部与地址变化邮件；多台电脑可分别设置不同名称便于区分。</p>
       </div>
       <div class="settings-group execution-service-group">
         <div class="settings-group-head"><span>执行服务</span><span class="hint">桥接后台托管 · 独立进程</span></div>
@@ -298,7 +297,7 @@
           <button type="button" id="executionKeyManage" class="ghost link" hidden>管理 ▾</button>
         </div>
         <div id="executionKeyEmpty" class="execution-inline-cta">
-          <p class="hint">配置连接密钥后，页面、链接和二维码都会自动带上密钥；本机、局域网、公网访问都需要它。</p>
+          <p class="hint">配置连接密钥后，打开页面 / 扫码后需在登录页输入连接密钥（或已绑定的动态密码）；本机、局域网、公网访问都需要验证。</p>
           <button type="button" id="executionKeyAddQuick" class="primary">新增连接密钥</button>
         </div>
         <div id="executionKeyPanel" class="execution-key-panel" hidden>
@@ -325,11 +324,13 @@
         <div class="settings-group-head"><span>② 公网访问</span><span class="hint" id="executionTunnelState">未开启</span></div>
         <div class="execution-tunnel-row">
           <label class="execution-field-inline" for="executionTunnelProvider">方式
-            <select id="executionTunnelProvider" aria-label="公网访问方式">
-              <option value="quick">快速隧道（免账号，地址重启会变）</option>
-              <option value="named-token">固定域名 · Token</option>
-              <option value="named-config">固定域名 · 本地配置</option>
-            </select>
+            <span class="field select execution-tunnel-provider">
+              <select id="executionTunnelProvider" aria-label="公网访问方式">
+                <option value="quick">快速隧道（免账号，地址重启会变）</option>
+                <option value="named-token">固定域名 · Token</option>
+                <option value="named-config">固定域名 · 本地配置</option>
+              </select>
+            </span>
           </label>
         </div>
         <div id="executionTunnelNamedFields" hidden>
@@ -1131,10 +1132,11 @@
         <li><strong>配置连接密钥</strong>：在「① 连接密钥」点「新增连接密钥」；本机、局域网与公网访问都会校验它。</li>
         <li><strong>启动执行服务</strong>：在「执行服务」点「启动服务」，下方会出现访问链接与二维码。</li>
         <li><strong>选择公网方式</strong>：「② 公网访问」可选快速隧道（免账号，地址重启会变）或固定域名（Token / 本地配置）。</li>
-        <li><strong>手机扫码</strong>：扫描「手机扫码访问」二维码或复制链接；密钥自动带上，无需手动输入。</li>
+        <li><strong>手机扫码</strong>：扫描「手机扫码访问」二维码或复制链接打开页面；链接不含密钥，在登录页切换到「动态密码」输入 6 位动态码，或切换到「连接密钥」输入密钥。</li>
+        <li><strong>动态密码（可选）</strong>：在「① 连接密钥」→「管理」为该密钥「绑定动态密码」（Microsoft Authenticator 等扫码），并选择认证方式「仅连接密钥 / 仅动态密码 / 连接密钥 + 动态密码」；绑定后会一次性展示 8 个恢复码。</li>
         <li><strong>管理设备</strong>：每个设备一个密钥，可单独禁用、删除或重新生成；吊销后立即失效。</li>
       </ol>
-      <p class="hint">请勿把带密钥的链接转发给不可信的人；公网流量经 Cloudflare 边缘（可见明文）；隧道 Token 与连接密钥请妥善保管。</p>
+      <p class="hint">请勿把连接密钥转发给不可信的人；公网流量经 Cloudflare 边缘（可见明文）；隧道 Token 与连接密钥请妥善保管。</p>
     </div>
     <div class="store-dialog-foot">
       <button id="remoteDocsExternal" class="ghost" type="button">完整说明</button>
@@ -1154,6 +1156,42 @@
     <div class="store-dialog-foot">
       <button id="executionConfirmCancel" class="ghost" type="button">取消</button>
       <button id="executionConfirmOk" class="primary" type="button">确认</button>
+    </div>
+  </dialog>
+  <dialog id="executionTotpDialog" class="store-dialog execution-totp-dialog">
+    <div class="store-dialog-head">
+      <div class="store-dialog-title">
+        <strong id="executionTotpTitle">绑定动态密码</strong>
+        <span class="hint" id="executionTotpSubtitle"></span>
+      </div>
+    </div>
+    <div class="store-dialog-body">
+      <div id="executionTotpBindStep">
+        <p class="hint execution-totp-intro">在手机 Microsoft Authenticator 中点击「添加账户」→「其他账户」→「扫描 QR 码」；也可以选择手动输入下方密钥。绑定后打开远程控制页时需要输入 App 中显示的 6 位动态码。</p>
+        <div class="execution-totp-qr" id="executionTotpQr" aria-hidden="true"></div>
+        <p class="hint execution-totp-qr-note" id="executionTotpQrNote" hidden></p>
+        <div class="execution-totp-secret">
+          <span class="hint">手动密钥</span>
+          <code id="executionTotpSecret">—</code>
+          <button type="button" class="execution-copy-btn" id="executionTotpCopySecret" data-copy-target="executionTotpSecret">复制</button>
+        </div>
+        <div class="execution-totp-confirm">
+          <input id="executionTotpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" spellcheck="false" placeholder="输入 App 中显示的 6 位代码" aria-label="6 位动态码">
+          <button type="button" id="executionTotpConfirm" class="primary">确认绑定</button>
+        </div>
+      </div>
+      <div id="executionTotpDoneStep" hidden>
+        <p class="hint">绑定成功。以下恢复码只显示这一次，请立即保存（手机丢失或换机时，每个恢复码可代替动态码登录一次）：</p>
+        <div class="execution-totp-recovery" id="executionTotpRecovery"></div>
+        <div class="execution-totp-done-actions">
+          <button type="button" class="ghost" id="executionTotpCopyRecovery">复制全部恢复码</button>
+          <button type="button" id="executionTotpDone" class="primary">我已保存，完成</button>
+        </div>
+      </div>
+      <p class="hint execution-totp-note" id="executionTotpNote" role="status" aria-live="polite"></p>
+    </div>
+    <div class="store-dialog-foot">
+      <button id="executionTotpCancel" class="ghost" type="button">取消</button>
     </div>
   </dialog>
 </main>

@@ -1298,14 +1298,13 @@ test('executionOpenUrl prefers the remote link and falls back to the local port'
   assert.equal(executionOpenUrl({executionPort: 3590, executionRemoteUrl: 'ftp://x'}), 'http://127.0.0.1:3590/');
   assert.equal(executionOpenUrl({executionPort: 3590, executionRemoteUrl: 'not a url'}), 'http://127.0.0.1:3590/');
   assert.equal(executionOpenUrl({}), 'http://127.0.0.1:3590/');
-  // The default connection key rides along as a #k= fragment while access
-  // control is armed; a disabled or missing key never adds one.
+  // Links stay plain: the key is typed into the access gate, never embedded
+  // in a URL fragment (QR codes / copied links / the 实时执行 button alike).
   const key = 'A'.repeat(32);
   const armed = {executionPort: 3655, executionRemoteUrl: '', executionAccessRequired: true, executionAccessKeys: [{id: 'ek_1', key, enabled: true}]};
-  assert.equal(executionOpenUrl(armed), `http://127.0.0.1:3655/#k=${key}`);
-  assert.equal(executionOpenUrl({...armed, executionRemoteUrl: 'https://remote.example/exec'}), `https://remote.example/exec#k=${key}`);
+  assert.equal(executionOpenUrl(armed), 'http://127.0.0.1:3655/');
+  assert.equal(executionOpenUrl({...armed, executionRemoteUrl: 'https://remote.example/exec'}), 'https://remote.example/exec');
   assert.equal(executionOpenUrl({...armed, executionAccessRequired: false}), 'http://127.0.0.1:3655/');
-  assert.equal(executionOpenUrl({...armed, executionAccessKeys: [{id: 'ek_1', key, enabled: false}]}), 'http://127.0.0.1:3655/');
 });
 
 test('console stores the execution port and remote link through the settings API', {skip: SKIP}, async (t) => {

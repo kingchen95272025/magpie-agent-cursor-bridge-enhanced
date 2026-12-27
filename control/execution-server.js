@@ -8,7 +8,8 @@ import {isIP} from 'node:net';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform, {localNetworkUrls} from '../lib/platform.js';
-import {read as readBridgeSettings, readForEnforcement, hostIdentity} from '../lib/bridge-settings.js';
+import {read as readBridgeSettings, readForEnforcement, hostIdentity, EXECUTION_AUTH_MODES} from '../lib/bridge-settings.js';
+import {readExecutionTotpStore, totpFingerprintFor, verifyExecutionTotp} from '../lib/execution-totp.js';
 import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, readExecutionWorkspace, executionEtag, deleteExecutionConversations} from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
@@ -526,7 +527,11 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
   const pageHtml = () => fs.readFileSync(path.join(here, 'execution.html'), 'utf8');
 
   const sha256 = (value) => createHash('sha256').update(String(value), 'utf8').digest();
-  const sessionHmac = (key, id) => createHmac('sha256', key).update(`v1:${id}`).digest('base64url');
+  // v2 binds the cookie to the key's current TOTP binding state (fingerprint):
+  // binding, rebinding or removing a secret changes the fingerprint and
+  // revokes every cookie issued before it. Older v1 cookies are rejected and
+  // the browser logs in again once.
+  const sessionHmac = (key, id, fingerprint = 'none') => createHmac('sha256', key).update(`v2:${id}:${fingerprint}`).digest('base64url');
 
   // Compare the candidate against every enabled key (sha256 digests, fixed
   // length) without short-circuiting, so timing does not reveal match order.
@@ -555,10 +560,11 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     return out;
   };
 
-  // Cookie value: keyId.hmac(key, "v1:keyId"). Looking the key up among the
-  // currently enabled entries makes disable/delete/regenerate revoke the
-  // session on the very next request.
-  const findSessionKey = (settings, cookies) => {
+  // Cookie value: keyId.hmac(key, "v2:keyId:totpFingerprint"). Looking the key
+  // up among the currently enabled entries makes disable/delete/regenerate
+  // revoke the session on the very next request; the TOTP fingerprint does the
+  // same when the dynamic-password binding changes.
+  const findSessionKey = (settings, cookies, storeState) => {
     const raw = cookies.get(SESSION_COOKIE);
     if (!raw) return null;
     const dot = raw.indexOf('.');
@@ -568,7 +574,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     if (!id || !provided || !/^[A-Za-z0-9_-]+$/.test(provided)) return null;
     const entry = (settings.executionAccessKeys || []).find((item) => item && item.id === id && item.enabled === true && typeof item.key === 'string');
     if (!entry) return null;
-    const expected = sessionHmac(entry.key, id);
+    const expected = sessionHmac(entry.key, id, totpFingerprintFor(storeState(), id));
     const got = Buffer.from(provided);
     const want = Buffer.from(expected);
     return got.length === want.length && timingSafeEqual(got, want) ? entry : null;
@@ -691,12 +697,61 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         const required = current.executionAccessRequired === true;
         const client = authClientId(req, hostHeader, access);
         const keyEntry = required ? findEnabledKey(current, req.headers[ACCESS_KEY_HEADER]) : null;
-        const cookieEntry = required && !keyEntry ? findSessionKey(current, parseCookies(req.headers.cookie)) : null;
-        const authorized = !required || Boolean(keyEntry || cookieEntry);
+        // TOTP bindings are read lazily: plain "key" logins never touch the file.
+        let totpState = null;
+        const totpStore = () => {
+          if (!totpState) totpState = readExecutionTotpStore(root);
+          return totpState;
+        };
+        const cookieEntry = required && !keyEntry ? findSessionKey(current, parseCookies(req.headers.cookie), totpStore) : null;
+        const authModeOf = (entry) => (entry && EXECUTION_AUTH_MODES.includes(entry.authMode) ? entry.authMode : 'key');
+        // A header key on its own only authorises unaware requests when the
+        // key's login mode is plain "key"; totp / key+totp keys must complete
+        // /api/execution/auth (code verified) before their cookie counts.
+        const authorized = !required || Boolean(cookieEntry || (keyEntry && authModeOf(keyEntry) === 'key'));
 
         if (req.method === 'POST' && url.pathname === '/api/execution/auth') {
           if (required) {
-            if (!authorized) {
+            const issueCookie = (entry) => {
+              if (!entry) return;
+              const secure = Boolean(access.remote && hostHeader && hostHeader.hostname === access.remote.hostname);
+              const fingerprint = totpFingerprintFor(totpStore(), entry.id);
+              const cookie = `${SESSION_COOKIE}=${entry.id}.${sessionHmac(entry.key, entry.id, fingerprint)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure ? '; Secure' : ''}`;
+              res.setHeader('set-cookie', cookie);
+            };
+            let body = {};
+            try { body = await readJsonBody(req, 4096); } catch { body = {}; }
+            const code = typeof body.totp === 'string' ? body.totp.trim() : '';
+            // Existing cookie session, or a plain "key" mode key: the current
+            // behaviour where the key alone is the credential.
+            if (cookieEntry || (keyEntry && authModeOf(keyEntry) === 'key')) {
+              // Legitimate key/cookie holders are never throttled or locked out
+              // by other clients' failed attempts.
+              clearAuthFailures(client);
+              if (keyEntry) issueCookie(keyEntry);
+              return sendJson(res, 200, {ok: true, token, accessRequired: true});
+            }
+            if (keyEntry) {
+              // TOTP mode: the connection key only identifies the device; a
+              // 6-digit code from the authenticator app (or a one-time recovery
+              // code) is required before the session token/cookie is issued.
+              const mode = authModeOf(keyEntry);
+              if (!code) {
+                return sendJson(res, 401, {ok: false, code: 'totp_required', mode, error: '需要动态密码'});
+              }
+              const state = totpStore();
+              if (!state.ok || !state.keys?.[keyEntry.id]?.secret) {
+                return sendJson(res, 503, {ok: false, code: 'totp_unavailable', error: '动态密码配置不可用，请在控制台重新绑定'});
+              }
+              const verdict = verifyExecutionTotp(root, keyEntry.id, code, {at: now()});
+              if (verdict.ok) {
+                clearAuthFailures(client);
+                issueCookie(keyEntry);
+                return sendJson(res, 200, {ok: true, token, accessRequired: true});
+              }
+              if (verdict.reason === 'unavailable') {
+                return sendJson(res, 503, {ok: false, code: 'totp_unavailable', error: '动态密码配置不可用，请在控制台重新绑定'});
+              }
               const retryAfter = authThrottleSeconds(client);
               if (retryAfter > 0) {
                 res.setHeader('retry-after', String(retryAfter));
@@ -704,16 +759,53 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
               }
               noteAuthFailure(client);
               if (authFailureDelayMs > 0) await sleep(authFailureDelayMs);
-              return sendJson(res, 401, {ok: false, code: 'access_key_required', error: '需要连接密钥'});
+              return sendJson(res, 401, {ok: false, code: 'totp_invalid', error: '动态码不正确或已过期'});
             }
-            // Legitimate key/cookie holders are never throttled or locked out by
-            // other clients' failed attempts.
-            clearAuthFailures(client);
-            if (keyEntry) {
-              const secure = Boolean(access.remote && hostHeader && hostHeader.hostname === access.remote.hostname);
-              const cookie = `${SESSION_COOKIE}=${keyEntry.id}.${sessionHmac(keyEntry.key, keyEntry.id)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}${secure ? '; Secure' : ''}`;
-              res.setHeader('set-cookie', cookie);
+            if (code) {
+              // Dynamic-code-only login (「仅动态密码」 keys): the gate no longer
+              // carries the key in the URL, so the code alone is matched
+              // against every enabled TOTP-only key. "key+totp" keys are never
+              // matched here — they still need the key as the first factor.
+              const candidates = (current.executionAccessKeys || []).filter((entry) => entry && entry.enabled === true && authModeOf(entry) === 'totp');
+              if (!candidates.length) {
+                return sendJson(res, 401, {ok: false, code: 'totp_not_configured', error: '没有启用「仅动态密码」的设备，请用连接密钥登录'});
+              }
+              const state = totpStore();
+              if (!state.ok) {
+                return sendJson(res, 503, {ok: false, code: 'totp_unavailable', error: '动态密码配置不可用，请在控制台重新绑定'});
+              }
+              const bound = candidates.filter((entry) => Boolean(state.keys?.[entry.id]?.secret));
+              if (!bound.length) {
+                return sendJson(res, 503, {ok: false, code: 'totp_unavailable', error: '动态密码配置不可用，请在控制台重新绑定'});
+              }
+              for (const entry of bound) {
+                const verdict = verifyExecutionTotp(root, entry.id, code, {at: now()});
+                if (verdict.ok) {
+                  clearAuthFailures(client);
+                  issueCookie(entry);
+                  return sendJson(res, 200, {ok: true, token, accessRequired: true});
+                }
+                if (verdict.reason === 'unavailable') {
+                  return sendJson(res, 503, {ok: false, code: 'totp_unavailable', error: '动态密码配置不可用，请在控制台重新绑定'});
+                }
+              }
+              const retryAfter = authThrottleSeconds(client);
+              if (retryAfter > 0) {
+                res.setHeader('retry-after', String(retryAfter));
+                return sendJson(res, 429, {ok: false, error: '尝试过于频繁，请稍后再试'});
+              }
+              noteAuthFailure(client);
+              if (authFailureDelayMs > 0) await sleep(authFailureDelayMs);
+              return sendJson(res, 401, {ok: false, code: 'totp_invalid', error: '动态码不正确或已过期'});
             }
+            const retryAfter = authThrottleSeconds(client);
+            if (retryAfter > 0) {
+              res.setHeader('retry-after', String(retryAfter));
+              return sendJson(res, 429, {ok: false, error: '尝试过于频繁，请稍后再试'});
+            }
+            noteAuthFailure(client);
+            if (authFailureDelayMs > 0) await sleep(authFailureDelayMs);
+            return sendJson(res, 401, {ok: false, code: 'access_key_required', error: '需要连接密钥'});
           }
           return sendJson(res, 200, {ok: true, token, accessRequired: required});
         }

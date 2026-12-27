@@ -75,7 +75,7 @@
         公网（不可信）                    本机（可信用户会话）
 ┌───────────────────────────────┐   ┌─────────────────────────────────────────────────────────┐
 │ 手机浏览器                     │   │ 控制台 control/server.js（127.0.0.1 仅回环 + Host 校验）   │
-│  https://host/#k=<key>         │   │   /api/settings · /api/execution-keys · /api/execution-tunnel │
+│  https://host/（链接不含密钥）  │   │   /api/settings · /api/execution-keys · /api/execution-tunnel │
 │        │ HTTPS（CF 边缘 TLS）   │   │        │ 读写                                          │
 │        ▼                       │   │        ▼                                               │
 │ Cloudflare 边缘（可解密，接受） │   │  bridge-settings.json（0600） / execution-tunnel.json     │
@@ -123,6 +123,7 @@
 | `key` | string | 连接密钥：生成时为 `randomBytes(24).toString('base64url')`（32 字符，192 bit）；手填 `[A-Za-z0-9_-]{16,64}`；全表唯一 |
 | `enabled` | boolean | 启用开关（默认 true） |
 | `createdAt` | number | 毫秒时间戳 |
+| `authMode` | `'key' \| 'totp' \| 'key+totp'` | 登录认证方式（默认 `key`）：`key` 仅连接密钥（现状）；`totp` 仅动态密码（登录页「动态密码」直接输入 6 位码，无需密钥；带密钥时仍可作设备身份）；`key+totp` 连接密钥 + 动态密码。`totp` / `key+totp` 要求 `execution-totp.json` 中有已确认的绑定（由控制台 API 校验，设置层只校验枚举） |
 
 **规范化（`normalize`）**：
 - 非 strict：丢弃非法条目（格式错误/重复 key/重复 id/超上限），非法值回落默认；
@@ -146,6 +147,7 @@
 | `<config>/execution-tunnel.json` | 隧道运行状态（§8.2），**不含任何密钥/Token** | 0600 | 监管器 | 供控制台状态与 UI 读取 |
 | `<config>/execution-tunnel.log` | cloudflared 输出 | 0600 | 监管器 | 用 `trimLogFile` 按 `logsMaxMB` 裁剪；不开启 debug 日志级别 |
 | `<config>/execution-tunnel.token` | 命名隧道 Token（仅 `named-token` 用） | 0600 | 控制台 Token API | 通过 `TUNNEL_TOKEN_FILE` 环境变量传给 cloudflared（**不进命令行参数**）；清除 Token 时删除；不通过任何接口回显 |
+| `<config>/execution-totp.json` | 每密钥 TOTP 绑定：confirmed secret、`boundAt`、`lastStep`（防重放）、恢复码 sha256 哈希列表、pending secret（§6.9） | 0600 | 控制台（begin / confirm / cancel / remove）、执行服务（验证成功后推进 `lastStep`） | 不写入 `bridge-settings.json`；接口只返回布尔状态（bound / pending / recoveryRemaining），不回显 secret；日志无 secret |
 | `<config>/tools/cloudflared[.exe]` | 一键下载的 cloudflared | 目录 0700，文件 0700 | 控制台安装任务 | 校验 sha256 后原子替换；元数据 `tools/cloudflared.json`（版本/资产/摘要）0600 |
 
 ### 5.4 设置并发写
@@ -183,33 +185,41 @@ armed    = required && enabled.length > 0
 - **吊销**：禁用/删除/轮换（`regenerate` 换新 key 同 id）后，**下一个请求**即失效（执行服务每请求读取设置，无秒级缓存；§6.6 的 mtime 优化也只允许「每请求 stat 后决定是否重新解析」）。
 - **错误响应统一**：401 `{ok:false, error:'需要连接密钥'}`（不区分「不存在 / 已禁用 / 错误」）。
 
-### 6.3 登录流程（`#k=` → HttpOnly Cookie + token）
+### 6.3 登录流程（登录遮罩 → HttpOnly Cookie + token）
 
 ```
-手机/浏览器  https://host/#k=<key>
+手机/浏览器  https://host/   （控制台生成的链接/二维码不含密钥；旧 #k=<key> 链接仍兼容）
   1) GET /                     → 页面壳（HTML 不再内联 token；CSP script-src 'self'）
-  2) JS: 解析 location.hash 的 k → 立即 history.replaceState 清掉 hash（保留 pathname+search）
-  3) POST /api/execution/auth  请求头 X-MagpieBridge-Key: <key>（无 body）
-       ├─ required=false                      → 200 {ok:true, token, accessRequired:false}
-       ├─ required=true 且 key 有效            → 200 {ok:true, token, accessRequired:true}
-       │                                        + Set-Cookie: bridge_exec_session=<keyId>.<hmac>;
-       │                                          HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000; Secure（公网）
-       ├─ 已有有效 Cookie 且无 key 头          → 200 {ok:true, token, accessRequired:true}（不重发 Cookie）
-       └─ 无效/缺失                            → 401 {ok:false, error:'需要连接密钥'}（可带 code:'access_key_required'）
+  2) 登录遮罩先选三种模式之一（记住上次选择：localStorage['bridge-execution-access-mode'] = key|code|both，默认 key）：
+       连接密钥         → 只填连接密钥；POST /api/execution/auth 带 X-MagpieBridge-Key: <key>
+       动态密码         → 只填 6 位动态码或恢复码；POST 不带 key，body {totp}
+       连接密钥 + 动态密码 → 同时填两个输入框；POST 带 key + body {totp}
+     （旧 #k=<key> 链接：JS 解析 location.hash 的 k → 立即清掉 hash → 带 key 头 POST；
+       若返回 totp_required 则按设备方式自动切到「动态密码」或「连接密钥 + 动态密码」并预填密钥）
+  3) POST /api/execution/auth 判定：
+       ├─ required=false                              → 200 {ok:true, token, accessRequired:false}
+       ├─ 已有有效 Cookie 且无 key 头                  → 200 {ok:true, token, accessRequired:true}（不重发 Cookie）
+       ├─ key 头有效且 authMode=key                    → 200 + Set-Cookie（key 即凭证）
+       ├─ key 头有效且 authMode=totp / key+totp         → 需 body {totp}：缺失 401 {code:'totp_required', mode}；
+       │                                                 校验通过 200 + Set-Cookie；错误 401 {code:'totp_invalid'}
+       ├─ 无 key 头 + body {totp}（动态密码模式）        → 仅匹配「已启用且 authMode=totp」的密钥（恢复码同样匹配）：
+       │                                                 命中 200 + Set-Cookie；无此类设备 401 {code:'totp_not_configured'}；
+       │                                                 未命中 401 {code:'totp_invalid'}（走节流）；key+totp 密钥永不匹配
+       └─ 其它（无效/缺失）                            → 401 {ok:false, code:'access_key_required', error:'需要连接密钥'}
   4) 页面仅把 token 保存在内存；后续所有 fetch 带 X-MagpieBridge-Token: <token>（Cookie 由浏览器自动附带）
-  5) 任何 API 返回 401 → 停止轮询/请求，弹出「输入连接密钥」遮罩；输入后重走 3)
+  5) 任何 API 返回 401 → 停止轮询/请求，弹出登录遮罩（打开上次记忆的模式）；输入后重走 3)
 ```
 
-- 密钥**不写入** localStorage/sessionStorage/URL query；浏览器历史中 hash 在页面加载后即被替换。
-- 刷新/重开同一 origin 的页面：Cookie 仍有效 → 无需再扫码；换密钥/禁用/删除后 → 401 → 遮罩。
-- 快速隧道换域名后是新 origin（旧 Cookie 不适用），需重新扫码；固定域名重启后仍有效。
+- 密钥**不写入** localStorage/sessionStorage/URL query（localStorage 只存上次选择的模式 key/code/both）；旧 `#k=` 链接的 hash 在页面加载后即被替换。
+- 刷新/重开同一 origin 的页面：Cookie 仍有效 → 无需重新登录；换密钥/禁用/删除/重绑动态密码后 → 401 → 遮罩。
+- 快速隧道换域名后是新 origin（旧 Cookie 不适用），需重新登录；固定域名重启后仍有效。
 
 ### 6.4 会话 Cookie 规格
 
 - **名称**：`bridge_exec_session`
-- **值**：`<keyId>.<hmac>`，`hmac = base64url(HMAC-SHA256(key=UTF-8(连接密钥), message="v1:" + keyId))`
+- **值**：`<keyId>.<hmac>`，`hmac = base64url(HMAC-SHA256(key=UTF-8(连接密钥), message="v2:" + keyId + ":" + fingerprint))`；`fingerprint` 为该密钥当前已确认 TOTP secret 的 `sha256(secret)` 前 16 位 hex（无绑定为 `none`，`execution-totp.json` 损坏为 `corrupt`）。绑定 / 重新绑定 / 解绑后 fingerprint 变化，旧 Cookie 立即失效（§6.9）。
 - **属性**：`HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`（30 天）；当请求 Host 匹配远程入口（HTTPS）时加 `Secure`；本地/局域网 http 不加（否则 Cookie 不发送）。
-- **校验**：解析 Cookie → 用 `keyId` 在当前**启用**密钥中查找（找不到 → 无效）→ 用该 key 重算 HMAC → `timingSafeEqual` 比较。因此：禁用、删除、轮换 key 后旧 Cookie 立即失效；`executionAccessRequired=false` 时不参与判定。
+- **校验**：解析 Cookie → 用 `keyId` 在当前**启用**密钥中查找（找不到 → 无效）→ 用该 key 与当前 fingerprint 重算 HMAC → `timingSafeEqual` 比较。因此：禁用、删除、轮换 key 或 TOTP 绑定变化后旧 Cookie 立即失效；`executionAccessRequired=false` 时不参与判定。升级到 v2 后旧 v1 Cookie 一律失效，浏览器重新登录一次。
 - **CSRF**：`SameSite=Lax` + 现有 Origin 校验 + per-process token 头三重防护；跨站无法附带自定义头。
 - **Cookie 不写日志**；响应头里的 `Set-Cookie` 不进入任何错误/调试输出。
 
@@ -255,6 +265,17 @@ armed    = required && enabled.length > 0
 - CSP：`default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`（移除 `script-src` 的 `'unsafe-inline'`；已核实 `execution.html` 无内联事件处理器、仅 2 个 `<script>`；移除内联 token 后只剩外链脚本）；
 - 新增 `referrer-policy: no-referrer`；
 - API JSON 响应保持 `cache-control: no-store`（现有 `sendJson` 已带）。
+
+### 6.9 TOTP 动态密码（每密钥独立绑定）
+
+- **协议（`lib/totp.js`，零依赖）**：RFC 6238 TOTP / RFC 4226 HOTP，默认 6 位 / 30 秒 / HMAC-SHA1（各 Authenticator App 的公共子集）；Base32（RFC 4648，无填充）160-bit 密钥；校验窗口 ±1 步（时钟容错），统一步长只接受一次（防重放，`lastStep`）；`timingSafeEqual` 比较；otpauth URI 的 issuer / account 仅为展示标签，不需要域名、证书或外网。`verifyTotp` 单测覆盖 RFC 6238 Appendix B 六个向量。
+- **存储（`lib/execution-totp.js`）**：`<config>/execution-totp.json`（0600，`atomic` 写入），每 key 一条记录：`{secret, boundAt, lastStep, recovery: [sha256hex...], pending?: {secret, createdAt}}`。`readExecutionTotpStore` 缺失文件 → `{ok:true, keys:{}}`；损坏 → `{ok:false}`（需要 TOTP 的密钥一律 **fail-closed**）。secret 永不进入 `bridge-settings.json`、控制台响应、日志或诊断包；控制台只拿到 `{bound, boundAt, recoveryRemaining, pending}` 状态（overview 的 `executionTotp` 与 `/api/execution-totp`）。
+- **绑定流程（只在本机控制台）**：`begin` 生成 pending secret（已有 confirmed 绑定在确认前保持有效）并一次性返回 `{secret, uri}`（页面用现有离线 `qr.js` 本地渲染二维码，另显示手动密钥）→ 用户在 Microsoft Authenticator / Google Authenticator 等 App 添加账户 → 输入 App 当前 6 位码 `confirm`（15 分钟 TTL；校验 pending secret，成功则激活：重置 `lastStep`、生成 8 个一次性恢复码并只返回一次，存 sha256 哈希）→ 若认证方式为 `key` 则自动置 `key+totp`。`cancel` 仅删 pending；`remove` 删整条绑定并把 `authMode` 回落 `key`；删除连接密钥时同步清理记录。
+- **登录流程（`control/execution-server.js` 的 `POST /api/execution/auth`）**：`keyEntry`（Header key）或 `cookieEntry` 先行判定；`authMode=key` 维持现状；`authMode` 为 `totp` / `key+totp` 时需 POST body `{totp}`：为空 → `401 {code:'totp_required', mode}`（不记失败）；验证前先确认绑定可用（store 损坏或无绑定 → `503 {code:'totp_unavailable'}`，fail-closed）；`verifyExecutionTotp` 通过 6 位码（推进 `lastStep`）或恢复码（一次性消耗）→ 发 token + Set-Cookie；错误 → `401 {code:'totp_invalid'}` 且走现有 `authBuckets` 节流（10 次/分钟 → 429 + 30s，100ms 延迟）；合法码先验证后节流（不被他人失败误伤，与密钥判定同原则）。仅 `totp` 模式下 Header key 不再直接授权普通 `/api/*`（只识别设备，必须换到已验证的 Cookie 会话）；`key` 模式不变。
+- **仅动态码登录（无密钥）**：`POST /api/execution/auth` 无 key 头且 body `{totp}` 时，遍历「已启用且 `authMode=totp`」的密钥逐一 `verifyExecutionTotp`（6 位码与恢复码均可；`key+totp` 密钥永不匹配，无此类设备返回 `401 {code:'totp_not_configured'}`，未命中 `401 {code:'totp_invalid'}` 并走节流；绑定缺失/store 损坏 → `503 totp_unavailable` fail-closed）。
+- **会话撤销**：Cookie v2 带入 TOTP fingerprint（§6.4），绑定 / 重新绑定 / 解绑后旧 Cookie 下一次请求即 401。
+- **执行页 UI**：登录遮罩顶部先选三种模式（分段标签，`aria-selected` 标记选中；`localStorage['bridge-execution-access-mode']` 记住上次选择，默认 `key`）：「连接密钥」只显示密钥输入框；「动态密码」只显示动态码输入框（`autocomplete="one-time-code"`，下方「使用恢复码」切换数字键盘 ↔ 文本输入，`#accessGateTotpInput:not(:placeholder-shown)` 加等宽字距）；「连接密钥 + 动态密码」同时显示两个输入框。提交按模式发 key 头 / `{totp}` / 两者；`totp_invalid`、429、503、`totp_not_configured` 分别提示；`totp_required` 时按设备方式自动切换（`totp` →「动态密码」；`key+totp` →「连接密钥 + 动态密码」并预填密钥）并给出提示。旧 `#k=` 链接仍兼容（读取后清 hash），同样自动进入对应模式。已识别设备的密钥仅存页面内存（登录成功/离开清空），切换模式保留并预填回密钥框；无效密钥清除。登录遮罩显示期间（`state.awaitingAccess`）暂停轮询（`poll()` / `pollSoon()` 直接返回），`noteAccessRequired()` 在遮罩可见时不再重置，避免切到 Authenticator 再切回（`visibilitychange`）时被 401 打回。
+- **控制台 UI**：密钥行新增认证方式分段切换（三段按钮，未绑定时后两档呈灰态，仍可点击并直接打开绑定对话框）与绑定状态（状态点：未绑定灰 / 已绑定绿；剩余恢复码数量）、「绑定动态密码 / 重新绑定 / 解绑」；绑定对话框展示二维码、手动密钥、6 位确认框与一次性恢复码。相关 API：`GET/POST /api/execution-totp`（`begin` / `confirm` / `cancel` / `remove`）；`POST /api/execution-keys` 的 `update` 接受 `authMode`（`totp` / `key+totp` 需已绑定，否则 400）。
 
 ## 7. Host / Origin / 远程入口放行
 
@@ -434,39 +455,28 @@ resolveDefaultKey(settings):
   return enabled.find(k => k.id === settings.executionDefaultKeyId) || enabled[0]
 ```
 
-**统一拼装函数**（控制台与页头按钮共用）：
+**纯地址约定**（0.3.41 起）：控制台生成的所有地址行、复制按钮、页头「远程控制」按钮与二维码**一律是纯地址**，不再拼 `#k=`——连接密钥 / 动态密码由登录遮罩的输入框收集（见 §6.9）。旧的 `#k=<key>` 链接仍兼容（页面读取后立即清 hash）。
 
-```
-withAccessKey(base, settings):
-  const url = new URL(base)
-  const key = resolveDefaultKey(settings)
-  if (key) url.hash = 'k=' + key.key      // 覆盖已有 hash；不改 query/path
-  else url.hash = ''
-  return url.toString()
-```
-
-- `required=true` 且能解析到默认密钥时：**页面显示的所有地址行、复制按钮、页头按钮、二维码统一带 `#k=<key>`**（本机/局域网/公网都带，因为统一校验不按来源豁免）。
-- `required=false` 或无启用密钥：不带 `#k=`。
-- 保存层字段只存纯地址；`#k=` 是展示层动态拼出的，**换默认密钥/轮换后所有入口自动更新**。
+- 旧版（≤0.3.40）曾在 `required=true` 时给所有入口拼 `#k=<默认密钥>`；该行为已移除，`executionOpenUrl` 只返回纯地址。
 
 **页面地址行**：
 
 - 本机：`http://127.0.0.1:<port>/`（服务运行与否均显示，沿用现有行为）
 - 局域网：`lanUrls` 每一项（`readExecutionServiceStatus` 现有 `lanUrls`）
 - 公网：`executionRemoteUrl`（合法 https 时显示；快捷隧道自动回填或手填）
-- 每行带复制按钮（复制带 key 的最终链接）；复制成功给短暂「已复制」反馈。
+- 地址行带复制按钮（复制纯地址）；复制成功给短暂「已复制」反馈。
 
 **页头「远程控制」按钮**：`executionOpenUrl(settings, {key})`：
 
-- 优先 `executionRemoteUrl`（https），否则本机 `http://127.0.0.1:<port>/`；返回带 `#k=` 的最终 URL（`/api/open` 的 `execution` target 使用它）。
+- 优先 `executionRemoteUrl`（https），否则本机 `http://127.0.0.1:<port>/`；返回纯地址 URL（`/api/open` 的 `execution` target 使用它，不拼 `#k=`）。
 
 **二维码目标优先级**（保留现有「执行服务运行中才显示二维码」语义）：
 
-1. 合法 `executionRemoteUrl` 存在 → `remote + '#k=<默认密钥>'`，说明文字「手机扫码访问（公网）」；
-2. 否则首个 `lanUrls` → `lan + '#k=<默认密钥>'`，说明文字「手机扫码访问（局域网）」；
+1. 合法 `executionRemoteUrl` 存在 → `remote`（纯地址），说明文字「手机扫码访问（公网）」；
+2. 否则首个 `lanUrls` → `lan`（纯地址），说明文字「手机扫码访问（局域网）」；
 3. 两者都没有 → 隐藏二维码并提示（沿用现状）。
 
-**长度校验**：`CxQr.encode` 上限 213 字节（version 10）。拼装后按 **UTF-8 字节数**检查：> 213 时**隐藏二维码**并在原位显示内联提示「链接过长，无法生成二维码，请改用复制链接」；不调用 `CxQr.encode` 以免抛错。参考：trycloudflare 随机域名（约 50 字符）+ `#k=` + 32 字符 key ≈ 95 字节，正常不超限；超长自定义域名/路径才触发。
+**长度校验**：`CxQr.encode` 上限 213 字节（version 10）。按 **UTF-8 字节数**检查：> 213 时**隐藏二维码**并在原位显示内联提示「链接过长，无法生成二维码，请改用复制链接」；不调用 `CxQr.encode` 以免抛错。纯地址下 trycloudflare 随机域名（约 50 字符）≈ 55 字节，正常不超限；超长自定义域名/路径才触发。
 
 ## 10. 控制台 UI 与交互设计
 
@@ -502,7 +512,7 @@ withAccessKey(base, settings):
 - 新增：`+ 新增连接密钥` → 默认生成 32 字符 key（名称可留空，自动「设备 N」）；折叠内支持手填（`[A-Za-z0-9_-]{16,64}`，不合法即提示）。
 - 「访问控制」开关：`executionAccessRequired`，关闭需二次确认「关闭后任何能访问的人都能控制会话，且会停止公网隧道」；首次新增密钥自动开启。
 - 禁用最后一个密钥 / 全部删除：内联警告「当前没有可用密钥，所有访问将被拒绝（fail-closed）；公网隧道已停止」。
-- 每行二维码弹窗/直接打开该密钥的链接（二维码内容 = 当前选中的地址 + `#k=<该密钥>`）。
+- 地址行与二维码均为纯地址（不含密钥）；每行操作含显示/复制密钥、设为默认、重新生成、删除与认证方式/动态密码绑定。
 
 ### 10.3 公网访问面板
 
@@ -544,7 +554,7 @@ withAccessKey(base, settings):
 ### 10.6 文档入口（使用说明）
 
 - 「远程控制」卡片右上角（summary 操作区）放「使用说明」按钮（样式对齐现有链接/ghost 按钮）。
-- 点击打开**内置 `<dialog>`**（复用 `store-dialog` 样式，如 `#remoteDocsDialog`）：展示「快速上手 5 步 + 关键概念 + 安全提示」；离线与 Magpie WebView 内均可看。
+- 点击打开**内置 `<dialog>`**（复用 `store-dialog` 样式，如 `#remoteDocsDialog`）：展示「快速上手 6 步 + 关键概念 + 安全提示」；离线与 Magpie WebView 内均可看。
 - 弹窗底部「完整说明」→ `POST /api/open` `{target:'docs-remote'}` → 服务端由 `repoUrl` 派生固定地址（`<repoUrl>/blob/HEAD/docs/remote-control.md`；仅本仓库固定文档页，沿用 `release` target 的前缀白名单写法，不接受任意 URL），用宿主 OS 浏览器打开。
 
 ## 11. 执行页改动
@@ -573,7 +583,8 @@ withAccessKey(base, settings):
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET / POST | `/api/settings` | 现有。新增字段进入 `normalize`；保存日志脱敏；`executionTunnel=on` 时忽略请求体里的 `executionRemoteUrl` |
-| POST | `/api/execution-keys` | 密钥管理，见下 |
+| POST | `/api/execution-keys` | 密钥管理，见下（`update` 支持 `authMode`：`key` / `totp` / `key+totp`，TOTP 模式需已绑定动态密码） |
+| GET / POST | `/api/execution-totp` | 每密钥 TOTP 绑定：GET 返回 `{ok, keys:{<id>:{bound,boundAt,recoveryRemaining,pending}}}`（不含 secret）；POST `{action:'begin'|'confirm'|'cancel'|'remove', id, code?}`：`begin` 返回一次性 `{secret, uri, account}`，`confirm` 校验 6 位码并返回一次性 `recoveryCodes` 与最新 `settings`（未开启时自动置 `key+totp`），`remove` 回落 `authMode=key` |
 | GET | `/api/execution-tunnel` | 隧道状态 + cloudflared/安装/依赖信息 |
 | POST | `/api/execution-tunnel/start` / `stop` / `restart` | 写入 `executionTunnel` 意图并等待状态（对齐 execution-service 端点语义） |
 | POST | `/api/execution-tunnel/install` | 启动 cloudflared 下载安装（单飞，异步；状态经 GET 读取） |
@@ -635,7 +646,7 @@ withAccessKey(base, settings):
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/execution/auth` | 登录：Header key / Cookie 换 per-process token；可能 Set-Cookie（§6.3、§6.4） |
+| POST | `/api/execution/auth` | 登录：Header key / Cookie / 无密钥动态码换 per-process token；可能 Set-Cookie（§6.3、§6.4）；TOTP 模式额外接受 body `{totp}`（6 位动态码或恢复码）；无 key 头 + `{totp}` 为动态密码模式（仅匹配 `authMode=totp` 密钥）；响应码 `totp_required` / `totp_invalid` / `totp_unavailable` / `totp_not_configured`（§6.9） |
 | GET | `/healthz` | 回环：`{ok,port,pid}`；其它 Host：`{ok:true}` |
 | — | 其它 `/api/*` | 顺序：Host → Origin →（required 时 Cookie/Header key）→ per-process token |
 
@@ -647,7 +658,7 @@ withAccessKey(base, settings):
 | H2 | 填了 `executionRemoteUrl` 但未启用密钥 → 公网无鉴权 | `armed` 为远程放行唯一闸（执行服务 §7）；隧道启动 UI/监管器/执行服务三层拦截（§8.4） |
 | H3 | `http://` 远程链接明文传输 key/token | `executionRemoteUrl` 仅 https、无凭据；运行时解析失败不放行；Origin 精确比较 |
 | H4 | `Origin: null` 在现有代码被跳过（`execution-server.js:460`） | 收紧为：带 Origin（含 `null`）必须命中白名单，否则 403 |
-| H5 | localStorage 存密钥可被同源 XSS 持久窃取 | `#k=` → `POST /api/execution/auth` → HttpOnly SameSite=Lax（远程 Secure）Cookie；页面 token 鉴权后下发只存内存；CSP 去 `'unsafe-inline'`；`Referrer-Policy: no-referrer`；hash 立即清 |
+| H5 | localStorage 存密钥可被同源 XSS 持久窃取 | 登录遮罩输入 连接密钥/动态码 → `POST /api/execution/auth` → HttpOnly SameSite=Lax（远程 Secure）Cookie；页面 token 鉴权后下发只存内存；CSP 去 `'unsafe-inline'`；`Referrer-Policy: no-referrer`；localStorage 只存模式选择；旧 `#k=` hash 立即清 |
 | H6 | Token 经命令行参数泄露给同机其他用户 / 设置接口回显 | Token 单独 0600 文件 + `TUNNEL_TOKEN_FILE`；`GET` 只回 `tokenSet`；日志脱敏 |
 | H7 | 弱密钥/暴力猜测 | 默认 192-bit；手填 16–64；按来源失败限速 + 全局限速；401 文案统一；常量时间比较全部启用 key |
 | H8 | 公网 `/healthz` 暴露 pid/port | 仅回环返回完整字段，其余 `{ok:true}` |
@@ -694,7 +705,7 @@ withAccessKey(base, settings):
 
 1. `/api/execution-keys`：add 生成 32 字符 key、自动 `required=true`、首条自动默认；手填非法拒绝；重复 key/id 拒绝；上限 20；update 改名/启停；regenerate 换 key 且 id 不变；remove 后默认回退；set-default；set-required=false 关闭时同时 `executionTunnel=off`。
 2. 保存日志脱敏：触发保存后，日志函数收到的行不含任何 key/Token 明文。
-3. `executionOpenUrl`：remote 优先并拼 `#k=`；无 remote 用本机并拼；无默认密钥不拼。
+3. `executionOpenUrl`：remote 优先，否则本机；返回纯地址（不含 `#k=`）。
 4. `/api/execution-tunnel` 状态拼装（存根状态文件）；start 在 `!armed`/执行服务未运行/缺必填项/无 cloudflared 时 409 或 400 并带原因。
 5. `/api/open` `docs-remote` 只打开本仓库文档页；非该目标仍然走原白名单。
 6. 二维码链接拼装与 213 字节超限判断（可导出纯函数单测）。
@@ -732,11 +743,11 @@ withAccessKey(base, settings):
 
 提纲：
 
-1. 功能概览与安全模型（连接密钥、`#k=`、统一校验、fail-closed、Cookie 会话、per-process token 的关系）
+1. 功能概览与安全模型（连接密钥 / 动态密码、登录遮罩三模式、统一校验、fail-closed、Cookie 会话、per-process token 的关系）
 2. 快速上手：配置连接密钥 → 启动执行服务 → 选择隧道方式 → 手机扫码
 3. 三种公网形态：快速隧道；固定域名 · Token（Zero Trust 后台建隧道 + Public Hostname + 回源地址）；固定域名 · 本地配置（`cloudflared tunnel login/create/route dns` + `config.yml` 示例）
 4. 多设备密钥管理：新增/改名/默认/禁用/删除/轮换；换 key 即时生效；分享链接的边界
-5. 手机端使用：`#k=` 扫码自动进入、Cookie 记忆、无 key 输入遮罩
+5. 手机端使用：输入框登录（连接密钥 / 动态密码 / 两者）、Cookie 记忆、记住上次模式（旧 `#k=` 链接兼容）
 6. 常见问题与排障：cloudflared 未装/下载失败、隧道失败日志、端口变更提示、旧书签失效（快速隧道换域名）、二维码过长、代理/网络、Cloudflare Access 叠加
 7. 安全提示：分享链接即分享控制权、Token 勿外泄、Cloudflare 边缘可见明文、公网 `/healthz` 收口、建议轮换密钥
 
@@ -755,7 +766,7 @@ withAccessKey(base, settings):
 
 ### 18.3 控制台文档入口
 
-- 远程控制卡片右上角「使用说明」按钮 → 内置 `#remoteDocsDialog`（`<dialog>`，复用 `store-dialog` 样式）：快速上手 5 步 + 关键概念 + 安全提示。
+- 远程控制卡片右上角「使用说明」按钮 → 内置 `#remoteDocsDialog`（`<dialog>`，复用 `store-dialog` 样式）：快速上手 6 步 + 关键概念 + 安全提示。
 - 弹窗底部「完整说明」→ `POST /api/open {target:'docs-remote'}` → 打开本仓库 `docs/remote-control.md`（GitHub 页面，由 `repoUrl` 派生，不接受任意 URL）。
 - 同步在 `docs/README.md` 与 `README.md` 文档导航加入使用说明与技术方案链接。
 
@@ -777,7 +788,7 @@ withAccessKey(base, settings):
 - **触发**：quick 隧道 `handleOutput` 抓到新 URL 时与每轮 `reconcileOnce` 调用 `flushUrlNotify()`（fire-and-forget）；`pendingNotifyUrl` 始终是当前 `running` 状态下的 live `url`，不使用上一进程遗留的地址；固定域名 provider 不触发。
 - **去重与节流**：`lastNotifiedUrl` 相同跳过；`lastNotifyAt + 10min` 冷却窗口内只记录 `pendingNotifyUrl`，窗口结束后由 reconcile 补发；失败记录 `lastNotifyError`，60s 后重试最多 3 次，新地址到达重置失败计数；配置不完整只记录错误不发送。状态字段全部写入 `execution-tunnel.json`（不含授权码）。
 - **密钥**：`<config>/execution-tunnel-mail.json`（0600）仅存 `{password}`；`GET /api/execution-tunnel` 只回 `notify.passwordSet`，`POST /api/execution-tunnel/mail-password` 写入、`DELETE` 清除、`POST /api/execution-tunnel/test-mail` 做即时测试。
-- **安全取舍**：邮件正文固定不含 `#k=` 连接密钥，只给裸地址；冷却窗口同时抑制崩溃循环导致的邮件轰炸；发送失败不改变隧道状态机。
+- **安全取舍**：邮件正文只给裸地址（不含密钥）；冷却窗口同时抑制崩溃循环导致的邮件轰炸；发送失败不改变隧道状态机。
 - **启动超时兜底（0.3.40）**：快速隧道子进程启动后 `QUICK_START_TIMEOUT_MS`（45s）内仍未抓到 URL 时，`reconcileOnce` 终止该进程（`restarts+1`、`lastError` 记「快速隧道启动超时（45 秒内未分配到地址），正在自动重启」），按崩溃退避（1s→30s）重新拉起；针对真机实测中 cloudflared 通过 precheck 后卡死无输出、进程存活但 0% CPU、长期停在 `starting` 的情况；不适用于固定域名 provider（启动即有固定 URL）。
 
 ## 21. 多主机识别与主机名称（0.3.40）

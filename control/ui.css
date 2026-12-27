@@ -628,6 +628,7 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
   .execution-qr-code { width: 92px; height: 92px; }
   .execution-url-label { flex-basis: 36px; }
   .execution-url-value { padding: 3px 6px; font-size: 11px; }
+  .execution-mode-seg { flex-wrap: wrap; border-radius: 14px; }
 }
 
 /* Remote-SSH hosts: one compact row per host with status and actions. */
@@ -683,11 +684,52 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .execution-key-add input { flex: 1 1 200px; min-width: 0; height: 32px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); font: inherit; font-size: 12.5px; }
 .execution-key-manual > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
 .execution-key-manual .execution-key-add { margin-top: 8px; }
+.execution-key-auth { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-top: 8px; border-top: 1px dashed var(--line-2); }
+.execution-key-auth-label { flex: 0 0 auto; font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--magpie-muted, var(--muted)); }
+.execution-mode-seg { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--line-2); border-radius: 999px; background: var(--surface-2); }
+.execution-mode-seg button { height: 24px; padding: 0 10px; border: 0; border-radius: 999px; background: transparent; box-shadow: none; font-size: 11.5px; font-weight: 500; color: var(--magpie-muted, var(--muted)); }
+.execution-mode-seg button[data-unbound="1"] { color: color-mix(in srgb, var(--magpie-muted, var(--muted)) 62%, transparent); }
+.execution-mode-seg button:hover:not([aria-pressed="true"]) { background: transparent; color: var(--magpie-fg, var(--fg)); }
+.execution-mode-seg button[aria-pressed="true"] { background: var(--accent-wash); color: var(--accent-solid); font-weight: 600; box-shadow: inset 0 0 0 1px var(--accent-line); }
+.execution-mode-seg button[aria-pressed="true"]:hover:not(:disabled) { background: var(--accent-wash); color: var(--accent-solid); }
+.execution-mode-seg button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--ring); }
+.execution-key-totp { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.execution-key-totp button { height: 28px; padding: 0 10px; font-size: 11.5px; border-radius: 8px; }
+.execution-key-totp-state { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: 11.5px; color: var(--magpie-muted, var(--muted)); }
+.execution-key-totp-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--line-strong); }
+.execution-key-totp-state[data-bound="1"] { color: var(--magpie-fg, var(--fg)); }
+.execution-key-totp-state[data-bound="1"]::before { background: var(--green); }
+.execution-totp-dialog { width: min(460px, 92vw); }
+.execution-totp-dialog .store-dialog-body { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; max-height: 78vh; overflow: auto; }
+.execution-totp-dialog .store-dialog-foot { justify-content: flex-end; }
+.execution-totp-dialog[data-step="done"] .store-dialog-foot { display: none; }
+#executionTotpBindStep, #executionTotpDoneStep { display: flex; flex-direction: column; gap: 10px; }
+#executionTotpBindStep[hidden], #executionTotpDoneStep[hidden] { display: none; }
+.execution-totp-intro { margin: 0; line-height: 1.6; }
+.execution-totp-qr { width: 220px; max-width: 100%; margin: 0 auto; padding: 8px; border-radius: 14px; background: #fff; border: 1px solid var(--line-2); }
+.execution-totp-qr:empty { display: none; }
+.execution-totp-qr svg { display: block; width: 100%; height: auto; }
+.execution-totp-qr-note { margin: 0; color: var(--amber); }
+.execution-totp-secret { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.execution-totp-secret code { flex: 1 1 auto; min-width: 0; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--magpie-card, var(--card)); font-family: var(--code); font-size: 12px; word-break: break-all; }
+.execution-totp-confirm { display: flex; gap: 8px; flex-wrap: wrap; }
+.execution-totp-confirm input { flex: 1 1 160px; min-width: 0; height: 34px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); font: inherit; font-size: 13px; letter-spacing: .08em; }
+.execution-totp-confirm button { height: 34px; padding: 0 14px; border-radius: 9px; font-size: 12.5px; }
+.execution-totp-note { margin: 0; }
+.execution-totp-recovery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.execution-totp-recovery code { padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--surface-2); font-family: var(--code); font-size: 12.5px; text-align: center; }
+.execution-totp-done-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .execution-access-toggle { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--magpie-fg, var(--fg)); }
 .execution-access-toggle .hint { font-weight: 400; }
 .execution-tunnel-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
 .execution-field-inline { display: flex; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 0; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
 .execution-field-inline input, .execution-field-inline select { flex: 1 1 auto; min-width: 0; height: 32px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--magpie-card, var(--card)); color: var(--magpie-fg, var(--fg)); font: inherit; font-size: 12.5px; }
+/* Selects inside a field reuse the console-wide .field.select chevron (the
+   native arrow looked different from every other dropdown in the panel); the
+   tunnel provider keeps a sensible width instead of stretching a full row. */
+.execution-field-inline .field.select { display: flex; flex: 1 1 auto; min-width: 0; }
+.execution-tunnel-provider { max-width: 420px; }
+.execution-field-inline .field.select select { width: 100%; min-width: 0; height: 32px; padding: 0 30px 0 10px; border-radius: 9px; cursor: pointer; }
 .execution-tunnel-row button { height: 32px; padding: 0 12px; font-size: 12px; border-radius: 9px; }
 .execution-tunnel-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; font-size: 12px; }
 .execution-tunnel-origin code { padding: 4px 8px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line-2); font-family: var(--code); }

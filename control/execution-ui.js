@@ -662,7 +662,39 @@
     pendingNewSessionPrefs: null
   };
 
-  // ---------- access session: #k= → POST /api/execution/auth → in-memory token ----------
+  // ---------- access session: input gate → POST /api/execution/auth → in-memory token ----------
+  // Pick one of three modes first, then the card shows the matching fields:
+  //   key   连接密钥（只填连接密钥）
+  //   code  动态密码（只填 6 位动态码或恢复码，无密钥 — 服务端在已启用的仅动态密码设备中匹配）
+  //   both  连接密钥 + 动态密码（两个输入框，双因素）
+  // Legacy #k= links still work: the hash is read once and cleared. The key
+  // never leaves memory.
+  const ACCESS_MODE_STORAGE = 'bridge-execution-access-mode';
+  const ACCESS_MODES = ['key', 'code', 'both'];
+  const accessFlow = {mode: 'key', key: '', recovery: false};
+  let accessSubmitBusy = false;
+
+  function storedAccessMode() {
+    try {
+      const value = localStorage.getItem(ACCESS_MODE_STORAGE);
+      return ACCESS_MODES.includes(value) ? value : 'key';
+    } catch { return 'key'; }
+  }
+
+  function rememberAccessMode(mode) {
+    try { localStorage.setItem(ACCESS_MODE_STORAGE, ACCESS_MODES.includes(mode) ? mode : 'key'); } catch { /* storage is optional */ }
+  }
+
+  function resetAccessFlow() {
+    accessFlow.mode = 'key';
+    accessFlow.key = '';
+    accessFlow.recovery = false;
+    const keyInput = $('accessGateInput');
+    if (keyInput) keyInput.value = '';
+    const totpInput = $('accessGateTotpInput');
+    if (totpInput) totpInput.value = '';
+  }
+
   function authHeaders(extra = {}) {
     return {[TOKEN_HEADER]: TOKEN, 'content-type': 'application/json', ...extra};
   }
@@ -683,10 +715,12 @@
     } catch { /* history is optional */ }
   }
 
-  async function requestToken(accessKey) {
+  async function requestToken(accessKey, totp = '') {
     const headers = {'content-type': 'application/json'};
     if (accessKey) headers[ACCESS_KEY_HEADER] = accessKey;
-    const response = await fetch(apiPath('api/execution/auth'), {method: 'POST', headers, cache: 'no-store'});
+    const options = {method: 'POST', headers, cache: 'no-store'};
+    if (totp) options.body = JSON.stringify({totp});
+    const response = await fetch(apiPath('api/execution/auth'), options);
     let data = null;
     try { data = await response.json(); } catch { /* handled below */ }
     if (response.ok && data && data.ok && typeof data.token === 'string') {
@@ -695,17 +729,70 @@
     }
     const error = new Error(data?.error || ('HTTP ' + response.status));
     error.status = response.status;
+    error.code = typeof data?.code === 'string' ? data.code : '';
+    error.mode = typeof data?.mode === 'string' ? data.mode : '';
     throw error;
   }
 
-  function setAccessGate(message = '') {
+  function setAccessNote(message = '', tone = '') {
+    const note = $('accessGateNote');
+    if (!note) return;
+    note.textContent = message;
+    if (tone) note.dataset.tone = tone;
+    else delete note.dataset.tone;
+  }
+
+  // Card copy for the selected mode (recovery mode explains the one-time code
+  // shape; the code fields name the app).
+  function applyAccessCopy(mode = accessFlow.mode) {
+    const title = $('accessGateTitle');
+    const sub = $('accessGateSub');
+    if (title) {
+      title.textContent = mode === 'key' ? '需要连接密钥'
+        : mode === 'code' ? '需要动态密码'
+        : '需要连接密钥与动态密码';
+    }
+    if (!sub) return;
+    if (mode === 'key') {
+      sub.textContent = '请输入控制台配置的连接密钥。';
+      return;
+    }
+    if (accessFlow.recovery) {
+      sub.textContent = '请输入绑定时保存的一次性恢复码（XXXX-XXXX，可不带连字符）；每个恢复码只能使用一次。';
+      return;
+    }
+    sub.textContent = mode === 'both'
+      ? '请输入连接密钥，以及 Microsoft Authenticator 中显示的 6 位动态码。'
+      : '请输入 Microsoft Authenticator 中显示的 6 位动态码。';
+  }
+
+  function setAccessGate(message = '', {mode = accessFlow.mode, tone = ''} = {}) {
     const gate = $('accessGate');
     if (!gate) return;
     gate.hidden = false;
-    const note = $('accessGateNote');
-    if (note) note.textContent = message;
-    const input = $('accessGateInput');
-    if (input) { try { input.focus(); } catch { /* ignore */ } }
+    const next = ACCESS_MODES.includes(mode) ? mode : 'key';
+    accessFlow.mode = next;
+    setAccessNote(message, tone);
+    const keyInput = $('accessGateInput');
+    const totpRow = $('accessGateTotpRow');
+    const totpInput = $('accessGateTotpInput');
+    for (const [id, active] of [['accessGateTabKey', next === 'key'], ['accessGateTabCode', next === 'code'], ['accessGateTabBoth', next === 'both']]) {
+      const tab = $(id);
+      if (tab) tab.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    applyAccessCopy(next);
+    const showKey = next !== 'code';
+    const showCode = next !== 'key';
+    if (keyInput) {
+      keyInput.hidden = !showKey;
+      // Switching back keeps the remembered key prefilled.
+      if (showKey && accessFlow.key && !keyInput.value) keyInput.value = accessFlow.key;
+    }
+    if (totpRow) totpRow.hidden = !showCode;
+    let target = keyInput;
+    if (next === 'code') target = totpInput;
+    else if (next === 'both') target = keyInput && !String(keyInput.value || '').trim() ? keyInput : totpInput;
+    if (target) { try { target.focus(); } catch { /* ignore */ } }
   }
 
   function hideAccessGate() {
@@ -713,57 +800,202 @@
     if (gate) gate.hidden = true;
   }
 
+  // Fresh gate (first load / expired session): open on the mode the user last
+  // used (default 连接密钥).
+  function showInitialAccessGate(message = '', tone = '') {
+    resetAccessFlow();
+    const mode = storedAccessMode();
+    accessFlow.mode = mode;
+    state.awaitingAccess = true;
+    setAccessGate(message, {mode, tone});
+    applyTotpInputMode();
+  }
+
+  function selectAccessMode(mode) {
+    const next = ACCESS_MODES.includes(mode) ? mode : 'key';
+    if (accessFlow.mode === next) return;
+    accessFlow.mode = next;
+    accessFlow.recovery = false;
+    rememberAccessMode(next);
+    state.awaitingAccess = true;
+    setAccessGate('', {mode: next});
+    applyTotpInputMode();
+  }
+
   function noteAccessRequired() {
     state.awaitingAccess = true;
     clearTimeout(state.pollTimer);
-    setAccessGate('请输入连接密钥');
+    // The visible gate owns the screen (login in progress): never reset the
+    // user's mode or forget the key the code belongs to.
+    const gate = $('accessGate');
+    if (gate && !gate.hidden) return;
+    showInitialAccessGate();
+  }
+
+  // The 6-digit code wants the phone's numeric keypad, but one-time recovery
+  // codes contain letters (XXXX-XXXX): the link below the field switches the
+  // same input between the two shapes (also clearing whatever was typed).
+  function applyTotpInputMode() {
+    const input = $('accessGateTotpInput');
+    const toggle = $('accessGateRecovery');
+    const recovery = accessFlow.recovery === true;
+    if (input) {
+      input.inputMode = recovery ? 'text' : 'numeric';
+      input.placeholder = recovery ? '输入一次性恢复码（XXXX-XXXX）' : '输入 6 位动态码';
+      input.maxLength = recovery ? 16 : 6;
+      input.setAttribute('aria-label', recovery ? '恢复码' : '6 位动态码');
+    }
+    if (toggle) toggle.textContent = recovery ? '改用 6 位动态码' : '使用恢复码';
+    applyAccessCopy(accessFlow.mode);
+  }
+
+  // A key was accepted (or a #k= link was opened) on a TOTP-protected device
+  // → preselect the matching mode: 仅动态密码 → 动态密码; 双因素 → 连接密钥 + 动态密码.
+  function handleTotpRequired(deviceMode, key = '') {
+    if (key) accessFlow.key = String(key);
+    const mode = deviceMode === 'totp' ? 'code' : 'both';
+    accessFlow.mode = mode;
+    accessFlow.recovery = false;
+    rememberAccessMode(mode);
+    state.awaitingAccess = true;
+    const message = deviceMode === 'totp'
+      ? '该设备仅用动态密码验证：请输入 6 位动态码'
+      : '该设备需要连接密钥与动态密码：请补填 6 位动态码';
+    setAccessGate(message, {mode});
+    applyTotpInputMode();
+    const input = $('accessGateTotpInput');
+    if (input) { input.value = ''; try { input.focus(); } catch { /* ignore */ } }
+  }
+
+  function handleAccessError(error, {submittedKey = ''} = {}) {
+    const status = Number(error?.status) || 0;
+    const code = String(error?.code || '');
+    if (code === 'totp_required') {
+      // The key itself is valid; this device additionally requires a code.
+      handleTotpRequired(error.mode, submittedKey);
+      return;
+    }
+    const mode = accessFlow.mode;
+    if (mode !== 'key') {
+      if (code === 'totp_not_configured') {
+        if (mode === 'both') {
+          // A key in "both" mode that reaches the code-only matcher was not recognised.
+          setAccessNote('连接密钥无效', 'error');
+          const keyInput = $('accessGateInput');
+          if (keyInput) { try { keyInput.focus(); keyInput.select(); } catch { /* ignore */ } }
+          return;
+        }
+        // 动态密码 mode, but no 「仅动态密码」 device exists: the key mode is the way in.
+        accessFlow.mode = 'key';
+        accessFlow.recovery = false;
+        rememberAccessMode('key');
+        setAccessGate(String(error?.message || '没有启用「仅动态密码」的设备，请用连接密钥登录'), {mode: 'key', tone: 'error'});
+        return;
+      }
+      if (code === 'access_key_required') {
+        setAccessNote(mode === 'both' ? '连接密钥无效' : '需要连接密钥，请改用「连接密钥」登录', 'error');
+        return;
+      }
+      if (status === 429) {
+        setAccessNote('尝试过于频繁，请稍后再试', 'error');
+      } else if (status === 503) {
+        setAccessNote(String(error?.message || '动态密码配置不可用，请在控制台重新绑定'), 'error');
+      } else if (code === 'totp_invalid') {
+        const wrong = mode === 'both'
+          ? '连接密钥或动态码不正确，请重试'
+          : (accessFlow.recovery ? '恢复码不正确或已使用，请重试' : '动态码不正确或已过期，请重试');
+        setAccessNote(wrong, 'error');
+      } else {
+        setAccessNote(String(error?.message || '动态密码校验失败'), 'error');
+      }
+      const totpInput = $('accessGateTotpInput');
+      if (totpInput) { try { totpInput.focus(); totpInput.select(); } catch { /* ignore */ } }
+      return;
+    }
+    if (status === 429) {
+      setAccessNote('尝试过于频繁，请稍后再试', 'error');
+    } else if (status === 503) {
+      setAccessNote(String(error?.message || '读取访问控制配置失败，请稍后重试'), 'error');
+    } else {
+      setAccessNote('连接密钥无效', 'error');
+      accessFlow.key = ''; // rejected key must not prefill a later switch
+    }
+    const keyInput = $('accessGateInput');
+    if (keyInput) { try { keyInput.focus(); keyInput.select(); } catch { /* ignore */ } }
   }
 
   async function submitAccessGate(event) {
     if (event) event.preventDefault();
-    const input = $('accessGateInput');
-    const note = $('accessGateNote');
+    if (accessSubmitBusy) return;
+    const mode = accessFlow.mode;
+    const keyInput = $('accessGateInput');
+    const totpInput = $('accessGateTotpInput');
     const button = $('accessGateSubmit');
-    const value = String(input?.value || '').trim();
-    if (!value) {
-      if (note) note.textContent = '请输入连接密钥';
+    const keyValue = mode === 'code' ? '' : String(keyInput?.value || '').trim();
+    const codeValue = mode === 'key' ? '' : String(totpInput?.value || '').trim();
+    if (mode !== 'code' && !keyValue) {
+      setAccessNote('请输入连接密钥');
+      if (keyInput) { try { keyInput.focus(); } catch { /* ignore */ } }
       return;
     }
-    if (note) note.textContent = '正在验证…';
+    if (mode !== 'key' && !codeValue) {
+      setAccessNote(accessFlow.recovery ? '请输入恢复码' : '请输入动态码');
+      if (totpInput) { try { totpInput.focus(); } catch { /* ignore */ } }
+      return;
+    }
+    accessSubmitBusy = true;
+    setAccessNote('正在验证…');
+    // Tabs / recovery toggle would change the mode or input shape mid-request:
+    // lock them (and the submit button) until the answer arrives.
+    const sideButtons = [$('accessGateTabKey'), $('accessGateTabCode'), $('accessGateTabBoth'), $('accessGateRecovery')].filter(Boolean);
     if (button) button.disabled = true;
+    for (const side of sideButtons) side.disabled = true;
     try {
-      await requestToken(value);
+      await requestToken(keyValue, codeValue);
+      rememberAccessMode(mode);
       state.awaitingAccess = false;
       state.error = '';
       state.tokenStale = false;
+      resetAccessFlow();
       hideAccessGate();
-      if (note) note.textContent = '';
+      setAccessNote('');
       poll();
     } catch (error) {
-      const status = Number(error?.status) || 0;
-      if (note) note.textContent = status === 429 ? '尝试过于频繁，请稍后再试' : (status === 503 ? String(error.message || '读取访问控制配置失败，请稍后重试') : '连接密钥无效');
-      if (input) { try { input.focus(); input.select(); } catch { /* ignore */ } }
+      handleAccessError(error, {submittedKey: keyValue});
     } finally {
+      accessSubmitBusy = false;
       if (button) button.disabled = false;
+      for (const side of sideButtons) side.disabled = false;
     }
   }
 
   async function startSession() {
     const hashKey = hashAccessKey();
     clearAccessHash();
+    if (hashKey) accessFlow.key = hashKey;
     try {
       await requestToken(hashKey);
+      resetAccessFlow();
       hideAccessGate();
       state.awaitingAccess = false;
       poll();
     } catch (error) {
       const status = Number(error?.status) || 0;
-      if (status === 401) {
-        setAccessGate(hashKey ? '连接密钥无效，请重新输入' : '请输入连接密钥');
+      if (String(error?.code || '') === 'totp_required') {
+        // A #k= link landed on a device with a TOTP binding: ask for the code.
+        handleTotpRequired(error.mode, hashKey);
+        return;
+      }
+      if (status === 401 && hashKey) {
+        resetAccessFlow();
+        state.awaitingAccess = true;
+        setAccessGate('连接密钥无效，请重新输入', {mode: 'key', tone: 'error'});
+      } else if (status === 401) {
+        showInitialAccessGate();
       } else if (status === 429) {
-        setAccessGate('尝试过于频繁，请稍后再试');
+        showInitialAccessGate('尝试过于频繁，请稍后再试', 'error');
       } else if (status === 503) {
-        setAccessGate('读取访问控制配置失败，请稍后重试');
+        showInitialAccessGate(String(error?.message || '读取访问控制配置失败，请稍后重试'), 'error');
       } else {
         state.error = String(error?.message || error);
         state.tokenStale = true;
@@ -802,6 +1034,10 @@
 
   async function poll() {
     clearTimeout(state.pollTimer);
+    // The access gate owns the screen while a login is being completed (e.g.
+    // the user switched to the authenticator app): never poll behind it or
+    // its 401 handling would reset the code step back to the key form.
+    if (state.awaitingAccess) return;
     if (state.loading) { state.queued = true; return; }
     state.loading = true;
     try {
@@ -823,6 +1059,7 @@
         render(data);
       }
     } catch (error) {
+      if (state.awaitingAccess) return; // an in-flight poll racing an open gate
       const status = Number(error?.status) || 0;
       if (status === 401 || status === 403) {
         // The process token may have rotated (service restart) while the
@@ -841,9 +1078,11 @@
           state.awaitingAccess = true;
           renderNotice(state.data);
           updateLiveHeader();
-          if (code === 401 || code === 403) setAccessGate('请输入连接密钥');
-          else if (code === 429) setAccessGate('尝试过于频繁，请稍后再试');
-          else setAccessGate(String(authError?.message || authError));
+          const gate = $('accessGate');
+          if (gate && !gate.hidden) return; // a gate already owns the screen
+          if (code === 401 || code === 403) showInitialAccessGate();
+          else if (code === 429) showInitialAccessGate('尝试过于频繁，请稍后再试', 'error');
+          else showInitialAccessGate(String(authError?.message || authError), 'error');
           return;
         }
       }
@@ -864,6 +1103,7 @@
   }
 
   function pollSoon() {
+    if (state.awaitingAccess) return; // login gate is up: polling stays paused
     if (state.loading) { state.queued = true; return; }
     clearTimeout(state.pollTimer);
     state.pollTimer = setTimeout(poll, 0);
@@ -8458,6 +8698,19 @@ ${session.projectName}` : ''}`;
     });
     $('composerFullscreenSend').addEventListener('click', sendFullscreenMessage);
     $('accessGateForm')?.addEventListener('submit', submitAccessGate);
+    $('accessGateTabKey')?.addEventListener('click', () => selectAccessMode('key'));
+    $('accessGateTabCode')?.addEventListener('click', () => selectAccessMode('code'));
+    $('accessGateTabBoth')?.addEventListener('click', () => selectAccessMode('both'));
+    $('accessGateRecovery')?.addEventListener('click', () => {
+      accessFlow.recovery = !accessFlow.recovery;
+      applyTotpInputMode();
+      const input = $('accessGateTotpInput');
+      if (input) {
+        input.value = '';
+        try { input.focus(); } catch { /* ignore */ }
+      }
+      setAccessNote('');
+    });
     $('fileViewerClose').addEventListener('click', closeFileViewer);
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !state.fileViewer) return;

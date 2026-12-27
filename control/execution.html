@@ -321,10 +321,20 @@
 </div>
 <div class="cx-access-gate" id="accessGate" hidden>
   <form class="cx-access-card" id="accessGateForm" autocomplete="off">
-    <span class="cx-access-badge">ACCESS KEY</span>
-    <h2 class="cx-access-title">需要连接密钥</h2>
-    <p class="cx-access-sub">请输入控制台配置的连接密钥，或重新扫描带密钥的二维码。</p>
-    <input class="cx-access-input" id="accessGateInput" type="password" inputmode="text" autocomplete="off" spellcheck="false" placeholder="连接密钥" aria-label="连接密钥">
+    <div class="cx-access-tabs" role="tablist" aria-label="登录方式" id="accessGateTabs">
+      <button type="button" class="cx-access-tab" id="accessGateTabKey" role="tab" aria-selected="true">连接密钥</button>
+      <button type="button" class="cx-access-tab" id="accessGateTabCode" role="tab" aria-selected="false">动态密码</button>
+      <button type="button" class="cx-access-tab" id="accessGateTabBoth" role="tab" aria-selected="false">连接密钥 + 动态密码</button>
+    </div>
+    <h2 class="cx-access-title" id="accessGateTitle">需要连接密钥</h2>
+    <p class="cx-access-sub" id="accessGateSub">请输入控制台配置的连接密钥。</p>
+    <input class="cx-access-input" id="accessGateInput" type="password" inputmode="text" autocomplete="off" spellcheck="false" placeholder="输入连接密钥" aria-label="连接密钥">
+    <div class="cx-access-totp" id="accessGateTotpRow" hidden>
+      <input class="cx-access-input" id="accessGateTotpInput" type="text" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" maxlength="6" placeholder="输入 6 位动态码" aria-label="6 位动态码">
+      <div class="cx-access-links">
+        <button type="button" class="cx-access-link" id="accessGateRecovery">使用恢复码</button>
+      </div>
+    </div>
     <p class="cx-access-note" id="accessGateNote" role="status" aria-live="polite"></p>
     <button id="accessGateSubmit" class="cx-btn cx-btn-primary cx-access-submit" type="submit">进入</button>
   </form>

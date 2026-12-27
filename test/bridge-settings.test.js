@@ -388,7 +388,13 @@ test('execution access keys normalize, validate and stay fail-safe', (t) => {
   const keyA = 'A'.repeat(32);
   const keyB = 'b'.repeat(24) + 'C_d-9';
   const single = normalize({executionAccessKeys: [{id: 'ek_1', name: ' 我的手机 ', key: keyA, enabled: true, createdAt: 1234}]});
-  assert.deepEqual(single.executionAccessKeys, [{id: 'ek_1', name: '我的手机', key: keyA, enabled: true, createdAt: 1234}]);
+  assert.deepEqual(single.executionAccessKeys, [{id: 'ek_1', name: '我的手机', key: keyA, enabled: true, createdAt: 1234, authMode: 'key'}]);
+  // authMode defaults to "key"; the TOTP modes survive lenient reads and
+  // invalid values are rejected on strict writes.
+  assert.equal(normalize({executionAccessKeys: [{id: 'ek_1', key: keyA, authMode: 'totp'}]}).executionAccessKeys[0].authMode, 'totp');
+  assert.equal(normalize({executionAccessKeys: [{id: 'ek_1', key: keyA, authMode: 'key+totp'}]}).executionAccessKeys[0].authMode, 'key+totp');
+  assert.equal(normalize({executionAccessKeys: [{id: 'ek_1', key: keyA, authMode: 'weird'}]}).executionAccessKeys[0].authMode, 'key');
+  assert.throws(() => write(root, {executionAccessKeys: [{id: 'ek_1', key: keyA, authMode: 'weird'}]}), /认证方式/);
   assert.equal(single.executionAccessRequired, true, 'a key list implies required on lenient read');
   assert.equal(normalize({executionAccessKeys: [{id: 'ek_1', key: keyA}], executionAccessRequired: false}).executionAccessRequired, false);
   assert.equal(normalize({}).executionAccessRequired, false);
