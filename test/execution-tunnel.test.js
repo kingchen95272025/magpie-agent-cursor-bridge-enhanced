@@ -21,7 +21,8 @@ import {
   executionTunnelTokenFile,
   createExecutionTunnelManager,
   readExecutionTunnelState,
-  readExecutionTunnelStatus
+  readExecutionTunnelStatus,
+  requestExecutionUrlNotify
 } from '../lib/execution-tunnel.js';
 import {createControlServer} from '../control/server.js';
 import {hasNotifyMailPassword, writeNotifyMailPassword} from '../lib/mail-notify.js';
@@ -983,4 +984,111 @@ test('console status exposes the host identity and accepts a custom host label',
   const bad = await post('/api/settings', {hostLabel: 'x'.repeat(61)});
   assert.equal(bad.status, 400);
   assert.match(JSON.parse(bad.body).error, /主机名称/);
+});
+
+test('manual restarts announce the new URL immediately while crash restarts keep the cooldown', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const sent = [];
+  const {manager, advance} = makeManager(root, spawner, {
+    sendMailNotice: async (payload) => {
+      sent.push(payload);
+      return {ok: true};
+    }
+  });
+  const settings = notifySettings();
+  writeBridgeSettings(root, settings);
+  writeNotifyMailPassword(root, 'abcd efg hijk lmnop');
+
+  await manager.reconcile(settings);
+  spawner.children[0].stdout.emit('data', Buffer.from('INF https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 1);
+
+  // A crash restart a second later: still coalesced by the cooldown.
+  advance(1000);
+  spawner.kill(spawner.children[0].pid, 'SIGTERM');
+  await tick();
+  advance(5000);
+  await manager.reconcile(settings);
+  spawner.children[1].stdout.emit('data', Buffer.from('INF https://crash-tunnel.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 1, 'crash restart stays queued inside the cooldown');
+  assert.equal(readExecutionTunnelState(root).pendingNotifyUrl, 'https://crash-tunnel.trycloudflare.com');
+
+  // Manual restart (desired off → on, the console's 重启隧道): the next URL is
+  // emailed right away even though the last mail went out seconds ago.
+  await manager.reconcile({...settings, executionTunnel: 'off'});
+  await manager.reconcile(settings);
+  spawner.children[2].stdout.emit('data', Buffer.from('INF https://restarted-tunnel.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].url, 'https://restarted-tunnel.trycloudflare.com');
+  assert.equal(sent[1].previousUrl, 'https://first-tunnel.trycloudflare.com');
+  const state = readExecutionTunnelState(root);
+  assert.equal(state.lastNotifiedUrl, 'https://restarted-tunnel.trycloudflare.com');
+  assert.equal(state.pendingNotifyUrl, '');
+  await manager.shutdown();
+});
+
+test('a bridge restart (new manager) announces the new URL without waiting for the cooldown', async (t) => {
+  const root = tempRoot(t);
+  const settings = notifySettings();
+  writeBridgeSettings(root, settings);
+  writeNotifyMailPassword(root, 'abcd efg hijk lmnop');
+  const sent = [];
+  const send = async (payload) => { sent.push(payload); return {ok: true}; };
+  const spawner1 = makeSpawner();
+  const one = makeManager(root, spawner1, {sendMailNotice: send});
+  await one.manager.reconcile(settings);
+  spawner1.children[0].stdout.emit('data', Buffer.from('INF https://before-restart.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 1);
+  await one.manager.shutdown();
+
+  // 重启桥接控制台: the supervisor restarts and the quick tunnel gets a new URL seconds later.
+  one.advance(1000);
+  const spawner2 = makeSpawner();
+  const two = makeManager(root, spawner2, {sendMailNotice: send});
+  await two.manager.reconcile(settings);
+  spawner2.children[0].stdout.emit('data', Buffer.from('INF https://after-restart.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].url, 'https://after-restart.trycloudflare.com');
+  assert.equal(sent[1].previousUrl, 'https://before-restart.trycloudflare.com');
+  await two.manager.shutdown();
+});
+
+test('a console operation marker makes the next new URL bypass the cooldown', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const sent = [];
+  const {manager, advance} = makeManager(root, spawner, {
+    sendMailNotice: async (payload) => {
+      sent.push(payload);
+      return {ok: true};
+    }
+  });
+  const settings = notifySettings();
+  writeBridgeSettings(root, settings);
+  writeNotifyMailPassword(root, 'abcd efg hijk lmnop');
+  await manager.reconcile(settings);
+  spawner.children[0].stdout.emit('data', Buffer.from('INF https://first-tunnel.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 1);
+
+  // Console 重启执行服务: the marker is dropped before the service (and thus
+  // the tunnel) restarts; the new URL must be emailed without the cooldown wait.
+  requestExecutionUrlNotify(root);
+  advance(1000);
+  spawner.kill(spawner.children[0].pid, 'SIGTERM');
+  await tick();
+  advance(5000);
+  await manager.reconcile(settings);
+  spawner.children[1].stdout.emit('data', Buffer.from('INF https://service-restart.trycloudflare.com\n'));
+  await tick();
+  assert.equal(sent.length, 2, 'the marker bypasses the cooldown for the next URL');
+  assert.equal(sent[1].url, 'https://service-restart.trycloudflare.com');
+  assert.equal(fs.existsSync(path.join(root, 'execution-tunnel.notify')), false, 'the marker is consumed');
+  await manager.shutdown();
 });

@@ -208,6 +208,8 @@ armed    = required && enabled.length > 0
        └─ 其它（无效/缺失）                            → 401 {ok:false, code:'access_key_required', error:'需要连接密钥'}
   4) 页面仅把 token 保存在内存；后续所有 fetch 带 X-MagpieBridge-Token: <token>（Cookie 由浏览器自动附带）
   5) 任何 API 返回 401 → 停止轮询/请求，弹出登录遮罩（打开上次记忆的模式）；输入后重走 3)
+  6) 退出：POST /api/execution/auth/logout → 200 {ok:true} + Set-Cookie 让会话 Cookie 过期
+     （Max-Age=0；远程 HTTPS 加 Secure）→ 页面清空内存 token 并 location.reload() 回到登录遮罩
 ```
 
 - 密钥**不写入** localStorage/sessionStorage/URL query（localStorage 只存上次选择的模式 key/code/both）；旧 `#k=` 链接的 hash 在页面加载后即被替换。
@@ -222,6 +224,7 @@ armed    = required && enabled.length > 0
 - **校验**：解析 Cookie → 用 `keyId` 在当前**启用**密钥中查找（找不到 → 无效）→ 用该 key 与当前 fingerprint 重算 HMAC → `timingSafeEqual` 比较。因此：禁用、删除、轮换 key 或 TOTP 绑定变化后旧 Cookie 立即失效；`executionAccessRequired=false` 时不参与判定。升级到 v2 后旧 v1 Cookie 一律失效，浏览器重新登录一次。
 - **CSRF**：`SameSite=Lax` + 现有 Origin 校验 + per-process token 头三重防护；跨站无法附带自定义头。
 - **Cookie 不写日志**；响应头里的 `Set-Cookie` 不进入任何错误/调试输出。
+- **退出**：`POST /api/execution/auth/logout` 回应 `Set-Cookie: bridge_exec_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`（远程 HTTPS 加 `Secure`），浏览器随即删除该 Cookie；服务端无状态、不维护吊销列表（会话仅由 key + fingerprint 派生），因此退出只清当前浏览器，不影响其他设备。该接口不要求有效会话（可清理已失效的 Cookie）。
 
 ### 6.5 守卫顺序与响应码
 
@@ -562,6 +565,7 @@ resolveDefaultKey(settings):
 **服务端（`control/execution-server.js`）**
 
 - 新增 `POST /api/execution/auth`（§6.3）。
+- 新增 `POST /api/execution/auth/logout`（§6.3）：让 `bridge_exec_session` 过期（`Max-Age=0`，远程 HTTPS 加 `Secure`），不要求有效会话。
 - 移除 `pageHtml()` 的 `__CONTROL_TOKEN__` 替换与 `execution.html:320` 的内联脚本（HTML 纯静态壳）；CSP 收紧为 `script-src 'self'`（§6.8）。
 - `/api/*` 守卫顺序按 §6.5；除 `/api/execution/auth` 外仍要求 per-process token（从 auth 响应获取）。
 - 严格读取 → fail-closed（§6.6）。
@@ -573,6 +577,7 @@ resolveDefaultKey(settings):
 - 遮罩：输入框 + 「进入」按钮（表单/Enter 提交）→ 调 auth → 成功收起并启动；失败就地提示「连接密钥无效」；限流 429 显示「尝试过于频繁，请稍后再试」。
 - 请求头统一：新增 `authHeaders()`（`X-MagpieBridge-Token: token; content-type`），替换 5 处 fetch（state 轮询 `:665`、`apiJson` `:1025`、sessions `:3953`、文件预览 `:6433`、settings keepalive `:7899`）；Cookie 由浏览器自动附带，页面不读写 Cookie。
 - 401 处理：停止轮询/定时器，打开遮罩；403（token 失效，如服务重启后）：调一次 auth 换新 token 后重试，仍失败再进遮罩/提示刷新。
+- 退出按钮：手机列表页在侧栏顶部 `#sidebarLogout`、桌面与手机详情页在右上角 `#logoutBtn`（与主题切换同尺寸的图标按钮）→ `logoutConnection()` 调 `POST /api/execution/auth/logout` → 清空内存 token → `location.reload()` 回到登录遮罩（模式记忆保留）。
 - 不再使用 localStorage 存密钥（也不存 token）。
 - 其余（主题、轮询周期 `POLL_MS=1200`、相对路径 `apiPath`、etag 等）不变。
 
@@ -647,6 +652,7 @@ resolveDefaultKey(settings):
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/api/execution/auth` | 登录：Header key / Cookie / 无密钥动态码换 per-process token；可能 Set-Cookie（§6.3、§6.4）；TOTP 模式额外接受 body `{totp}`（6 位动态码或恢复码）；无 key 头 + `{totp}` 为动态密码模式（仅匹配 `authMode=totp` 密钥）；响应码 `totp_required` / `totp_invalid` / `totp_unavailable` / `totp_not_configured`（§6.9） |
+| POST | `/api/execution/auth/logout` | 退出当前连接：`Set-Cookie` 让 `bridge_exec_session` 过期（`Max-Age=0`，远程 HTTPS 加 `Secure`）；不要求有效会话；返回 `{ok:true}` |
 | GET | `/healthz` | 回环：`{ok,port,pid}`；其它 Host：`{ok:true}` |
 | — | 其它 `/api/*` | 顺序：Host → Origin →（required 时 Cookie/Header key）→ per-process token |
 
@@ -787,6 +793,7 @@ resolveDefaultKey(settings):
 - **投递**：本机 `curl --config -`，配置经 stdin 传入（`url`/`user`/`login-options`/`mail-from`/`mail-rcpt`/`upload-file`），授权码不出现于 argv 与持久文件；固定 `login-options = "AUTH=LOGIN"`（QQ SMTP 对 curl 默认协商的 AUTH PLAIN 答复异常，AUTH LOGIN 在 QQ/163/Gmail 均可用）；465 用 `smtps://`，其它端口 `smtp://` + `ssl-reqd`；临时邮件文件在 `os.tmpdir()` 的私有目录（0600），发送后清理；15s 超时。主题 RFC 2047、正文 base64、CRLF 头；邮箱字段经 `bridge-settings.js` 严格校验，杜绝头注入。
 - **触发**：quick 隧道 `handleOutput` 抓到新 URL 时与每轮 `reconcileOnce` 调用 `flushUrlNotify()`（fire-and-forget）；`pendingNotifyUrl` 始终是当前 `running` 状态下的 live `url`，不使用上一进程遗留的地址；固定域名 provider 不触发。
 - **去重与节流**：`lastNotifiedUrl` 相同跳过；`lastNotifyAt + 10min` 冷却窗口内只记录 `pendingNotifyUrl`，窗口结束后由 reconcile 补发；失败记录 `lastNotifyError`，60s 后重试最多 3 次，新地址到达重置失败计数；配置不完整只记录错误不发送。状态字段全部写入 `execution-tunnel.json`（不含授权码）。
+- **手动触发绕过冷却（0.3.41）**：10 分钟冷却只合并自动重启（崩溃退避、45s 启动超时）造成的换址；以下手动来源置 `forceNotify = true` 或写标记文件 `execution-tunnel.notify`，`flushUrlNotify` 检测到后跳过冷却立即发送（发送成功后清除 `forceNotify`）：新监管器进程启动（重启桥接控制台）、`reconcile` 中 desired `off → on`（启动/重启隧道或重新开启执行服务）、配置签名变化导致重启（方式 / 端口 / 命名隧道 Token / 配置路径等）、控制台路由调用 `requestExecutionUrlNotify(root)`（`/api/execution-tunnel/start|restart`、`/api/execution-service/start|stop|restart`）。
 - **密钥**：`<config>/execution-tunnel-mail.json`（0600）仅存 `{password}`；`GET /api/execution-tunnel` 只回 `notify.passwordSet`，`POST /api/execution-tunnel/mail-password` 写入、`DELETE` 清除、`POST /api/execution-tunnel/test-mail` 做即时测试。
 - **安全取舍**：邮件正文只给裸地址（不含密钥）；冷却窗口同时抑制崩溃循环导致的邮件轰炸；发送失败不改变隧道状态机。
 - **启动超时兜底（0.3.40）**：快速隧道子进程启动后 `QUICK_START_TIMEOUT_MS`（45s）内仍未抓到 URL 时，`reconcileOnce` 终止该进程（`restarts+1`、`lastError` 记「快速隧道启动超时（45 秒内未分配到地址），正在自动重启」），按崩溃退避（1s→30s）重新拉起；针对真机实测中 cloudflared 通过 precheck 后卡死无输出、进程存活但 0% CPU、长期停在 `starting` 的情况；不适用于固定域名 provider（启动即有固定 URL）。

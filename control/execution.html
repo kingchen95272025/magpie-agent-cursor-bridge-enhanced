@@ -21,6 +21,7 @@
       <div class="cx-side-head-actions">
         <button id="projectCollapseAll" class="cx-collapse-all" type="button" title="收起所有项目与会话分组">全部收起</button>
         <label class="cx-follow" title="自动跟随最近活跃的主会话；点选主会话或子代理后暂停跟随"><input id="followToggle" type="checkbox" checked> 跟随活跃</label>
+        <button id="sidebarLogout" class="cx-logout-btn cx-side-logout" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
         <button id="sidebarThemeToggle" class="cx-theme-toggle cx-side-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
         <button id="closeList" class="cx-close-list" type="button" hidden aria-label="关闭侧栏并返回会话"></button>
       </div>
@@ -60,6 +61,7 @@
         <div class="cx-top-right">
           <span class="cx-host-tag cx-top-host" id="topHostTag" hidden></span>
           <span class="cx-live" id="liveStatus"><span class="cx-dot" id="liveDot" data-state="idle"></span><span id="liveText">读取中…</span></span>
+          <button id="logoutBtn" class="cx-logout-btn" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
           <button id="themeToggle" class="cx-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
         </div>
       </div>

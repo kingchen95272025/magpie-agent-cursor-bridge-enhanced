@@ -800,6 +800,17 @@
     if (gate) gate.hidden = true;
   }
 
+  // Sign out this browser: expire the HttpOnly session cookie, then reload so
+  // the access gate is shown again (the remembered mode is kept; a key or a
+  // fresh dynamic code signs the device back in).
+  async function logoutConnection() {
+    try {
+      await fetch(apiPath('api/execution/auth/logout'), {method: 'POST', headers: authHeaders(), cache: 'no-store'});
+    } catch { /* reload anyway so a stale session still lands on the gate */ }
+    TOKEN = '';
+    try { location.reload(); } catch { /* ignore */ }
+  }
+
   // Fresh gate (first load / expired session): open on the mode the user last
   // used (default 连接密钥).
   function showInitialAccessGate(message = '', tone = '') {
@@ -8341,6 +8352,8 @@ ${session.projectName}` : ''}`;
     });
     $('sidebarToggle').addEventListener('click', handleSidebarToggle);
     for (const button of document.querySelectorAll('.cx-theme-toggle')) button.addEventListener('click', toggleTheme);
+    $('sidebarLogout')?.addEventListener('click', logoutConnection);
+    $('logoutBtn')?.addEventListener('click', logoutConnection);
     state.jumpPosition = loadJumpPosition();
     setupJumpDrag();
     applyJumpPosition();

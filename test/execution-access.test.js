@@ -304,3 +304,35 @@ test('failed key attempts are throttled per client and recover after the block',
   clock += 31_000;
   assert.equal((await attempt('z'.repeat(32))).status, 401, 'the bucket clears after the block window');
 });
+
+test('logout expires the HttpOnly session cookie and works without a valid session', async (t) => {
+  const {port} = await startServer(t, {settings: keyedSettings()});
+  const login = await request(port, {method: 'POST', path: '/api/execution/auth', headers: {[KEY_HEADER_NAME]: KEY_A}});
+  const {token} = JSON.parse(login.body);
+  const cookie = String(login.headers['set-cookie']).split(';')[0];
+  assert.equal((await request(port, {path: '/api/execution/settings', headers: {[TOKEN_HEADER_NAME]: token, cookie}})).status, 200);
+
+  const out = await request(port, {method: 'POST', path: '/api/execution/auth/logout', headers: {cookie}});
+  assert.equal(out.status, 200);
+  assert.equal(JSON.parse(out.body).ok, true);
+  assert.match(String(out.headers['set-cookie']), /^bridge_exec_session=; HttpOnly; SameSite=Lax; Path=\/; Max-Age=0$/);
+
+  // Without a cookie or token the endpoint still clears the cookie (idempotent).
+  const again = await request(port, {method: 'POST', path: '/api/execution/auth/logout'});
+  assert.equal(again.status, 200);
+  assert.match(String(again.headers['set-cookie']), /Max-Age=0$/);
+
+  // A browser without the cookie lands back on the key gate.
+  assert.equal((await request(port, {method: 'POST', path: '/api/execution/auth'})).status, 401);
+});
+
+test('logout marks the cookie Secure on the remote https host', async (t) => {
+  const {port} = await startServer(t, {settings: keyedSettings({executionRemoteUrl: 'https://cursor.example.com'})});
+  const out = await request(port, {
+    method: 'POST',
+    path: '/api/execution/auth/logout',
+    headers: {host: 'cursor.example.com', origin: 'https://cursor.example.com'}
+  });
+  assert.equal(out.status, 200);
+  assert.match(String(out.headers['set-cookie']), /Max-Age=0; Secure$/);
+});

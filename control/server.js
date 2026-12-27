@@ -20,7 +20,7 @@ import {readDatabase, readRecentCalls, readOccupancy, previewCleanup} from './da
 import {pruneCapacity, capacitySummaryLine} from '../lib/capacity.js';
 import {buildRunReport} from './run-report.js';
 import {readExecutionServiceStatus, setExecutionServiceDesired, findPortPid} from '../lib/execution-service.js';
-import {readExecutionTunnelStatus, setExecutionTunnelDesired, executionTunnelArmed, writeTunnelToken, clearTunnelToken, hasTunnelToken, findCloudflaredExecutable, probeCloudflaredVersion, installCloudflared} from '../lib/execution-tunnel.js';
+import {readExecutionTunnelStatus, setExecutionTunnelDesired, executionTunnelArmed, writeTunnelToken, clearTunnelToken, hasTunnelToken, findCloudflaredExecutable, probeCloudflaredVersion, installCloudflared, requestExecutionUrlNotify} from '../lib/execution-tunnel.js';
 import {writeNotifyMailPassword, clearNotifyMailPassword, readNotifyMailPassword, notifyMailProblem, sendTunnelTestMail} from '../lib/mail-notify.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
@@ -2450,6 +2450,7 @@ export function createControlServer({
             }
           }
           setExecutionTunnelDesired(p.root, 'on');
+          requestExecutionUrlNotify(p.root); // manual start: announce the new URL immediately (cooldown bypass)
           overviewCache = {at: 0, data: null, pending: null};
           const status = await waitForTunnel(p, (item) => item.status === 'running' || item.status === 'error', 25000);
           if (status?.status === 'running') {
@@ -2488,6 +2489,7 @@ export function createControlServer({
           }
           setExecutionTunnelDesired(p.root, 'off');
           await waitForTunnel(p, (item) => item.status === 'stopped', 10000);
+          requestExecutionUrlNotify(p.root); // manual restart: announce the new URL immediately (cooldown bypass)
           setExecutionTunnelDesired(p.root, 'on');
           overviewCache = {at: 0, data: null, pending: null};
           const status = await waitForTunnel(p, (item) => item.status === 'running' || item.status === 'error', 25000);
@@ -2590,6 +2592,7 @@ export function createControlServer({
             });
           }
           setExecutionServiceDesired(p.root, 'on');
+          requestExecutionUrlNotify(p.root); // a (re)started service restarts the tunnel: announce the new URL
           overviewCache = {at: 0, data: null, pending: null};
           const began = Date.now();
           let status = null;
@@ -2619,6 +2622,7 @@ export function createControlServer({
         const p = paths(repoRoot);
         try {
           const supervisorRunning = await supervisorProcessAlive(p);
+          requestExecutionUrlNotify(p.root); // manual stop/restart: the next tunnel URL bypasses the cooldown
           setExecutionServiceDesired(p.root, 'off');
           overviewCache = {at: 0, data: null, pending: null};
           const initial = await readExecutionServiceStatus({root: p.root});
@@ -2682,6 +2686,7 @@ export function createControlServer({
               error: '桥接后台服务未运行：请先在控制台顶部点「启动」，恢复后才能重启实时执行服务'
             });
           }
+          requestExecutionUrlNotify(p.root); // manual restart: announce the new tunnel URL immediately
           const initial = await readExecutionServiceStatus({root: p.root});
           const oldPid = Number(initial.pid) || null;
           if (initial.running) {

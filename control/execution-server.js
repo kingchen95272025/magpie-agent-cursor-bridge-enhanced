@@ -810,6 +810,15 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           return sendJson(res, 200, {ok: true, token, accessRequired: required});
         }
 
+        if (req.method === 'POST' && url.pathname === '/api/execution/auth/logout') {
+          // Sign out this browser: expire the HttpOnly session cookie. Allowed
+          // without a valid session so a stale cookie can always be cleared;
+          // the page then reloads into the access gate to sign in again.
+          const secure = Boolean(access.remote && hostHeader && hostHeader.hostname === access.remote.hostname);
+          res.setHeader('set-cookie', `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure ? '; Secure' : ''}`);
+          return sendJson(res, 200, {ok: true});
+        }
+
         if (required && !authorized) {
           const retryAfter = authThrottleSeconds(client);
           if (retryAfter > 0) {

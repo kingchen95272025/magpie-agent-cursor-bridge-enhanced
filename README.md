@@ -180,7 +180,7 @@ Grok Build ◀──POST /agent.v1.AgentService/RunSSE────── 桥接
 - **读（只读数据库）**：执行服务以只读方式打开 `data/bridge.db`，把会话、运行、工具轮次与模型调用折叠成时间线；页面约每 1.2 秒带 ETag 轮询，`bridge.db`（含 WAL / SHM）和交互、队列都未变化时直接返回 `unchanged`，跳过整次重读；长字段按上限截断。不写库，不会打扰正在进行的对话。
 - **控（经 Cursor Agent Host）**：输入消息、停止回合、回答 AskQuestion、新建会话与消息队列，都经本机 **Cursor Agent Host daemon** 的 `agent.v1.AgentHostService` Connect 接口下发（macOS / Linux：`~/.grok/agent-host-daemon/daemon.sock`；Windows：命名管道）——这是 IDE 本身在用的同一个进程，因此不修改 Cursor 数据库，也不依赖 Magpie 宿主。
 - **页面**：`control/execution.html` + `execution-ui.js` 静态资源，移动端两级页面（列表 → 详情）；项目布局、主题、折叠等偏好保存在服务端 `execution-ui-settings.json` 并跨设备同步；文件引用预览限定在会话工作区内（`realpath` 校验，拒绝越界、二进制与超大文件）。
-- **鉴权链**：链接与二维码不含密钥；打开后先在登录遮罩选择模式（「连接密钥」/「动态密码」/「连接密钥 + 动态密码」）并输入；只输动态码时仅匹配已启用的仅动态密码设备，恢复码同样可用，`POST /api/execution/auth` 通过后换取 **HttpOnly 会话 Cookie**（30 天，公网 https 下带 `Secure`）和只存在内存中的页面令牌。旧的 `#k=<连接密钥>` URL fragment 链接仍兼容（不会发送给服务器，页面读取后立即清掉地址栏 hash）。之后每个请求依次校验 Host → Origin → 连接密钥 / Cookie → 页面令牌；配置密钥后本机 / 局域网 / 公网统一校验，禁用、删除或重新生成密钥后下一个请求即返回 401（fail-closed）。
+- **鉴权链**：链接与二维码不含密钥；打开后先在登录遮罩选择模式（「连接密钥」/「动态密码」/「连接密钥 + 动态密码」）并输入；只输动态码时仅匹配已启用的仅动态密码设备，恢复码同样可用，`POST /api/execution/auth` 通过后换取 **HttpOnly 会话 Cookie**（30 天，公网 https 下带 `Secure`）和只存在内存中的页面令牌。旧的 `#k=<连接密钥>` URL fragment 链接仍兼容（不会发送给服务器，页面读取后立即清掉地址栏 hash）。之后每个请求依次校验 Host → Origin → 连接密钥 / Cookie → 页面令牌；配置密钥后本机 / 局域网 / 公网统一校验，禁用、删除或重新生成密钥后下一个请求即返回 401（fail-closed）。执行页提供「退出」按钮，可随时结束当前浏览器的连接并回到登录遮罩重新连接。
 - **托管**：控制台只记录意图 `executionService: on/off`；桥接监管器在配置端口拉起执行服务、崩溃按 1s→30s 退避重启、端口变化时重启，状态发布在 `execution-service.json`。
 
 ### 2.5 远程隧道控制原理
@@ -204,7 +204,7 @@ Grok Build ◀──POST /agent.v1.AgentService/RunSSE────── 桥接
 - **三层安全闸**：① 控制台只在「访问控制已启用 + 至少一个启用的连接密钥（`armed`）+ 执行服务运行 + cloudflared 可用」时允许开启；② 监管器 reconcile 再校验一次，并用回环 `/healthz` 确认执行服务健康，不健康就等待、不拉起；③ 执行服务只在 `armed` 时把 `executionRemoteUrl` 的 https origin 精确加入 Host / Origin 白名单（拒绝 `Origin: null` 与其它域名，非回环 `/healthz` 只回 `{ok:true}`）。
 - **单一真相源 `executionRemoteUrl`**：托管隧道开启期间由监管器回填——快速隧道从 cloudflared 日志抓到随机地址，固定域名写入 `https://<hostname>`，控制台输入框只读。执行服务的远程放行、二维码、链接与页头按钮都只读这一个字段；停止隧道时清空自动回填值，手填的外部入口保留。
 - **生命周期**：配置签名（provider | hostname | configPath | binary | 端口 | Token 摘要 | armed）变化即停旧起新；崩溃按 1s→30s 退避重启；关闭访问控制、禁用或删除全部密钥会自动停隧道。cloudflared 以 `--no-autoupdate`、参数数组方式拉起；快速隧道重启换地址后，二维码与链接自动更新。
-- **地址变化邮件通知（`lib/mail-notify.js`）**：快速隧道首次分配地址与每次换址时，监管器用本机 `curl` + SMTP 把新地址发到用户邮箱（465 隐式 TLS / 其它端口 STARTTLS；授权码存 0600 独立文件、经 stdin 传给 curl）；10 分钟冷却窗口内只补发最新地址，邮件只含裸地址与新旧地址/时间/重启次数，不含连接密钥；固定域名不发送。
+- **地址变化邮件通知（`lib/mail-notify.js`）**：快速隧道首次分配地址与每次换址时，监管器用本机 `curl` + SMTP 把新地址发到用户邮箱（465 隐式 TLS / 其它端口 STARTTLS；授权码存 0600 独立文件、经 stdin 传给 curl）；10 分钟冷却窗口内只补发最新地址（仅约束崩溃/超时自动重启，手动重启控制台 / 隧道 / 执行服务或端口、配置变更会绕过冷却立即通知），邮件只含裸地址与新旧地址/时间/重启次数，不含连接密钥；固定域名不发送。
 - **多机识别**：`hostLabel`（留空回退 `os.hostname()`）用于控制台页头徽标、浏览器标签页标题、手机执行页顶部徽标，以及地址变化/测试邮件的主题与正文（`主机：名称（系统主机名）`），多台电脑各自保存在本机设置中；快速隧道启动 45 秒未取得地址会自动结束进程并按崩溃退避重启。
 - **cloudflared 获取**：`CURSOR_BRIDGE_CLOUDFLARED` 环境变量 → `executionTunnelBinary` 设置 → `<config>/tools/cloudflared`（控制台一键下载）→ `PATH`。一键下载从 GitHub Release API 取当前平台资产，必须取得 `digest: sha256:…` 并校验通过，安全解包、`--version` 探测后原子落盘（0700）。
 - **安全边界**：TLS 在 Cloudflare 边缘终止，Cloudflare 可见明文（已接受的取舍）；代理节点只见加密隧道。控制台始终只监听 `127.0.0.1`，密钥与隧道的管理只在控制台进行。
