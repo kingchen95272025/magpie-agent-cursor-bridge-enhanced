@@ -1004,9 +1004,8 @@ body.cx-fullscreen-open { overflow: hidden; }
 
   .cx-active { padding: 4px 0 12px; border-bottom: 0; }
   .cx-active-head { padding: 8px 18px 8px; font-size: 12px; }
-  .cx-active-list { flex-direction: row; overflow-x: auto; max-height: none; gap: 10px; padding: 2px 14px 6px; scrollbar-width: none; scroll-snap-type: x mandatory; }
-  .cx-active-list::-webkit-scrollbar { display: none; }
-  .cx-active-item { flex: 0 0 232px; width: 232px; scroll-snap-align: start; padding: 12px 13px; border-radius: 16px; background: var(--cx-card); border: 1px solid var(--line); box-shadow: var(--sh-card); }
+  .cx-active-list { flex-direction: column; overflow: visible; max-height: none; gap: 8px; padding: 2px 12px 8px; }
+  .cx-active-item { flex: none; width: 100%; padding: 12px 13px; border-radius: 16px; background: var(--cx-card); border: 1px solid var(--line); box-shadow: var(--sh-card); }
   .cx-active-item[data-selected="1"] { border-color: var(--cx-accent-line); background: var(--cx-accent-wash); box-shadow: none; }
   .cx-active-name { -webkit-line-clamp: 1; white-space: nowrap; font-size: 13px; }
   .cx-active-meta { padding-left: 14px; margin-top: 4px; font-size: 11.5px; }
@@ -1675,7 +1674,6 @@ html[data-zoom-tight="1"] .cx-project-handle,
 html[data-zoom-tight="1"] .cx-project-add { display: none; }
 html[data-zoom-tight="1"] .cx-filter-pills { flex-wrap: wrap; overflow-x: visible; }
 html[data-zoom-tight="1"] .cx-filter-pill { flex: 1 1 auto; }
-html[data-zoom-tight="1"] .cx-active-item { flex: 0 0 min(232px, calc(100vw / var(--cx-zoom, 1) - 28px)); width: min(232px, calc(100vw / var(--cx-zoom, 1) - 28px)); }
 html[data-zoom-tight="1"] .cx-composer-summary .cx-summary-pill { display: inline-block; line-height: 26px; }
 html[data-zoom-tight="1"] .cx-new-session-btn,
 html[data-zoom-tight="1"] .cx-new-group-btn { white-space: nowrap; }
