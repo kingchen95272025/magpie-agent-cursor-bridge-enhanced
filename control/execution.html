@@ -58,7 +58,13 @@
       <div class="cx-active-list" id="activeList"></div>
     </section>
     <div class="cx-side-section-row"><span class="cx-side-title">项目与会话<span class="cx-side-count" id="sessionCount"></span></span></div>
-    <nav class="cx-session-list" id="sessionList" aria-label="按项目分组的主会话"></nav>
+    <nav class="cx-session-list" id="sessionList" aria-label="按项目分组的主会话" aria-busy="true">
+      <div class="cx-list-skeleton" id="listSkeleton" aria-hidden="true">
+        <div class="cx-skeleton-card"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div>
+        <div class="cx-skeleton-card"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div>
+        <div class="cx-skeleton-card"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div>
+      </div>
+    </nav>
     <p class="cx-side-empty" id="sessionEmpty" hidden>暂无会话</p>
     <div class="cx-side-foot">活跃会话置顶 · 项目可钉住/拖动/分组 · 每项目默认 5 个会话 · 点击「加载更多」取更多 · 只读 bridge.db</div>
     <div class="cx-side-resize" id="sidebarResize" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="260" aria-valuemax="560" aria-valuenow="294" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>

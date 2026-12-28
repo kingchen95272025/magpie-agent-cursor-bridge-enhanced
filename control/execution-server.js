@@ -13,6 +13,7 @@ import {readExecutionTotpStore, totpFingerprintFor, verifyExecutionTotp} from '.
 import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, readExecutionWorkspace, executionEtag, deleteExecutionConversations} from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
+import {version} from '../version.js';
 
 // Standalone HTTP service for the 执行过程（实时） page.
 //
@@ -531,7 +532,11 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     const want = Buffer.from(token);
     return got.length === want.length && timingSafeEqual(got, want);
   };
-  const pageHtml = () => fs.readFileSync(path.join(here, 'execution.html'), 'utf8');
+  // The manifest link carries the plugin version so an installed PWA re-fetches
+  // a fresh manifest after each release (the old theme_color stays cached in
+  // the browser/installed app until the manifest URL changes).
+  const pageHtml = () => fs.readFileSync(path.join(here, 'execution.html'), 'utf8')
+    .replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?v=${encodeURIComponent(version)}"`);
 
   const sha256 = (value) => createHash('sha256').update(String(value), 'utf8').digest();
   // v2 binds the cookie to the key's current TOTP binding state (fingerprint):

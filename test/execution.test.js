@@ -8,6 +8,7 @@ import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import platform from '../lib/platform.js';
+import {version as appVersion} from '../version.js';
 import {createExecutionServer, executionAllowedHosts, readWorkspacePreview, listWorkspaceEntries} from '../control/execution-server.js';
 import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE} from '../control/execution-ui-settings.js';
 import {AGENT_MODES} from '../control/agent-host.js';
@@ -586,9 +587,10 @@ test('standalone execution server serves the page and state API on its own port'
   assert.doesNotMatch(page.body, /__CONTROL_TOKEN__|__CONTROL_PORT__/);
   assert.doesNotMatch(page.body, /__BRIDGE_TOKEN__/);
   assert.match(page.body, /src="execution-ui\.js"/);
-  assert.match(page.body, /rel="manifest" href="\/manifest\.webmanifest"/);
+  assert.match(page.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}"`));
   assert.match(page.body, /<meta name="theme-color" content="#FFFFFF">/);
   assert.doesNotMatch(page.body, /name="theme-color"[^>]*#2B5BFF/i);
+  assert.match(page.body, /id="listSkeleton"/);
   assert.doesNotMatch(page.body, /backLink|实时执行过程监控页/);
   for (const pathname of ['/execution.html', '/execution', '/index.html']) {
     assert.equal((await request(port, {path: pathname})).status, 200, `page alias: ${pathname}`);
@@ -624,6 +626,10 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(sw.status, 200);
   assert.match(sw.headers['content-type'], /javascript/);
   assert.match(sw.body, /addEventListener\('fetch'/);
+  assert.match(sw.body, /remote-shell-v2/);
+  const versionedManifest = await request(port, {path: `/manifest.webmanifest?v=${appVersion}`});
+  assert.equal(versionedManifest.status, 200, 'versioned manifest URL is served');
+  assert.equal(JSON.parse(versionedManifest.body).theme_color, '#FFFFFF');
   assert.equal((await request(port, {path: '/api/unknown'})).status, 403, 'unknown API paths stay behind the token');
 
   const evilHost = await request(port, {path: '/', headers: {host: 'evil.example'}});
@@ -2195,15 +2201,33 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-top-right \{ order: 6; margin-left: auto;/);
   assert.match(css, /\.cx-mode-badge \{ order: 4;/);
   assert.match(css, /\.cx-switch-main \{ order: 5;/);
-  // 手机一级页头部：退出连接与返回/主题同列首行（不再独占一行），次行才是全部收起/跟随活跃
-  assert.match(css, /\.cx-side-brand \{ order: 1; flex: 1 1 calc\(100% - 114px\); \}/);
+  // 手机一级页头部：退出连接/主题紧跟主机名，关闭按钮单独靠右（留白防误触），次行才是全部收起/跟随活跃
+  assert.match(css, /\.cx-side-brand \{ order: 1; flex: 0 1 auto; \}/);
   assert.match(css, /\.cx-side-logout \{ order: 2; \}/);
-  assert.match(css, /\.cx-close-list \{ order: 3; \}/);
-  assert.match(css, /\.cx-side-theme-toggle \{ order: 4; \}/);
+  assert.match(css, /\.cx-side-theme-toggle \{ order: 3; \}/);
+  assert.match(css, /\.cx-close-list \{ order: 4; margin-left: auto; \}/);
   assert.match(css, /\.cx-side-head::after \{ content: ""; display: block; flex-basis: 100%; height: 0; order: 5; \}/);
   assert.match(css, /\.cx-collapse-all \{ order: 6; \}/);
   assert.match(css, /\.cx-follow \{ order: 7; \}/);
   assert.match(css, /\.cx-side-display-toggle \{ order: 8; \}/);
+  // 页面切换过渡与加载反馈
+  assert.match(css, /@keyframes cx-pane-in-right/);
+  assert.match(css, /@keyframes cx-pane-in-left/);
+  assert.match(css, /@keyframes cx-trace-in/);
+  assert.match(css, /\.cx-detail-loading \{/);
+  assert.match(css, /\.cx-skeleton-line \{/);
+  assert.match(css, /\.cx-app\[data-pane="detail"\] \.cx-main \{ animation: cx-pane-in-right/);
+  // 全面屏返回手势：页面历史与浮层返回栈
+  assert.match(script, /function handlePopState/);
+  assert.match(script, /addEventListener\('popstate', handlePopState\)/);
+  assert.match(script, /history\.pushState/);
+  assert.match(script, /function renderDetailLoading/);
+  assert.match(script, /function trackOverlayOpen/);
+  assert.match(script, /function trackOverlayClosed/);
+  assert.match(script, /trackOverlayOpen\('fileViewer', closeFileViewer\)/);
+  assert.match(script, /trackOverlayOpen\('newSessionModal', closeNewSession\)/);
+  assert.match(script, /trackOverlayOpen\('displaySettingsModal', closeDisplaySettings\)/);
+  assert.match(script, /cx-trace-enter/);
   assert.match(css, /\.cx-summary-title \{ display: none; \}/);
   assert.match(css, /\.cx-task\.is-located \{ animation: cx-task-locate/);
   assert.match(css, /\.cx-task-go \{ padding: 5px 12px; font-size: 12px; line-height: 1\.3; \}/);

@@ -1312,13 +1312,13 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-card > summary .cx-chevron svg { width: 13px; height: 13px; }
   .cx-todo-progress { margin: 12px 14px 0; }
 
-  /* 5) 手机一级页头部：第一行「大标题 + 退出连接/返回/主题按钮」，第二行「全部收起 + 跟随活跃」 */
+  /* 5) 手机一级页头部：第一行「大标题 + 退出连接/主题（紧跟主机名）+ 返回按钮（最右）」，第二行「全部收起 + 跟随活跃」 */
   .cx-side-head { display: flex; flex-wrap: wrap; column-gap: 6px; row-gap: 8px; align-items: center; justify-content: flex-start; }
   .cx-side-title { order: 1; flex: 1 1 auto; }
   .cx-side-head-actions { display: contents; }
   .cx-side-logout { order: 2; }
-  .cx-close-list { order: 3; }
-  .cx-side-theme-toggle { order: 4; }
+  .cx-side-theme-toggle { order: 3; }
+  .cx-close-list { order: 4; margin-left: auto; }
   .cx-side-head::after { content: ""; display: block; flex-basis: 100%; height: 0; order: 5; }
   .cx-collapse-all { order: 6; }
   .cx-follow { order: 7; }
@@ -1478,18 +1478,18 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-app { padding: 0; gap: 0; }
   .cx-stream { padding: 12px 12px calc(var(--cx-composer-h, 140px) + 18px); }
 
-  /* 手机一级页头部：品牌大标题 + 副标；首行右侧「退出连接/返回/主题」，次行「全部收起 + 跟随活跃」 */
+  /* 手机一级页头部：品牌大标题 + 副标；首行「品牌（含主机名）+ 退出连接/主题（紧跟主机名）+ 返回按钮（最右，留白防误触）」，次行「全部收起 + 跟随活跃 + 显示设置」 */
   .cx-side-head { padding: calc((12px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)) 16px 10px; column-gap: 6px; row-gap: 8px; align-items: center; }
-  /* 首行预留 3 个 32px 图标按钮 + 3 个 6px 间距（114px），退出连接与返回/主题同列，不再独占一行 */
-  .cx-side-brand { order: 1; flex: 1 1 calc(100% - 114px); }
+  /* 品牌区按内容宽度收缩（不再撑满）：退出连接与主题按钮紧随主机名胶囊之后；关闭按钮 margin-left:auto 单独靠右，避免相邻误触 */
+  .cx-side-brand { order: 1; flex: 0 1 auto; }
   .cx-side-brand-line { gap: 6px; }
   .cx-brand-name { font-size: 22px; font-weight: 800; letter-spacing: -.02em; }
   .cx-beta-tag { height: 18px; font-size: 10px; }
   .cx-brand-sub { font-size: 11.5px; }
   .cx-side-head-actions { display: contents; }
   .cx-side-logout { order: 2; }
-  .cx-close-list { order: 3; }
-  .cx-side-theme-toggle { order: 4; }
+  .cx-side-theme-toggle { order: 3; }
+  .cx-close-list { order: 4; margin-left: auto; }
   .cx-side-head::after { content: ""; display: block; flex-basis: 100%; height: 0; order: 5; }
   .cx-collapse-all { order: 6; }
   .cx-follow { order: 7; }
@@ -1667,7 +1667,8 @@ html[data-zoom-ultra="1"] .cx-modal-foot { flex-wrap: wrap; }
 html[data-zoom-ultra="1"] .cx-modal-foot .cx-btn { flex: 1 1 100%; }
 
 /* 紧凑分层（手机与桌面紧凑侧栏共用）：侧栏头部与列表按行整齐排布，避免高倍率下按钮散落、项目行被挤压 */
-html[data-zoom-tight="1"] .cx-side-brand { flex: 1 1 100%; }
+html[data-zoom-tight="1"] .cx-side-brand { flex: 1 1 auto; min-width: 0; }
+html[data-zoom-tight="1"] .cx-side-brand-line { flex-wrap: wrap; row-gap: 4px; }
 html[data-zoom-tight="1"] .cx-side-brand-line .cx-host-tag { display: none; }
 html[data-zoom-tight="1"] .cx-side-display-toggle { order: 8; }
 html[data-zoom-tight="1"] .cx-session-title { text-overflow: ellipsis; }
@@ -1713,4 +1714,34 @@ html[data-zoom-ultra="1"] .cx-new-group-btn { width: 100%; flex: 1 1 auto; }
 @media (max-width: 860px) {
   .cx-range { height: 42px; }
   .cx-range-value { font-size: 14px; }
+}
+
+/* ---------- 页面切换过渡与加载反馈（骨架屏 / 旋转指示） ---------- */
+@keyframes cx-pane-in-right { from { opacity: 0; transform: translate3d(18px, 0, 0); } to { opacity: 1; transform: none; } }
+@keyframes cx-pane-in-left { from { opacity: 0; transform: translate3d(-14px, 0, 0); } to { opacity: 1; transform: none; } }
+@keyframes cx-trace-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes cx-skeleton-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+
+@media (max-width: 860px) {
+  .cx-app[data-pane="detail"] .cx-main { animation: cx-pane-in-right .22s cubic-bezier(.2, .7, .3, 1); }
+  .cx-app[data-pane="list"] .cx-sidebar { animation: cx-pane-in-left .22s cubic-bezier(.2, .7, .3, 1); }
+}
+.cx-timeline.cx-trace-enter { animation: cx-trace-in .22s ease-out; }
+
+.cx-list-skeleton { display: flex; flex-direction: column; gap: 8px; padding: 2px 0; }
+.cx-detail-loading { display: flex; flex-direction: column; gap: 12px; padding: 6px 2px; }
+.cx-detail-loading-head { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 12.5px; color: var(--cx-muted); }
+.cx-skeleton-card { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--line); border-radius: 16px; background: var(--cx-card); box-shadow: var(--sh-card); }
+.cx-skeleton-line { height: 12px; border-radius: 6px; background: var(--surface-3); animation: cx-skeleton-pulse 1.3s ease-in-out infinite; }
+.cx-skeleton-line:nth-child(2) { width: 74%; }
+.cx-skeleton-line:nth-child(3) { width: 48%; }
+.cx-empty[data-loading="1"] { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.cx-empty[data-loading="1"]::before { content: ""; flex-shrink: 0; width: 14px; height: 14px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--cx-accent) 24%, transparent); border-top-color: var(--cx-accent); animation: cx-spin .8s linear infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .cx-app[data-pane="detail"] .cx-main,
+  .cx-app[data-pane="list"] .cx-sidebar,
+  .cx-timeline.cx-trace-enter,
+  .cx-skeleton-line,
+  .cx-empty[data-loading="1"]::before { animation: none !important; }
 }

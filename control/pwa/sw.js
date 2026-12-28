@@ -6,7 +6,7 @@
 // data or credentials: only page navigations pass through it, network-first,
 // with the static page shell kept as an offline fallback. The shell contains
 // no secrets or session state (the login gate runs in page script).
-const SHELL_CACHE = 'remote-shell-v1';
+const SHELL_CACHE = 'remote-shell-v2';
 const SHELL_KEY = '/';
 
 self.addEventListener('install', () => {

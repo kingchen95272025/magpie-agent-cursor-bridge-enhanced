@@ -280,11 +280,13 @@
     if (!modal) return;
     updateDisplayControls();
     modal.hidden = false;
+    trackOverlayOpen('displaySettingsModal', closeDisplaySettings);
   }
 
   function closeDisplaySettings() {
     const modal = $('displaySettingsModal');
     if (modal) modal.hidden = true;
+    trackOverlayClosed('displaySettingsModal');
   }
 
   // ---------- formatting ----------
@@ -795,6 +797,7 @@
     queued: false,
     pollTimer: null,
     firstRender: true,
+    detailLoading: false,
     focusReturn: null,
     optionsCache: new Map(),
     askDrafts: new Map(),
@@ -1166,6 +1169,7 @@
     const hashKey = hashAccessKey();
     clearAccessHash();
     if (hashKey) accessFlow.key = hashKey;
+    if (state.pane === 'detail') renderDetailLoading('正在加载会话…');
     try {
       await requestToken(hashKey);
       resetAccessFlow();
@@ -1281,6 +1285,11 @@
       }
       state.error = String(error?.message || error);
       state.tokenStale = Boolean(error?.stale);
+      if (!state.data) {
+        const skeleton = $('listSkeleton');
+        if (skeleton) skeleton.remove();
+        $('sessionList')?.removeAttribute('aria-busy');
+      }
       renderNotice(state.data);
       updateLiveHeader();
     } finally {
@@ -1344,11 +1353,108 @@
     updateCloseListButton();
   }
 
-  function showList() {
+  // ---------- mobile navigation history: system back gesture steps through in-page panes ----------
+  // On phones the list is the primary page; a conversation id is only kept in
+  // the URL while its detail page is open. Every pane change records a history
+  // entry (cxPane / cxConversation / cxDepth) so the system back gesture returns
+  // detail -> list (and between conversations) instead of leaving the page/app.
+  function paneUrlFor(pane = state.pane, conversationId = state.conversation) {
+    const url = new URL(location.href);
+    if (pane === 'detail' && !state.follow && conversationId) url.searchParams.set('conversation', conversationId);
+    else url.searchParams.delete('conversation');
+    return url.href;
+  }
+
+  function paneHistoryState(depth) {
+    const base = history.state && typeof history.state === 'object' ? history.state : {};
+    // Overlay markers belong to overlay entries only; pane entries must never
+    // inherit them (a modal submit can close an overlay and navigate at once).
+    const {cxOverlay, cxOverlayDepth, ...rest} = base;
+    return {
+      ...rest,
+      cxPane: state.pane,
+      cxConversation: state.pane === 'detail' ? (state.conversation || '') : '',
+      cxDepth: Number.isFinite(depth) ? depth : (Number(rest.cxDepth) || 0)
+    };
+  }
+
+  function syncUrl() {
+    try {
+      const next = isMobileView() ? paneHistoryState() : history.state;
+      history.replaceState(next, '', paneUrlFor());
+    } catch { /* history is optional */ }
+  }
+
+  function pushPaneHistory() {
+    try {
+      const histOverlayDepth = Math.max(0, Number(history.state?.cxOverlayDepth) || 0);
+      const staleOverlay = histOverlayDepth > overlays.length;
+      const depth = (Number(history.state?.cxDepth) || 0) + (staleOverlay ? 0 : 1);
+      const next = paneHistoryState(depth);
+      // An overlay entry that was just closed (e.g. modal submitted) is reused
+      // for the new pane entry instead of pushing on top of a dead entry.
+      if (staleOverlay) history.replaceState(next, '', paneUrlFor());
+      else history.pushState(next, '', paneUrlFor());
+    } catch { /* history is optional */ }
+  }
+
+  // ---------- overlay back stack: system back closes the topmost overlay first ----------
+  // Every dialog / full-screen viewer / popover calls trackOverlayOpen while it is
+  // visible. Opening pushes one history entry (cxOverlay / cxOverlayDepth); the
+  // system back gesture then closes the top overlay instead of leaving the page.
+  const overlays = [];
+  let overlayClosingFromHistory = false;
+  let overlayReconcileScheduled = false;
+  let overlayReconcilePending = false;
+
+  function trackOverlayOpen(id, close) {
+    if (overlays.some((entry) => entry.id === id)) return;
+    overlays.push({id, close});
+    if (!isMobileView()) return;
+    try {
+      const base = history.state && typeof history.state === 'object' ? history.state : {};
+      const histDepth = Math.max(0, Number(base.cxOverlayDepth) || 0);
+      const nextState = {...base, cxOverlay: id, cxOverlayDepth: overlays.length};
+      // Reuse the current entry when it already sits at this overlay depth
+      // (e.g. a menu closes and a modal opens within the same gesture).
+      if (histDepth === overlays.length) history.replaceState(nextState, '', location.href);
+      else history.pushState(nextState, '', location.href);
+    } catch { /* history is optional */ }
+  }
+
+  function trackOverlayClosed(id) {
+    const index = overlays.findIndex((entry) => entry.id === id);
+    if (index < 0) return;
+    overlays.splice(index, 1);
+    if (!isMobileView() || overlayClosingFromHistory) return;
+    scheduleOverlayReconcile();
+  }
+
+  function scheduleOverlayReconcile() {
+    if (overlayReconcileScheduled) return;
+    overlayReconcileScheduled = true;
+    Promise.resolve().then(() => {
+      overlayReconcileScheduled = false;
+      if (!isMobileView() || overlayClosingFromHistory) return;
+      try {
+        const histDepth = Math.max(0, Number(history.state?.cxOverlayDepth) || 0);
+        if (histDepth > overlays.length) {
+          overlayReconcilePending = true;
+          history.go(-(histDepth - overlays.length));
+        }
+      } catch { /* history is optional */ }
+    });
+  }
+
+  function rememberDetailScroll() {
     // Remember where the reader was in the detail page so "返回会话" restores it.
     if (state.pane === 'detail') {
       try { state.detailScroll = window.scrollY || document.documentElement.scrollTop || 0; } catch { state.detailScroll = 0; }
     }
+  }
+
+  function showListInternal() {
+    rememberDetailScroll();
     state.pane = 'list';
     applyPane();
     syncUrl();
@@ -1356,13 +1462,28 @@
     scheduleJump();
   }
 
+  function showList() {
+    // Return all the way to the base list entry so one more back gesture from
+    // the list leaves the page (instead of stepping through stacked details).
+    if (isMobileView() && history.state?.cxPane === 'detail') {
+      const depth = Number(history.state.cxDepth) || 0;
+      if (depth > 0) {
+        try { history.go(-depth); return; } catch { /* fall back to direct switch */ }
+      }
+    }
+    showListInternal();
+  }
+
   function resumeDetail() {
     const conversationId = closeListTarget();
     if (!conversationId) return;
+    const fromList = state.pane === 'list';
     state.conversation = conversationId;
     state.pane = 'detail';
+    if (!state.data || state.data.selected !== conversationId) renderDetailLoading('正在加载会话…');
     applyPane();
-    syncUrl();
+    if (isMobileView() && fromList) pushPaneHistory();
+    else syncUrl();
     const top = Number(state.detailScroll) || 0;
     requestAnimationFrame(() => {
       try { window.scrollTo({top, behavior: 'auto'}); } catch { window.scrollTo(0, top); }
@@ -1376,6 +1497,8 @@
     const current = state.data?.selected;
     const enteringDetail = state.pane !== 'detail';
     if (conversationId === current && !state.follow && !enteringDetail) return;
+    const previous = state.conversation;
+    const needsLoad = !state.data || current !== conversationId;
     state.follow = false;
     state.conversation = conversationId;
     state.etag = '';
@@ -1389,15 +1512,90 @@
         }
       : null;
     state.pane = 'detail';
+    if (needsLoad) renderDetailLoading('正在加载会话…');
     applyPane();
     const follow = $('followToggle');
     if (follow) follow.checked = false;
-    syncUrl();
+    if (isMobileView() && (enteringDetail || conversationId !== previous)) pushPaneHistory();
+    else syncUrl();
     pollSoon();
     if (isMobileView()) {
       try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
     }
     if (isCompactMode()) closeCompactSidebar();
+  }
+
+  function applyDetailFromHistory(conversationId) {
+    let id = String(conversationId || '');
+    if (!id || !CONVERSATION_ID.test(id)) {
+      try { id = new URLSearchParams(location.search).get('conversation') || ''; } catch { id = ''; }
+    }
+    if (!id || !CONVERSATION_ID.test(id)) { showListInternal(); return; }
+    const changed = !state.data || state.data.selected !== id;
+    state.follow = false;
+    const follow = $('followToggle');
+    if (follow) follow.checked = false;
+    state.conversation = id;
+    state.pane = 'detail';
+    if (changed) {
+      state.etag = '';
+      state.firstRender = true;
+      state.detailScroll = 0;
+      renderDetailLoading('正在加载会话…');
+    }
+    applyPane();
+    syncUrl();
+    pollSoon();
+    if (changed) {
+      try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
+    }
+    if (isCompactMode()) closeCompactSidebar();
+  }
+
+  function handlePopState(event) {
+    if (!isMobileView()) return;
+    const st = event.state && typeof event.state === 'object' ? event.state : {};
+    const wantOverlayDepth = Math.max(0, Number(st.cxOverlayDepth) || 0);
+    if (overlayReconcilePending) {
+      overlayReconcilePending = false;
+      // A UI close already removed the overlay(s); this traversal only drops
+      // their history entries, so the pane below must stay untouched.
+      if (overlays.length === wantOverlayDepth) return;
+    }
+    if (overlays.length > wantOverlayDepth) {
+      overlayClosingFromHistory = true;
+      let refused = false;
+      try {
+        while (overlays.length > wantOverlayDepth) {
+          const top = overlays[overlays.length - 1];
+          const before = overlays.length;
+          try { top.close?.(); } catch { /* ignore */ }
+          if (overlays.length === before) { refused = true; break; }
+        }
+      } finally {
+        overlayClosingFromHistory = false;
+      }
+      if (refused) {
+        // The overlay refused to close (e.g. an in-flight submit): put the
+        // history entry back so the stack and history stay aligned.
+        try {
+          const top = overlays[overlays.length - 1];
+          history.pushState({...st, cxOverlay: top ? top.id : '', cxOverlayDepth: overlays.length}, '', location.href);
+        } catch { /* ignore */ }
+        return;
+      }
+      const paneSame = (st.cxPane === 'list' && state.pane === 'list')
+        || (st.cxPane === 'detail' && state.pane === 'detail' && String(st.cxConversation || '') === String(state.conversation || ''));
+      if (paneSame || !st.cxPane) return;
+    } else if (wantOverlayDepth > overlays.length) {
+      // Forward navigation into a stale overlay entry: normalize it to the real stack.
+      try {
+        const top = overlays[overlays.length - 1];
+        history.replaceState({...st, cxOverlay: top ? top.id : '', cxOverlayDepth: overlays.length}, '', location.href);
+      } catch { /* ignore */ }
+    }
+    if (st.cxPane === 'detail') { applyDetailFromHistory(String(st.cxConversation || '')); return; }
+    if (st.cxPane === 'list') showListInternal();
   }
 
   // From a subagent, returning to its main conversation should land on the
@@ -1412,17 +1610,6 @@
     });
   }
 
-  function syncUrl() {
-    try {
-      const url = new URL(location.href);
-      // On phones the list is the primary page; a conversation id is only kept
-      // in the URL while its detail page is open.
-      if (state.pane === 'detail' && !state.follow && state.conversation) url.searchParams.set('conversation', state.conversation);
-      else url.searchParams.delete('conversation');
-      history.replaceState(history.state, '', url.href);
-    } catch { /* history is optional */ }
-  }
-
   function initLocationState() {
     try {
       const value = new URLSearchParams(location.search).get('conversation');
@@ -1435,6 +1622,22 @@
       }
     } catch { /* keep defaults */ }
     applyPane();
+    initPaneHistory();
+  }
+
+  function initPaneHistory() {
+    if (!isMobileView()) return;
+    try {
+      const base = history.state && typeof history.state === 'object' ? history.state : {};
+      if (state.pane === 'detail' && state.conversation) {
+        // Deep link: keep the list as the base entry and push the detail on
+        // top, so the back gesture returns to the list instead of exiting.
+        history.replaceState({...base, cxPane: 'list', cxConversation: '', cxDepth: 0}, '', paneUrlFor('list', ''));
+        pushPaneHistory();
+      } else {
+        history.replaceState({...base, cxPane: 'list', cxConversation: '', cxDepth: 0}, '', paneUrlFor());
+      }
+    } catch { /* history is optional */ }
   }
 
   const SIDEBAR_STORAGE = 'bridge-execution-sidebar';
@@ -2633,6 +2836,7 @@
     selectPicker.trigger = null;
     selectPicker.select = null;
     document.body.classList.remove('cx-picker-open');
+    trackOverlayClosed('selectPicker');
     if (trigger) {
       trigger.setAttribute('aria-expanded', '0');
       if (restoreFocus) {
@@ -2731,6 +2935,7 @@
     selectPicker.layer.hidden = false;
     document.body.classList.add('cx-picker-open');
     trigger.setAttribute('aria-expanded', '1');
+    trackOverlayOpen('selectPicker', () => closeSelectPicker());
     positionSelectPicker();
     let selectedPosition = selectPicker.items.findIndex((button) => button.dataset.selected === '1');
     if (selectedPosition < 0 || selectPicker.items[selectedPosition]?.disabled) {
@@ -2954,6 +3159,13 @@
     if (pct) pct.textContent = info.hasTrace && info.limit ? contextPctText(info.pct) : '—';
   }
 
+  function closeUsagePop() {
+    const pop = $('composerUsagePop');
+    if (!pop || pop.hidden) return;
+    pop.hidden = true;
+    trackOverlayClosed('composerUsagePop');
+  }
+
   function updateComposerUsage(trace = null) {
     const info = composerUsageInfo(trace);
     const ring = $('composerUsage');
@@ -3049,12 +3261,14 @@
     closeSelectPicker();
     modal.hidden = false;
     renderComposerSettings();
+    trackOverlayOpen('composerSettingsModal', closeComposerSettings);
   }
 
   function closeComposerSettings() {
     closeSelectPicker();
     const modal = $('composerSettingsModal');
     if (modal) modal.hidden = true;
+    trackOverlayClosed('composerSettingsModal');
     updateComposerUsage();
   }
 
@@ -3137,8 +3351,7 @@
     if (!overlay || !input) return;
     closeSelectPicker();
     state.fullscreenMode = mode;
-    const pop = $('composerUsagePop');
-    if (pop) pop.hidden = true;
+    closeUsagePop();
     composerSlash?.close();
     newSessionSlash?.close();
     composerMention?.close();
@@ -3165,6 +3378,7 @@
     updateFullscreenAction();
     overlay.hidden = false;
     document.body.classList.add('cx-fullscreen-open');
+    trackOverlayOpen('composerFullscreen', () => closeFullscreenInput());
     composerFullscreenSlash?.close();
     composerFullscreenMention?.close();
     setTimeout(() => input.focus(), 30);
@@ -3207,6 +3421,7 @@
     composerFullscreenMention?.close();
     overlay.hidden = true;
     document.body.classList.remove('cx-fullscreen-open');
+    trackOverlayClosed('composerFullscreen');
     if (state.fullscreenMode === 'queue') renderComposerQueue();
   }
 
@@ -3507,8 +3722,8 @@
       closeComposerSettings();
       closeFullscreenInput({sync: false});
       closeSelectPicker();
-      const pop = $('composerUsagePop');
-      if (pop) pop.hidden = true;
+      closeUsagePop();
+
     }
     applyComposerCollapsed();
     renderComposerQueue();
@@ -3549,8 +3764,8 @@
       composerMention?.close();
       closeComposerSettings();
       closeFullscreenInput({sync: false});
-      const pop = $('composerUsagePop');
-      if (pop) pop.hidden = true;
+      closeUsagePop();
+
       return;
     }
     ensureComposerControls(context);
@@ -3738,11 +3953,13 @@
     if (!menu) return;
     renderWorkspaceMenu(useQuery);
     menu.hidden = false;
+    trackOverlayOpen('newSessionWorkspaceMenu', closeWorkspaceMenu);
   }
 
   function closeWorkspaceMenu() {
     const menu = $('newSessionWorkspaceMenu');
     if (menu) menu.hidden = true;
+    trackOverlayClosed('newSessionWorkspaceMenu');
   }
 
   function chooseWorkspace(workspace) {
@@ -3877,6 +4094,7 @@
     closeSelectPicker();
     state.fullscreenMode = 'composer';
     modal.hidden = false;
+    trackOverlayOpen('newSessionModal', closeNewSession);
     fillNewSessionWorkspaces();
     renderNewSessionModes(FALLBACK_MODES);
     const modelSelect = $('newSessionModel');
@@ -3930,6 +4148,7 @@
     state.fullscreenMode = 'composer';
     const modal = $('newSessionModal');
     if (modal) modal.hidden = true;
+    trackOverlayClosed('newSessionModal');
   }
 
   async function submitNewSession() {
@@ -3988,6 +4207,8 @@
 
   function openPendingConversation(conversationId) {
     if (!conversationId) return;
+    const fromList = state.pane === 'list';
+    const previous = state.conversation;
     state.follow = false;
     const follow = $('followToggle');
     if (follow) follow.checked = false;
@@ -3999,8 +4220,10 @@
     state.pane = 'detail';
     state.pendingConversation = conversationId;
     state.pendingStarted = Date.now();
+    renderDetailLoading('正在创建新会话…');
     applyPane();
-    syncUrl();
+    if (isMobileView() && (fromList || conversationId !== previous)) pushPaneHistory();
+    else syncUrl();
     pollSoon();
     try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
   }
@@ -4035,6 +4258,8 @@
     }
     hideTrace();
     showEmpty('正在创建新会话并等待执行数据…');
+    const emptyBox = $('empty');
+    if (emptyBox) emptyBox.dataset.loading = '1';
     const liveText = $('liveText');
     if (liveText) liveText.textContent = '启动中…';
     const liveDot = $('liveDot');
@@ -5090,6 +5315,7 @@ ${session.projectName}` : ''}`;
     if (!projectMenuUi.layer || projectMenuUi.layer.hidden) return;
     projectMenuUi.layer.hidden = true;
     projectMenuUi.panel.textContent = '';
+    trackOverlayClosed('projectMenu');
   }
 
   function openSidebarMenu(items, anchor) {
@@ -5116,6 +5342,7 @@ ${session.projectName}` : ''}`;
       panel.append(button);
     }
     projectMenuUi.layer.hidden = false;
+    trackOverlayOpen('projectMenu', closeProjectMenu);
     const z = displayTotalZoom();
     const visual = anchor?.getBoundingClientRect?.();
     const rect = visual
@@ -5217,6 +5444,7 @@ ${session.projectName}` : ''}`;
     if (error) { error.hidden = true; error.textContent = ''; }
     renderProjectGroupProjectList();
     modal.hidden = false;
+    trackOverlayOpen('projectGroupModal', closeProjectGroupModal);
     setTimeout(() => nameInput?.focus(), 20);
   }
 
@@ -5225,6 +5453,7 @@ ${session.projectName}` : ''}`;
     if (modal) modal.hidden = true;
     const error = $('projectGroupError');
     if (error) { error.hidden = true; error.textContent = ''; }
+    trackOverlayClosed('projectGroupModal');
   }
 
   function submitProjectGroupModal() {
@@ -5293,6 +5522,7 @@ ${session.projectName}` : ''}`;
     const cancel = $('confirmCancel');
     if (cancel) cancel.disabled = false;
     modal.hidden = false;
+    trackOverlayOpen('confirmModal', closeConfirmDialog);
     setTimeout(() => $('confirmCancel')?.focus(), 20);
   }
 
@@ -5301,6 +5531,7 @@ ${session.projectName}` : ''}`;
     const modal = $('confirmModal');
     if (modal) modal.hidden = true;
     confirmUi.action = null;
+    trackOverlayClosed('confirmModal');
   }
 
   async function submitConfirmDialog() {
@@ -5318,6 +5549,7 @@ ${session.projectName}` : ''}`;
       confirmUi.action = null;
       const modal = $('confirmModal');
       if (modal) modal.hidden = true;
+      trackOverlayClosed('confirmModal');
     } catch (error) {
       confirmUi.busy = false;
       if (errorNode) {
@@ -5925,6 +6157,7 @@ ${session.projectName}` : ''}`;
     state.sessionsKey = signature;
     const list = $('sessionList');
     const prevTop = list.scrollTop;
+    list.removeAttribute('aria-busy');
     list.textContent = '';
     const nowMs = Date.now() + state.clockOffset;
     const groups = state.projectLayout?.groups || [];
@@ -6966,6 +7199,7 @@ ${session.projectName}` : ''}`;
     const body = $('fileViewerBody');
     if (body) body.textContent = '';
     state.fileViewer = null;
+    trackOverlayClosed('fileViewer');
   }
 
   function renderFileViewer() {
@@ -7106,6 +7340,7 @@ ${session.projectName}` : ''}`;
     renderFileViewer();
     viewer.hidden = false;
     document.body.classList.add('cx-file-viewer-open');
+    trackOverlayOpen('fileViewer', closeFileViewer);
     return view.seq;
   }
 
@@ -8365,7 +8600,7 @@ ${session.projectName}` : ''}`;
     latestButton.title = '回到最新（拖动可移动位置）';
     const trace = state.data?.trace;
     const listPage = isMobileView() && state.pane === 'list';
-    if (!trace || listPage) {
+    if (!trace || listPage || state.detailLoading) {
       topButton.hidden = true;
       latestButton.hidden = true;
       return;
@@ -8427,9 +8662,60 @@ ${session.projectName}` : ''}`;
     for (const details of timeline.querySelectorAll('details[data-fold][open]')) hydrate(details);
   }
 
+  // Loading skeleton for the detail pane while a conversation switch is in
+  // flight; render() replaces it as soon as real trace data arrives.
+  function renderDetailLoading(message = '正在加载会话…') {
+    const timeline = $('timeline');
+    if (!timeline) return;
+    state.detailLoading = true;
+    closeFileViewer();
+    state.folds.clear();
+    const summary = $('summary');
+    if (summary) { summary.hidden = true; summary.textContent = ''; }
+    const bar = $('subagentBar');
+    if (bar) { bar.hidden = true; bar.textContent = ''; }
+    const emptyBox = $('empty');
+    if (emptyBox) { emptyBox.hidden = true; emptyBox.removeAttribute('data-loading'); }
+    const composer = $('composer');
+    if (composer) composer.hidden = true;
+    const crumb = $('crumb');
+    if (crumb) {
+      crumb.textContent = '';
+      crumb.append(el('span', 'cx-crumb-label', '加载中…'));
+    }
+    const badge = $('crumbMode');
+    if (badge) badge.hidden = true;
+    const switchMain = $('switchMain');
+    if (switchMain) switchMain.hidden = true;
+    const fixed = $('fixedTitle');
+    if (fixed) {
+      fixed.hidden = false;
+      fixed.textContent = '加载中…';
+      fixed.title = '';
+    }
+    timeline.textContent = '';
+    const box = el('div', 'cx-detail-loading');
+    box.setAttribute('aria-busy', 'true');
+    const head = el('div', 'cx-detail-loading-head');
+    head.append(spinnerSpan(), el('span', '', message));
+    box.append(head);
+    for (let i = 0; i < 3; i += 1) {
+      const card = el('div', 'cx-skeleton-card');
+      card.append(el('div', 'cx-skeleton-line'), el('div', 'cx-skeleton-line'), el('div', 'cx-skeleton-line'));
+      box.append(card);
+    }
+    timeline.append(box);
+    for (const id of ['jumpTop', 'jumpLatest']) {
+      const button = $(id);
+      if (button) button.hidden = true;
+    }
+    updateLiveHeader();
+  }
+
   function showEmpty(message) {
     const box = $('empty');
     box.hidden = false;
+    box.removeAttribute('data-loading');
     box.textContent = message;
   }
 
@@ -8449,6 +8735,7 @@ ${session.projectName}` : ''}`;
   }
 
   function render(data) {
+    state.detailLoading = false;
     if (renderPendingState(data)) return;
     renderNotice(data);
     renderSessions(data);
@@ -8458,7 +8745,8 @@ ${session.projectName}` : ''}`;
       if (!activeInteractionIds.has(id)) state.answeredInteractions.delete(id);
     }
     const selected = data.selected || '';
-    if (selected !== state.selected) {
+    const conversationChanged = selected !== state.selected;
+    if (conversationChanged) {
       // A different conversation re-applies default folds and user clamps.
       state.selected = selected;
       state.seen.clear();
@@ -8517,6 +8805,12 @@ ${session.projectName}` : ''}`;
     renderAskDock();
     renderComposerQueue();
     renderTimeline(trace);
+    if (conversationChanged) {
+      const timelineNode = $('timeline');
+      timelineNode.classList.remove('cx-trace-enter');
+      void timelineNode.offsetWidth;
+      timelineNode.classList.add('cx-trace-enter');
+    }
     if (askFocus) {
       const formNode = [...document.querySelectorAll('.cx-ask-form, #askDock')].find((node) => (node.dataset.callId || '') === askFocus.callId);
       const field = formNode
@@ -9008,21 +9302,24 @@ ${session.projectName}` : ''}`;
       event.stopPropagation();
       const pop = $('composerUsagePop');
       if (!pop) return;
-      const show = pop.hidden;
-      pop.hidden = !show;
-      if (show) updateComposerUsage();
+      if (pop.hidden) {
+        pop.hidden = false;
+        updateComposerUsage();
+        trackOverlayOpen('composerUsagePop', closeUsagePop);
+      } else {
+        closeUsagePop();
+      }
     });
     document.addEventListener('click', (event) => {
       const pop = $('composerUsagePop');
       if (!pop || pop.hidden) return;
       const ring = $('composerUsage');
       if (pop.contains(event.target) || ring?.contains(event.target)) return;
-      pop.hidden = true;
+      closeUsagePop();
     });
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
-      const pop = $('composerUsagePop');
-      if (pop && !pop.hidden) pop.hidden = true;
+      closeUsagePop();
     });
     $('newSessionModal').addEventListener('keydown', (event) => {
       if (event.defaultPrevented) return;
@@ -9138,6 +9435,7 @@ ${session.projectName}` : ''}`;
     }
 
     setInterval(updateTimers, 250);
+    addEventListener('popstate', handlePopState);
     addEventListener('resize', () => {
       updateCompactMode();
       applySidebarWidth();
