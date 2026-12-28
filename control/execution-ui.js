@@ -65,6 +65,8 @@
   // 与页面顶部玻璃顶栏（--glass 叠在 --bg 上）取同色系，浅色近白、暗黑近卡片深灰，
   // 不再沿用高饱和 accent 蓝，避免安装为网页应用后顶部出现突兀色带。
   const THEME_BAR_COLORS = { light: '#FFFFFF', dark: '#191C24' };
+  // 底部系统导航条（android-navigation-bar-color，支持的壳生效）：浅色白、暗黑跟随页面画布。
+  const THEME_NAV_COLORS = { light: '#FFFFFF', dark: '#101217' };
 
   function explicitTheme() {
     const value = new URLSearchParams(location.search).get('theme');
@@ -99,8 +101,24 @@
     const root = document.documentElement;
     root.dataset.theme = dark ? 'dark' : 'light';
     root.style.colorScheme = dark ? 'dark' : 'light only';
+    const theme = dark ? 'dark' : 'light';
     const barMeta = document.querySelector('meta[name="theme-color"]');
     if (barMeta) barMeta.setAttribute('content', dark ? THEME_BAR_COLORS.dark : THEME_BAR_COLORS.light);
+    const navMeta = document.querySelector('meta[name="android-navigation-bar-color"]');
+    if (navMeta) navMeta.setAttribute('content', dark ? THEME_NAV_COLORS.dark : THEME_NAV_COLORS.light);
+    // Keep the manifest URL in step with the in-page theme so a browser that
+    // re-reads the manifest (theme_color drives status/navigation bars) fetches
+    // the dark or light variant instead of the install-time default.
+    const manifestLink = document.querySelector('link[rel="manifest"]');
+    if (manifestLink) {
+      try {
+        const manifestUrl = new URL(manifestLink.getAttribute('href') || '/manifest.webmanifest', location.href);
+        if (manifestUrl.searchParams.get('theme') !== theme) {
+          manifestUrl.searchParams.set('theme', theme);
+          manifestLink.setAttribute('href', `${manifestUrl.pathname}${manifestUrl.search}${manifestUrl.hash}`);
+        }
+      } catch { /* manifest link is optional */ }
+    }
     updateThemeToggle(dark);
   }
 

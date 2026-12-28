@@ -75,6 +75,13 @@ const ASSETS = new Map([
   ['/pwa/icon-512.png', {file: 'pwa/icon-512.png', type: 'image/png'}],
   ['/pwa/icon-maskable-512.png', {file: 'pwa/icon-maskable-512.png', type: 'image/png'}]
 ]);
+// System-bar / splash colors per page theme. Mirrored by THEME_BAR_COLORS /
+// THEME_NAV_COLORS in execution-ui.js so server-rendered HTML + manifest and
+// runtime meta updates always agree (light: white glass header, dark: dark glass).
+const PWA_THEME = Object.freeze({
+  light: {themeColor: '#FFFFFF', backgroundColor: '#F1F4F9', navColor: '#FFFFFF'},
+  dark: {themeColor: '#191C24', backgroundColor: '#101217', navColor: '#101217'}
+});
 
 function normalizeHostname(value) {
   return String(value || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
@@ -533,10 +540,32 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     return got.length === want.length && timingSafeEqual(got, want);
   };
   // The manifest link carries the plugin version so an installed PWA re-fetches
-  // a fresh manifest after each release (the old theme_color stays cached in
-  // the browser/installed app until the manifest URL changes).
-  const pageHtml = () => fs.readFileSync(path.join(here, 'execution.html'), 'utf8')
-    .replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?v=${encodeURIComponent(version)}"`);
+  // a fresh manifest after each release, and the saved/requested theme so the
+  // manifest theme_color (system status/navigation bars) matches the page
+  // instead of staying on the install-time light color.
+  function requestedTheme(req, url) {
+    const explicit = String(url.searchParams.get('theme') || '');
+    if (explicit === 'dark' || explicit === 'light') return explicit;
+    const stored = settingsStore.snapshot().settings?.theme;
+    if (stored === 'dark' || stored === 'light') return stored;
+    const hinted = String(req.headers['sec-ch-prefers-color-scheme'] || '').trim();
+    if (hinted === 'dark' || hinted === 'light') return hinted;
+    return 'light';
+  }
+
+  const pageHtml = (theme = 'light') => {
+    const colors = PWA_THEME[theme] || PWA_THEME.light;
+    return fs.readFileSync(path.join(here, 'execution.html'), 'utf8')
+      .replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?v=${encodeURIComponent(version)}&theme=${theme}"`)
+      .replace('<meta name="theme-color" content="#FFFFFF">', `<meta name="theme-color" content="${colors.themeColor}">`)
+      .replace('<meta name="android-navigation-bar-color" content="#FFFFFF">', `<meta name="android-navigation-bar-color" content="${colors.navColor}">`);
+  };
+
+  const themedManifest = (theme = 'light') => {
+    const colors = PWA_THEME[theme] || PWA_THEME.light;
+    const base = JSON.parse(fs.readFileSync(path.join(here, 'pwa/manifest.webmanifest'), 'utf8'));
+    return `${JSON.stringify({...base, theme_color: colors.themeColor, background_color: colors.backgroundColor}, null, 2)}\n`;
+  };
 
   const sha256 = (value) => createHash('sha256').update(String(value), 'utf8').digest();
   // v2 binds the cookie to the key's current TOTP binding state (fingerprint):
@@ -685,12 +714,13 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
       }
 
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/execution.html' || url.pathname === '/execution')) {
-        const html = pageHtml();
+        const html = pageHtml(requestedTheme(req, url));
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
           'referrer-policy': 'no-referrer',
+          'accept-ch': 'Sec-CH-Prefers-Color-Scheme',
           'content-security-policy': pageCsp()
         });
         return res.end(html);
@@ -698,6 +728,9 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
 
       const asset = ASSETS.get(url.pathname);
       if (req.method === 'GET' && asset) {
+        if (asset.file === 'pwa/manifest.webmanifest') {
+          return sendText(res, 200, themedManifest(requestedTheme(req, url)), asset.type);
+        }
         return sendText(res, 200, fs.readFileSync(path.join(here, asset.file)), asset.type);
       }
 

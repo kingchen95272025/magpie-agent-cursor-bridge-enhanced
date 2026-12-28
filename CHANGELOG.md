@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.51（引擎 0.2.72 不变：状态栏 / 底部导航条按页面黑白主题动态下发与跟随）
+
+- **现象**：小米手机安装网页应用后，状态栏在浅/暗主题下都呈灰色 `#999999`（实测白色 `theme_color` 被外壳压暗约 ×0.6），暗黑主题下底部导航条仍为白色；切换黑白主题时系统栏不跟随变化。
+- **原因**：manifest `theme_color` 与页面 `<meta name="theme-color">` 都是静态浅色值；已安装 PWA 启动时读取固定的主题色，且部分外壳会压暗浅色主题色；缺少 `viewport-fit=cover` 时支持全面屏的壳无法用页面背景铺满系统栏区域。
+- **修复**：
+  - **服务端按主题下发（`control/execution-server.js`）**：新增 `PWA_THEME`（浅色 `themeColor #FFFFFF` / `background #F1F4F9` / `nav #FFFFFF`；暗黑 `themeColor #191C24` / `background #101217` / `nav #101217`）；页面路由按 `?theme=` → 已保存的主题设置 → `Sec-CH-Prefers-Color-Scheme` 请求头确定主题，下发对应 `<meta name="theme-color">`、`<meta name="android-navigation-bar-color">` 与 manifest 链接 `?v=<version>&theme=<theme>`；`/manifest.webmanifest` 动态输出对应 `theme_color` / `background_color`；页面响应增加 `Accept-CH: Sec-CH-Prefers-Color-Scheme`。
+  - **运行时同步（`control/execution-ui.js`）**：`paintTheme()` 除 `theme-color` 外同步更新 `android-navigation-bar-color` 与 `<link rel="manifest">` 的 `theme` 参数（切换主题即更换 manifest URL，促使浏览器重取对应主题色）；新增 `THEME_NAV_COLORS`（浅 `#FFFFFF` / 暗 `#101217`）。
+  - **全面屏与方案声明（`control/execution.html` / `control/execution.css`）**：viewport 增加 `viewport-fit=cover`（激活既有 safe-area 内边距，支持 edge-to-edge 的浏览器由页面背景铺满状态栏/导航条区域并随主题实时变化）；新增 `<meta name="color-scheme" content="light dark">`；`:root` 背景取 `--bg`。
+  - **全屏查看器关闭按钮归位（`control/execution.css`）**：移动端 `.cx-file-viewer-tools { display: contents; }`，标题区 `order: 1`、关闭按钮 `order: 2; margin-left: auto` 固定在首行右侧，多标签切换行 `order: 3; flex: 1 0 100%` 单独占第二行；修复标签隐藏（单模式）时 × 被 `space-between` 挤到左侧的问题；全屏输入、各弹窗与下拉选择器头部关闭按钮复核均在右侧。
+- **验证**：`node --test test/execution.test.js` 29/29（含浅/暗主题 meta、`android-navigation-bar-color`、manifest 动态值、已保存主题与 `?theme=` 覆盖、`viewport-fit=cover`、`Accept-CH` 断言）；全量 `node --test test/*.test.js` 659 项 630 通过、29 平台跳过、0 失败；ego lite 移动视口实测：切换浅/暗主题时 `theme-color` 在 `#FFFFFF` ↔ `#191C24`、`android-navigation-bar-color` 在 `#FFFFFF` ↔ `#101217`、manifest 链接在 `?v=<版本号>&theme=light` ↔ `&theme=dark` 间切换，dark manifest 拉取返回 `theme_color #191C24` / `background_color #101217`；服务端已保存暗色主题时页面首屏即为暗色 meta 与 `&theme=dark` 链接。
+- **已知边界**：系统栏最终由浏览器 / 系统外壳绘制——小米浏览器（旧 Chromium 内核）对浅色 `theme_color` 存在约 ×0.6 压暗、底部导航条在 HyperOS 上常见恒白，属外壳限制；可先重新打开或卸载重装网页应用（拉取新 manifest），仍不一致时可改用 Chrome / Edge 安装或浏览器标签页访问（动态 meta 已生效）。
+- 版本号升至 0.3.51（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.50（引擎 0.2.72 不变：全面屏返回手势、浮层返回栈、加载骨架与切换动效、头部按钮归位、manifest 版本化）
 
 - **现象**：① 小米手机已安装的网页应用状态栏仍为蓝色（0.3.49 已改白，但浏览器缓存了旧 manifest）；② 退出连接 / 主题按钮离主机名较远，且与关闭按钮相邻易误触；③ 手机端全面屏返回手势直接退出网页 / PWA，无法在详情→列表、子页与全屏文件预览 / 弹窗间回退；④ 页面切换与会话加载没有过渡动画和加载反馈，显得生硬。

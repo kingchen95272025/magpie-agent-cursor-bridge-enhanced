@@ -587,9 +587,13 @@ test('standalone execution server serves the page and state API on its own port'
   assert.doesNotMatch(page.body, /__CONTROL_TOKEN__|__CONTROL_PORT__/);
   assert.doesNotMatch(page.body, /__BRIDGE_TOKEN__/);
   assert.match(page.body, /src="execution-ui\.js"/);
-  assert.match(page.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}"`));
+  assert.match(page.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}&theme=light"`));
   assert.match(page.body, /<meta name="theme-color" content="#FFFFFF">/);
   assert.doesNotMatch(page.body, /name="theme-color"[^>]*#2B5BFF/i);
+  assert.match(page.body, /<meta name="android-navigation-bar-color" content="#FFFFFF">/);
+  assert.match(page.body, /<meta name="color-scheme" content="light dark">/);
+  assert.match(page.body, /<meta name="viewport" content="[^"]*viewport-fit=cover/);
+  assert.equal(page.headers['accept-ch'], 'Sec-CH-Prefers-Color-Scheme');
   assert.match(page.body, /id="listSkeleton"/);
   assert.doesNotMatch(page.body, /backLink|实时执行过程监控页/);
   for (const pathname of ['/execution.html', '/execution', '/index.html']) {
@@ -630,6 +634,14 @@ test('standalone execution server serves the page and state API on its own port'
   const versionedManifest = await request(port, {path: `/manifest.webmanifest?v=${appVersion}`});
   assert.equal(versionedManifest.status, 200, 'versioned manifest URL is served');
   assert.equal(JSON.parse(versionedManifest.body).theme_color, '#FFFFFF');
+  assert.equal(JSON.parse(versionedManifest.body).background_color, '#F1F4F9');
+  const darkQueryPage = await request(port, {path: '/?theme=dark'});
+  assert.match(darkQueryPage.body, /<meta name="theme-color" content="#191C24">/);
+  assert.match(darkQueryPage.body, /<meta name="android-navigation-bar-color" content="#101217">/);
+  assert.match(darkQueryPage.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}&theme=dark"`));
+  const darkQueryManifest = await request(port, {path: `/manifest.webmanifest?v=${appVersion}&theme=dark`});
+  assert.equal(JSON.parse(darkQueryManifest.body).theme_color, '#191C24');
+  assert.equal(JSON.parse(darkQueryManifest.body).background_color, '#101217');
   assert.equal((await request(port, {path: '/api/unknown'})).status, 403, 'unknown API paths stay behind the token');
 
   const evilHost = await request(port, {path: '/', headers: {host: 'evil.example'}});
@@ -657,6 +669,23 @@ test('standalone execution server serves the page and state API on its own port'
   const refused = await request(port, {path: '/api/execution/state'});
   assert.equal(refused.status, 403);
   assert.equal((await request(port, {path: '/api/unknown', headers})).status, 404);
+
+  // Saved theme drives the server-rendered theme-color / manifest so an
+  // installed PWA opened in dark mode launches with dark system bars.
+  const jsonHeaders = {...headers, 'content-type': 'application/json'};
+  const putDark = JSON.parse((await request(port, {method: 'PUT', path: '/api/execution/settings', headers: jsonHeaders, body: JSON.stringify({key: 'theme', value: 'dark'})})).body);
+  assert.equal(putDark.ok, true);
+  const darkSettingPage = await request(port, {path: '/'});
+  assert.match(darkSettingPage.body, /<meta name="theme-color" content="#191C24">/);
+  assert.match(darkSettingPage.body, /<meta name="android-navigation-bar-color" content="#101217">/);
+  assert.match(darkSettingPage.body, /&theme=dark"/);
+  const darkSettingManifest = await request(port, {path: '/manifest.webmanifest'});
+  assert.equal(JSON.parse(darkSettingManifest.body).theme_color, '#191C24');
+  assert.equal(JSON.parse(darkSettingManifest.body).background_color, '#101217');
+  await request(port, {method: 'PUT', path: '/api/execution/settings', headers: jsonHeaders, body: JSON.stringify({key: 'theme', value: 'light'})});
+  const lightSettingPage = await request(port, {path: '/'});
+  assert.match(lightSettingPage.body, /<meta name="theme-color" content="#FFFFFF">/);
+  assert.match(lightSettingPage.body, /&theme=light"/);
 
   const first = await request(port, {path: '/api/execution/state', headers});
   assert.equal(first.status, 200);
@@ -1907,7 +1936,11 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="sidebarThemeToggle"/);
   assert.match(script, /THEME_STORAGE/);
   assert.match(script, /THEME_BAR_COLORS = \{ light: '#FFFFFF', dark: '#191C24' \}/);
+  assert.match(script, /THEME_NAV_COLORS = \{ light: '#FFFFFF', dark: '#101217' \}/);
   assert.match(script, /querySelector\('meta\[name="theme-color"\]'\)/);
+  assert.match(script, /querySelector\('meta\[name="android-navigation-bar-color"\]'\)/);
+  assert.match(script, /querySelector\('link\[rel="manifest"\]'\)/);
+  assert.match(script, /manifestUrl\.searchParams\.set\('theme', theme\)/);
   assert.match(script, /function currentTheme/);
   assert.match(script, /function toggleTheme/);
   assert.match(script, /querySelectorAll\('\.cx-theme-toggle'\)/);
@@ -2228,6 +2261,11 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /trackOverlayOpen\('newSessionModal', closeNewSession\)/);
   assert.match(script, /trackOverlayOpen\('displaySettingsModal', closeDisplaySettings\)/);
   assert.match(script, /cx-trace-enter/);
+  // 全屏查看器：关闭按钮固定在首行右侧，多标签行单独占一行
+  assert.match(css, /\.cx-file-viewer-tools \{ display: contents; \}/);
+  assert.match(css, /\.cx-file-viewer-heading \{ order: 1; flex: 1 1 calc\(100% - 50px\); \}/);
+  assert.match(css, /#fileViewerClose \{ order: 2; margin-left: auto; \}/);
+  assert.match(css, /\.cx-file-viewer-tabs \{ order: 3; flex: 1 0 100%; max-width: 100%; display: flex; \}/);
   assert.match(css, /\.cx-summary-title \{ display: none; \}/);
   assert.match(css, /\.cx-task\.is-located \{ animation: cx-task-locate/);
   assert.match(css, /\.cx-task-go \{ padding: 5px 12px; font-size: 12px; line-height: 1\.3; \}/);
