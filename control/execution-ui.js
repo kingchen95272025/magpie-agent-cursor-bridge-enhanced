@@ -61,6 +61,10 @@
 
   // ---------- theme: ?theme=dark|light, saved choice, otherwise follow the OS ----------
   const THEME_STORAGE = 'bridge-execution-theme';
+  // 系统状态栏/标题栏颜色（meta theme-color，PWA standalone 也读 manifest theme_color）：
+  // 与页面顶部玻璃顶栏（--glass 叠在 --bg 上）取同色系，浅色近白、暗黑近卡片深灰，
+  // 不再沿用高饱和 accent 蓝，避免安装为网页应用后顶部出现突兀色带。
+  const THEME_BAR_COLORS = { light: '#FFFFFF', dark: '#191C24' };
 
   function explicitTheme() {
     const value = new URLSearchParams(location.search).get('theme');
@@ -95,6 +99,8 @@
     const root = document.documentElement;
     root.dataset.theme = dark ? 'dark' : 'light';
     root.style.colorScheme = dark ? 'dark' : 'light only';
+    const barMeta = document.querySelector('meta[name="theme-color"]');
+    if (barMeta) barMeta.setAttribute('content', dark ? THEME_BAR_COLORS.dark : THEME_BAR_COLORS.light);
     updateThemeToggle(dark);
   }
 

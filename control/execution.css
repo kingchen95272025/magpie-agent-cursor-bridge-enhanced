@@ -1257,10 +1257,10 @@ body.cx-fullscreen-open { overflow: hidden; }
 @media (max-width: 860px) {
   .cx-side-head { row-gap: 8px; }
   .cx-side-head-actions { flex-wrap: wrap; }
-  .cx-close-list { width: 34px; height: 34px; border-radius: 10px; box-shadow: none; background: var(--card-2); }
-  .cx-side-theme-toggle { width: 34px; height: 34px; box-shadow: none; background: var(--card-2); }
-  .cx-side-display-toggle { width: 34px; height: 34px; box-shadow: none; background: var(--card-2); }
-  .cx-side-logout { width: 34px; height: 34px; box-shadow: none; background: var(--card-2); }
+  .cx-close-list { width: 32px; height: 32px; border-radius: 10px; box-shadow: none; background: var(--card-2); }
+  .cx-side-theme-toggle { width: 32px; height: 32px; box-shadow: none; background: var(--card-2); }
+  .cx-side-display-toggle { width: 32px; height: 32px; box-shadow: none; background: var(--card-2); }
+  .cx-side-logout { width: 32px; height: 32px; box-shadow: none; background: var(--card-2); }
   .cx-collapse-all, .cx-follow { box-shadow: none; border: 1px solid var(--line); }
   .cx-project-main, .cx-session-main { min-width: 0; }
   .cx-task-main { align-items: center; }
@@ -1312,17 +1312,17 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-card > summary .cx-chevron svg { width: 13px; height: 13px; }
   .cx-todo-progress { margin: 12px 14px 0; }
 
-  /* 5) 手机一级页头部：第一行「大标题 + 返回/主题按钮」，第二行「全部收起 + 跟随活跃」 */
-  .cx-side-head { display: flex; flex-wrap: wrap; column-gap: 8px; row-gap: 8px; align-items: center; justify-content: flex-start; }
+  /* 5) 手机一级页头部：第一行「大标题 + 退出连接/返回/主题按钮」，第二行「全部收起 + 跟随活跃」 */
+  .cx-side-head { display: flex; flex-wrap: wrap; column-gap: 6px; row-gap: 8px; align-items: center; justify-content: flex-start; }
   .cx-side-title { order: 1; flex: 1 1 auto; }
   .cx-side-head-actions { display: contents; }
-  .cx-close-list { order: 2; }
-  .cx-side-theme-toggle { order: 3; }
-  .cx-side-logout { order: 4; }
-  .cx-side-head::after { content: ""; display: block; flex-basis: 100%; height: 0; order: 4; }
-  .cx-collapse-all { order: 5; }
-  .cx-follow { order: 6; }
-  .cx-side-display-toggle { order: 7; }
+  .cx-side-logout { order: 2; }
+  .cx-close-list { order: 3; }
+  .cx-side-theme-toggle { order: 4; }
+  .cx-side-head::after { content: ""; display: block; flex-basis: 100%; height: 0; order: 5; }
+  .cx-collapse-all { order: 6; }
+  .cx-follow { order: 7; }
+  .cx-side-display-toggle { order: 8; }
 
   .cx-composer-main > .cx-expand-btn { margin-left: -40px; margin-right: 0; }
   .cx-composer-main:has(> .cx-expand-btn) .cx-composer-input { padding-right: 38px; }
@@ -1478,20 +1478,22 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-app { padding: 0; gap: 0; }
   .cx-stream { padding: 12px 12px calc(var(--cx-composer-h, 140px) + 18px); }
 
-  /* 手机一级页头部：品牌大标题 + 副标；首行右侧「返回/主题」，次行「全部收起 + 跟随活跃」 */
-  .cx-side-head { padding: calc((12px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)) 16px 10px; column-gap: 8px; row-gap: 8px; align-items: center; }
-  .cx-side-brand { order: 1; flex: 1 1 calc(100% - 92px); }
+  /* 手机一级页头部：品牌大标题 + 副标；首行右侧「退出连接/返回/主题」，次行「全部收起 + 跟随活跃」 */
+  .cx-side-head { padding: calc((12px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)) 16px 10px; column-gap: 6px; row-gap: 8px; align-items: center; }
+  /* 首行预留 3 个 32px 图标按钮 + 3 个 6px 间距（114px），退出连接与返回/主题同列，不再独占一行 */
+  .cx-side-brand { order: 1; flex: 1 1 calc(100% - 114px); }
+  .cx-side-brand-line { gap: 6px; }
   .cx-brand-name { font-size: 22px; font-weight: 800; letter-spacing: -.02em; }
   .cx-beta-tag { height: 18px; font-size: 10px; }
   .cx-brand-sub { font-size: 11.5px; }
   .cx-side-head-actions { display: contents; }
-  .cx-close-list { order: 2; }
-  .cx-side-theme-toggle { order: 3; }
-  .cx-side-logout { order: 4; }
-  .cx-side-head::after { content: ""; display: block; flex-basis: 100%; height: 0; order: 4; }
-  .cx-collapse-all { order: 5; }
-  .cx-follow { order: 6; }
-  .cx-side-display-toggle { order: 7; }
+  .cx-side-logout { order: 2; }
+  .cx-close-list { order: 3; }
+  .cx-side-theme-toggle { order: 4; }
+  .cx-side-head::after { content: ""; display: block; flex-basis: 100%; height: 0; order: 5; }
+  .cx-collapse-all { order: 6; }
+  .cx-follow { order: 7; }
+  .cx-side-display-toggle { order: 8; }
   .cx-side-search-wrap { padding: 2px 14px 10px; }
   .cx-side-search-wrap .cx-side-search-input { height: 44px; font-size: 16px; background: var(--cx-card); border: 1px solid var(--line); box-shadow: var(--sh-card); border-radius: 14px; }
   .cx-new-session-wrap { padding: 0 14px 10px; }
@@ -1667,7 +1669,7 @@ html[data-zoom-ultra="1"] .cx-modal-foot .cx-btn { flex: 1 1 100%; }
 /* 紧凑分层（手机与桌面紧凑侧栏共用）：侧栏头部与列表按行整齐排布，避免高倍率下按钮散落、项目行被挤压 */
 html[data-zoom-tight="1"] .cx-side-brand { flex: 1 1 100%; }
 html[data-zoom-tight="1"] .cx-side-brand-line .cx-host-tag { display: none; }
-html[data-zoom-tight="1"] .cx-side-display-toggle { order: 4; }
+html[data-zoom-tight="1"] .cx-side-display-toggle { order: 8; }
 html[data-zoom-tight="1"] .cx-session-title { text-overflow: ellipsis; }
 html[data-zoom-tight="1"] .cx-active-name { text-overflow: ellipsis; }
 html[data-zoom-tight="1"] .cx-project-handle,

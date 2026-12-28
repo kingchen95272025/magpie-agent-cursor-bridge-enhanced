@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.49（引擎 0.2.72 不变：远程控制页 PWA 顶部状态栏主题色贴合页面 + 手机端退出连接按钮移入首行）
+
+- **现象**：小米手机安装网页应用（PWA）后顶部系统状态栏被染成高饱和深蓝，与页面浅色画布 / 玻璃顶栏割裂；手机端一级页头部「退出连接」图标独占一行，浪费纵向空间。
+- **原因**：`<meta name="theme-color">` 与 manifest 的 `theme_color` 沿用了强调色 `#2B5BFF`；移动端 `.cx-side-brand` 首行仅按 2 个图标按钮预留宽度（`calc(100% - 92px)`），第 3 个按钮（退出连接，order 4）被挤到第二行，再被 `::after` 换行伪元素隔开。
+- **修复**：
+  - **状态栏主题色（`control/pwa/manifest.webmanifest` / `control/execution.html` / `control/execution-ui.js`）**：默认 theme-color 改为贴近浅色玻璃顶栏的 `#FFFFFF`（manifest `theme_color` 与页面 meta 同步）；新增 `THEME_BAR_COLORS`（浅色 `#FFFFFF` / 暗黑 `#191C24`），`paintTheme()` 同步更新 `meta[name="theme-color"]`，启动、手动切换主题与多端设置同步都跟随页面明暗主题。
+  - **手机端头部布局（`control/execution.css`）**：首行预留宽度改为 3 个 32px 图标按钮 + 3 个 6px 间距（`flex: 1 1 calc(100% - 114px)`），排序改为「退出连接(2) → 关闭列表(3) → 主题(4)」，换行伪元素 order 5，全部收起 / 跟随活跃 / 显示设置依次 6 / 7 / 8；图标按钮统一 32px（与次行胶囊同高）、品牌行间距 6px，主机名胶囊完整显示（`My MacBook Pro` 不再截断）；`data-zoom-tight` 下显示设置按钮 order 同步为 8。
+- **验证**：`test/execution.test.js` 增补断言（页面 theme-color 为 `#FFFFFF` 且不含 `#2B5BFF`、manifest `theme_color #FFFFFF` / `background_color #F1F4F9`、脚本 `THEME_BAR_COLORS` 与 `meta[name="theme-color"]` 更新、移动端头部 order 链）；`node --test test/execution.test.js` 29/29 通过；ego lite 移动视口（393×852）实测：退出连接 / 关闭 / 主题三按钮与品牌区同一行（中心 y 均为 36），主机名胶囊 107/107 完整显示，主题切换后 meta 在 `#FFFFFF` ↔ `#191C24` 间切换；桌面视口（1650×870）布局无变化。
+- 版本号升至 0.3.49（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.48（引擎 0.2.72 不变：远程控制页 PWA 安装适配，Chromium 内核浏览器可「安装网页应用」到桌面）
 
 - **现象**：在小米手机浏览器打开远程控制页，「添加到桌面」弹窗里「安装网页应用」为灰色不可选（提示「该页面不支持作为应用安装」），只能「创建快捷方式」。

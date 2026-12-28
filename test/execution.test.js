@@ -587,7 +587,8 @@ test('standalone execution server serves the page and state API on its own port'
   assert.doesNotMatch(page.body, /__BRIDGE_TOKEN__/);
   assert.match(page.body, /src="execution-ui\.js"/);
   assert.match(page.body, /rel="manifest" href="\/manifest\.webmanifest"/);
-  assert.match(page.body, /name="theme-color"/);
+  assert.match(page.body, /<meta name="theme-color" content="#FFFFFF">/);
+  assert.doesNotMatch(page.body, /name="theme-color"[^>]*#2B5BFF/i);
   assert.doesNotMatch(page.body, /backLink|实时执行过程监控页/);
   for (const pathname of ['/execution.html', '/execution', '/index.html']) {
     assert.equal((await request(port, {path: pathname})).status, 200, `page alias: ${pathname}`);
@@ -609,6 +610,8 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(appManifest.start_url, '/');
   assert.equal(appManifest.scope, '/');
   assert.equal(appManifest.short_name, '远程控制');
+  assert.equal(appManifest.theme_color, '#FFFFFF');
+  assert.equal(appManifest.background_color, '#F1F4F9');
   assert.ok(appManifest.icons.some((icon) => icon.sizes === '192x192' && icon.type === 'image/png' && icon.purpose === 'any'));
   assert.ok(appManifest.icons.some((icon) => icon.sizes === '512x512' && icon.type === 'image/png' && icon.purpose === 'any'));
   assert.ok(appManifest.icons.some((icon) => icon.sizes === '512x512' && icon.type === 'image/png' && icon.purpose === 'maskable'));
@@ -1897,6 +1900,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="themeToggle"/);
   assert.match(page, /id="sidebarThemeToggle"/);
   assert.match(script, /THEME_STORAGE/);
+  assert.match(script, /THEME_BAR_COLORS = \{ light: '#FFFFFF', dark: '#191C24' \}/);
+  assert.match(script, /querySelector\('meta\[name="theme-color"\]'\)/);
   assert.match(script, /function currentTheme/);
   assert.match(script, /function toggleTheme/);
   assert.match(script, /querySelectorAll\('\.cx-theme-toggle'\)/);
@@ -2190,6 +2195,15 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-top-right \{ order: 6; margin-left: auto;/);
   assert.match(css, /\.cx-mode-badge \{ order: 4;/);
   assert.match(css, /\.cx-switch-main \{ order: 5;/);
+  // 手机一级页头部：退出连接与返回/主题同列首行（不再独占一行），次行才是全部收起/跟随活跃
+  assert.match(css, /\.cx-side-brand \{ order: 1; flex: 1 1 calc\(100% - 114px\); \}/);
+  assert.match(css, /\.cx-side-logout \{ order: 2; \}/);
+  assert.match(css, /\.cx-close-list \{ order: 3; \}/);
+  assert.match(css, /\.cx-side-theme-toggle \{ order: 4; \}/);
+  assert.match(css, /\.cx-side-head::after \{ content: ""; display: block; flex-basis: 100%; height: 0; order: 5; \}/);
+  assert.match(css, /\.cx-collapse-all \{ order: 6; \}/);
+  assert.match(css, /\.cx-follow \{ order: 7; \}/);
+  assert.match(css, /\.cx-side-display-toggle \{ order: 8; \}/);
   assert.match(css, /\.cx-summary-title \{ display: none; \}/);
   assert.match(css, /\.cx-task\.is-located \{ animation: cx-task-locate/);
   assert.match(css, /\.cx-task-go \{ padding: 5px 12px; font-size: 12px; line-height: 1\.3; \}/);
