@@ -68,7 +68,7 @@
       </div>
     </nav>
     <p class="cx-side-empty" id="sessionEmpty" hidden>暂无会话</p>
-    <div class="cx-side-foot">活跃会话置顶 · 项目可钉住/拖动/分组 · 每项目默认 5 个会话 · 点击「加载更多」取更多 · 只读 bridge.db</div>
+    <div class="cx-side-foot">活跃会话置顶 · 长按会话可重命名 · 项目可钉住/拖动/分组 · 每项目默认 5 个会话 · 只读 bridge.db</div>
     <div class="cx-side-resize" id="sidebarResize" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="260" aria-valuemax="560" aria-valuenow="294" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>
   </aside>
   <section class="cx-main">
@@ -129,8 +129,9 @@
           </div>
           <button id="composerFold" class="cx-composer-fold" type="button" aria-label="收起输入框" title="收起输入框" aria-controls="composerBox"></button>
         </div>
+        <div class="cx-attachments" id="composerAttachments" hidden></div>
         <div class="cx-composer-main">
-          <button id="composerPlus" class="cx-composer-plus" type="button" aria-label="引用文件（@）" title="引用文件（@）"></button>
+          <button id="composerPlus" class="cx-composer-plus" type="button" aria-label="添加图片、文件或引用" title="添加图片、文件或引用"></button>
           <textarea id="composerInput" class="cx-composer-input" rows="1" placeholder="输入消息；/ 选择命令或技能，@ 引用文件或文件夹" title="Enter 发送，Shift+Enter 换行；输入 / 选择命令或技能，输入 @ 引用文件或文件夹"></textarea>
           <div class="cx-slash-menu cx-slash-up" id="composerSlash" hidden></div>
           <div class="cx-slash-menu" id="composerMention" hidden></div>
@@ -209,15 +210,7 @@
         <span class="cx-field-label">运行模式</span>
         <div class="cx-mode-picks" id="newSessionModes" role="group" aria-label="运行模式"></div>
       </div>
-      <div class="cx-field">
-        <span class="cx-field-label">提示词</span>
-        <div class="cx-prompt-wrap">
-          <textarea id="newSessionPrompt" class="cx-prompt-input" rows="4" placeholder="输入提示词；/ 选择命令或技能，@ 引用文件或文件夹"></textarea>
-          <button id="newSessionPromptExpand" class="cx-expand-btn cx-prompt-expand" type="button" aria-label="全屏输入提示词" title="全屏输入提示词"></button>
-          <div class="cx-slash-menu" id="newSessionSlash" hidden></div>
-          <div class="cx-slash-menu" id="newSessionMention" hidden></div>
-        </div>
-      </div>
+      <p class="cx-field-hint">这里只设置新会话的工作区、模型与运行模式；确认后在底部会话输入栏输入首条提示词（支持图片/文件附件与技能/命令）。</p>
       <p class="cx-field-error" id="newSessionError" hidden></p>
     </div>
     <footer class="cx-modal-foot">
@@ -347,6 +340,48 @@
     </footer>
   </section>
 </div>
+<div class="cx-modal" id="sessionRenameModal" hidden>
+  <div class="cx-modal-backdrop" id="sessionRenameBackdrop"></div>
+  <section class="cx-modal-card cx-confirm-card cx-rename-card" role="dialog" aria-modal="true" aria-labelledby="sessionRenameTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="sessionRenameTitle">重命名会话</span>
+      <button id="sessionRenameClose" class="cx-icon-btn" type="button" aria-label="关闭"></button>
+    </header>
+    <div class="cx-modal-body">
+      <label class="cx-field-label" for="sessionRenameInput">会话名称</label>
+      <input id="sessionRenameInput" class="cx-rename-input" maxlength="100" autocomplete="off" spellcheck="false" placeholder="输入新的会话名称；留空恢复默认标题">
+      <p class="cx-field-hint" id="sessionRenameHint"></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="sessionRenameCancel" class="cx-btn" type="button">取消</button>
+      <button id="sessionRenameSave" class="cx-btn cx-btn-primary" type="button">保存</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="pwaOpenModal" hidden>
+  <div class="cx-modal-backdrop" id="pwaOpenBackdrop"></div>
+  <section class="cx-modal-card cx-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="pwaOpenTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="pwaOpenTitle">请在浏览器中打开上传</span>
+      <button id="pwaOpenClose" class="cx-icon-btn" type="button" aria-label="关闭"></button>
+    </header>
+    <div class="cx-modal-body">
+      <p class="cx-confirm-message">当前是小米浏览器「安装网页应用」独立窗口：它的系统外壳没有实现相册、相机和文件选择器的回调，因此无法在这个窗口直接调起（普通网页标签页以及 Chrome / Edge 安装的 PWA 不受影响）。请改用浏览器标签页打开本页面继续上传，会话内容保持不变。</p>
+      <div class="cx-confirm-detail" id="pwaOpenUrl"></div>
+      <div class="cx-pwa-native" id="pwaNativeTry">
+        <div class="cx-pwa-native-title">也可以直接用下面的系统原生选择框（不经过页面控件）</div>
+        <label class="cx-pwa-native-row"><span>拍照</span><input type="file" id="pwaNativeCamera" accept="image/*" capture="environment"></label>
+        <label class="cx-pwa-native-row"><span>照片</span><input type="file" id="pwaNativeImage" accept="image/*" multiple></label>
+        <label class="cx-pwa-native-row"><span>文件</span><input type="file" id="pwaNativeFile" multiple></label>
+      </div>
+      <p class="cx-field-error" id="pwaOpenNote" hidden></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="pwaOpenCopy" class="cx-btn" type="button">复制链接</button>
+      <button id="pwaOpenBrowser" class="cx-btn cx-btn-primary" type="button">在浏览器打开</button>
+    </footer>
+  </section>
+</div>
 <div class="cx-fullscreen" id="composerFullscreen" hidden>
   <div class="cx-fullscreen-head">
     <span class="cx-fullscreen-title" id="composerFullscreenTitle">全屏输入</span>
@@ -358,8 +393,10 @@
     <div class="cx-slash-menu cx-slash-dock" id="composerFullscreenMention" hidden></div>
   </div>
   <div class="cx-fullscreen-foot">
+    <div class="cx-attachments cx-attachments-full" id="composerFullscreenAttachments" hidden></div>
     <div class="cx-fullscreen-foot-row">
       <span class="cx-fullscreen-meta" id="composerFullscreenMeta"></span>
+      <button id="composerFullscreenAttach" class="cx-btn cx-fullscreen-attach" type="button" aria-label="添加图片或文件" title="添加图片或文件">＋ 附件</button>
       <button id="composerFullscreenSend" class="cx-btn cx-btn-primary" type="button">发送</button>
     </div>
     <div class="cx-fullscreen-note" id="composerFullscreenNote" hidden></div>
@@ -402,6 +439,66 @@
     <p class="cx-access-note" id="accessGateNote" role="status" aria-live="polite"></p>
     <button id="accessGateSubmit" class="cx-btn cx-btn-primary cx-access-submit" type="submit">进入</button>
   </form>
+</div>
+<div class="cx-image-viewer" id="imageViewer" hidden>
+  <header class="cx-image-viewer-head">
+    <div class="cx-image-viewer-title" id="imageViewerTitle">图片</div>
+    <div class="cx-image-viewer-actions">
+      <button id="imageViewerDownload" class="cx-image-viewer-btn" type="button" aria-label="保存图片" title="保存图片"></button>
+      <button id="imageViewerClose" class="cx-image-viewer-btn" type="button" aria-label="关闭全屏查看" title="关闭（Esc）"></button>
+    </div>
+  </header>
+  <div class="cx-image-viewer-stage" id="imageViewerStage">
+    <div class="cx-image-viewer-canvas" id="imageViewerCanvas"></div>
+    <button class="cx-image-viewer-nav is-prev" id="imageViewerPrev" type="button" aria-label="上一张" hidden></button>
+    <button class="cx-image-viewer-nav is-next" id="imageViewerNext" type="button" aria-label="下一张" hidden></button>
+  </div>
+  <footer class="cx-image-viewer-foot" id="imageViewerFoot"></footer>
+</div>
+<div class="cx-attach-sheet" id="attachSheet" hidden>
+  <div class="cx-attach-sheet-backdrop" id="attachSheetBackdrop"></div>
+  <div class="cx-attach-sheet-panel" role="dialog" aria-modal="true" aria-label="添加到消息">
+    <div class="cx-attach-sheet-grabber" aria-hidden="true"></div>
+    <div class="cx-attach-sheet-title">添加到消息</div>
+    <div class="cx-attach-sheet-group">
+      <label class="cx-attach-sheet-item" data-attach-action="camera" role="menuitem">
+        <span class="cx-attach-sheet-icon" data-icon="camera"></span>
+        <span class="cx-attach-sheet-label">拍照</span>
+        <input type="file" id="composerCameraInput" class="cx-attach-file-overlay" accept="image/*" capture="environment" aria-label="拍照上传">
+      </label>
+      <label class="cx-attach-sheet-item" data-attach-action="image" role="menuitem">
+        <span class="cx-attach-sheet-icon" data-icon="image"></span>
+        <span class="cx-attach-sheet-label">照片</span>
+        <input type="file" id="composerImageInput" class="cx-attach-file-overlay" accept="image/*" multiple aria-label="选择照片">
+      </label>
+      <label class="cx-attach-sheet-item" data-attach-action="file" role="menuitem">
+        <span class="cx-attach-sheet-icon" data-icon="file"></span>
+        <span class="cx-attach-sheet-label">文件</span>
+        <input type="file" id="composerFileInput" class="cx-attach-file-overlay" multiple aria-label="选择文件">
+      </label>
+    </div>
+    <div class="cx-attach-sheet-group">
+      <button type="button" class="cx-attach-sheet-item" data-attach-action="mention" role="menuitem">
+        <span class="cx-attach-sheet-icon cx-attach-sheet-glyph">@</span>
+        <span class="cx-attach-sheet-label">工作区文件</span>
+      </button>
+      <button type="button" class="cx-attach-sheet-item" data-attach-action="skill" role="menuitem">
+        <span class="cx-attach-sheet-icon" data-icon="skill"></span>
+        <span class="cx-attach-sheet-label">技能</span>
+      </button>
+      <button type="button" class="cx-attach-sheet-item" data-attach-action="command" role="menuitem">
+        <span class="cx-attach-sheet-icon" data-icon="command"></span>
+        <span class="cx-attach-sheet-label">命令</span>
+      </button>
+    </div>
+    <div class="cx-attach-sheet-group">
+      <button type="button" class="cx-attach-sheet-item cx-attach-sheet-toggle" id="attachPlanRow" aria-pressed="false">
+        <span class="cx-attach-sheet-icon" data-icon="plan"></span>
+        <span class="cx-attach-sheet-label">先做计划</span>
+        <span class="cx-switch" aria-hidden="true"><span class="cx-switch-knob"></span></span>
+      </button>
+    </div>
+  </div>
 </div>
 <script src="execution-ui.js"></script>
 </body>

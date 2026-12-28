@@ -1394,6 +1394,7 @@ test('execution UI settings store persists normalized values and migrates per ke
     },
     expandedPinnedSessions: ['/p/a', '/p/a'],
     expandedSessionSubagents: ['main-1'],
+    sessionNames: {s1: '  我的会话  ', s2: '   ', '': '无 ID', s3: '新'.repeat(160)},
     collapsedProjects: ['/p/a'],
     collapsedGroups: ['g1', 'missing']
   });
@@ -1405,6 +1406,7 @@ test('execution UI settings store persists normalized values and migrates per ke
   assert.deepEqual(Object.keys(layout.settings.layout.pinnedSessions), ['s1']);
   assert.deepEqual(layout.settings.layout.collapsedGroups, ['g1']);
   assert.deepEqual(layout.settings.layout.expandedSessionSubagents, ['main-1']);
+  assert.deepEqual(layout.settings.layout.sessionNames, {s1: '我的会话', s3: '新'.repeat(100)});
 
   for (const [key, value] of [
     ['sidebar', false],
@@ -2728,10 +2730,6 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="newSessionContext"/);
   assert.match(page, /id="newSessionEffort"/);
   assert.match(page, /id="newSessionFast"/);
-  assert.match(page, /id="newSessionPrompt"/);
-  assert.match(page, /id="newSessionPromptExpand"/);
-  assert.match(page, /id="newSessionSlash"/);
-  assert.match(page, /id="newSessionMention"/);
   assert.match(page, /id="composerInput"/);
   assert.match(page, /id="composerStop"/);
   assert.match(page, /id="composerFold"/);
@@ -2777,6 +2775,10 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="askDockFoot"/);
   assert.match(script, /api\/execution\/options/);
   assert.match(script, /api\/execution\/sessions\/new/);
+  assert.match(script, /function startNewSessionDraft/);
+  assert.match(script, /function renderNewSessionDraftState/);
+  assert.match(script, /NEW_SESSION_DRAFT_ID/);
+  assert.doesNotMatch(page, /id="newSessionPrompt"/);
   assert.match(script, /api\/execution\/message/);
   assert.match(script, /api\/execution\/interrupt/);
   assert.match(script, /api\/execution\/interactions\/respond/);
@@ -2788,7 +2790,6 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /menu\.style\.position = 'fixed'/);
   assert.match(script, /api\/execution\/workspace-files/);
   assert.match(script, /@ 引用文件或文件夹/);
-  assert.match(script, /newSessionMention = setupMentionMenu/);
   assert.match(script, /composerMention = setupMentionMenu/);
   assert.match(script, /composerFullscreenMention = setupMentionMenu/);
   assert.match(script, /original\.replace\(\/\^@\+\//);
@@ -2856,13 +2857,21 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function submitConfirmDialog/);
   assert.match(script, /api\/execution\/sessions\/delete/);
   assert.match(script, /钉住的会话/);
+  assert.match(page, /id="sessionRenameModal"/);
+  assert.match(page, /id="sessionRenameInput"/);
+  assert.match(page, /id="sessionRenameSave"/);
+  assert.match(page, /id="sessionRenameCancel"/);
+  assert.match(script, /function setupSessionLongPress/);
+  assert.match(script, /function openSessionRename/);
+  assert.match(script, /function saveSessionRename/);
+  assert.match(script, /function sessionDisplayName/);
+  assert.match(script, /sessionNames/);
   assert.match(script, /function applyNewSessionModelParams/);
   assert.match(script, /function applyComposerModel/);
   assert.match(script, /function updateComposerUsage/);
   assert.match(script, /function renderContextRing/);
   assert.match(script, /function updateContextPopover/);
   assert.match(script, /function openFullscreenInput/);
-  assert.match(script, /function openNewSessionFullscreen/);
   assert.match(script, /function closeFullscreenInput/);
   assert.match(script, /function sendFullscreenMessage/);
   assert.match(script, /function updateFullscreenAction/);
@@ -2938,9 +2947,11 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-session-subagents-head::after \{/);
   assert.match(css, /\.cx-session-subagents-list \{/);
   assert.match(css, /\.cx-mention-item \{/);
+  assert.match(css, /\.cx-rename-input \{/);
+  assert.match(css, /\.cx-session-main\.is-pressing/);
+  assert.match(css, /\.cx-active-item\.is-pressing/);
   assert.match(css, /\.cx-mention-path \{/);
   assert.match(css, /#newSessionModal \.cx-modal-card \{ width: min\(760px, 100%\); max-height: min\(calc\(88dvh \/ var\(--cx-zoom, 1\)\), 860px\); \}/);
-  assert.match(css, /#newSessionModal \.cx-prompt-input \{ min-height: 164px;/);
   assert.match(css, /#newSessionModal \.cx-modal-card \{ width: 100%; max-height: calc\(92dvh \/ var\(--cx-zoom, 1\)\); \}/);
   assert.match(css, /\.cx-stat \{/);
   assert.match(css, /\.cx-stat-label \{/);
@@ -2967,7 +2978,6 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-picker-layer \{ position: fixed;/);
   assert.match(css, /\.cx-picker-pop \{/);
   assert.match(css, /\.cx-picker-block \.cx-picker-trigger/);
-  assert.match(css, /\.cx-prompt-expand \{/);
   assert.match(css, /\.cx-ask-dock \{/);
   assert.match(css, /\.cx-ask-dock \{ max-height: calc\(46dvh \/ var\(--cx-zoom, 1\)\);/);
   assert.match(css, /data-pane="list"\] \.cx-main/);

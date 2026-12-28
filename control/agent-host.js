@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http2 from 'node:http2';
+import {spawn} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
+import {cursorDirFor} from '../lib/platform.js';
+import {cursorProxyEnv} from '../lib/agents-window-repair.js';
 
 // Minimal client for Cursor's local Agent Host daemon (the `grok-agents`
 // process that owns session turns, tool execution and AskQuestion
@@ -35,6 +38,25 @@ const WATCH_BACKOFF_MS = [2500, 5000, 10000, 30000, 60000];
 const WATCH_LOG_COOLDOWN_MS = 5 * 60 * 1000;
 const RPC_IDLE_MS = 15 * 1000;
 const MODEL_CACHE_MS = 30 * 1000;
+
+// Cursor starts the Agent Host daemon (`grok-agents`) with `--detached`, whose
+// preset includes a 60 s no-client grace: once the IDE holds no surface
+// channel (OpenAgentHostSurfaceChannel) and nothing is running, the daemon
+// exits with reason "idle". The remote control service talks to the daemon
+// with short RPCs only, so keeping one long-lived surface channel open is what
+// keeps the daemon available while the remote page is being served.
+const AGENT_HOST_KEEPALIVE_CLIENT = 'magpie-execution-keepalive';
+// Daemon declarations record an empty handled-kind set for unknown names, so
+// this non-empty list makes the channel decline every surface callback while
+// still counting as an open client for the idle-exit clock.
+const AGENT_HOST_KEEPALIVE_KINDS = ['magpie-keepalive'];
+const KEEPALIVE_HEARTBEAT_TIMEOUT_MS = 45 * 1000;
+const KEEPALIVE_RETRY_MS = [2000, 5000, 10000, 20000, 30000];
+const KEEPALIVE_WAKE_POLL_MS = 500;
+const KEEPALIVE_WAKE_WAIT_MS = 8000;
+const KEEPALIVE_WAKE_COOLDOWN_MS = 30 * 1000;
+const KEEPALIVE_WAKE_UNAVAILABLE_MS = 5 * 60 * 1000;
+const DAEMON_LOG_LIMIT_MS = 5 * 60 * 1000;
 
 // Shared http2 sessions for unary RPCs, keyed by Unix socket / named pipe path.
 // One request must never close the shared client (other calls may be in
@@ -433,6 +455,443 @@ export function openConnectStream(socketPath, method, body = {}, {onEvent = () =
   return {close};
 }
 
+// Opens a long-lived bidi Connect stream on OpenAgentHostSurfaceChannel. The
+// daemon counts this stream as a connected client for its idle-exit clock and
+// pushes heartbeats every 15 s. Unlike openConnectStream this keeps the
+// request body open (it never calls request.end) and answers any unexpected
+// surface callback with UNIMPLEMENTED_KIND so the daemon routes it elsewhere
+// instead of waiting for a timeout. Returns {close}.
+export function openAgentHostSurfaceKeepalive(socketPath, {
+  clientInstanceId = `${AGENT_HOST_KEEPALIVE_CLIENT}-${process.pid}`,
+  heartbeatTimeoutMs = KEEPALIVE_HEARTBEAT_TIMEOUT_MS,
+  onReady = () => {},
+  onError = () => {},
+  onEnd = () => {}
+} = {}) {
+  const client = http2.connect('http://localhost', {path: socketPath});
+  let closed = false;
+  let request = null;
+  let buffer = Buffer.alloc(0);
+  let beatTimer = null;
+  const clearBeat = () => {
+    if (beatTimer) { clearTimeout(beatTimer); beatTimer = null; }
+  };
+  const armBeat = () => {
+    clearBeat();
+    beatTimer = setTimeout(() => fail(new Error('Agent Host 保活通道心跳超时')), heartbeatTimeoutMs);
+    beatTimer.unref?.();
+  };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearBeat();
+    try { request?.close(); } catch { /* ignore */ }
+    try { client.close(); } catch { /* ignore */ }
+  };
+  const fail = (error) => {
+    if (closed) return;
+    close();
+    onError(error);
+  };
+  const end = () => {
+    if (closed) return;
+    close();
+    onEnd();
+  };
+  const answerInvocation = (invocation) => {
+    const callbackId = textOf(invocation?.callbackId).trim();
+    if (!callbackId) return;
+    const target = textOf(invocation?.targetClientInstanceId).trim() || clientInstanceId;
+    rpcCall(socketPath, 'RespondAgentHostSurfaceCallback', {
+      callbackId,
+      clientInstanceId: target,
+      error: {code: 'UNIMPLEMENTED_KIND', message: 'magpie remote control keepalive channel handles no surface callbacks'}
+    }, {timeoutMs: 5000}).catch(() => {});
+  };
+  client.on('error', fail);
+  client.on('close', () => { if (!closed) end(); });
+  try {
+    request = client.request({
+      ':method': 'POST',
+      ':path': `/${SERVICE}/OpenAgentHostSurfaceChannel`,
+      'content-type': 'application/connect+json',
+      'accept': 'application/connect+json',
+      'connect-protocol-version': '1',
+      'accept-encoding': 'identity'
+    });
+  } catch (error) {
+    fail(error);
+    return {close};
+  }
+  request.on('error', fail);
+  request.on('response', (headers) => {
+    const status = Number(headers[':status']) || 0;
+    if (status < 200 || status >= 300) fail(new Error(`Agent Host OpenAgentHostSurfaceChannel HTTP ${status}`));
+  });
+  request.on('data', (chunk) => {
+    if (closed) return;
+    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+    while (buffer.length >= 5) {
+      const flags = buffer.readUInt8(0);
+      const length = buffer.readUInt32BE(1);
+      if (buffer.length < 5 + length) break;
+      const payload = buffer.subarray(5, 5 + length).toString('utf8');
+      buffer = buffer.subarray(5 + length);
+      let value = null;
+      try { value = payload ? JSON.parse(payload) : null; } catch { continue; }
+      if (flags & 0x02) {
+        if (value?.error) fail(new Error(value.error.message || 'Agent Host 保活通道错误'));
+        else end();
+        return;
+      }
+      if (flags & 0x01) continue; // compressed frame; daemon answers identity on request
+      if (!value) continue;
+      if (value.invocation) {
+        answerInvocation(value.invocation);
+        continue;
+      }
+      if (value.heartbeat) {
+        armBeat();
+        onReady();
+      }
+    }
+  });
+  request.on('end', () => { if (!closed) end(); });
+  armBeat();
+  request.write(envelopeFrame({
+    clientInstanceId,
+    handledKinds: AGENT_HOST_KEEPALIVE_KINDS,
+    hookSteps: []
+  }));
+  return {close};
+}
+
+function bridgeProxyFromRoot(root) {
+  if (!root) return '';
+  try {
+    const status = JSON.parse(fs.readFileSync(path.join(root, 'status.json'), 'utf8'));
+    const proxy = textOf(status?.proxy || status?.lastProxy).trim();
+    if (proxy) return proxy;
+  } catch { /* fall through to agent-env */ }
+  try {
+    const text = fs.readFileSync(path.join(root, 'agent-env'), 'utf8');
+    const match = /^export HTTPS_PROXY=(.+)$/m.exec(text);
+    if (match) return match[1].trim().replace(/^['"]|['"]$/g, '');
+  } catch { /* bridge env not available */ }
+  return '';
+}
+
+// Cursor ships the daemon as plain JS beside its bundled Node binary, so the
+// bridge can restart a daemon that idle-exited without relaunching the IDE or
+// closing the user's windows. Layouts: macOS Contents/Resources/app, then
+// Windows/Linux resources/app.
+function agentHostDaemonResources(appPath) {
+  if (!appPath) return null;
+  const bases = [
+    path.join(appPath, 'Contents', 'Resources', 'app'),
+    path.join(appPath, 'resources', 'app'),
+    appPath
+  ];
+  for (const base of bases) {
+    const nodePath = path.join(base, 'resources', 'helpers', 'node');
+    const daemonScript = path.join(base, 'extensions', 'cursor-agent-host', 'dist', 'agent-host-daemon', 'dist', 'bin', 'daemon.cjs');
+    if (!fs.existsSync(nodePath) || !fs.existsSync(daemonScript)) continue;
+    const sandboxHelper = path.join(base, 'resources', 'helpers', 'cursorsandbox');
+    return {base, nodePath, daemonScript, sandboxHelper: fs.existsSync(sandboxHelper) ? sandboxHelper : ''};
+  }
+  return null;
+}
+
+// Starts the same detached daemon Cursor uses, with the bridge proxy injected
+// into its environment (the daemon builds turns through the local engine).
+export function spawnAgentHostDaemon({
+  home = os.homedir(),
+  root = '',
+  environment = process.env,
+  platform = process.platform,
+  socketPath = '',
+  appPath = '',
+  launch = null,
+  spawnImpl = spawn,
+  log = () => {}
+} = {}) {
+  if (platform === 'win32') return {ok: false, reason: 'unsupported-platform'};
+  if (textOf(environment.CURSOR_BRIDGE_AGENT_HOST_SOCKET).trim()
+    || textOf(environment.MOLTEN_GLASS_DAEMON_DIR).trim()) {
+    return {ok: false, reason: 'custom-daemon-dir'};
+  }
+  const resolvedApp = textOf(appPath).trim() || cursorDirFor(home, platform, environment);
+  const bundle = launch || agentHostDaemonResources(resolvedApp);
+  if (!bundle) return {ok: false, reason: 'cursor-bundle-not-found'};
+  const daemonRoot = path.join(home, '.grok', 'agent-host-daemon');
+  const sock = textOf(socketPath).trim() || path.join(daemonRoot, 'daemon.sock');
+  const cwd = path.join(daemonRoot, 'daemon-cwd');
+  let logFd = null;
+  try {
+    fs.mkdirSync(cwd, {recursive: true, mode: 0o700});
+    try { logFd = fs.openSync(path.join(daemonRoot, 'daemon.log'), 'a', 0o600); } catch { logFd = null; }
+    const proxy = bridgeProxyFromRoot(root);
+    const caPath = root ? path.join(root, 'data', 'ca', 'ca.crt') : '';
+    const proxyEnv = proxy ? cursorProxyEnv({proxy, caPath: caPath && fs.existsSync(caPath) ? caPath : null}) : {};
+    const env = {
+      ...environment,
+      ...proxyEnv,
+      HOME: home,
+      NODE_COMPILE_CACHE: textOf(environment.NODE_COMPILE_CACHE).trim() || path.join(daemonRoot, 'node-compile-cache')
+    };
+    const args = [
+      bundle.daemonScript,
+      '--detached',
+      '--listen', `unix://${sock}`,
+      '--blobs-dir', daemonRoot,
+      '--agents-dir', daemonRoot,
+      '--third-party-extensibility', 'off',
+      ...(bundle.sandboxHelper ? ['--sandbox-helper', bundle.sandboxHelper] : []),
+      '--metrics',
+      '--process-metrics',
+      '--link-shared-payment-token-log-redaction'
+    ];
+    const child = spawnImpl(bundle.nodePath, args, {
+      cwd,
+      env,
+      detached: true,
+      stdio: ['ignore', logFd ?? 'ignore', logFd ?? 'ignore'],
+      windowsHide: true
+    });
+    child.on('error', (error) => {
+      try { log(`agent host daemon spawn error: ${errorMessage(error)}`); } catch { /* logging guard */ }
+    });
+    child.unref?.();
+    return {ok: true, pid: child.pid || null, daemonRoot, socketPath: sock};
+  } catch (error) {
+    return {ok: false, reason: errorMessage(error)};
+  } finally {
+    if (logFd !== null) { try { fs.closeSync(logFd); } catch { /* ignore */ } }
+  }
+}
+
+// Keeps the Agent Host daemon alive while the remote control service runs:
+//   1) holds an OpenAgentHostSurfaceChannel stream (beats every 15 s);
+//   2) when the socket is missing, starts Cursor's bundled daemon and polls
+//      for its socket;
+//   3) never throws into the caller and retries with backoff.
+export function createAgentHostKeepalive({
+  home = os.homedir(),
+  root = '',
+  environment = process.env,
+  platform = process.platform,
+  socketPath = '',
+  clientInstanceId = '',
+  resolveSocket = null,
+  openChannel = openAgentHostSurfaceKeepalive,
+  spawnDaemon = spawnAgentHostDaemon,
+  heartbeatTimeoutMs = KEEPALIVE_HEARTBEAT_TIMEOUT_MS,
+  retryMs = KEEPALIVE_RETRY_MS,
+  wakePollMs = KEEPALIVE_WAKE_POLL_MS,
+  wakeWaitMs = KEEPALIVE_WAKE_WAIT_MS,
+  wakeCooldownMs = KEEPALIVE_WAKE_COOLDOWN_MS,
+  wakeUnavailableMs = KEEPALIVE_WAKE_UNAVAILABLE_MS,
+  autoWake = true,
+  log = () => {},
+  now = () => Date.now()
+} = {}) {
+  const userName = defaultUserName(environment);
+  const channelClientId = textOf(clientInstanceId).trim()
+    || `${AGENT_HOST_KEEPALIVE_CLIENT}-${process.pid}-${randomUUID().slice(0, 8)}`;
+  let stopped = true;
+  let channel = null;
+  let timer = null;
+  let opening = false;
+  let failures = 0;
+  let state = 'idle';
+  let lastError = '';
+  let lastSpawnAt = 0;
+  let wakeUntil = 0;
+  let wakeDisabledUntil = 0;
+  let wakeUnavailableReason = '';
+  const logAt = new Map();
+
+  function logLimited(key, message, windowMs = DAEMON_LOG_LIMIT_MS) {
+    const time = now();
+    const previous = logAt.get(key);
+    if (previous !== undefined && time - previous < windowMs) return;
+    logAt.set(key, time);
+    try { log(message); } catch { /* logging guard */ }
+  }
+
+  function socket() {
+    try {
+      if (typeof resolveSocket === 'function') return textOf(resolveSocket()).trim();
+      return findAgentHostSocket({home, environment, socketPath, platform, userName});
+    } catch {
+      return '';
+    }
+  }
+
+  function retryDelay() {
+    const index = Math.min(Math.max(failures - 1, 0), retryMs.length - 1);
+    return retryMs[index];
+  }
+
+  function clearTimer() {
+    if (timer) { clearTimeout(timer); timer = null; }
+  }
+
+  function schedule(delay) {
+    if (stopped) return;
+    clearTimer();
+    timer = setTimeout(() => {
+      timer = null;
+      ensure().catch(() => {});
+    }, Math.max(0, delay));
+    timer.unref?.();
+  }
+
+  function noteClosed(error) {
+    if (stopped) return;
+    const reason = errorMessage(error);
+    const wasConnected = state === 'connected';
+    lastError = reason;
+    failures = Math.max(1, failures + 1);
+    state = 'waiting';
+    if (wasConnected) logLimited('disconnected', `agent host keepalive disconnected: ${reason}; retrying`, 30 * 1000);
+    else logLimited('connect-failed', `agent host keepalive connect failed: ${reason}; retrying`, 60 * 1000);
+    schedule(retryDelay());
+  }
+
+  function tryWakeDaemon() {
+    const time = now();
+    if (wakeUntil > time) return {started: true, polling: true};
+    if (!autoWake) return {started: false, reason: 'disabled'};
+    if (platform === 'win32') return {started: false, reason: 'unsupported-platform'};
+    if (textOf(environment.CURSOR_BRIDGE_AGENT_HOST_SOCKET).trim()
+      || textOf(environment.MOLTEN_GLASS_DAEMON_DIR).trim()) {
+      return {started: false, reason: 'custom-daemon-dir'};
+    }
+    if (time < wakeDisabledUntil) return {started: false, reason: wakeUnavailableReason || 'unavailable'};
+    if (lastSpawnAt && time - lastSpawnAt < wakeCooldownMs) return {started: false, reason: 'cooldown'};
+    lastSpawnAt = time;
+    let launched = null;
+    try {
+      launched = spawnDaemon({home, root, environment, platform, socketPath, log});
+    } catch (error) {
+      launched = {ok: false, reason: errorMessage(error)};
+    }
+    if (launched?.ok) {
+      wakeUntil = time + wakeWaitMs;
+      wakeUnavailableReason = '';
+      state = 'waking';
+      logLimited('wake-started', `agent host daemon 未运行，尝试启动 Cursor 自带 daemon（pid=${launched.pid || 'unknown'}）`, 60 * 1000);
+      return {started: true, pid: launched.pid || null};
+    }
+    wakeUnavailableReason = textOf(launched?.reason) || 'unavailable';
+    wakeDisabledUntil = time + wakeUnavailableMs;
+    logLimited('wake-unavailable', `agent host daemon 暂不可用（${wakeUnavailableReason}）；将继续自动重试`, wakeUnavailableMs);
+    return {started: false, reason: wakeUnavailableReason};
+  }
+
+  async function ensure() {
+    if (stopped || opening || channel) return;
+    opening = true;
+    try {
+      const sock = socket();
+      if (sock) {
+        let handle = null;
+        let active = true;
+        const onReady = () => {
+          if (!active || stopped) return;
+          const wasConnected = state === 'connected';
+          failures = 0;
+          lastError = '';
+          wakeUntil = 0;
+          wakeDisabledUntil = 0;
+          wakeUnavailableReason = '';
+          state = 'connected';
+          if (!wasConnected) {
+            try { log('agent host keepalive connected（远程控制运行期间 daemon 不会空闲退出）'); } catch { /* logging guard */ }
+          }
+        };
+        const onClosed = (error) => {
+          if (!active || stopped) return;
+          active = false;
+          if (channel === handle) channel = null;
+          noteClosed(error);
+          try { handle?.close?.(); } catch { /* already closed */ }
+        };
+        try {
+          handle = openChannel(sock, {
+            clientInstanceId: channelClientId,
+            heartbeatTimeoutMs,
+            onReady,
+            onError: onClosed,
+            onEnd: () => onClosed(new Error('Agent Host 保活通道已断开'))
+          });
+        } catch (error) {
+          active = false;
+          failures = Math.max(1, failures + 1);
+          state = 'waiting';
+          lastError = errorMessage(error);
+          logLimited('connect-failed', `agent host keepalive connect failed: ${lastError}; retrying`, 60 * 1000);
+          schedule(retryDelay());
+          return;
+        }
+        if (!active || stopped) {
+          try { handle?.close?.(); } catch { /* already closed */ }
+          return;
+        }
+        channel = handle;
+        if (state !== 'connected') state = 'connecting';
+        return;
+      }
+      if (wakeUntil > now()) {
+        schedule(wakePollMs);
+        return;
+      }
+      const woke = tryWakeDaemon();
+      if (woke.started) {
+        schedule(wakePollMs);
+        return;
+      }
+      failures = Math.max(1, failures + 1);
+      state = 'waiting';
+      lastError = woke.reason || 'Agent Host daemon 未运行';
+      schedule(retryDelay());
+    } finally {
+      opening = false;
+    }
+  }
+
+  function start() {
+    if (!stopped) return;
+    stopped = false;
+    state = 'idle';
+    failures = 0;
+    lastError = '';
+    schedule(0);
+  }
+
+  function stop() {
+    stopped = true;
+    clearTimer();
+    const current = channel;
+    channel = null;
+    try { current?.close?.(); } catch { /* already closed */ }
+    state = 'stopped';
+  }
+
+  function status() {
+    return {
+      state,
+      socket: socket(),
+      lastError,
+      failures,
+      clientInstanceId: channelClientId
+    };
+  }
+
+  return {start, stop, status, ensure};
+}
+
 function defaultVariant(model) {  const variants = Array.isArray(model?.variants) ? model.variants : [];
   return variants.find((variant) => variant.isDefaultNonMax || variant.isDefaultMax)
     || variants.find((variant) => variant.isDefaultMax)
@@ -649,14 +1108,19 @@ function fetchSessionMode(sock, sessionId) {
   });
 }
 
-function normalizeQueuedTurn(turn) {
+export function normalizeQueuedTurn(turn, {includeContext = false} = {}) {
   const action = turn?.action || {};
   const message = action?.userMessageAction?.userMessage
     || action?.action?.value?.userMessage
     || action?.value?.userMessage
     || null;
   const kind = message ? 'user_message' : 'other';
-  return {
+  const selectedContext = message?.selectedContext && typeof message.selectedContext === 'object'
+    ? message.selectedContext
+    : null;
+  const imageCount = Array.isArray(selectedContext?.selectedImages) ? selectedContext.selectedImages.length : 0;
+  const fileCount = Array.isArray(selectedContext?.files) ? selectedContext.files.length : 0;
+  const out = {
     turnId: textOf(turn?.turnId).trim(),
     kind,
     text: textOf(message?.text),
@@ -664,6 +1128,11 @@ function normalizeQueuedTurn(turn) {
     mode: textOf(message?.mode),
     held: Boolean(turn?.held)
   };
+  if (imageCount + fileCount > 0) out.attachmentCount = imageCount + fileCount;
+  // The raw selectedContext may hold base64 images: keep it out of the queue
+  // summary sent to the page, and hand it back only to the resend path.
+  if (includeContext && selectedContext) out.selectedContext = selectedContext;
+  return out;
 }
 
 export function createAgentHostControl({
@@ -767,7 +1236,7 @@ export function createAgentHostControl({
     return base;
   }
 
-  async function resolveAttachments({sock, sessionId, workspace, skillNames = [], commandNames = []}) {
+  async function resolveAttachments({sock, sessionId, workspace, skillNames = [], commandNames = [], images = [], files = [], extraContext = []}) {
     const selected = {};
     const wantedSkills = [...new Set((skillNames || []).map((name) => textOf(name).trim()).filter(Boolean))];
     if (wantedSkills.length) {
@@ -801,6 +1270,43 @@ export function createAgentHostControl({
       }
       if (picked.length) selected.cursorCommands = picked;
     }
+    // SelectedImage matches the Cursor desktop attach shape: bytes travel as
+    // base64 in `data` (protojson); the bridge engine compiles them from
+    // selectedContext.selectedImages into ContentPart::Image for the model.
+    const imageEntries = [];
+    for (const image of Array.isArray(images) ? images : []) {
+      if (!image || !image.mimeType || image.data === undefined || image.data === null) continue;
+      const data = Buffer.isBuffer(image.data) ? image.data.toString('base64') : textOf(image.data);
+      if (!data) continue;
+      const entry = {
+        uuid: textOf(image.uuid) || randomUUID(),
+        mimeType: textOf(image.mimeType),
+        data
+      };
+      const width = Math.trunc(Number(image.width)) || 0;
+      const height = Math.trunc(Number(image.height)) || 0;
+      if (width > 0 && height > 0) entry.dimension = {width, height};
+      if (image.name) entry.path = textOf(image.name);
+      imageEntries.push(entry);
+    }
+    if (imageEntries.length) selected.selectedImages = imageEntries;
+    // SelectedFile injects small text bodies into the prompt context; binary
+    // uploads are referenced by path in the message text instead.
+    const fileEntries = [];
+    for (const file of Array.isArray(files) ? files : []) {
+      if (!file || !file.path || file.content === undefined || file.content === null) continue;
+      const content = textOf(file.content);
+      if (!content) continue;
+      fileEntries.push({path: textOf(file.path), content});
+    }
+    if (fileEntries.length) selected.files = fileEntries;
+    // extraContext rides inside the prompt's <selected_context> block (before
+    // <user_query>), so upload path notes reach the model without polluting
+    // the visible user message text.
+    const extraEntries = (Array.isArray(extraContext) ? extraContext : [])
+      .map((item) => textOf(item).trim())
+      .filter(Boolean);
+    if (extraEntries.length) selected.extraContext = extraEntries;
     return Object.keys(selected).length ? selected : null;
   }
 
@@ -816,11 +1322,12 @@ export function createAgentHostControl({
     return {sessionId, socket: sock};
   }
 
-  async function sendUserMessage({sessionId, text, mode = '', modelId = '', parameters = [], skills = [], commands = [], workspace = ''}) {
+  async function sendUserMessage({sessionId, text, mode = '', modelId = '', parameters = [], skills = [], commands = [], workspace = '', images = [], files = [], extraContext = []}) {
     const sock = requireSocket();
     const content = textOf(text).trim();
-    if (!content) throw new Error('消息内容不能为空');
-    const attachments = await resolveAttachments({sock, sessionId, workspace, skillNames: skills, commandNames: commands});
+    const hasImages = Array.isArray(images) && images.length > 0;
+    if (!content && !hasImages) throw new Error('消息内容不能为空');
+    const attachments = await resolveAttachments({sock, sessionId, workspace, skillNames: skills, commandNames: commands, images, files, extraContext});
     const userMessage = {text: content, messageId: randomUUID()};
     if (mode && Object.hasOwn(MODE_ENUM, mode)) userMessage.mode = MODE_ENUM[mode];
     if (attachments) userMessage.selectedContext = attachments;
@@ -856,28 +1363,34 @@ export function createAgentHostControl({
     return {turnId: textOf(sent?.turnId), deliveredAs: textOf(sent?.deliveredAs)};
   }
 
-  async function listQueuedTurns({sessionId}) {
+  async function listQueuedTurns({sessionId, includeContext = false}) {
     const sock = requireSocket();
     const id = textOf(sessionId).trim();
     if (!id) return {turns: [], queueRevision: 0};
     const response = await rpcCall(sock, 'ListQueuedTurns', {sessionId: id}, {timeoutMs: 8000});
     const turns = (Array.isArray(response?.turns) ? response.turns : [])
-      .map(normalizeQueuedTurn)
+      .map((turn) => normalizeQueuedTurn(turn, {includeContext}))
       .filter((turn) => turn.turnId);
     return {turns, queueRevision: Number(response?.queueRevision) || 0};
   }
 
-  async function editQueuedTurn({sessionId, turnId, text}) {
+  async function editQueuedTurn({sessionId, turnId, text, selectedContext = null}) {
     const sock = requireSocket();
     const id = textOf(sessionId).trim();
     const turn = textOf(turnId).trim();
     const content = textOf(text).trim();
     if (!id || !turn) throw new Error('排队消息标识无效');
     if (!content) throw new Error('消息内容不能为空');
+    const userMessage = {text: content};
+    // Editing only changes the text; carry the original attachments back so
+    // the queued turn never loses its images/files.
+    if (selectedContext && typeof selectedContext === 'object' && Object.keys(selectedContext).length) {
+      userMessage.selectedContext = selectedContext;
+    }
     const response = await rpcCall(sock, 'EditQueuedTurn', {
       sessionId: id,
       turnId: turn,
-      userMessage: {text: content}
+      userMessage
     }, {timeoutMs: 12000});
     return {edited: Boolean(response?.edited)};
   }
@@ -905,28 +1418,28 @@ export function createAgentHostControl({
     return {ok: true};
   }
 
-  async function sendQueuedTurnNow({sessionId, turnId}) {
+  async function sendQueuedTurnNow({sessionId, turnId, selectedContext = null}) {
     const sock = requireSocket();
     const id = textOf(sessionId).trim();
     const turn = textOf(turnId).trim();
     if (!id || !turn) throw new Error('排队消息标识无效');
-    const listed = await listQueuedTurns({sessionId: id});
+    const listed = await listQueuedTurns({sessionId: id, includeContext: true});
     const entry = listed.turns.find((item) => item.turnId === turn);
     if (!entry) {
       const error = new Error('排队消息已开始执行或不存在');
       error.code = 'QUEUED_TURN_NOT_FOUND';
       throw error;
     }
+    const context = entry.selectedContext
+      || (selectedContext && typeof selectedContext === 'object' ? selectedContext : null);
+    const userMessage = {
+      text: entry.text || ' ',
+      messageId: entry.messageId || randomUUID()
+    };
+    if (context) userMessage.selectedContext = context;
     const sent = await rpcCall(sock, 'SendAction', {
       sessionId: id,
-      action: {
-        userMessageAction: {
-          userMessage: {
-            text: entry.text || ' ',
-            messageId: entry.messageId || randomUUID()
-          }
-        }
-      },
+      action: {userMessageAction: {userMessage}},
       delivery: 'AGENT_HOST_SEND_DELIVERY_NOW',
       replaceQueuedTurnId: turn
     }, {timeoutMs: 20000});

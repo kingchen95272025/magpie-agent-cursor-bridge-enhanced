@@ -16,6 +16,7 @@ import {
   readExecutionOverview,
   readExecutionProjectSessions,
   readExecutionTrace,
+  readMessageImage,
   readExecutionWorkspace,
   readExecutionLiveState,
   readConversationFingerprints,
@@ -31,7 +32,17 @@ import {
   deleteExecutionConversations
 } from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
-import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
+import {createAgentHostControl, createAgentHostKeepalive, AGENT_MODES} from './agent-host.js';
+import {
+  UPLOADS_DIR_NAME,
+  ATTACHMENT_ID,
+  ATTACHMENT_TOTAL_LIMIT,
+  IMAGE_PER_MESSAGE_LIMIT,
+  FILE_PER_MESSAGE_LIMIT,
+  formatAttachmentSize,
+  isInlineTextCandidate,
+  createUploadStore
+} from './execution-uploads.js';
 import {version} from '../version.js';
 
 // Standalone HTTP service for the 执行过程（实时） page.
@@ -218,7 +229,7 @@ function originAllowed(port, access, origin) {
 }
 
 function pageCsp() {
-  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }
 
 function readJson(file) {
@@ -585,6 +596,7 @@ export function createExecutionServer({
   log = () => {},
   now = Date.now,
   agentHost = null,
+  agentHostKeepalive = false,
   newSessionWaitMs = 3000,
   authFailureDelayMs = 100,
   streamHeartbeatMs = 25000,
@@ -604,9 +616,163 @@ export function createExecutionServer({
   const files = {database, databaseWal: `${database}-wal`, databaseShm: `${database}-shm`};
   const settingsStore = createExecutionUiSettingsStore({root, now});
   const control = agentHost || createAgentHostControl({home: homeDir, log});
+  // While the remote control service runs, keep Cursor's Agent Host daemon
+  // alive (it otherwise idle-exits 60 s after the IDE stops holding a surface
+  // channel) and start it again if it is already gone. Tests and callers can
+  // leave this off; main() enables it for the real service.
+  const keepalive = agentHostKeepalive
+    ? createAgentHostKeepalive({
+        home: homeDir,
+        root,
+        log,
+        environment: process.env,
+        ...(typeof agentHostKeepalive === 'object' ? agentHostKeepalive : {})
+      })
+    : null;
   const token = randomBytes(32).toString('hex');
   let ownPort = port;
   let memo = null;
+
+  // Remote-chat attachments: uploaded files spool under data/execution-uploads
+  // until sent; sent images are served from bridge.db (messages.payload_json)
+  // through a small authenticated LRU cache.
+  const uploads = createUploadStore({dir: path.join(root, 'data', UPLOADS_DIR_NAME), now, log});
+  const MESSAGE_IMAGE_CACHE_ENTRIES = 24;
+  const MESSAGE_IMAGE_CACHE_BYTES = 64 * 1024 * 1024;
+  const messageImageCache = new Map();
+  let messageImageCacheBytes = 0;
+  try { uploads.cleanup(); } catch { /* best effort on boot */ }
+  const uploadCleanupTimer = setInterval(() => {
+    try { uploads.cleanup(); } catch (error) { log(`upload cleanup failed: ${error?.message || error}`); }
+  }, 60 * 60 * 1000);
+  try { uploadCleanupTimer.unref?.(); } catch { /* older runtime */ }
+
+  function normalizeAttachmentIds(raw) {
+    if (raw === undefined || raw === null) return {ids: []};
+    if (!Array.isArray(raw)) return {error: '附件格式无效'};
+    if (raw.length > ATTACHMENT_TOTAL_LIMIT) return {error: `单条消息最多 ${ATTACHMENT_TOTAL_LIMIT} 个附件`};
+    const ids = [];
+    for (const item of raw) {
+      const id = String(item || '').trim();
+      if (!ATTACHMENT_ID.test(id)) return {error: '附件标识无效'};
+      if (!ids.includes(id)) ids.push(id);
+    }
+    return {ids};
+  }
+
+  // Turns uploaded attachment ids into the pieces the send layer needs:
+  //   images — inline SelectedImage payloads (base64) for the Agent Host;
+  //   files   — small UTF-8 text bodies inlined via selectedContext.files;
+  //   notes   — path references appended to the message text for any file.
+  function prepareOutgoingAttachments(rawIds, {workspace = ''} = {}) {
+    const normalized = normalizeAttachmentIds(rawIds);
+    if (normalized.error) return normalized;
+    const images = [];
+    const files = [];
+    const notes = [];
+    const fileNames = [];
+    const metas = [];
+    let imageCount = 0;
+    let fileCount = 0;
+    for (const id of normalized.ids) {
+      const meta = uploads.readMeta(id);
+      const buffer = meta ? uploads.readBlob(id) : null;
+      if (!meta || !buffer) return {error: '附件不存在或已过期，请重新上传'};
+      if (meta.kind === 'image') {
+        imageCount += 1;
+        if (imageCount > IMAGE_PER_MESSAGE_LIMIT) return {error: `单条消息最多 ${IMAGE_PER_MESSAGE_LIMIT} 张图片`};
+        images.push({
+          mimeType: meta.mime,
+          data: buffer.toString('base64'),
+          width: meta.width,
+          height: meta.height,
+          name: meta.name
+        });
+      } else {
+        fileCount += 1;
+        if (fileCount > FILE_PER_MESSAGE_LIMIT) return {error: `单条消息最多 ${FILE_PER_MESSAGE_LIMIT} 个文件`};
+        // Place inside the conversation workspace so the model's scoped Read
+        // and Shell tools can reach the uploaded file.
+        const placed = uploads.placeInWorkspace(meta.id, workspace);
+        const filePath = placed || path.join(uploads.dir, meta.id);
+        notes.push(`[上传文件] ${meta.name}（${meta.mime} · ${formatAttachmentSize(meta.size)}）\n本地路径：${filePath}`);
+        fileNames.push(meta.name);
+        if (isInlineTextCandidate(meta, buffer)) {
+          files.push({path: filePath, content: buffer.toString('utf8')});
+        }
+      }
+      metas.push(meta);
+    }
+    const summary = fileNames.length ? `[附件] ${fileNames.join('、')}` : '';
+    return {ids: normalized.ids, metas, images, files, notes: summary ? [summary] : [], extraContext: notes};
+  }
+
+  function messageTextWithAttachments(text, notes) {
+    if (!Array.isArray(notes) || !notes.length) return text;
+    return [text, notes.join('\n\n')].filter(Boolean).join('\n\n');
+  }
+
+  // Rebuilds a SelectedContext for a queued turn when the daemon did not keep
+  // the original selectedContext (the queue resend path must not lose images).
+  function selectedContextFromAttachments(metas) {
+    const context = {};
+    const images = [];
+    for (const meta of Array.isArray(metas) ? metas : []) {
+      if (!meta || meta.kind !== 'image') continue;
+      const buffer = uploads.readBlob(meta.id);
+      if (!buffer) continue;
+      const entry = {uuid: randomBytes(8).toString('hex'), mimeType: meta.mime, data: buffer.toString('base64')};
+      if (Number(meta.width) > 0 && Number(meta.height) > 0) entry.dimension = {width: meta.width, height: meta.height};
+      if (meta.name) entry.path = meta.name;
+      images.push(entry);
+    }
+    if (images.length) context.selectedImages = images;
+    const files = [];
+    for (const meta of Array.isArray(metas) ? metas : []) {
+      if (!meta || meta.kind !== 'file') continue;
+      const buffer = uploads.readBlob(meta.id);
+      if (!buffer) continue;
+      if (isInlineTextCandidate(meta, buffer)) {
+        const filePath = String(meta.placedPath || '').trim() || path.join(uploads.dir, meta.id);
+        files.push({path: filePath, content: buffer.toString('utf8')});
+      }
+    }
+    if (files.length) context.files = files;
+    const extra = [];
+    for (const meta of Array.isArray(metas) ? metas : []) {
+      if (!meta || meta.kind !== 'file') continue;
+      const filePath = String(meta.placedPath || '').trim() || path.join(uploads.dir, meta.id);
+      extra.push(`[上传文件] ${meta.name}（${meta.mime} · ${formatAttachmentSize(meta.size)}）\n本地路径：${filePath}`);
+    }
+    if (extra.length) context.extraContext = extra;
+    return Object.keys(context).length ? context : null;
+  }
+
+  function keepMessageImage(cacheKey, entry) {
+    messageImageCache.set(cacheKey, entry);
+    messageImageCacheBytes += entry.data.length;
+    while (messageImageCache.size > MESSAGE_IMAGE_CACHE_ENTRIES || messageImageCacheBytes > MESSAGE_IMAGE_CACHE_BYTES) {
+      const oldest = messageImageCache.keys().next().value;
+      if (oldest === undefined) break;
+      const old = messageImageCache.get(oldest);
+      messageImageCache.delete(oldest);
+      messageImageCacheBytes -= old?.data?.length || 0;
+    }
+  }
+
+  // The daemon may omit selectedContext from ListQueuedTurns; fall back to the
+  // spool metadata recorded when the queued message was sent so queue cards
+  // can still show "含附件" and the resend path can rebuild the attachments.
+  function decorateQueuedTurns(conversationId, turns) {
+    return (Array.isArray(turns) ? turns : []).map((turn) => {
+      if (!turn || Number(turn.attachmentCount) > 0) return turn;
+      const count = uploads.attachmentCountForTurn({
+        conversation: conversationId,
+        turnId: String(turn.turnId || '')
+      });
+      return count > 0 ? {...turn, attachmentCount: count} : turn;
+    });
+  }
 
   // ---------- split endpoint caches (overview / trace / live) ----------
   const OVERVIEW_MEMO_TTL = 60 * 1000;
@@ -877,7 +1043,7 @@ export function createExecutionServer({
       try {
         const result = await control.listQueuedTurns({sessionId: conversationId});
         const value = {
-          turns: Array.isArray(result?.turns) ? result.turns : [],
+          turns: decorateQueuedTurns(conversationId, result?.turns),
           queueRevision: Number(result?.queueRevision) || 0
         };
         queueCache.set(conversationId, {value, at: now()});
@@ -2194,6 +2360,101 @@ export function createExecutionServer({
         }
       }
 
+      if (req.method === 'POST' && url.pathname === '/api/execution/attachments') {
+        const kind = String(url.searchParams.get('kind') || 'file').toLowerCase() === 'image' ? 'image' : 'file';
+        try {
+          const meta = await uploads.saveFromRequest(req, {
+            kind,
+            name: url.searchParams.get('name') || '',
+            width: url.searchParams.get('width') || 0,
+            height: url.searchParams.get('height') || 0
+          });
+          return sendJson(res, 200, {ok: true, attachment: meta});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 400, {ok: false, error: String(error?.message || '上传失败')});
+        }
+      }
+
+      const attachmentMatch = /^\/api\/execution\/attachments\/([a-f0-9]{24})$/.exec(url.pathname);
+      if (attachmentMatch) {
+        const id = attachmentMatch[1];
+        if (req.method === 'GET') {
+          const meta = uploads.readMeta(id);
+          const data = meta ? uploads.readBlob(id) : null;
+          if (!meta || !data) return sendJson(res, 404, {ok: false, error: '附件不存在或已过期'});
+          if (meta.kind === 'image') {
+            const etag = `"${String(meta.sha256 || '').slice(0, 24)}"`;
+            if (etag.length > 2 && String(req.headers['if-none-match'] || '') === etag) {
+              res.writeHead(304, {etag, 'cache-control': 'private, max-age=3600'});
+              return res.end();
+            }
+            res.writeHead(200, {
+              'content-type': meta.mime,
+              'content-length': data.length,
+              'cache-control': 'private, max-age=3600',
+              ...(etag.length > 2 ? {etag} : {}),
+              'x-content-type-options': 'nosniff',
+              'referrer-policy': 'no-referrer'
+            });
+            return res.end(data);
+          }
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': data.length,
+            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(meta.name)}`,
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'no-referrer'
+          });
+          return res.end(data);
+        }
+        if (req.method === 'DELETE') {
+          const meta = uploads.readMeta(id);
+          if (meta?.sentAt) return sendJson(res, 409, {ok: false, code: 'already_sent', error: '附件已随消息发送，无法删除'});
+          uploads.delete(id);
+          return sendJson(res, 200, {ok: true});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/message-image') {
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const message = String(url.searchParams.get('message') || '').trim();
+        const index = Number(url.searchParams.get('index') || 0);
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!message || message.length > 300) return sendJson(res, 400, {ok: false, error: '消息 ID 无效'});
+        if (!Number.isInteger(index) || index < 0 || index > 63) return sendJson(res, 400, {ok: false, error: '图片编号无效'});
+        const cacheKey = `${conversation}|${message}|${index}`;
+        let cached = messageImageCache.get(cacheKey);
+        if (!cached) {
+          let image = null;
+          try {
+            image = await readMessageImage(database, {conversationId: conversation, messageId: message, index});
+          } catch (error) {
+            return sendJson(res, 500, {ok: false, error: `读取图片失败：${error.message}`});
+          }
+          if (!image) return sendJson(res, 404, {ok: false, error: '图片不存在'});
+          cached = {
+            mimeType: image.mimeType,
+            data: image.data,
+            etag: `"${createHash('sha1').update(image.data).digest('hex')}"`
+          };
+          keepMessageImage(cacheKey, cached);
+        }
+        if (String(req.headers['if-none-match'] || '') === cached.etag) {
+          res.writeHead(304, {etag: cached.etag, 'cache-control': 'private, max-age=3600'});
+          return res.end();
+        }
+        res.writeHead(200, {
+          'content-type': cached.mimeType,
+          'content-length': cached.data.length,
+          'cache-control': 'private, max-age=3600',
+          etag: cached.etag,
+          'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer'
+        });
+        return res.end(cached.data);
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/execution/stream') {
         return handleStreamRequest(req, res, url);
       }
@@ -2417,7 +2678,7 @@ export function createExecutionServer({
           try {
             const result = await control.listQueuedTurns({sessionId: id});
             return {
-              turns: Array.isArray(result?.turns) ? result.turns : [],
+              turns: decorateQueuedTurns(id, result?.turns),
               queueRevision: Number(result?.queueRevision) || 0
             };
           } catch (error) {
@@ -2541,7 +2802,9 @@ export function createExecutionServer({
         const text = String(body.text || '').trim();
         const mode = AGENT_MODE_IDS.has(body.mode) ? body.mode : 'agent';
         const modelId = String(body.modelId || '').trim();
-        if (!text) return sendJson(res, 400, {ok: false, error: '请输入提示词'});
+        const prepared = prepareOutgoingAttachments(body.attachments, {workspace});
+        if (prepared.error) return sendJson(res, 400, {ok: false, error: prepared.error});
+        if (!text && !prepared.ids.length) return sendJson(res, 400, {ok: false, error: '请输入提示词'});
         if (text.length > 100000) return sendJson(res, 400, {ok: false, error: '提示词过长（最多 10 万字符）'});
         if (!workspace || !path.isAbsolute(workspace)) return sendJson(res, 400, {ok: false, error: '请选择工作区'});
         try {
@@ -2561,9 +2824,23 @@ export function createExecutionServer({
           }
           const created = await control.createSession({workspace});
           const sessionId = created.sessionId;
-          const sent = await control.sendUserMessage({
-            sessionId, text, mode, modelId, parameters, skills, commands, workspace
-          });
+          const sendArgs = {
+            sessionId,
+            text: messageTextWithAttachments(text, prepared.notes),
+            mode, modelId, parameters, skills, commands, workspace
+          };
+          if (prepared.images.length) sendArgs.images = prepared.images;
+          if (prepared.files.length) sendArgs.files = prepared.files;
+          if (prepared.extraContext?.length) sendArgs.extraContext = prepared.extraContext;
+          const sent = await control.sendUserMessage(sendArgs);
+          if (prepared.ids.length) {
+            uploads.markSent(prepared.ids, {
+              conversation: sessionId,
+              messageId: sent?.messageId || '',
+              turnId: sent?.turnId || '',
+              queued: /QUEUE/i.test(String(sent?.deliveredAs || ''))
+            });
+          }
           // The engine registers the conversation in bridge.db within a few
           // hundred milliseconds; wait briefly so the page can select it.
           let ready = false;
@@ -2592,7 +2869,9 @@ export function createExecutionServer({
         const conversation = String(body.conversation || '').trim();
         const text = String(body.text || '').trim();
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
-        if (!text) return sendJson(res, 400, {ok: false, error: '请输入消息内容'});
+        const normalizedAttachments = normalizeAttachmentIds(body.attachments);
+        if (normalizedAttachments.error) return sendJson(res, 400, {ok: false, error: normalizedAttachments.error});
+        if (!text && !normalizedAttachments.ids.length) return sendJson(res, 400, {ok: false, error: '请输入消息内容'});
         if (text.length > 100000) return sendJson(res, 400, {ok: false, error: '消息过长（最多 10 万字符）'});
         const mode = AGENT_MODE_IDS.has(body.mode) ? body.mode : '';
         const skills = normalizeNameList(body.skills);
@@ -2607,6 +2886,8 @@ export function createExecutionServer({
             const rounds = (trace?.steps || []).filter((step) => step.kind === 'round' && step.llm?.model);
             tracedModel = rounds.length ? rounds[rounds.length - 1].llm.model : (trace?.conversation?.models?.at(-1) || '');
           } catch { /* trace lookup is best effort */ }
+          const prepared = prepareOutgoingAttachments(normalizedAttachments.ids, {workspace});
+          if (prepared.error) return sendJson(res, 400, {ok: false, error: prepared.error});
           let modelId = String(body.modelId || '').trim();
           let parameters = [];
           let modelDef = null;
@@ -2631,9 +2912,23 @@ export function createExecutionServer({
               }
             } catch { /* daemon resolves its own default */ }
           }
-          const sent = await control.sendUserMessage({
-            sessionId: conversation, text, mode, modelId, parameters, skills, commands, workspace
-          });
+          const sendArgs = {
+            sessionId: conversation,
+            text: messageTextWithAttachments(text, prepared.notes),
+            mode, modelId, parameters, skills, commands, workspace
+          };
+          if (prepared.images.length) sendArgs.images = prepared.images;
+          if (prepared.files.length) sendArgs.files = prepared.files;
+          if (prepared.extraContext?.length) sendArgs.extraContext = prepared.extraContext;
+          const sent = await control.sendUserMessage(sendArgs);
+          if (prepared.ids.length) {
+            uploads.markSent(prepared.ids, {
+              conversation,
+              messageId: sent?.messageId || '',
+              turnId: sent?.turnId || '',
+              queued: /QUEUE/i.test(String(sent?.deliveredAs || ''))
+            });
+          }
           invalidateQueueCache(conversation);
           noteSessionTouched(conversation);
           return sendJson(res, 200, {ok: true, ...sent});
@@ -2653,7 +2948,11 @@ export function createExecutionServer({
         if (!text) return sendJson(res, 400, {ok: false, error: '请输入消息内容'});
         if (text.length > 100000) return sendJson(res, 400, {ok: false, error: '消息过长（最多 10 万字符）'});
         try {
-          const result = await control.editQueuedTurn({sessionId: conversation, turnId, text});
+          const queuedMetas = uploads.attachmentsForTurn({conversation, turnId});
+          const fallbackContext = selectedContextFromAttachments(queuedMetas);
+          const editArgs = {sessionId: conversation, turnId, text};
+          if (fallbackContext) editArgs.selectedContext = fallbackContext;
+          const result = await control.editQueuedTurn(editArgs);
           invalidateQueueCache(conversation);
           noteSessionTouched(conversation);
           if (!result.edited) return sendJson(res, 409, {ok: false, code: 'not_queued', error: '排队消息已开始执行或不存在'});
@@ -2691,7 +2990,11 @@ export function createExecutionServer({
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         if (!TURN_ID.test(turnId)) return sendJson(res, 400, {ok: false, error: '排队消息 ID 无效'});
         try {
-          const result = await control.sendQueuedTurnNow({sessionId: conversation, turnId});
+          const fallbackContext = selectedContextFromAttachments(uploads.attachmentsForTurn({conversation, turnId}));
+          const sendArgs = {sessionId: conversation, turnId};
+          if (fallbackContext) sendArgs.selectedContext = fallbackContext;
+          const result = await control.sendQueuedTurnNow(sendArgs);
+          if (fallbackContext) uploads.clearQueued(turnId, {turnId: result?.turnId || turnId});
           invalidateQueueCache(conversation);
           noteSessionTouched(conversation);
           return sendJson(res, 200, {ok: true, ...result});
@@ -2832,11 +3135,14 @@ export function createExecutionServer({
   const originalClose = server.close.bind(server);
   server.close = (callback) => {
     try { closeAllStreams('shutdown'); } catch { /* ignore */ }
+    try { keepalive?.stop(); } catch { /* ignore */ }
     return originalClose(callback);
   };
 
   server.on('close', () => {
     try { closeAllStreams('server-close'); } catch { /* ignore */ }
+    try { clearInterval(uploadCleanupTimer); } catch { /* ignore */ }
+    try { keepalive?.stop(); } catch { /* ignore */ }
     try { control.close?.(); } catch { /* best effort */ }
   });
 
@@ -2849,6 +3155,7 @@ export function createExecutionServer({
       const lanUrls = host === '0.0.0.0' || host === '::' ? localNetworkUrls(ownPort) : [];
       log(`execution view: ${url}`);
       for (const lanUrl of lanUrls) log(`execution view (LAN): ${lanUrl}`);
+      try { keepalive?.start(); } catch { /* keepalive must never block startup */ }
       resolve({server, port: ownPort, token, url, lanUrls, database});
     });
   });
@@ -2900,7 +3207,7 @@ async function main() {
   }
   const host = parsedHost || DEFAULT_HOST;
   try {
-    const {url, lanUrls} = await createExecutionServer({port, host, log: (line) => console.log(line)});
+    const {url, lanUrls} = await createExecutionServer({port, host, log: (line) => console.log(line), agentHostKeepalive: true});
     console.log(`实时执行页已启动：${url}`);
     if (lanUrls.length) console.log(`局域网访问：${lanUrls.join('  ')}`);
     const loopbackOnly = host === 'localhost' || host === '::1' || /^127\./.test(host);

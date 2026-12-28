@@ -77,6 +77,7 @@ export function normalizeExecutionUiLayout(raw) {
     pinned: [],
     orders: {},
     pinnedSessions: {},
+    sessionNames: {},
     expandedPinnedSessions: [],
     expandedSessionSubagents: [],
     collapsedProjects: [],
@@ -131,6 +132,17 @@ export function normalizeExecutionUiLayout(raw) {
         status: cleanText(value.status, 32),
         running: Boolean(value.running)
       };
+      count += 1;
+    }
+  }
+  if (isPlainObject(raw.sessionNames)) {
+    let count = 0;
+    for (const [id, name] of Object.entries(raw.sessionNames)) {
+      if (count >= 500) break;
+      const cleanId = String(id || '').trim().slice(0, 200);
+      const label = cleanText(name, 100);
+      if (!cleanId || !label) continue;
+      layout.sessionNames[cleanId] = label;
       count += 1;
     }
   }

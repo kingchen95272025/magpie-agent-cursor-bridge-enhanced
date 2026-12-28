@@ -44,8 +44,48 @@ export function isMissingSchema(error) {
   return /no such table|no such column/i.test(String(error?.message || error));
 }
 
-function query(dbPath, sql) {
-  return sqlite(dbPath, sql, {readonly: true, json: true, timeout: 15000}).then(parseRows);
+function query(dbPath, sql, extra = {}) {
+  return sqlite(dbPath, sql, {readonly: true, json: true, timeout: 15000, ...extra}).then(parseRows);
+}
+
+// User-message image parts are stored by the engine as base64 inside
+// messages.payload_json next to the text part. Trace polling must never carry
+// those bytes (the page only needs a count/mime per step); the dedicated image
+// endpoint reads one part on demand.
+const MESSAGE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const MESSAGE_IMAGE_MAX_BASE64 = 48 * 1024 * 1024;
+
+export async function readMessageImage(dbPath, {conversationId, messageId, index = 0} = {}) {
+  if (!validConversationId(conversationId)) return null;
+  const message = String(messageId || '');
+  if (!message || message.length > 300 || /[\u0000-\u001f]/.test(message)) return null;
+  const offset = Number(index);
+  if (!Number.isInteger(offset) || offset < 0 || offset > 63) return null;
+  const q = quoteText(conversationId);
+  const mq = quoteText(message);
+  let rows;
+  try {
+    rows = await query(dbPath, `SELECT COALESCE(json_extract(p.value,'$.mime_type'), json_extract(p.value,'$.mimeType'), '') AS mime_type,
+        COALESCE(json_extract(p.value,'$.data'), '') AS data
+      FROM messages m,
+           json_each(CASE WHEN json_valid(m.payload_json) AND json_type(m.payload_json,'$.content.parts')='array'
+                          THEN json_extract(m.payload_json,'$.content.parts') ELSE '[]' END) p
+      WHERE m.conversation_id = ${q} AND m.message_id = ${mq} AND m.role = 'user'
+        AND json_extract(p.value,'$.type') = 'image'
+      ORDER BY p.key LIMIT 1 OFFSET ${offset};`, {maxBuffer: 64 * 1024 * 1024});
+  } catch (error) {
+    if (isMissingSchema(error)) return null;
+    throw error;
+  }
+  const row = rows[0];
+  if (!row) return null;
+  const mimeType = String(row.mime_type || '').trim().toLowerCase();
+  if (!MESSAGE_IMAGE_MIMES.has(mimeType)) return null;
+  const encoded = String(row.data || '').trim();
+  if (!encoded || encoded.length > MESSAGE_IMAGE_MAX_BASE64) return null;
+  const data = Buffer.from(encoded, 'base64');
+  if (!data.length) return null;
+  return {mimeType, data};
 }
 
 function numberOrNull(value) {
@@ -840,10 +880,17 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
         substr(COALESCE(failure_summary,''), 1, ${SUMMARY_CAP}) AS failure_summary,
         substr(COALESCE(failure_category,''), 1, 120) AS failure_category
       FROM runs WHERE conversation_id = ${q} ORDER BY created_at_ms, run_id;`),
-    query(dbPath, `SELECT message_id, created_at_ms, substr(text, instr(text,'<user_query>'), ${QUERY_CAP}) AS query_raw
-      FROM (SELECT message_id, created_at_ms, ${TEXT_EXPR} AS text FROM messages
-        WHERE conversation_id = ${q} AND role='user' AND origin='runtime' AND instr(payload_json,'<user_query>')>0)
-      WHERE instr(text,'<user_query>')>0 ORDER BY created_at_ms, message_id;`),
+    query(dbPath, `SELECT message_id, created_at_ms, substr(text, instr(text,'<user_query>'), ${QUERY_CAP}) AS query_raw, images_json
+      FROM (SELECT message_id, created_at_ms, ${TEXT_EXPR} AS text,
+          (SELECT json_group_array(COALESCE(json_extract(p.value,'$.mime_type'), json_extract(p.value,'$.mimeType'), 'image/png'))
+             FROM json_each(CASE WHEN json_valid(messages.payload_json) AND json_type(messages.payload_json,'$.content.parts')='array'
+                            THEN json_extract(messages.payload_json,'$.content.parts') ELSE '[]' END) p
+            WHERE json_extract(p.value,'$.type')='image') AS images_json
+          FROM messages
+          WHERE conversation_id = ${q} AND role='user' AND origin='runtime'
+            AND (instr(payload_json,'<user_query>')>0 OR instr(payload_json,'"type":"image"')>0))
+      WHERE instr(text,'<user_query>')>0 OR COALESCE(images_json,'[]') <> '[]'
+      ORDER BY created_at_ms, message_id;`),
     query(dbPath, `SELECT round_id, run_id, status, created_at_ms, updated_at_ms,
         ${assistantField('text', FIELD_CAP)},
         ${assistantField('text', 0, 'length')},
@@ -964,11 +1011,21 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     // The marker substring ends at QUERY_CAP; a query still open there was cut
     // mid-way, while one carrying </user_query> inside the cap is complete.
     const truncated = raw.length >= QUERY_CAP && !raw.includes('</user_query>');
+    let imageMimes = [];
+    try {
+      const parsed = JSON.parse(String(row.images_json || '[]'));
+      if (Array.isArray(parsed)) imageMimes = parsed.map((mime) => String(mime || 'image/png'));
+    } catch { imageMimes = []; }
+    const images = imageMimes.map((mimeType, index) => ({
+      index,
+      mimeType: MESSAGE_IMAGE_MIMES.has(mimeType.toLowerCase()) ? mimeType.toLowerCase() : 'image/png'
+    }));
     steps.push({
       kind: 'user',
       id: String(row.message_id || ''),
       at: Number(row.created_at_ms) || 0,
-      text: {text, truncated, length: text.length}
+      text: {text, truncated, length: text.length},
+      ...(images.length ? {images} : {})
     });
   }
   let fallbackIndex = 0;
@@ -1063,8 +1120,10 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     for (const call of round.calls) if (call.completedAt) lastActivityAt = Math.max(lastActivityAt, call.completedAt);
   }
 
-  const firstUser = steps.find((step) => step.kind === 'user' && step.text.text);
-  const title = firstUser ? snippet(firstUser.text.text) : '（无用户输入）';
+  const firstUser = steps.find((step) => step.kind === 'user' && (step.text.text || step.images?.length));
+  const title = firstUser
+    ? (firstUser.text.text ? snippet(firstUser.text.text) : '（图片）')
+    : '（无用户输入）';
   const latestRun = runs[runs.length - 1] || null;
   const running = runs.some((run) => run.status === 'running');
   const usage = {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0};

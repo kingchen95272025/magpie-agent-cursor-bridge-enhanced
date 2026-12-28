@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http2 from 'node:http2';
 import os from 'node:os';
 import path from 'node:path';
-import {createAgentHostControl, AGENT_MODES, agentHostWindowsPipe, agentHostSocketCandidates, windowsAgentHostPipeCandidates, findAgentHostSocket} from '../control/agent-host.js';
+import {createAgentHostControl, createAgentHostKeepalive, openAgentHostSurfaceKeepalive, spawnAgentHostDaemon, AGENT_MODES, agentHostWindowsPipe, agentHostSocketCandidates, windowsAgentHostPipeCandidates, findAgentHostSocket} from '../control/agent-host.js';
 
 const SKIP = process.platform === 'win32' ? 'Agent Host Unix socket tests run on POSIX only' : false;
 const WIN_SKIP = process.platform === 'win32' ? false : 'Agent Host Windows named-pipe tests run on Windows only';
@@ -604,4 +604,360 @@ test('agent host discovers the daemon pipe on Windows and drives RPC over it', {
   const sent = await control.sendUserMessage({sessionId: created.sessionId, text: 'hello', modelId: 'win-model', parameters: [], workspace: home});
   assert.deepEqual(sent, {turnId: 'turn-win', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'});
   assert.deepEqual(calls.map((call) => call.method), ['ListModels', 'CreateSession', 'SendAction']);
+});
+
+test('agent host sends selected images and files, and preserves queue attachments on edit and send-now', {skip: SKIP}, async (t) => {
+  const imageData = Buffer.from([1, 2, 3, 4]).toString('base64');
+  const queuedContext = {
+    selectedImages: [{uuid: 'img-1', mimeType: 'image/png', data: imageData, dimension: {width: 800, height: 600}}]
+  };
+  const daemon = startFakeDaemon(t, {
+    SendAction: ({stream, body}) => respondJson(stream, body?.replaceQueuedTurnId
+      ? {turnId: 'turn-now', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_INTERRUPTED'}
+      : {turnId: 'turn-img', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_SENT'}),
+    ListQueuedTurns: ({stream}) => respondJson(stream, {
+      turns: [{
+        turnId: 'queued-img',
+        action: {userMessageAction: {userMessage: {text: '排队带图', messageId: 'msg-img', selectedContext: queuedContext}}}
+      }],
+      queueRevision: 2
+    }),
+    EditQueuedTurn: ({stream}) => respondJson(stream, {edited: true})
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home: os.tmpdir(), environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+
+  const sent = await control.sendUserMessage({
+    sessionId: 'sess-img',
+    text: '',
+    images: [{mimeType: 'image/png', data: imageData, width: 800, height: 600, name: 'shot.png'}],
+    files: [{path: '/tmp/note.md', content: '# note'}],
+    extraContext: ['[上传文件] data.pdf\n本地路径：/tmp/data.pdf']
+  });
+  assert.deepEqual(sent, {turnId: 'turn-img', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_SENT'});
+  const action = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  const message = action.body.action.userMessageAction.userMessage;
+  assert.equal(message.text, '');
+  assert.equal(message.selectedContext.selectedImages.length, 1);
+  assert.equal(message.selectedContext.selectedImages[0].mimeType, 'image/png');
+  assert.equal(message.selectedContext.selectedImages[0].data, imageData);
+  assert.deepEqual(message.selectedContext.selectedImages[0].dimension, {width: 800, height: 600});
+  assert.equal(message.selectedContext.selectedImages[0].path, 'shot.png');
+  assert.match(message.selectedContext.selectedImages[0].uuid, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(message.selectedContext.files, [{path: '/tmp/note.md', content: '# note'}]);
+  assert.deepEqual(message.selectedContext.extraContext, ['[上传文件] data.pdf\n本地路径：/tmp/data.pdf']);
+
+  await assert.rejects(() => control.sendUserMessage({sessionId: 'sess-img', text: ''}), /消息内容不能为空/);
+
+  const summary = await control.listQueuedTurns({sessionId: 'sess-img'});
+  assert.deepEqual(summary.turns, [{
+    turnId: 'queued-img', kind: 'user_message', text: '排队带图', messageId: 'msg-img', mode: '', held: false, attachmentCount: 1
+  }]);
+  const withContext = await control.listQueuedTurns({sessionId: 'sess-img', includeContext: true});
+  assert.deepEqual(withContext.turns[0].selectedContext, queuedContext);
+
+  await control.editQueuedTurn({sessionId: 'sess-img', turnId: 'queued-img', text: '修改后', selectedContext: queuedContext});
+  const edit = daemon.calls.filter((call) => call.method === 'EditQueuedTurn').at(-1);
+  assert.equal(edit.body.userMessage.text, '修改后');
+  assert.deepEqual(edit.body.userMessage.selectedContext, queuedContext);
+
+  await control.sendQueuedTurnNow({sessionId: 'sess-img', turnId: 'queued-img'});
+  const resend = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  assert.equal(resend.body.replaceQueuedTurnId, 'queued-img');
+  assert.deepEqual(resend.body.action.userMessageAction.userMessage.selectedContext, queuedContext);
+});
+
+function startFakeSurfaceDaemon(t, {heartbeat = true} = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-surface-'));
+  const socket = path.join(dir, 'daemon.sock');
+  const calls = [];
+  const channels = [];
+  const sessions = new Set();
+  const server = http2.createServer();
+  server.on('session', (session) => {
+    sessions.add(session);
+    session.on('close', () => sessions.delete(session));
+  });
+  server.on('stream', (stream, headers) => {
+    const method = String(headers[':path'] || '').split('/').pop();
+    if (method === 'OpenAgentHostSurfaceChannel') {
+      let buffer = Buffer.alloc(0);
+      let opened = false;
+      stream.on('data', (chunk) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        while (buffer.length >= 5) {
+          const flags = buffer.readUInt8(0);
+          const length = buffer.readUInt32BE(1);
+          if (buffer.length < 5 + length) break;
+          const payload = buffer.subarray(5, 5 + length).toString('utf8');
+          buffer = buffer.subarray(5 + length);
+          if (flags & 0x02) continue;
+          let body = {};
+          try { body = JSON.parse(payload || '{}'); } catch { /* keep empty */ }
+          calls.push({method, body, headers});
+          if (!opened) {
+            opened = true;
+            channels.push({stream, body});
+            stream.respond({':status': 200, 'content-type': 'application/connect+json'});
+            if (heartbeat) stream.write(frame({heartbeat: {epochMs: '1'}}));
+          }
+        }
+      });
+      stream.on('error', () => {});
+      return;
+    }
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      let body = {};
+      try { body = raw.length ? JSON.parse(raw.toString('utf8')) : {}; } catch { /* keep empty */ }
+      calls.push({method, body, headers});
+      if (method === 'RespondAgentHostSurfaceCallback') {
+        respondJson(stream, {accepted: true});
+      } else {
+        stream.respond({':status': 404, 'content-type': 'application/json'});
+        stream.end(JSON.stringify({code: 'unimplemented', message: `${method} not stubbed`}));
+      }
+    });
+  });
+  const ready = new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socket, () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+  t.after(async () => {
+    for (const session of sessions) {
+      try { session.destroy(); } catch { /* ignore */ }
+    }
+    await new Promise((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, {recursive: true, force: true});
+  });
+  return {ready, socket, calls, channels, dir};
+}
+
+test('agent host surface keepalive holds the channel, answers callbacks and times out without heartbeats', {skip: SKIP}, async (t) => {
+  const daemon = startFakeSurfaceDaemon(t);
+  await daemon.ready;
+  const ready = [];
+  const errors = [];
+  const ends = [];
+  const handle = openAgentHostSurfaceKeepalive(daemon.socket, {
+    clientInstanceId: 'magpie-execution-keepalive-test',
+    onReady: () => ready.push(Date.now()),
+    onError: (error) => errors.push(error),
+    onEnd: () => ends.push(Date.now())
+  });
+  t.after(() => handle.close());
+  await waitFor(() => ready.length > 0);
+  const initial = daemon.calls.find((call) => call.method === 'OpenAgentHostSurfaceChannel');
+  assert.ok(initial, 'surface channel was not opened');
+  assert.deepEqual(initial.body, {
+    clientInstanceId: 'magpie-execution-keepalive-test',
+    handledKinds: ['magpie-keepalive'],
+    hookSteps: []
+  });
+
+  daemon.channels[0].stream.write(frame({
+    invocation: {
+      callbackId: 'cb-keepalive-1',
+      targetClientInstanceId: 'magpie-execution-keepalive-test',
+      agentHostAgentStore: {skillRoots: {}}
+    }
+  }));
+  const answered = await waitFor(() => daemon.calls.find((call) => call.method === 'RespondAgentHostSurfaceCallback'));
+  assert.ok(answered, 'unexpected invocation was not answered');
+  assert.equal(answered.body.callbackId, 'cb-keepalive-1');
+  assert.equal(answered.body.clientInstanceId, 'magpie-execution-keepalive-test');
+  assert.equal(answered.body.error.code, 'UNIMPLEMENTED_KIND');
+  assert.match(answered.body.error.message, /keepalive/);
+
+  handle.close();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(errors.length, 0);
+  assert.equal(ends.length, 0);
+
+  const silent = startFakeSurfaceDaemon(t, {heartbeat: false});
+  await silent.ready;
+  const timeoutErrors = [];
+  const silentHandle = openAgentHostSurfaceKeepalive(silent.socket, {
+    clientInstanceId: 'magpie-execution-keepalive-timeout',
+    heartbeatTimeoutMs: 60,
+    onError: (error) => timeoutErrors.push(error)
+  });
+  t.after(() => silentHandle.close());
+  await waitFor(() => timeoutErrors.length > 0, 1500);
+  assert.equal(timeoutErrors.length, 1);
+  assert.match(timeoutErrors[0].message, /心跳超时/);
+});
+
+test('agent host keepalive wakes the daemon, holds a client channel and reconnects after drops', {skip: SKIP}, async (t) => {
+  let currentSocket = '';
+  let spawnCalls = 0;
+  let openCalls = 0;
+  const closed = [];
+  const handles = [];
+  const logs = [];
+  const guard = createAgentHostKeepalive({
+    home: os.tmpdir(),
+    root: '',
+    environment: {},
+    platform: 'darwin',
+    log: (line) => logs.push(line),
+    resolveSocket: () => currentSocket,
+    spawnDaemon: () => {
+      spawnCalls += 1;
+      currentSocket = '/tmp/fake-agent-host.sock';
+      return {ok: true, pid: 4321};
+    },
+    openChannel: (sock, options) => {
+      openCalls += 1;
+      assert.equal(sock, '/tmp/fake-agent-host.sock');
+      assert.match(options.clientInstanceId, /^magpie-execution-keepalive-/);
+      const handle = {
+        closed: false,
+        ready() { options.onReady(); },
+        fail(message) { options.onError(new Error(message)); },
+        close() { handle.closed = true; closed.push(openCalls); }
+      };
+      handles.push(handle);
+      setTimeout(() => handle.ready(), 0);
+      return handle;
+    },
+    retryMs: [10, 20],
+    wakePollMs: 5,
+    wakeWaitMs: 100,
+    wakeCooldownMs: 1000
+  });
+  t.after(() => guard.stop());
+  guard.start();
+  await waitFor(() => guard.status().state === 'connected' && openCalls === 1);
+  assert.equal(spawnCalls, 1);
+  assert.equal(guard.status().socket, '/tmp/fake-agent-host.sock');
+  assert.ok(logs.some((line) => /keepalive connected/.test(line)));
+
+  handles[0].fail('daemon went away');
+  await waitFor(() => openCalls === 2 && guard.status().state === 'connected');
+  assert.equal(spawnCalls, 1);
+  assert.equal(handles[0].closed, true);
+  assert.ok(logs.some((line) => /keepalive disconnected/.test(line)));
+
+  guard.stop();
+  assert.equal(guard.status().state, 'stopped');
+  assert.equal(handles[1].closed, true);
+  handles[1].fail('late error after stop');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(guard.status().state, 'stopped');
+});
+
+test('agent host keepalive throttles unavailable daemon wake attempts', {skip: SKIP}, async (t) => {
+  let spawnCalls = 0;
+  let openCalls = 0;
+  const logs = [];
+  const guard = createAgentHostKeepalive({
+    home: os.tmpdir(),
+    root: '',
+    environment: {},
+    platform: 'darwin',
+    log: (line) => logs.push(line),
+    resolveSocket: () => '',
+    spawnDaemon: () => {
+      spawnCalls += 1;
+      return {ok: false, reason: 'cursor-bundle-not-found'};
+    },
+    openChannel: () => {
+      openCalls += 1;
+      throw new Error('must not open without a socket');
+    },
+    retryMs: [10],
+    wakeUnavailableMs: 1000,
+    wakeCooldownMs: 20
+  });
+  t.after(() => guard.stop());
+  guard.start();
+  await waitFor(() => spawnCalls === 1);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(spawnCalls, 1);
+  assert.equal(openCalls, 0);
+  assert.equal(guard.status().state, 'waiting');
+  assert.ok(logs.some((line) => /暂不可用（cursor-bundle-not-found）/.test(line)));
+  guard.stop();
+});
+
+test('agent host daemon spawn builds a detached Cursor launch with the bridge proxy environment', {skip: SKIP}, async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-spawn-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const home = path.join(base, 'home');
+  const root = path.join(base, 'bridge');
+  const app = path.join(base, 'FakeCursor.app');
+  const resApp = path.join(app, 'Contents', 'Resources', 'app');
+  const nodePath = path.join(resApp, 'resources', 'helpers', 'node');
+  const daemonScript = path.join(resApp, 'extensions', 'cursor-agent-host', 'dist', 'agent-host-daemon', 'dist', 'bin', 'daemon.cjs');
+  const sandboxHelper = path.join(resApp, 'resources', 'helpers', 'cursorsandbox');
+  for (const file of [nodePath, daemonScript, sandboxHelper]) {
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.writeFileSync(file, 'x');
+  }
+  fs.mkdirSync(path.join(root, 'data', 'ca'), {recursive: true});
+  fs.writeFileSync(path.join(root, 'data', 'ca', 'ca.crt'), 'CA');
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({proxy: 'http://127.0.0.1:58160'}));
+  let captured = null;
+  const spawnImpl = (command, args, options) => {
+    captured = {command, args, options};
+    return {pid: 4242, on() {}, unref() {}};
+  };
+  const result = spawnAgentHostDaemon({
+    home,
+    root,
+    environment: {PATH: '/usr/bin'},
+    platform: 'darwin',
+    appPath: app,
+    spawnImpl
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.pid, 4242);
+  assert.equal(captured.command, nodePath);
+  const daemonRoot = path.join(home, '.grok', 'agent-host-daemon');
+  assert.equal(result.daemonRoot, daemonRoot);
+  const argAfter = (flag) => captured.args[captured.args.indexOf(flag) + 1];
+  assert.ok(captured.args.includes('--detached'));
+  assert.equal(argAfter('--listen'), `unix://${path.join(daemonRoot, 'daemon.sock')}`);
+  assert.equal(argAfter('--blobs-dir'), daemonRoot);
+  assert.equal(argAfter('--agents-dir'), daemonRoot);
+  assert.equal(argAfter('--third-party-extensibility'), 'off');
+  assert.equal(argAfter('--sandbox-helper'), sandboxHelper);
+  assert.ok(captured.args.includes('--metrics'));
+  assert.ok(captured.args.includes('--process-metrics'));
+  assert.ok(captured.args.includes('--link-shared-payment-token-log-redaction'));
+  assert.equal(captured.options.detached, true);
+  assert.equal(captured.options.cwd, path.join(daemonRoot, 'daemon-cwd'));
+  assert.equal(captured.options.env.HOME, home);
+  assert.equal(captured.options.env.HTTPS_PROXY, 'http://127.0.0.1:58160');
+  assert.equal(captured.options.env.https_proxy, 'http://127.0.0.1:58160');
+  assert.equal(captured.options.env.NODE_USE_ENV_PROXY, '1');
+  assert.equal(captured.options.env.NODE_EXTRA_CA_CERTS, path.join(root, 'data', 'ca', 'ca.crt'));
+  assert.equal(captured.options.env.NO_PROXY, '127.0.0.1,localhost,::1');
+  assert.equal(captured.options.env.NODE_COMPILE_CACHE, path.join(daemonRoot, 'node-compile-cache'));
+  assert.equal(captured.options.stdio[0], 'ignore');
+  assert.equal(typeof captured.options.stdio[1], 'number');
+  assert.equal(captured.options.stdio[1], captured.options.stdio[2]);
+  assert.ok(fs.existsSync(path.join(daemonRoot, 'daemon.log')));
+});
+
+test('agent host daemon spawn refuses unsupported platforms and custom daemon roots', () => {
+  assert.deepEqual(
+    spawnAgentHostDaemon({platform: 'win32', environment: {}}),
+    {ok: false, reason: 'unsupported-platform'}
+  );
+  assert.deepEqual(
+    spawnAgentHostDaemon({platform: 'darwin', environment: {CURSOR_BRIDGE_AGENT_HOST_SOCKET: '/tmp/custom.sock'}}),
+    {ok: false, reason: 'custom-daemon-dir'}
+  );
+  assert.deepEqual(
+    spawnAgentHostDaemon({platform: 'darwin', environment: {MOLTEN_GLASS_DAEMON_DIR: '/tmp/custom'}}),
+    {ok: false, reason: 'custom-daemon-dir'}
+  );
 });

@@ -30,6 +30,7 @@
   const USER_CLAMP = 900;
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
   const NEW_SESSION_STORAGE = 'bridge-execution-new-session';
+  const NEW_SESSION_DRAFT_ID = '__new_session_draft__';
   const CONVERSATION_MODES_STORAGE = 'bridge-execution-conversation-modes';
   const FONT_SIZE_STORAGE = 'bridge-execution-font-size';
   const ZOOM_STORAGE = 'bridge-execution-zoom';
@@ -46,10 +47,8 @@
   const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity'];
   let composerSlash = null;
   let composerFullscreenSlash = null;
-  let newSessionSlash = null;
   let composerMention = null;
   let composerFullscreenMention = null;
-  let newSessionMention = null;
   let viewerSeq = 0;
   const FALLBACK_MODES = [
     {id: 'agent', label: 'Agent', hint: '默认执行：读写文件、运行命令'},
@@ -575,6 +574,22 @@
       add('circle', {cx: '5', cy: '11', r: '1.6'});
     } else if (name === 'trash') {
       add('path', {d: 'M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.2h5.8l.6-8.2M6.8 7v3.6M9.2 7v3.6'});
+    } else if (name === 'image') {
+      add('rect', {x: '2.2', y: '3', width: '11.6', height: '10', rx: '2'});
+      add('circle', {cx: '5.7', cy: '6.4', r: '1.1'});
+      add('path', {d: 'M2.8 11.4l3.3-3 2.3 2 2.1-1.9 2.7 2.5'});
+    } else if (name === 'camera') {
+      add('path', {d: 'M2.2 5.4c0-.8.6-1.4 1.4-1.4h1.5l1-1.4h3.8l1 1.4h1.5c.8 0 1.4.6 1.4 1.4v6.2c0 .8-.6 1.4-1.4 1.4H3.6c-.8 0-1.4-.6-1.4-1.4z'});
+      add('circle', {cx: '8', cy: '8.6', r: '2.4'});
+    } else if (name === 'skill') {
+      add('path', {d: 'M8 2.1l5.4 2.9v6L8 13.9l-5.4-2.9v-6zM2.8 5.2L8 8l5.2-2.8M8 8v5.8'});
+    } else if (name === 'command') {
+      add('path', {d: 'M3.2 4.6l3.9 3.4-3.9 3.4M8.4 11.4h4.4'});
+    } else if (name === 'plan') {
+      add('path', {d: 'M3.2 12.8l1.6-4.4L11 2.3l2.7 2.7-6.1 6.2z'});
+      add('path', {d: 'M9.6 3.7l2.7 2.7M4.8 8.4l2.8 2.8'});
+    } else if (name === 'download') {
+      add('path', {d: 'M8 2.6v7.2M5.2 7.2L8 10l2.8-2.8M3 12.8h10'});
     } else {
       add('circle', {cx: '8', cy: '8', r: '4.5'});
     }
@@ -937,10 +952,12 @@
     newSessionModel: '',
     newSessionParameters: {},
     newSessionOptions: null,
+    newSessionDraft: null,
     composerConversation: '',
     composerCollapsed: false,
     composerOptions: null,
     composerMode: 'agent',
+    prePlanMode: 'agent',
     composerModel: '',
     composerParameters: {},
     pendingConversation: '',
@@ -960,6 +977,9 @@
     mdPreview: new Set(),
     fileChanges: new Map(),
     fileViewer: null,
+    sessionRename: null,
+    attachments: new Map(),
+    imageViewer: null,
     error: '',
     tokenStale: false,
     awaitingAccess: false,
@@ -2738,13 +2758,15 @@
   function selectConversation(conversationId, {source = 'user', focus = null, fromHistory = false} = {}) {
     const id = String(conversationId || '').trim();
     if (!id || !CONVERSATION_ID.test(id)) return;
+    const wasDraft = Boolean(state.newSessionDraft);
+    if (wasDraft) clearNewSessionDraft();
     if (state.pendingConversation && state.pendingConversation !== id) state.pendingConversation = '';
     const enteringDetail = state.pane !== 'detail';
     const previous = state.conversation;
     const displayed = state.data?.selected || '';
     const keepListPane = source === 'follow' && state.pane === 'list';
     if (source === 'follow' && id === displayed) return;
-    if (source === 'user' && id === displayed && !state.follow && !enteringDetail) return;
+    if (source === 'user' && id === displayed && !state.follow && !enteringDetail && !wasDraft) return;
     if (source !== 'follow') {
       state.follow = false;
       const follow = $('followToggle');
@@ -2819,7 +2841,8 @@
       const visible = compactOpen || (isMobileView() && state.pane === 'list' && Boolean(closeListTarget()));
       button.hidden = !visible;
       if (visible) {
-        const title = compactOpen ? '' : (state.data?.trace?.conversation?.title || '');
+        const conv = state.data?.trace?.conversation;
+        const title = compactOpen || !conv ? '' : sessionDisplayName(conv.id, conv.title || '');
         button.title = compactOpen ? '关闭侧栏' : title ? `关闭侧栏并返回会话：${title}` : '关闭侧栏并返回刚才查看的会话';
       }
     }
@@ -3214,14 +3237,23 @@
     if (composerSettingsClose && !composerSettingsClose.firstChild) composerSettingsClose.append(svgIcon('close'));
     const composerPlus = $('composerPlus');
     if (composerPlus && !composerPlus.firstChild) composerPlus.append(svgIcon('plus'));
+    const imageViewerClose = $('imageViewerClose');
+    if (imageViewerClose && !imageViewerClose.firstChild) imageViewerClose.append(svgIcon('close'));
+    const imageViewerDownload = $('imageViewerDownload');
+    if (imageViewerDownload && !imageViewerDownload.firstChild) imageViewerDownload.append(svgIcon('download'));
+    const imageViewerPrev = $('imageViewerPrev');
+    if (imageViewerPrev && !imageViewerPrev.firstChild) imageViewerPrev.append(svgIcon('chevron'));
+    const imageViewerNext = $('imageViewerNext');
+    if (imageViewerNext && !imageViewerNext.firstChild) imageViewerNext.append(svgIcon('chevron'));
+    for (const icon of document.querySelectorAll('.cx-attach-sheet-icon[data-icon]')) {
+      if (!icon.firstChild) icon.append(svgIcon(icon.dataset.icon || 'file'));
+    }
     const composerExpand = $('composerExpand');
     if (composerExpand && !composerExpand.firstChild) composerExpand.append(svgIcon('expand'));
     const composerFold = $('composerFold');
     if (composerFold && !composerFold.firstChild) composerFold.append(svgIcon('chevron'));
     const composerUnfoldIcon = $('composerUnfoldIcon');
     if (composerUnfoldIcon && !composerUnfoldIcon.firstChild) composerUnfoldIcon.append(svgIcon('chevron'));
-    const promptExpand = $('newSessionPromptExpand');
-    if (promptExpand && !promptExpand.firstChild) promptExpand.append(svgIcon('expand'));
     const composerFullscreenClose = $('composerFullscreenClose');
     if (composerFullscreenClose && !composerFullscreenClose.firstChild) composerFullscreenClose.append(svgIcon('close'));
     const fileViewerClose = $('fileViewerClose');
@@ -3230,6 +3262,10 @@
     if (projectGroupClose && !projectGroupClose.firstChild) projectGroupClose.append(svgIcon('close'));
     const confirmClose = $('confirmClose');
     if (confirmClose && !confirmClose.firstChild) confirmClose.append(svgIcon('close'));
+    const sessionRenameClose = $('sessionRenameClose');
+    if (sessionRenameClose && !sessionRenameClose.firstChild) sessionRenameClose.append(svgIcon('close'));
+    const pwaOpenClose = $('pwaOpenClose');
+    if (pwaOpenClose && !pwaOpenClose.firstChild) pwaOpenClose.append(svgIcon('close'));
     const displaySettingsClose = $('displaySettingsClose');
     if (displaySettingsClose && !displaySettingsClose.firstChild) displaySettingsClose.append(svgIcon('close'));
     setupSidebarResize();
@@ -3295,7 +3331,11 @@
     if (workspace) params.set('workspace', workspace);
     const query = params.toString();
     const data = await apiJson(`api/execution/options${query ? `?${query}` : ''}`);
-    state.optionsCache.set(key, {at: Date.now(), data});
+    // Never cache an unavailable/error answer: the Agent Host daemon can come
+    // back within a second (auto-wake / keepalive), and the next load must
+    // immediately see the recovered models instead of waiting out 30 s.
+    if (data?.available && !data?.error) state.optionsCache.set(key, {at: Date.now(), data});
+    else state.optionsCache.delete(key);
     return data;
   }
 
@@ -3345,6 +3385,7 @@
     return Boolean(layout && (
       layout.groups?.length || Object.keys(layout.assignments || {}).length || layout.pinned?.length
       || Object.keys(layout.orders || {}).length || Object.keys(layout.pinnedSessions || {}).length
+      || Object.keys(layout.sessionNames || {}).length
       || layout.expandedPinnedSessions?.length || layout.expandedSessionSubagents?.length
       || layout.collapsedProjects?.length || layout.collapsedGroups?.length
     ));
@@ -3460,6 +3501,16 @@
         state.expandedPinnedSessions = new Set(normalized.expandedPinnedSessions || []);
         state.expandedSessionSubagents = new Set(normalized.expandedSessionSubagents || []);
         state.sessionsKey = '';
+        state.activeKey = '';
+        uiSigs.crumb = '';
+        uiSigs.summary = '';
+        if (state.data) {
+          renderSessions(state.data);
+          if (state.data.trace) {
+            renderCrumb(state.data);
+            renderSummary(state.data.trace);
+          }
+        }
       }
       try { localStorage.setItem(PROJECT_LAYOUT_STORAGE, JSON.stringify(normalized)); } catch { /* optional */ }
       return !same;
@@ -3874,7 +3925,7 @@
 
   function setupTokenMenu({
     input, menu, allow = null, tokenAt, load, onPick,
-    anchor = null, debounceMs = 0, loadingText = '加载中…', errorText = null, renderEntry = null
+    anchor = null, debounceMs = 0, loadingText = '加载中…', errorText = null, renderEntry = null, onClose = null
   }) {
     let groups = [];
     let flat = [];
@@ -3894,6 +3945,7 @@
       active = 0;
       menu.hidden = true;
       menu.textContent = '';
+      onClose?.();
     };
     const showNotice = (text) => {
       menu.textContent = '';
@@ -4011,11 +4063,14 @@
     return {update: updateNow, close, handleKey, reposition};
   }
 
-  function slashEntriesFromOptions(options, query, includeModes) {
+  function slashEntriesFromOptions(options, query, includeModes, kindFilter = '') {
     const q = String(query || '').toLowerCase();
     const matches = (...values) => !q || values.some((value) => String(value || '').toLowerCase().includes(q));
+    const allowMode = !kindFilter || kindFilter === 'mode';
+    const allowCommands = !kindFilter || kindFilter === 'command';
+    const allowSkills = !kindFilter || kindFilter === 'skill';
     const groups = [];
-    if (includeModes) {
+    if (includeModes && allowMode) {
       const modes = (options?.modes?.length ? options.modes : FALLBACK_MODES)
         .filter((mode) => matches(mode.id, mode.label, mode.hint));
       if (modes.length) {
@@ -4027,7 +4082,7 @@
         });
       }
     }
-    const commands = (options?.commands || []).filter((command) => matches(command.name, command.description));
+    const commands = allowCommands ? (options?.commands || []).filter((command) => matches(command.name, command.description)) : [];
     if (commands.length) {
       groups.push({
         title: '命令',
@@ -4037,7 +4092,7 @@
         }))
       });
     }
-    const skills = (options?.skills || []).filter((skill) => matches(skill.name, skill.description));
+    const skills = allowSkills ? (options?.skills || []).filter((skill) => matches(skill.name, skill.description)) : [];
     if (skills.length) {
       groups.push({
         title: '技能',
@@ -4051,16 +4106,21 @@
   }
 
   function setupSlashMenu({input, menu, includeModes = false, optionsFor, onMode = null, allow = null}) {
-    return setupTokenMenu({
+    let kindFilter = '';
+    const api = setupTokenMenu({
       input,
       menu,
       allow,
       tokenAt: slashTokenAt,
       loadingText: '加载命令与技能…',
       errorText: (error) => `读取命令与技能失败：${error?.message || error}`,
+      onClose: () => { kindFilter = ''; },
       load: async (query) => {
         const options = await optionsFor();
-        return {groups: slashEntriesFromOptions(options, query, includeModes)};
+        const groups = slashEntriesFromOptions(options, query, includeModes, kindFilter);
+        const emptyText = kindFilter === 'skill' ? '当前会话没有可用技能'
+          : kindFilter === 'command' ? '当前会话没有可用命令' : '';
+        return {groups, emptyText};
       },
       onPick: (entry, token, api) => {
         const value = input.value;
@@ -4084,6 +4144,7 @@
         input.focus();
       }
     });
+    return {...api, setFilter: (kind) => { kindFilter = String(kind || ''); }};
   }
 
   async function fetchWorkspaceFiles({conversation = '', workspace = '', query = ''} = {}) {
@@ -4443,7 +4504,19 @@
     return {skills: [...skills], commands: [...commands]};
   }
 
+  function newSessionDraftContext() {
+    if (!state.newSessionDraft) return null;
+    return {
+      draft: true,
+      trace: null,
+      subagent: false,
+      conversationId: NEW_SESSION_DRAFT_ID,
+      workspace: state.newSessionDraft.workspace || ''
+    };
+  }
+
   function composerContext() {
+    if (state.newSessionDraft) return newSessionDraftContext();
     const trace = state.data?.trace;
     if (!trace || !trace.conversation) return null;
     const nav = trace.navigation || {};
@@ -4471,7 +4544,7 @@
   }
 
   function saveConversationMode(conversationId, mode) {
-    if (!conversationId) return;
+    if (!conversationId || conversationId === NEW_SESSION_DRAFT_ID) return;
     let map = {};
     try {
       const current = JSON.parse(localStorage.getItem(CONVERSATION_MODES_STORAGE) || '{}');
@@ -4499,7 +4572,7 @@
   }
 
   function composerUsageInfo(trace = null) {
-    const contextTrace = trace || state.data?.trace;
+    const contextTrace = trace || (state.newSessionDraft ? null : state.data?.trace);
     if (!contextTrace) return {hasTrace: false, used: 0, limit: 0, pct: 0, label: '', level: ''};
     const used = lastContextTokens(contextTrace);
     const limit = parseContextTokens(state.composerParameters.context || '');
@@ -4709,7 +4782,7 @@
   }
 
   function fullscreenSource() {
-    return state.fullscreenMode === 'newSession' ? $('newSessionPrompt') : $('composerInput');
+    return $('composerInput');
   }
 
   function updateFullscreenMeta() {
@@ -4730,20 +4803,6 @@
       const text = selectedText(value.id, value.fallback);
       return text === '关闭' ? '关' : text === '开启' ? '开' : (text || '—');
     };
-    if (state.fullscreenMode === 'newSession') {
-      const modeLabel = FALLBACK_MODES.find((mode) => mode.id === state.newSessionMode)?.label || state.newSessionMode || 'Agent';
-      const workspace = ($('newSessionWorkspace')?.value || state.newSessionWorkspace || '').trim();
-      const workspaceLabel = workspace ? shortWorkspaceName(workspace) : '未选择工作区';
-      const model = selectedText('newSessionModel', state.newSessionModel);
-      const context = selectedText('newSessionContext', state.newSessionParameters.context);
-      const effort = selectedText('newSessionEffort', state.newSessionParameters.reasoning);
-      const fast = fastLabel({
-        id: 'newSessionFast',
-        fallback: state.newSessionParameters.fast === 'true' ? '开启' : state.newSessionParameters.fast === 'false' ? '关闭' : ''
-      });
-      meta.textContent = `${workspaceLabel} · ${modeLabel} · ${model} · 上下文 ${context} · 推理 ${effort} · Fast ${fast}`;
-      return;
-    }
     const modeLabel = FALLBACK_MODES.find((mode) => mode.id === state.composerMode)?.label || state.composerMode || 'Agent';
     const model = selectedText('composerModel', state.composerModel);
     const context = selectedText('composerContext', state.composerParameters.context);
@@ -4757,6 +4816,8 @@
 
   function updateFullscreenAction() {
     const button = $('composerFullscreenSend');
+    const attach = $('composerFullscreenAttach');
+    if (attach) attach.hidden = state.fullscreenMode !== 'composer';
     if (!button) return;
     if (state.fullscreenMode === 'queue') {
       const busy = state.queueBusy === `edit:${state.fullscreenQueueTurnId}`;
@@ -4764,19 +4825,12 @@
       button.disabled = busy || !String($('composerFullscreenInput')?.value || '').trim();
       return;
     }
-    if (state.fullscreenMode === 'newSession') {
-      button.textContent = state.newSessionSending ? '创建中…' : '开始会话';
-      button.disabled = state.newSessionSending;
-    } else {
-      button.textContent = '发送';
-      button.disabled = state.composerSending;
-    }
+    button.textContent = '发送';
+    button.disabled = state.composerSending;
   }
 
   function openFullscreen(mode) {
-    if (mode === 'newSession') {
-      if (!state.newSessionOpen) return;
-    } else if (mode === 'queue') {
+    if (mode === 'queue') {
       if (!state.fullscreenQueueTurnId) return;
     } else {
       const context = composerContext();
@@ -4789,9 +4843,7 @@
     state.fullscreenMode = mode;
     closeUsagePop();
     composerSlash?.close();
-    newSessionSlash?.close();
     composerMention?.close();
-    newSessionMention?.close();
     if (mode === 'queue') {
       const turn = queueTurns().find((item) => item.turnId === state.fullscreenQueueTurnId);
       input.value = state.queueDrafts.has(state.fullscreenQueueTurnId)
@@ -4802,9 +4854,9 @@
       input.value = source?.value || '';
     }
     const title = $('composerFullscreenTitle');
-    if (title) title.textContent = mode === 'newSession' ? '全屏输入提示词' : mode === 'queue' ? '全屏编辑排队消息' : '全屏输入';
-    input.placeholder = mode === 'newSession' ? '输入提示词；/ 选择命令或技能，@ 引用文件或文件夹' : mode === 'queue' ? '编辑排队消息…' : '输入消息；/ 选择命令或技能，@ 引用文件或文件夹';
-    input.title = mode === 'newSession' ? 'Ctrl/⌘ + Enter 开始会话，Esc 退出全屏' : mode === 'queue' ? 'Ctrl/⌘ + Enter 保存，Esc 退出全屏' : 'Ctrl/⌘ + Enter 发送，Esc 退出全屏';
+    if (title) title.textContent = mode === 'queue' ? '全屏编辑排队消息' : '全屏输入';
+    input.placeholder = mode === 'queue' ? '编辑排队消息…' : '输入消息；/ 选择命令或技能，@ 引用文件或文件夹';
+    input.title = mode === 'queue' ? 'Ctrl/⌘ + Enter 保存，Esc 退出全屏' : 'Ctrl/⌘ + Enter 发送，Esc 退出全屏';
     const note = $('composerFullscreenNote');
     if (note) {
       note.hidden = true;
@@ -4815,6 +4867,7 @@
     overlay.hidden = false;
     document.body.classList.add('cx-fullscreen-open');
     trackOverlayOpen('composerFullscreen', () => closeFullscreenInput());
+    renderAttachments();
     composerFullscreenSlash?.close();
     composerFullscreenMention?.close();
     setTimeout(() => input.focus(), 30);
@@ -4822,10 +4875,6 @@
 
   function openFullscreenInput() {
     openFullscreen('composer');
-  }
-
-  function openNewSessionFullscreen() {
-    openFullscreen('newSession');
   }
 
   function openQueueFullscreen(turnId) {
@@ -4858,6 +4907,7 @@
     overlay.hidden = true;
     document.body.classList.remove('cx-fullscreen-open');
     trackOverlayClosed('composerFullscreen');
+    renderAttachments();
     if (state.fullscreenMode === 'queue') renderComposerQueue();
   }
 
@@ -4880,38 +4930,12 @@
       await saveQueueEdit(turnId, input.value, {fromFullscreen: true});
       return;
     }
-    if (state.fullscreenMode === 'newSession') {
-      if (state.newSessionSending) return;
-      const input = $('composerFullscreenInput');
-      const source = $('newSessionPrompt');
-      if (!input || !source) return;
-      if (!input.value.trim()) {
-        input.focus();
-        return;
-      }
-      source.value = input.value;
-      const note = $('composerFullscreenNote');
-      if (note) {
-        note.hidden = true;
-        note.textContent = '';
-      }
-      newSessionSlash?.close();
-      newSessionMention?.close();
-      const created = await submitNewSession();
-      if (created) return;
-      const error = $('newSessionError');
-      if (error && !error.hidden && error.textContent && note) {
-        note.hidden = false;
-        note.textContent = error.textContent;
-      }
-      updateFullscreenAction();
-      return;
-    }
     if (state.composerSending) return;
     const fullscreenInput = $('composerFullscreenInput');
     const source = $('composerInput');
     if (!fullscreenInput || !source) return;
-    if (!fullscreenInput.value.trim()) {
+    const pendingAttachments = attachmentList(currentAttachmentConversation());
+    if (!fullscreenInput.value.trim() && !pendingAttachments.length) {
       fullscreenInput.focus();
       return;
     }
@@ -4946,10 +4970,33 @@
     return values;
   }
 
-  async function loadComposerOptions(conversationId, workspace) {
+  let composerOptionsRetryTimer = null;
+  let composerOptionsRetryDelay = 2500;
+  function clearComposerOptionsRetry() {
+    if (composerOptionsRetryTimer) {
+      clearTimeout(composerOptionsRetryTimer);
+      composerOptionsRetryTimer = null;
+    }
+  }
+  function scheduleComposerOptionsRetry(conversationId, workspace) {
+    if (composerOptionsRetryTimer) return;
+    const delay = composerOptionsRetryDelay;
+    composerOptionsRetryDelay = Math.min(15000, Math.round(composerOptionsRetryDelay * 1.6));
+    composerOptionsRetryTimer = setTimeout(() => {
+      composerOptionsRetryTimer = null;
+      if (document.hidden) return;
+      const context = composerContext();
+      if (!context || context.draft || context.subagent) return;
+      if (context.conversationId !== conversationId) return;
+      if (state.composerOptions?.available && !state.composerOptions?.error) return;
+      loadComposerOptions(conversationId, workspace, {force: true});
+    }, delay);
+  }
+
+  async function loadComposerOptions(conversationId, workspace, {force = false} = {}) {
     let options;
     try {
-      options = await loadOptions({conversation: conversationId, workspace});
+      options = await loadOptions({conversation: conversationId, workspace, force});
     } catch (error) {
       if (state.composerConversation !== conversationId) return;
       state.composerOptions = {available: false, models: [], modes: FALLBACK_MODES, error: String(error?.message || error)};
@@ -4965,6 +5012,7 @@
       }
       state.composerModel = '';
       applyComposerModel(null, {});
+      scheduleComposerOptionsRetry(conversationId, workspace);
       return;
     }
     if (state.composerConversation !== conversationId) return;
@@ -5009,11 +5057,23 @@
     }
     updateComposerUsage(trace);
     renderComposerSettings();
+    if (options.available && !options.error) {
+      clearComposerOptionsRetry();
+      composerOptionsRetryDelay = 2500;
+    } else {
+      scheduleComposerOptionsRetry(conversationId, workspace);
+    }
   }
 
   function ensureComposerControls(context) {
+    if (context.draft) {
+      state.composerConversation = context.conversationId;
+      return;
+    }
     if (state.composerConversation !== context.conversationId) {
       state.composerConversation = context.conversationId;
+      clearComposerOptionsRetry();
+      composerOptionsRetryDelay = 2500;
       state.composerOptions = null;
       state.composerModel = '';
       state.composerParameters = {};
@@ -5051,7 +5111,11 @@
   function syncComposerHeight() {
     const input = $('composerInput');
     if (!input) return;
-    input.placeholder = isMobileView() ? '输入消息…' : '输入消息；/ 选择命令或技能，@ 引用文件或文件夹';
+    if (state.newSessionDraft) {
+      input.placeholder = isMobileView() ? '输入首条消息开始新会话…' : '输入首条消息开始新会话；/ 选择命令或技能，@ 引用文件';
+    } else {
+      input.placeholder = isMobileView() ? '输入消息…' : '输入消息；/ 选择命令或技能，@ 引用文件或文件夹';
+    }
     input.style.height = 'auto';
     const max = isMobileView() ? 120 : 132;
     input.style.height = `${Math.min(Math.max(input.scrollHeight, 24), max)}px`;
@@ -5172,7 +5236,8 @@
   function updateComposerPrimaryAction() {
     const context = state.pendingConversation ? null : composerContext();
     const running = Boolean(context && !context.subagent && traceIsRunning(context.trace));
-    const hasDraft = Boolean(String($('composerInput')?.value || '').trim());
+    const hasDraft = Boolean(String($('composerInput')?.value || '').trim())
+      || Boolean(context && attachmentList(context.conversationId).length > 0);
     const stop = $('composerStop');
     if (stop) {
       stop.hidden = !(running && !hasDraft);
@@ -5200,11 +5265,13 @@
       composerMention?.close();
       closeComposerSettings();
       closeFullscreenInput({sync: false});
+      closeAttachSheet();
       closeUsagePop();
-
+      renderAttachments();
       return;
     }
     ensureComposerControls(context);
+    renderAttachments();
     updateComposerPrimaryAction();
     updateFullscreenAction();
     const note = $('composerNote');
@@ -5223,14 +5290,84 @@
     const input = $('composerInput');
     if (!input) return;
     const text = input.value.trim();
-    if (!text) return;
+    const conversationId = context.conversationId;
+    const pendingAttachments = attachmentList(conversationId).slice();
+    if (!text && !pendingAttachments.length) return;
+    const showSendError = (message) => {
+      if (fromFullscreen) {
+        const note = $('composerFullscreenNote');
+        if (note) {
+          note.hidden = false;
+          note.textContent = message;
+        }
+      } else {
+        setComposerNote(message, 'error');
+      }
+    };
+    if (pendingAttachments.some((item) => item.status === 'preparing' || item.status === 'uploading')) {
+      showSendError('附件仍在处理或上传中，请稍候');
+      return;
+    }
+    if (pendingAttachments.some((item) => item.status !== 'ready' || !item.id)) {
+      showSendError('有附件上传失败，请重试或移除后再发送');
+      return;
+    }
     state.composerSending = true;
     state.composerNote = '';
     updateComposer();
+    let draftCreated = false;
     try {
+      if (context.draft) {
+        let options = state.composerOptions;
+        if (!options) {
+          try { options = await loadOptions({workspace: context.workspace}); } catch { options = null; }
+        }
+        const names = slashNamesFromText(text, options);
+        const models = options?.models || [];
+        const model = models.find((item) => item.id === state.composerModel) || models[0] || null;
+        if (!model) throw new Error('请选择模型');
+        const parameterValues = readComposerParameterValues();
+        const parameters = buildModelParameters(model, parameterValues);
+        const body = {
+          workspace: context.workspace,
+          mode: state.composerMode,
+          modelId: model.id,
+          parameters,
+          text,
+          ...names
+        };
+        if (pendingAttachments.length) body.attachments = pendingAttachments.map((item) => item.id);
+        const result = await apiJson('api/execution/sessions/new', {method: 'POST', body});
+        state.newSessionMode = state.composerMode;
+        state.newSessionModel = model.id;
+        state.newSessionWorkspace = context.workspace;
+        state.newSessionParameters = {...parameterValues};
+        saveNewSessionPrefs();
+        saveConversationMode(result.conversationId, state.composerMode);
+        input.value = '';
+        if (fromFullscreen) {
+          const fullInput = $('composerFullscreenInput');
+          if (fullInput) fullInput.value = '';
+          closeFullscreenInput({sync: false});
+        }
+        state.newSessionDraft = null;
+        state.composerConversation = '';
+        clearAttachments(NEW_SESSION_DRAFT_ID);
+        syncComposerHeight();
+        composerSlash?.close();
+        composerMention?.close();
+        state.composerNote = /QUEUE/i.test(String(result.deliveredAs || '')) ? '新会话已开始（首条消息已加入队列）' : '新会话已开始';
+        state.composerNoteKind = 'info';
+        draftCreated = true;
+        if (result.ready === false) openPendingConversation(result.conversationId);
+        else navigateTo(result.conversationId);
+        refreshNow({overview: true, live: true, trace: true});
+        requestAnimationFrame(() => { scrollToLatest(false); scheduleJump(); });
+        return;
+      }
       let options = state.composerOptions;
       if (!options) {
-        try { options = await loadOptions({conversation: context.conversationId, workspace: context.workspace}); } catch { options = null; }
+        try { options = await loadOptions({conversation: conversationId, workspace: context.workspace}); } catch { options = null; }
       }
       const names = slashNamesFromText(text, options);
       const models = options?.models || [];
@@ -5239,19 +5376,21 @@
       const parameterValues = readComposerParameterValues();
       const parameters = model ? buildModelParameters(model, parameterValues) : [];
       const body = {
-        conversation: context.conversationId,
+        conversation: conversationId,
         text,
         workspace: context.workspace,
         mode: state.composerMode,
         ...names
       };
+      if (pendingAttachments.length) body.attachments = pendingAttachments.map((item) => item.id);
       if (model) {
         body.modelId = model.id;
         body.parameters = parameters;
       }
       const result = await apiJson('api/execution/message', {method: 'POST', body});
-      saveConversationMode(context.conversationId, state.composerMode);
+      saveConversationMode(conversationId, state.composerMode);
       input.value = '';
+      clearAttachments(conversationId);
       syncComposerHeight();
       composerSlash?.close();
       composerMention?.close();
@@ -5276,7 +5415,7 @@
       }
     } finally {
       state.composerSending = false;
-      updateComposer();
+      if (!draftCreated) updateComposer();
     }
   }
 
@@ -5405,7 +5544,6 @@
     updateNewSessionWorkspaceHint();
     closeWorkspaceMenu();
     state.newSessionOptions = null;
-    newSessionSlash?.close();
     saveNewSessionPrefs();
     updateFullscreenMeta();
     refreshNewSessionOptions();
@@ -5495,6 +5633,26 @@
     box.textContent = message || '';
   }
 
+  let newSessionOptionsRetryTimer = null;
+  let newSessionOptionsRetryDelay = 2500;
+  function clearNewSessionOptionsRetry() {
+    if (newSessionOptionsRetryTimer) {
+      clearTimeout(newSessionOptionsRetryTimer);
+      newSessionOptionsRetryTimer = null;
+    }
+  }
+  function scheduleNewSessionOptionsRetry() {
+    if (newSessionOptionsRetryTimer) return;
+    const delay = newSessionOptionsRetryDelay;
+    newSessionOptionsRetryDelay = Math.min(15000, Math.round(newSessionOptionsRetryDelay * 1.6));
+    newSessionOptionsRetryTimer = setTimeout(() => {
+      newSessionOptionsRetryTimer = null;
+      if (!state.newSessionOpen) return;
+      if (state.newSessionOptions?.available && !state.newSessionOptions?.error) return;
+      refreshNewSessionOptions();
+    }, delay);
+  }
+
   async function refreshNewSessionOptions() {
     const workspace = $('newSessionWorkspace')?.value ?? state.newSessionWorkspace;
     state.newSessionWorkspace = workspace;
@@ -5511,11 +5669,19 @@
     renderNewSessionModes(options.modes?.length ? options.modes : FALLBACK_MODES);
     fillNewSessionModels(options);
     if (!options.available && options.error) showNewSessionError(options.error);
+    if (!options.available || options.error) {
+      scheduleNewSessionOptionsRetry();
+    } else {
+      clearNewSessionOptionsRetry();
+      newSessionOptionsRetryDelay = 2500;
+    }
     updateFullscreenMeta();
   }
 
   function openNewSession(workspace = '') {
     if (!state.data) return;
+    clearNewSessionOptionsRetry();
+    newSessionOptionsRetryDelay = 2500;
     loadNewSessionPrefs();
     state.pendingNewSessionPrefs = null;
     if (typeof workspace === 'string' && workspace.trim()) state.newSessionWorkspace = workspace.trim();
@@ -5554,80 +5720,138 @@
     }
     const error = $('newSessionError');
     if (error) error.hidden = true;
-    const prompt = $('newSessionPrompt');
-    if (prompt) prompt.value = '';
     const submit = $('newSessionSubmit');
     if (submit) {
       submit.disabled = false;
       submit.textContent = '开始会话';
     }
-    newSessionSlash?.close();
-    newSessionMention?.close();
     if (typeof workspace === 'string' && workspace.trim()) saveNewSessionPrefs();
     refreshNewSessionOptions();
-    if (!isMobileView()) setTimeout(() => prompt?.focus(), 20);
   }
 
   function closeNewSession() {
     if (state.newSessionSending) return;
     state.newSessionOpen = false;
+    clearNewSessionOptionsRetry();
+    newSessionOptionsRetryDelay = 2500;
     if (state.pendingNewSessionPrefs) {
       state.pendingNewSessionPrefs = null;
       loadNewSessionPrefs();
     }
-    newSessionSlash?.close();
-    newSessionMention?.close();
     closeWorkspaceMenu();
     closeSelectPicker();
-    const overlay = $('composerFullscreen');
-    if (state.fullscreenMode === 'newSession' && overlay && !overlay.hidden) closeFullscreenInput({sync: false});
     state.fullscreenMode = 'composer';
     const modal = $('newSessionModal');
     if (modal) modal.hidden = true;
     trackOverlayClosed('newSessionModal');
   }
 
+  function clearNewSessionDraft() {
+    if (!state.newSessionDraft) return;
+    const draftId = NEW_SESSION_DRAFT_ID;
+    state.newSessionDraft = null;
+    if (state.composerConversation === draftId) state.composerConversation = '';
+    clearAttachments(draftId);
+    state.composerNote = '';
+    state.composerNoteKind = 'info';
+    const input = $('composerInput');
+    if (input) input.value = '';
+    syncComposerHeight();
+  }
+
+  // 「新建会话」弹窗只负责会话设置：确认后进入新会话草稿态，把设置带入底部
+  // 会话输入栏；真正的创建请求等用户在主输入栏发送首条消息时再发起。
+  function startNewSessionDraft({workspace, mode, modelId, parameters, options}) {
+    state.newSessionDraft = {workspace: String(workspace || '').trim()};
+    state.composerConversation = NEW_SESSION_DRAFT_ID;
+    state.composerOptions = options || {available: true, modes: FALLBACK_MODES, models: [], skills: [], commands: []};
+    state.composerMode = FALLBACK_MODES.some((item) => item.id === mode)
+      ? mode
+      : (state.composerOptions.modes || []).some((item) => item.id === mode)
+        ? mode
+        : 'agent';
+    populateComposerModes(state.composerOptions.modes?.length ? state.composerOptions.modes : FALLBACK_MODES);
+    const models = state.composerOptions.models || [];
+    const modelSelect = $('composerModel');
+    let chosen = null;
+    if (modelSelect) {
+      modelSelect.textContent = '';
+      if (!models.length) {
+        const option = document.createElement('option');
+        option.value = '';
+        option.textContent = state.composerOptions.error || '未读取到模型';
+        modelSelect.append(option);
+        modelSelect.disabled = true;
+      } else {
+        modelSelect.disabled = false;
+        for (const model of models) {
+          const option = document.createElement('option');
+          option.value = model.id;
+          option.textContent = model.name;
+          option.title = model.tagline ? `${model.name} · ${model.tagline}` : model.name;
+          modelSelect.append(option);
+        }
+        chosen = models.find((item) => item.id === modelId) || models[0] || null;
+        state.composerModel = chosen?.id || '';
+        modelSelect.value = state.composerModel;
+      }
+    }
+    state.composerParameters = {};
+    const values = Object.keys(parameters || {}).length ? {...parameters} : parameterMap(chosen?.defaults || []);
+    applyComposerModel(chosen, values);
+    const input = $('composerInput');
+    if (input) input.value = '';
+    state.composerNote = '新会话设置已就绪，请在下方输入首条消息';
+    state.composerNoteKind = 'info';
+    syncComposerHeight();
+    if (state.pane !== 'detail') {
+      state.pane = 'detail';
+      if (isMobileView()) pushPaneHistory();
+      else syncUrl();
+    } else {
+      applyPane();
+    }
+    if (state.caches.overview?.data) {
+      const data = refreshView({render: false});
+      state.data = data;
+      if (data) render(data);
+    } else {
+      updateComposer();
+    }
+    requestAnimationFrame(() => { try { $('composerInput')?.focus(); } catch { /* ignore */ } scheduleJump(); });
+  }
+
   async function submitNewSession() {
     if (state.newSessionSending) return false;
-    const prompt = $('newSessionPrompt');
-    const overlay = $('composerFullscreen');
-    const fullInput = $('composerFullscreenInput');
-    if (prompt && overlay && !overlay.hidden && state.fullscreenMode === 'newSession' && fullInput) {
-      prompt.value = fullInput.value;
-    }
-    const text = prompt?.value.trim() || '';
     const workspace = $('newSessionWorkspace')?.value || state.newSessionWorkspace;
     const modelId = $('newSessionModel')?.value || state.newSessionModel;
     if (!workspace) { showNewSessionError('请选择工作区'); return false; }
-    if (!text) { showNewSessionError('请输入提示词'); return false; }
     if (!modelId) { showNewSessionError('请选择模型'); return false; }
     state.newSessionSending = true;
     showNewSessionError('');
     const submit = $('newSessionSubmit');
     if (submit) {
       submit.disabled = true;
-      submit.textContent = '创建中…';
+      submit.textContent = '准备中…';
     }
-    updateFullscreenAction();
     try {
       let options = state.newSessionOptions;
       if (!options) {
         try { options = await loadOptions({workspace}); } catch { options = null; }
       }
-      const names = slashNamesFromText(text, options);
-      const modelDef = (options?.models || []).find((item) => item.id === modelId) || null;
-      const parameters = modelDef ? buildModelParameters(modelDef, state.newSessionParameters) : [];
-      const result = await apiJson('api/execution/sessions/new', {
-        method: 'POST',
-        body: {workspace, mode: state.newSessionMode, modelId, parameters, text, ...names}
-      });
+      if (!options || !(options.models || []).some((item) => item.id === modelId)) {
+        throw new Error('模型不可用，请重新选择');
+      }
       state.newSessionSending = false;
+      if (submit) {
+        submit.disabled = false;
+        submit.textContent = '开始会话';
+      }
       saveNewSessionPrefs();
-      saveConversationMode(result.conversationId, state.newSessionMode);
+      const mode = state.newSessionMode;
+      const parameters = {...state.newSessionParameters};
       closeNewSession();
-      if (result.ready === false) openPendingConversation(result.conversationId);
-      else navigateTo(result.conversationId);
-      refreshNow({overview: true, live: true, trace: true});
+      startNewSessionDraft({workspace, mode, modelId, parameters, options});
       return true;
     } catch (error) {
       state.newSessionSending = false;
@@ -5636,7 +5860,6 @@
         submit.textContent = '开始会话';
       }
       showNewSessionError(String(error?.message || error));
-      updateFullscreenAction();
       return false;
     }
   }
@@ -5679,6 +5902,40 @@
       loadTrace(conversationId);
     }
     try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
+  }
+
+  function renderNewSessionDraftState(data) {
+    if (!state.newSessionDraft) return false;
+    renderNotice(data);
+    renderSessions(data);
+    updateCloseListButton();
+    const badge = $('crumbMode');
+    if (badge) badge.hidden = true;
+    const switchMain = $('switchMain');
+    if (switchMain) switchMain.hidden = true;
+    const crumb = $('crumb');
+    if (crumb) {
+      crumb.textContent = '';
+      crumb.append(el('span', 'cx-crumb-label', '新建会话'));
+    }
+    const fixed = $('fixedTitle');
+    if (fixed) {
+      fixed.hidden = false;
+      fixed.textContent = '新建会话';
+      fixed.title = '';
+    }
+    hideTrace();
+    const workspace = state.newSessionDraft.workspace || '';
+    showEmpty(workspace
+      ? `新会话已就绪：请在下方输入栏输入首条消息（工作区：${shortWorkspaceName(workspace)}）`
+      : '新会话已就绪：请在下方输入栏输入首条消息');
+    const liveText = $('liveText');
+    if (liveText) liveText.textContent = '新会话';
+    const liveDot = $('liveDot');
+    if (liveDot) liveDot.dataset.state = 'idle';
+    updateComposer();
+    scheduleJump();
+    return true;
   }
 
   function renderPendingState(data) {
@@ -5893,7 +6150,7 @@
   function renderComposerQueue() {
     const panel = $('composerQueue');
     if (!panel) return;
-    const context = state.pendingConversation ? null : composerContext();
+    const context = state.pendingConversation || state.newSessionDraft ? null : composerContext();
     const allTurns = context && !context.subagent ? queueTurns() : [];
     const activeEntry = state.activeUiId ? state.caches.conversations.get(state.activeUiId) : null;
     const liveLoaded = activeEntry ? activeEntry.live?.loaded === true : true;
@@ -5903,7 +6160,7 @@
     }
     const queueSig = JSON.stringify({
       c: context ? [context.id, context.subagent] : null,
-      q: allTurns.map((turn) => [turn.turnId, turn.text || '', turn.messageId || '', turn.state || '']),
+      q: allTurns.map((turn) => [turn.turnId, turn.text || '', turn.messageId || '', turn.state || '', Number(turn.attachmentCount) || 0]),
       collapsed: state.composerCollapsed,
       editing: state.queueEditing,
       drafts: [...state.queueDrafts.entries()],
@@ -5949,6 +6206,9 @@
         if (editing) item.dataset.editing = '1';
         const head = el('div', 'cx-queue-item-head');
         head.append(el('span', 'cx-queue-index', String(index + 1)));
+        if (Number(turn.attachmentCount) > 0) {
+          head.append(el('span', 'cx-queue-attachments', `含附件 ${Number(turn.attachmentCount)}`));
+        }
         if (editing) {
           const textarea = document.createElement('textarea');
           textarea.className = 'cx-queue-edit';
@@ -6055,7 +6315,7 @@
   function renderAskDock() {
     const dock = $('askDock');
     if (!dock) return;
-    const context = state.pendingConversation ? null : composerContext();
+    const context = state.pendingConversation || state.newSessionDraft ? null : composerContext();
     const interaction = context && !context.subagent ? activeAskInteraction() : null;
     const askSig = JSON.stringify({
       c: context ? [context.id, Boolean(context.subagent)] : null,
@@ -6345,6 +6605,7 @@
     if (!q) return true;
     const haystack = [
       session.title || '',
+      sessionDisplayName(session.id, ''),
       session.id || '',
       entry?.project?.name || '',
       entry?.project?.path || '',
@@ -6398,7 +6659,7 @@
       selectedMain,
       filter: state.sessionStatusFilter || 'all',
       q: state.sessionSearch || '',
-      active: active.map((session) => [session.id, session.title, session.updatedAt, session.projectName, session.status])
+      active: active.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.updatedAt, session.projectName, session.status])
     });
     if (key === state.activeKey) return;
     state.activeKey = key;
@@ -6411,18 +6672,23 @@
       item.className = 'cx-active-item';
       item.dataset.selected = session.id === selectedMain ? '1' : '0';
       item.dataset.id = session.id;
+      item.dataset.originalTitle = session.title || '';
+      const displayTitle = sessionDisplayName(session.id, session.title) || '（无标题）';
       const top = el('span', 'cx-active-top');
       const dot = el('span', 'cx-dot');
       dot.dataset.state = 'running';
-      top.append(dot, el('span', 'cx-active-name', session.title || '（无标题）'));
+      top.append(dot, el('span', 'cx-active-name', displayTitle));
       const meta = el('span', 'cx-active-meta');
       meta.dataset.updated = String(session.updatedAt || 0);
       meta.dataset.label = `${session.projectName ? `${session.projectName} · ` : ''}运行中`;
       meta.textContent = `${meta.dataset.label} · ${relativeText(Math.max(0, nowMs - (session.updatedAt || 0)))}`;
       item.append(top, meta);
-      item.title = `${session.title || ''}${session.projectName ? `
+      item.title = `${displayTitle}${session.projectName ? `
 ${session.projectName}` : ''}`;
-      item.addEventListener('click', () => navigateTo(session.id));
+      item.addEventListener('click', () => {
+        if (Date.now() < swipeUi.suppressClickUntil) return;
+        navigateTo(session.id);
+      });
       list.append(item);
     }
   }
@@ -6430,7 +6696,12 @@ ${session.projectName}` : ''}`;
   const PROJECT_LAYOUT_STORAGE = 'bridge-execution-project-layout';
 
   function defaultProjectLayout() {
-    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: []};
+    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, sessionNames: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: []};
+  }
+
+  function sessionDisplayName(conversationId, fallback = '') {
+    const alias = state.projectLayout?.sessionNames?.[String(conversationId || '')];
+    return alias || String(fallback || '');
   }
 
   function normalizeProjectLayout(raw) {
@@ -6472,6 +6743,17 @@ ${session.projectName}` : ''}`;
             status: String(value.status || ''),
             running: Boolean(value.running)
           };
+        }
+      }
+      if (raw.sessionNames && typeof raw.sessionNames === 'object' && !Array.isArray(raw.sessionNames)) {
+        let count = 0;
+        for (const [id, name] of Object.entries(raw.sessionNames)) {
+          if (count >= 500) break;
+          const cleanId = String(id || '').trim().slice(0, 200);
+          const label = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+          if (!cleanId || !label) continue;
+          layout.sessionNames[cleanId] = label;
+          count += 1;
         }
       }
       if (Array.isArray(raw.collapsedProjects)) layout.collapsedProjects = raw.collapsedProjects.filter((key) => typeof key === 'string');
@@ -7196,15 +7478,17 @@ ${session.projectName}` : ''}`;
     item.className = 'cx-session';
     item.dataset.selected = session.id === selectedMain ? '1' : '0';
     item.dataset.id = session.id;
+    item.dataset.originalTitle = session.title || '';
     if (pinned) item.dataset.pinned = '1';
-    item.title = `${session.title || ''}\n${session.id}`;
+    const displayTitle = sessionDisplayName(session.id, session.title) || '（无标题）';
+    item.title = `${displayTitle}\n${session.id}\n长按可重命名`;
     const main = document.createElement('button');
     main.type = 'button';
     main.className = 'cx-session-main';
     const top = el('span', 'cx-session-top');
     const dot = el('span', 'cx-dot');
     dot.dataset.state = sessionDotState(session);
-    top.append(dot, el('span', 'cx-session-title', session.title || '（无标题）'));
+    top.append(dot, el('span', 'cx-session-title', displayTitle));
     const meta = el('span', 'cx-session-meta');
     meta.dataset.updated = String(session.updatedAt || 0);
     meta.dataset.label = statusLabel(session.status, session.running);
@@ -7228,7 +7512,7 @@ ${session.projectName}` : ''}`;
     pin.className = 'cx-session-pin';
     pin.dataset.active = pinned ? '1' : '0';
     pin.title = pinned ? '取消钉住会话' : '钉住会话';
-    pin.setAttribute('aria-label', `${pinned ? '取消钉住' : '钉住'}会话 ${session.title || ''}`.trim());
+    pin.setAttribute('aria-label', `${pinned ? '取消钉住' : '钉住'}会话 ${displayTitle}`.trim());
     pin.append(svgIcon('pin'));
     pin.addEventListener('click', (event) => {
       event.preventDefault();
@@ -7239,7 +7523,7 @@ ${session.projectName}` : ''}`;
     del.type = 'button';
     del.className = 'cx-session-delete';
     del.title = '删除会话';
-    del.setAttribute('aria-label', `删除会话 ${session.title || ''}`.trim());
+    del.setAttribute('aria-label', `删除会话 ${displayTitle}`.trim());
     del.append(svgIcon('trash'));
     del.addEventListener('click', (event) => {
       event.preventDefault();
@@ -7367,6 +7651,147 @@ ${session.projectName}` : ''}`;
     };
     list.addEventListener('pointerup', endSwipe);
     list.addEventListener('pointercancel', endSwipe);
+  }
+
+  // ---------- 左侧栏会话长按重命名 ----------
+  const longPressUi = {timer: 0, highlight: 0, pointerId: null, startX: 0, startY: 0, el: null, ignoreClickUntil: 0};
+
+  function cancelSessionLongPress() {
+    clearTimeout(longPressUi.timer);
+    clearTimeout(longPressUi.highlight);
+    longPressUi.timer = 0;
+    longPressUi.highlight = 0;
+    if (longPressUi.el) {
+      try { longPressUi.el.classList.remove('is-pressing'); } catch { /* ignore */ }
+    }
+    longPressUi.el = null;
+    longPressUi.pointerId = null;
+  }
+
+  function sessionRenameTargetOf(event) {
+    const target = event.target && typeof event.target.closest === 'function' ? event.target : null;
+    if (!target) return null;
+    const main = target.closest('.cx-session-main');
+    if (main) {
+      const row = main.closest('.cx-session');
+      const id = row?.dataset.id || '';
+      if (!id) return null;
+      return {id, originalTitle: row.dataset.originalTitle || '', el: main};
+    }
+    const active = target.closest('.cx-active-item');
+    if (active) {
+      const id = active.dataset.id || '';
+      if (!id) return null;
+      return {id, originalTitle: active.dataset.originalTitle || '', el: active};
+    }
+    return null;
+  }
+
+  function openSessionRename({id, originalTitle = ''} = {}) {
+    const conversationId = String(id || '').trim();
+    if (!conversationId) return;
+    const modal = $('sessionRenameModal');
+    if (!modal) return;
+    closeSwipedSessions();
+    const original = String(originalTitle || '');
+    const alias = state.projectLayout?.sessionNames?.[conversationId] || '';
+    state.sessionRename = {id: conversationId, originalTitle: original};
+    const input = $('sessionRenameInput');
+    if (input) input.value = alias || original || '';
+    const hint = $('sessionRenameHint');
+    if (hint) {
+      hint.textContent = alias
+        ? `当前为自定义名称；留空或改回原标题并保存可恢复：${original || '（无标题）'}`
+        : '正在使用默认标题；输入新名称保存即可重命名，留空保存恢复默认';
+    }
+    modal.hidden = false;
+    trackOverlayOpen('sessionRenameModal', closeSessionRename);
+    setTimeout(() => {
+      try { input?.focus(); input?.select(); } catch { /* ignore */ }
+    }, 30);
+  }
+
+  function closeSessionRename() {
+    const modal = $('sessionRenameModal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    state.sessionRename = null;
+    trackOverlayClosed('sessionRenameModal');
+  }
+
+  function saveSessionRename() {
+    const target = state.sessionRename;
+    if (!target) return;
+    const input = $('sessionRenameInput');
+    const raw = String(input?.value || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    const original = String(target.originalTitle || '').replace(/\s+/g, ' ').trim();
+    const alias = raw && raw !== original ? raw : '';
+    if (!state.projectLayout) state.projectLayout = defaultProjectLayout();
+    if (!state.projectLayout.sessionNames || typeof state.projectLayout.sessionNames !== 'object') {
+      state.projectLayout.sessionNames = {};
+    }
+    if (alias) state.projectLayout.sessionNames[target.id] = alias;
+    else delete state.projectLayout.sessionNames[target.id];
+    const id = target.id;
+    closeSessionRename();
+    saveProjectLayout();
+    state.sessionListVersion += 1;
+    state.sessionsKey = '';
+    state.activeKey = '';
+    uiSigs.crumb = '';
+    uiSigs.summary = '';
+    if (state.data) {
+      renderSessions(state.data);
+      if (state.data.trace?.conversation?.id === id) {
+        renderCrumb(state.data);
+        renderSummary(state.data.trace);
+      }
+    }
+    setComposerNote(alias ? '会话已重命名' : '已恢复默认会话名称');
+  }
+
+  function setupSessionLongPress() {
+    for (const container of [$('sessionList'), $('activeList')]) {
+      if (!container) continue;
+      container.addEventListener('pointerdown', (event) => {
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        if (event.isPrimary === false) return;
+        const target = sessionRenameTargetOf(event);
+        if (!target) return;
+        cancelSessionLongPress();
+        longPressUi.pointerId = event.pointerId;
+        longPressUi.startX = event.clientX;
+        longPressUi.startY = event.clientY;
+        longPressUi.el = target.el;
+        longPressUi.highlight = setTimeout(() => {
+          longPressUi.highlight = 0;
+          try { target.el.classList.add('is-pressing'); } catch { /* ignore */ }
+        }, 220);
+        longPressUi.timer = setTimeout(() => {
+          longPressUi.timer = 0;
+          longPressUi.highlight = 0;
+          longPressUi.ignoreClickUntil = Date.now() + 900;
+          swipeUi.suppressClickUntil = Date.now() + 900;
+          try { target.el.classList.remove('is-pressing'); } catch { /* ignore */ }
+          try { navigator.vibrate?.(10); } catch { /* optional */ }
+          openSessionRename({id: target.id, originalTitle: target.originalTitle});
+        }, 550);
+      });
+      container.addEventListener('pointermove', (event) => {
+        if (!longPressUi.timer) return;
+        if (longPressUi.pointerId !== null && event.pointerId !== longPressUi.pointerId) return;
+        const dx = event.clientX - longPressUi.startX;
+        const dy = event.clientY - longPressUi.startY;
+        if (Math.hypot(dx, dy) > 10) cancelSessionLongPress();
+      });
+      container.addEventListener('pointerup', cancelSessionLongPress);
+      container.addEventListener('pointercancel', cancelSessionLongPress);
+      container.addEventListener('pointerleave', cancelSessionLongPress);
+      container.addEventListener('contextmenu', (event) => {
+        if (!window.matchMedia?.('(pointer: coarse)')?.matches) return;
+        if (event.target?.closest?.('.cx-session-main, .cx-active-item')) event.preventDefault();
+      });
+    }
   }
 
   function applyStatusFilter(value) {
@@ -7621,7 +8046,7 @@ ${session.projectName}` : ''}`;
       subagents: subagentInfo ? {
         mainId: subagentInfo.mainId,
         currentId: subagentInfo.currentId,
-        list: subagentInfo.list.map((sub) => [sub.conversationId, sub.title, sub.running, sub.status])
+        list: subagentInfo.list.map((sub) => [sub.conversationId, sub.title, sessionDisplayName(sub.conversationId, ''), sub.running, sub.status])
       } : null,
       layout: {
         groups: state.projectLayout?.groups || [],
@@ -7629,6 +8054,7 @@ ${session.projectName}` : ''}`;
         pinned: state.projectLayout?.pinned || [],
         orders: state.projectLayout?.orders || {},
         pinnedSessions: state.projectLayout?.pinnedSessions || {},
+        sessionNames: state.projectLayout?.sessionNames || {},
         collapsedProjects: [...state.collapsedProjects],
         collapsedGroups: [...state.collapsedGroups]
       },
@@ -7638,7 +8064,7 @@ ${session.projectName}` : ''}`;
         path: entry.project.path,
         total: entry.total,
         running: entry.project.running,
-        sessions: entry.sessions.map((session) => [session.id, session.title, session.running, session.status, session.updatedAt]),
+        sessions: entry.sessions.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.running, session.status, session.updatedAt]),
         loading: Boolean(entry.extras?.loading),
         error: entry.extras?.error || ''
       }))
@@ -7751,6 +8177,7 @@ ${session.projectName}` : ''}`;
     const navForSig = trace?.navigation;
     const crumbSig = JSON.stringify(trace ? {
       title: trace.conversation?.title || '',
+      alias: state.projectLayout?.sessionNames?.[trace.conversation?.id] || '',
       ws: trace.conversation?.workspace || '',
       sub: Boolean(trace.conversation?.subagent),
       mode: navForSig?.mode || '',
@@ -7778,7 +8205,7 @@ ${session.projectName}` : ''}`;
       badge.textContent = subagent ? '子代理' : '主代理';
       badge.dataset.mode = subagent ? 'subagent' : 'main';
     }
-    const title = trace.conversation.title || '（无标题）';
+    const title = sessionDisplayName(trace.conversation.id, trace.conversation.title) || '（无标题）';
     const wsRaw = String(trace.conversation.workspace || '').replace(/\\/g, '/').replace(/\/+$/, '');
     const wsSegs = wsRaw.split('/').filter(Boolean);
     const wsTail = wsSegs.slice(-2).join(' › ');
@@ -7801,13 +8228,15 @@ ${session.projectName}` : ''}`;
   function renderSummary(trace) {
     const box = $('summary');
     const conv = trace.conversation;
-    const summarySig = JSON.stringify({conv, live: trace.live || null});
+    const alias = state.projectLayout?.sessionNames?.[conv.id] || '';
+    const summarySig = JSON.stringify({conv, live: trace.live || null, alias});
     if (summarySig === uiSigs.summary) return;
     uiSigs.summary = summarySig;
     box.hidden = false;
     box.textContent = '';
-    const titleNode = el('div', 'cx-summary-title', conv.title || '（无标题）');
-    titleNode.title = conv.title || '';
+    const summaryTitle = sessionDisplayName(conv.id, conv.title) || '（无标题）';
+    const titleNode = el('div', 'cx-summary-title', summaryTitle);
+    titleNode.title = summaryTitle;
     box.append(titleNode);
     const meta = el('div', 'cx-summary-meta');
     const info = statusInfo(trace);
@@ -8333,45 +8762,1344 @@ ${session.projectName}` : ''}`;
     };
   }
 
+  // ---------- attachments: pick → client-side high-fidelity compression → upload ----------
+  const IMAGE_COMPRESS_MAX_EDGE = 1600;
+  const IMAGE_COMPRESS_MAX_PIXELS = 1200000;
+  const IMAGE_KEEP_ORIGINAL_MAX_BYTES = 1536 * 1024;
+  const IMAGE_UPLOAD_MAX_BYTES = 8 * 1024 * 1024;
+  const FILE_UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
+  const ATTACHMENT_MAX_TOTAL = 8;
+  const ATTACHMENT_MAX_IMAGES = 6;
+  const ATTACHMENT_MAX_FILES = 5;
+  const SUPPORTED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+  const IMAGE_EXT_MIMES = {jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif'};
+  let attachmentSeq = 0;
+  let webpEncodeSupport = null;
+
+  function formatBytesText(bytes) {
+    const value = Number(bytes) || 0;
+    if (value >= 1024 * 1024) {
+      const mb = value / (1024 * 1024);
+      return `${mb >= 10 ? mb.toFixed(0) : mb.toFixed(1)}MB`;
+    }
+    if (value >= 1024) return `${Math.max(1, Math.round(value / 1024))}KB`;
+    return `${Math.max(0, Math.round(value))}B`;
+  }
+
+  function currentAttachmentConversation() {
+    return state.pendingConversation ? '' : (state.composerConversation || '');
+  }
+
+  function attachmentList(conversationId) {
+    const id = String(conversationId || '');
+    if (!id) return [];
+    let list = state.attachments.get(id);
+    if (!list) {
+      list = [];
+      state.attachments.set(id, list);
+    }
+    return list;
+  }
+
+  function imageFileMime(file) {
+    const type = String(file?.type || '').toLowerCase();
+    if (SUPPORTED_IMAGE_MIMES.has(type)) return type;
+    const ext = String(file?.name || '').split('.').pop().toLowerCase();
+    return IMAGE_EXT_MIMES[ext] || type || '';
+  }
+  function isImageFile(file) {
+    const type = String(file?.type || '').toLowerCase();
+    if (type.startsWith('image/')) return true;
+    return !type && Boolean(IMAGE_EXT_MIMES[String(file?.name || '').split('.').pop().toLowerCase()]);
+  }
+
+  function fitImageSize(width, height) {
+    let w = Math.max(1, Math.round(Number(width) || 0));
+    let h = Math.max(1, Math.round(Number(height) || 0));
+    const edge = Math.max(w, h);
+    if (edge > IMAGE_COMPRESS_MAX_EDGE) {
+      const scale = IMAGE_COMPRESS_MAX_EDGE / edge;
+      w = Math.max(1, Math.round(w * scale));
+      h = Math.max(1, Math.round(h * scale));
+    }
+    if (w * h > IMAGE_COMPRESS_MAX_PIXELS) {
+      const scale = Math.sqrt(IMAGE_COMPRESS_MAX_PIXELS / (w * h));
+      w = Math.max(1, Math.floor(w * scale));
+      h = Math.max(1, Math.floor(h * scale));
+    }
+    return {width: w, height: h, scaled: w !== Math.round(Number(width) || 0) || h !== Math.round(Number(height) || 0)};
+  }
+
+  async function decodeImageSource(file) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(file, {imageOrientation: 'from-image'});
+        if (bitmap && bitmap.width && bitmap.height) {
+          return {width: bitmap.width, height: bitmap.height, source: bitmap, close: () => { try { bitmap.close?.(); } catch { /* ignore */ } }};
+        }
+        bitmap?.close?.();
+      } catch { /* fall back to <img> (Safari / HEIC) */ }
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      const img = new Image();
+      img.decoding = 'async';
+      await new Promise((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('图片解析失败'));
+        img.src = url;
+      });
+      const width = img.naturalWidth || img.width || 0;
+      const height = img.naturalHeight || img.height || 0;
+      if (!width || !height) throw new Error('图片尺寸无效');
+      return {width, height, source: img, close: () => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }};
+    } catch (error) {
+      try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  function canvasToBlob(canvas, type, quality) {
+    return new Promise((resolve) => {
+      if (typeof canvas.toBlob === 'function') {
+        try {
+          canvas.toBlob((blob) => resolve(blob || null), type, quality);
+          return;
+        } catch { /* fall through */ }
+      }
+      try {
+        const dataUrl = canvas.toDataURL(type, quality);
+        const [meta, encoded] = String(dataUrl).split(',');
+        const mime = /data:([^;]+)/.exec(meta)?.[1] || type;
+        const binary = atob(encoded || '');
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        resolve(new Blob([bytes], {type: mime}));
+      } catch { resolve(null); }
+    });
+  }
+
+  async function canvasSupportsWebp() {
+    if (webpEncodeSupport !== null) return webpEncodeSupport;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = 2;
+      canvas.height = 2;
+      const blob = await canvasToBlob(canvas, 'image/webp', 0.8);
+      webpEncodeSupport = Boolean(blob && blob.type === 'image/webp');
+    } catch { webpEncodeSupport = false; }
+    return webpEncodeSupport;
+  }
+
+  // High-fidelity preprocessing: cap pixels (context tokens follow pixel
+  // count, not bytes), strip EXIF, re-encode to WebP q0.90 / JPEG q0.92 unless
+  // the original is already within budget (then keep its original bytes).
+  async function compressImageFile(file) {
+    const declaredMime = imageFileMime(file);
+    let decoded;
+    try {
+      decoded = await decodeImageSource(file);
+    } catch (error) {
+      if (SUPPORTED_IMAGE_MIMES.has(declaredMime) && file.size <= IMAGE_UPLOAD_MAX_BYTES) {
+        return {blob: file, mime: declaredMime, width: 0, height: 0, origWidth: 0, origHeight: 0, compressed: false};
+      }
+      throw new Error('无法解码该图片格式（HEIC/BMP 等请先转为 JPG/PNG）');
+    }
+    try {
+      const srcW = decoded.width;
+      const srcH = decoded.height;
+      const target = fitImageSize(srcW, srcH);
+      const withinBudget = !target.scaled && file.size <= IMAGE_KEEP_ORIGINAL_MAX_BYTES;
+      if (SUPPORTED_IMAGE_MIMES.has(declaredMime) && withinBudget) {
+        return {blob: file, mime: declaredMime, width: srcW, height: srcH, origWidth: srcW, origHeight: srcH, compressed: false};
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = target.width;
+      canvas.height = target.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法创建画布');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(decoded.source, 0, 0, target.width, target.height);
+      const webpSupported = await canvasSupportsWebp();
+      const isGif = declaredMime === 'image/gif';
+      const nativeFallback = declaredMime === 'image/png' || isGif || declaredMime === 'image/webp' ? 'image/png' : 'image/jpeg';
+      const attempts = [];
+      if (!isGif && webpSupported) attempts.push({type: 'image/webp', quality: 0.90});
+      attempts.push({type: nativeFallback, quality: nativeFallback === 'image/jpeg' ? 0.92 : undefined});
+      let blob = null;
+      for (const attempt of attempts) {
+        const candidate = await canvasToBlob(canvas, attempt.type, attempt.quality);
+        if (!candidate || !candidate.size) continue;
+        if (attempt.type === 'image/webp' && candidate.type !== 'image/webp') continue;
+        if (!blob || candidate.size < blob.size) blob = candidate;
+      }
+      if (!blob) throw new Error('图片压缩失败');
+      if (!target.scaled && SUPPORTED_IMAGE_MIMES.has(declaredMime) && blob.size >= file.size && file.size <= IMAGE_UPLOAD_MAX_BYTES) {
+        return {blob: file, mime: declaredMime, width: srcW, height: srcH, origWidth: srcW, origHeight: srcH, compressed: false};
+      }
+      return {
+        blob,
+        mime: blob.type || nativeFallback,
+        width: target.width,
+        height: target.height,
+        origWidth: srcW,
+        origHeight: srcH,
+        compressed: true
+      };
+    } finally {
+      decoded.close?.();
+    }
+  }
+
+  async function prepareAttachmentImage(conversationId, item) {
+    const file = item.originalFile;
+    try {
+      const result = await compressImageFile(file);
+      if (item.removed) return;
+      item.compressedBlob = result.compressed ? result.blob : file;
+      item.compressedMime = result.mime;
+      item.compressedSize = result.blob.size;
+      item.compressedWidth = result.width;
+      item.compressedHeight = result.height;
+      item.origWidth = result.origWidth;
+      item.origHeight = result.origHeight;
+      item.canOriginal = SUPPORTED_IMAGE_MIMES.has(imageFileMime(file)) && file.size <= IMAGE_UPLOAD_MAX_BYTES;
+      item.canToggle = Boolean(result.compressed && item.canOriginal);
+      item.blob = item.compressedBlob;
+      item.mime = item.compressedMime;
+      item.size = item.compressedSize;
+      item.width = item.compressedWidth;
+      item.height = item.compressedHeight;
+      item.mode = result.compressed ? 'compressed' : 'original';
+      item.previewUrl = URL.createObjectURL(item.blob);
+      item.status = 'uploading';
+      renderAttachments();
+      await uploadAttachmentItem(conversationId, item);
+    } catch (error) {
+      if (item.removed) return;
+      item.status = 'error';
+      item.error = String(error?.message || error || '图片处理失败');
+      renderAttachments();
+      updateComposerPrimaryAction();
+      updateFullscreenAction();
+    }
+  }
+
+  async function deleteRemoteAttachment(id) {
+    if (!id) return;
+    try { await apiFetch(`api/execution/attachments/${id}`, {method: 'DELETE', headers: authHeaders()}); } catch { /* best effort */ }
+  }
+
+  async function uploadAttachmentItem(conversationId, item) {
+    if (!item.blob && item.kind === 'file' && item.originalFile) item.blob = item.originalFile;
+    if (item.removed || !item.blob) return;
+    const limit = item.kind === 'image' ? IMAGE_UPLOAD_MAX_BYTES : FILE_UPLOAD_MAX_BYTES;
+    if (item.blob.size > limit) {
+      item.status = 'error';
+      item.error = `文件过大（最大 ${formatBytesText(limit)}）`;
+      renderAttachments();
+      updateComposerPrimaryAction();
+      updateFullscreenAction();
+      return;
+    }
+    item.status = 'uploading';
+    item.error = '';
+    renderAttachments();
+    try {
+      const params = new URLSearchParams({kind: item.kind, name: item.name});
+      if (item.kind === 'image') {
+        params.set('width', String(item.width || 0));
+        params.set('height', String(item.height || 0));
+      }
+      const response = await apiFetch(`api/execution/attachments?${params.toString()}`, {
+        method: 'POST',
+        headers: authHeaders({'content-type': 'application/octet-stream'}),
+        body: item.blob
+      });
+      let data = null;
+      try { data = await response.json(); } catch { /* handled below */ }
+      if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `上传失败（HTTP ${response.status}）`);
+      item.id = String(data.attachment?.id || '');
+      item.serverMeta = data.attachment || null;
+      if (item.serverMeta?.mime) item.mime = item.serverMeta.mime;
+      item.size = Number(data.attachment?.size) || item.size;
+      item.status = item.id ? 'ready' : 'error';
+      if (!item.id) item.error = '上传响应无效';
+      if (item.removed) await deleteRemoteAttachment(item.id);
+    } catch (error) {
+      if (item.removed) return;
+      item.status = 'error';
+      item.error = String(error?.message || error || '上传失败');
+    }
+    renderAttachments();
+    updateComposerPrimaryAction();
+    updateFullscreenAction();
+    syncComposerOffset();
+  }
+
+  async function retryAttachment(conversationId, item) {
+    if (item.removed) return;
+    if (item.blob) {
+      await uploadAttachmentItem(conversationId, item);
+      return;
+    }
+    if (item.kind === 'image' && item.originalFile) {
+      item.status = 'preparing';
+      item.error = '';
+      renderAttachments();
+      await prepareAttachmentImage(conversationId, item);
+      return;
+    }
+    await uploadAttachmentItem(conversationId, item);
+  }
+
+  async function toggleAttachmentMode(conversationId, item) {
+    if (item.kind !== 'image' || !item.canToggle || item.status === 'preparing' || item.status === 'uploading') return;
+    const previousId = item.id;
+    if (item.mode === 'original') {
+      item.blob = item.compressedBlob;
+      item.mime = item.compressedMime;
+      item.size = item.compressedSize;
+      item.width = item.compressedWidth;
+      item.height = item.compressedHeight;
+      item.mode = 'compressed';
+    } else {
+      item.blob = item.originalFile;
+      item.mime = imageFileMime(item.originalFile) || item.compressedMime;
+      item.size = item.originalSize;
+      item.width = item.origWidth || item.compressedWidth;
+      item.height = item.origHeight || item.compressedHeight;
+      item.mode = 'original';
+    }
+    if (item.previewUrl) {
+      try { URL.revokeObjectURL(item.previewUrl); } catch { /* ignore */ }
+    }
+    item.previewUrl = URL.createObjectURL(item.blob);
+    item.id = '';
+    item.serverMeta = null;
+    item.error = '';
+    item.status = 'uploading';
+    if (previousId) deleteRemoteAttachment(previousId);
+    renderAttachments();
+    await uploadAttachmentItem(conversationId, item);
+  }
+
+  function removeAttachment(conversationId, item) {
+    item.removed = true;
+    const list = attachmentList(conversationId);
+    const index = list.indexOf(item);
+    if (index >= 0) list.splice(index, 1);
+    if (item.previewUrl) {
+      try { URL.revokeObjectURL(item.previewUrl); } catch { /* ignore */ }
+    }
+    if (item.id) deleteRemoteAttachment(item.id);
+    renderAttachments();
+    updateComposerPrimaryAction();
+    updateFullscreenAction();
+    syncComposerOffset();
+  }
+
+  function clearAttachments(conversationId) {
+    const list = attachmentList(conversationId);
+    for (const item of list) {
+      item.removed = true;
+      if (item.previewUrl) {
+        try { URL.revokeObjectURL(item.previewUrl); } catch { /* ignore */ }
+      }
+    }
+    state.attachments.delete(conversationId);
+    renderAttachments();
+  }
+
+  function renderAttachmentChip(conversationId, item) {
+    const chip = el('div', 'cx-attachment');
+    chip.dataset.state = item.status;
+    chip.dataset.kind = item.kind;
+    const thumb = el('button', 'cx-attachment-thumb');
+    thumb.type = 'button';
+    thumb.dataset.kind = item.kind;
+    if (item.status === 'error' && !item.previewUrl) thumb.dataset.state = 'error';
+    if (item.kind === 'image') {
+      if (item.status === 'preparing' && !item.previewUrl) {
+        thumb.append(spinnerSpan());
+      } else if (item.previewUrl) {
+        const img = document.createElement('img');
+        img.src = item.previewUrl;
+        img.alt = item.name || '图片';
+        img.draggable = false;
+        thumb.append(img);
+        if (item.status === 'uploading') thumb.append(spinnerSpan());
+        if (item.mode === 'original' && item.canToggle) thumb.append(el('span', 'cx-attachment-badge', '原图'));
+        thumb.addEventListener('click', () => {
+          if (item.status === 'preparing' || !item.previewUrl) return;
+          openImageViewer({
+            items: [{url: item.previewUrl, name: item.name, size: item.size, width: item.width, height: item.height, label: `${item.name}（本地预览）`}],
+            index: 0
+          });
+        });
+      } else {
+        thumb.append(el('span', 'cx-attachment-file-name', '无法预览'));
+      }
+    } else {
+      const icon = el('div', 'cx-attachment-file-icon');
+      icon.append(svgIcon('file'));
+      const parts = String(item.name || '').split('.');
+      const ext = parts.length > 1 ? parts.pop().slice(0, 5) : '';
+      if (ext) icon.append(el('span', 'cx-attachment-file-ext', ext));
+      icon.append(el('span', 'cx-attachment-file-name', item.name || '文件'));
+      thumb.append(icon);
+      if (item.status === 'uploading') thumb.append(spinnerSpan());
+      thumb.title = item.name || '';
+    }
+    chip.append(thumb);
+    const remove = el('button', 'cx-attachment-remove');
+    remove.type = 'button';
+    remove.title = '移除附件';
+    remove.setAttribute('aria-label', `移除附件 ${item.name || ''}`);
+    remove.append(svgIcon('close'));
+    remove.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      removeAttachment(conversationId, item);
+    });
+    chip.append(remove);
+    let meta;
+    if (item.status === 'preparing') {
+      meta = el('span', 'cx-attachment-meta', '处理中…');
+    } else if (item.status === 'uploading') {
+      meta = el('span', 'cx-attachment-meta', '上传中…');
+    } else if (item.status === 'error') {
+      meta = el('button', 'cx-attachment-meta', '重试');
+      meta.type = 'button';
+      meta.dataset.tone = 'error';
+      meta.title = item.error || '上传失败';
+      meta.addEventListener('click', () => { retryAttachment(conversationId, item); });
+    } else if (item.kind === 'image' && item.canToggle) {
+      meta = el('button', 'cx-attachment-meta', `${item.mode === 'original' ? '原图' : '压缩'} ${formatBytesText(item.size)}`);
+      meta.type = 'button';
+      meta.title = `原图 ${formatBytesText(item.originalSize)} → 压缩 ${formatBytesText(item.compressedSize)} · ${item.compressedWidth}×${item.compressedHeight} · 点击切换`;
+      meta.addEventListener('click', () => { toggleAttachmentMode(conversationId, item); });
+    } else {
+      meta = el('span', 'cx-attachment-meta', formatBytesText(item.size));
+      const dims = item.width > 0 && item.height > 0 ? `${item.width}×${item.height} · ` : '';
+      meta.title = `${item.name || ''} · ${dims}${formatBytesText(item.size)}`;
+    }
+    chip.append(meta);
+    return chip;
+  }
+
+  function renderAttachments() {
+    const conversationId = currentAttachmentConversation();
+    const list = conversationId ? attachmentList(conversationId) : [];
+    const fullscreen = $('composerFullscreen');
+    const fullscreenOpen = Boolean(fullscreen && !fullscreen.hidden && state.fullscreenMode === 'composer');
+    for (const container of [$('composerAttachments'), $('composerFullscreenAttachments')]) {
+      if (!container) continue;
+      const isFull = container.id === 'composerFullscreenAttachments';
+      const visible = list.length > 0 && (!isFull || fullscreenOpen);
+      container.hidden = !visible;
+      if (!visible) {
+        container.textContent = '';
+        continue;
+      }
+      container.textContent = '';
+      for (const item of list) container.append(renderAttachmentChip(conversationId, item));
+    }
+  }
+
+  function addAttachmentFiles(fileList) {
+    const conversationId = currentAttachmentConversation();
+    if (!conversationId) return;
+    const list = attachmentList(conversationId);
+    let images = list.filter((item) => item.kind === 'image').length;
+    let files = list.filter((item) => item.kind === 'file').length;
+    let skipped = 0;
+    for (const file of Array.from(fileList || [])) {
+      if (!file || !file.size) { skipped += 1; continue; }
+      if (list.length >= ATTACHMENT_MAX_TOTAL) { skipped += 1; continue; }
+      const isImage = isImageFile(file);
+      if (isImage) {
+        if (images >= ATTACHMENT_MAX_IMAGES) { skipped += 1; continue; }
+        images += 1;
+      } else {
+        if (files >= ATTACHMENT_MAX_FILES) { skipped += 1; continue; }
+        if (file.size > FILE_UPLOAD_MAX_BYTES) { skipped += 1; continue; }
+        files += 1;
+      }
+      const item = {
+        key: `att-${++attachmentSeq}`,
+        kind: isImage ? 'image' : 'file',
+        name: String(file.name || (isImage ? '图片' : '文件')),
+        originalFile: file,
+        originalSize: file.size,
+        blob: isImage ? null : file,
+        mime: String(file.type || ''),
+        size: file.size,
+        width: 0,
+        height: 0,
+        origWidth: 0,
+        origHeight: 0,
+        mode: 'compressed',
+        canOriginal: false,
+        canToggle: false,
+        compressedBlob: null,
+        compressedMime: '',
+        compressedSize: 0,
+        compressedWidth: 0,
+        compressedHeight: 0,
+        previewUrl: '',
+        status: isImage ? 'preparing' : 'uploading',
+        error: '',
+        id: '',
+        serverMeta: null,
+        removed: false
+      };
+      list.push(item);
+      if (isImage) prepareAttachmentImage(conversationId, item);
+      else uploadAttachmentItem(conversationId, item);
+    }
+    if (skipped) {
+      setComposerNote(`部分附件未添加（图片最多 ${ATTACHMENT_MAX_IMAGES} 张、文件最多 ${ATTACHMENT_MAX_FILES} 个、总量 ${ATTACHMENT_MAX_TOTAL} 个、单文件 50MB）`, 'error');
+    }
+    renderAttachments();
+    updateComposerPrimaryAction();
+    updateFullscreenAction();
+    syncComposerOffset();
+  }
+
+  function closeAttachSheet() {
+    const sheet = $('attachSheet');
+    if (!sheet || sheet.hidden) return;
+    sheet.hidden = true;
+    trackOverlayClosed('attachSheet');
+  }
+
+  function openAttachSheet() {
+    const sheet = $('attachSheet');
+    if (!sheet) return;
+    const conversationId = currentAttachmentConversation();
+    if (!conversationId) return;
+    const input = $('composerInput');
+    if (!input) return;
+    sheet.hidden = false;
+    syncAttachPlanToggle();
+    trackOverlayOpen('attachSheet', closeAttachSheet);
+  }
+
+  // 小米浏览器「安装网页应用（PWA）」独立窗口是 PWAActivity WebView 壳：
+  // 它没有实现 WebView.onShowFileChooser / onPermissionRequest，原生 file
+  // 控件与 getUserMedia 在该窗口里都不会触发系统选择器（普通标签页正常，
+  // Chrome/Edge 的 PWA 正常）。页面无法绕过壳的限制，这里做失败探测并在
+  // 需要时引导用户转到浏览器标签页上传；PWA 内的技能/命令/工作区文件等
+  // 文本能力不受影响。
+  function isStandaloneDisplay() {
+    try {
+      if (window.matchMedia?.('(display-mode: standalone)').matches) return true;
+      if (window.matchMedia?.('(display-mode: fullscreen)').matches) return true;
+      if (window.matchMedia?.('(display-mode: minimal-ui)').matches) return true;
+      if (navigator.standalone === true) return true;
+    } catch { /* matchMedia unavailable */ }
+    return false;
+  }
+
+  function isXiaomiPwaShell() {
+    return Boolean(XIAOMI_SHELL && isStandaloneDisplay());
+  }
+
+  function openPickerInput(input) {
+    if (!input) return;
+    try {
+      if (typeof input.showPicker === 'function') {
+        input.showPicker();
+        return;
+      }
+    } catch { /* fall through to click */ }
+    try { input.click(); } catch { /* ignore */ }
+  }
+
+  let pickerProbe = null;
+
+  function notePickerActivity(source = '') {
+    if (!pickerProbe) return;
+    pickerProbe.settled = true;
+    clearTimeout(pickerProbe.timer);
+    pickerProbe = null;
+  }
+
+  function cancelPickerProbe() {
+    if (!pickerProbe) return;
+    clearTimeout(pickerProbe.timer);
+    pickerProbe = null;
+  }
+
+  function openPwaOpenFallback() {
+    const modal = $('pwaOpenModal');
+    if (!modal) return;
+    const urlNode = $('pwaOpenUrl');
+    if (urlNode) urlNode.textContent = String(location.href || '');
+    const note = $('pwaOpenNote');
+    if (note) {
+      note.hidden = true;
+      note.textContent = '';
+    }
+    const copy = $('pwaOpenCopy');
+    if (copy) copy.textContent = '复制链接';
+    modal.hidden = false;
+    trackOverlayOpen('pwaOpenModal', closePwaOpenFallback);
+  }
+
+  function closePwaOpenFallback() {
+    const modal = $('pwaOpenModal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    trackOverlayClosed('pwaOpenModal');
+  }
+
+  function pwaBrowserIntentUrl(href) {
+    try {
+      const url = new URL(href);
+      const rest = `${url.host}${url.pathname}${url.search}${url.hash}`;
+      const scheme = url.protocol.replace(':', '');
+      const fallback = encodeURIComponent(url.href);
+      return `intent://${rest}#Intent;scheme=${scheme};action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;S.browser_fallback_url=${fallback};end`;
+    } catch { return String(href || ''); }
+  }
+
+  function copyPwaLink() {
+    const href = String(location.href || '');
+    const note = $('pwaOpenNote');
+    const copy = $('pwaOpenCopy');
+    const done = (ok) => {
+      if (note) {
+        note.hidden = false;
+        note.textContent = ok ? '链接已复制，请粘贴到浏览器标签页打开' : '复制失败，请长按上方链接手动复制';
+      }
+      if (copy && ok) {
+        copy.textContent = '已复制';
+        setTimeout(() => { if (copy.isConnected) copy.textContent = '复制链接'; }, 1800);
+      }
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(href).then(() => done(true)).catch(() => {
+        let ok = false;
+        try {
+          const area = document.createElement('textarea');
+          area.value = href;
+          area.setAttribute('readonly', '');
+          area.style.position = 'fixed';
+          area.style.opacity = '0';
+          document.body.append(area);
+          area.select();
+          ok = document.execCommand('copy');
+          area.remove();
+        } catch { ok = false; }
+        done(ok);
+      });
+      return;
+    }
+    let ok = false;
+    try {
+      const area = document.createElement('textarea');
+      area.value = href;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.append(area);
+      area.select();
+      ok = document.execCommand('copy');
+      area.remove();
+    } catch { ok = false; }
+    done(ok);
+  }
+
+  // 对小米 PWA 壳做被动探测：点击原生 file 控件后，正常环境会立刻弹出系统
+  // 选择器（页面失焦/隐藏，或随后触发 change）；若约 700ms 后页面仍在前台
+  // 且没有任何活动，就判定为壳不支持并弹出浏览器跳转引导。不 preventDefault，
+  // 这样将来系统修复后会自动恢复正常，不会误伤。
+  function probeBrokenPicker() {
+    if (!isXiaomiPwaShell()) return;
+    cancelPickerProbe();
+    const probe = {settled: false, timer: 0};
+    pickerProbe = probe;
+    probe.timer = setTimeout(() => {
+      if (pickerProbe === probe) pickerProbe = null;
+      if (probe.settled) return;
+      if (document.hidden || document.visibilityState !== 'visible') return;
+      closeAttachSheet();
+      openPwaOpenFallback();
+    }, 700);
+  }
+
+  function activeComposerInputTarget() {
+    const overlay = $('composerFullscreen');
+    const fullscreenOpen = Boolean(overlay && !overlay.hidden && state.fullscreenMode === 'composer');
+    return fullscreenOpen ? $('composerFullscreenInput') : $('composerInput');
+  }
+
+  function insertComposerText(token) {
+    const target = activeComposerInputTarget();
+    if (!target || target.disabled) return null;
+    target.focus();
+    const start = target.selectionStart == null ? target.value.length : target.selectionStart;
+    const end = target.selectionEnd == null ? start : target.selectionEnd;
+    const before = target.value.slice(0, start);
+    const prefix = before && !/\s$/.test(before) ? ' ' : '';
+    const insert = String(token || '');
+    target.value = `${before}${prefix}${insert}${target.value.slice(end)}`;
+    const pos = before.length + prefix.length + insert.length;
+    try { target.setSelectionRange(pos, pos); } catch { /* ignore */ }
+    target.dispatchEvent(new Event('input', {bubbles: true}));
+    return target;
+  }
+
+  function insertMentionToken() {
+    insertComposerText('@');
+  }
+
+  // 从弹窗选择「技能 / 命令」：插入 `/` 并用对应分类过滤现有斜杠菜单。
+  function openSlashPicker(kind) {
+    const target = activeComposerInputTarget();
+    if (!target || target.disabled) return;
+    const overlay = $('composerFullscreen');
+    const fullscreenOpen = Boolean(overlay && !overlay.hidden && state.fullscreenMode === 'composer');
+    const menu = fullscreenOpen ? composerFullscreenSlash : composerSlash;
+    menu?.setFilter?.(kind);
+    if (!insertComposerText('/')) return;
+    menu?.setFilter?.(kind);
+  }
+
+  function syncAttachPlanToggle() {
+    const row = $('attachPlanRow');
+    if (!row) return;
+    row.setAttribute('aria-pressed', state.composerMode === 'plan' ? 'true' : 'false');
+  }
+
+  function setComposerPlanMode(enabled) {
+    const next = Boolean(enabled);
+    if (next && state.composerMode !== 'plan') {
+      state.prePlanMode = state.composerMode || 'agent';
+    }
+    const restore = state.prePlanMode && state.prePlanMode !== 'plan' ? state.prePlanMode : 'agent';
+    const target = next ? 'plan' : (state.composerMode === 'plan' ? restore : state.composerMode);
+    state.composerMode = target;
+    const select = $('composerMode');
+    if (select) select.value = target;
+    saveConversationMode(state.composerConversation, target);
+    syncAttachPlanToggle();
+    updateComposerUsage();
+  }
+
+  // ---------- inline message images (bubble thumbs + authenticated loader) ----------
+  const STEP_IMAGE_CACHE_LIMIT = 32;
+  const stepImageCache = new Map();
+  let stepImageObserver = null;
+
+  function stepImageKey(conversationId, messageId, index) {
+    return `${conversationId}\u0000${messageId}\u0000${index}`;
+  }
+
+  function fetchStepImageUrl(conversationId, messageId, index) {
+    const key = stepImageKey(conversationId, messageId, index);
+    const existing = stepImageCache.get(key);
+    if (existing?.status === 'ok') return Promise.resolve(existing.url);
+    if (existing?.status === 'loading' && existing.promise) return existing.promise;
+    const entry = {status: 'loading', url: '', blob: null, error: '', promise: null};
+    const params = new URLSearchParams({conversation: conversationId, message: messageId, index: String(index)});
+    entry.promise = (async () => {
+      try {
+        const response = await apiFetch(`api/execution/message-image?${params.toString()}`, {headers: authHeaders()});
+        if (!response.ok) throw new Error(response.status === 404 ? '图片不存在' : `HTTP ${response.status}`);
+        const blob = await response.blob();
+        if (!blob.size) throw new Error('图片为空');
+        const url = URL.createObjectURL(blob);
+        entry.status = 'ok';
+        entry.url = url;
+        entry.blob = blob;
+        return url;
+      } catch (error) {
+        entry.status = 'error';
+        entry.error = String(error?.message || error || '图片加载失败');
+        throw error;
+      }
+    })();
+    stepImageCache.delete(key);
+    stepImageCache.set(key, entry);
+    while (stepImageCache.size > STEP_IMAGE_CACHE_LIMIT) {
+      const oldestKey = stepImageCache.keys().next().value;
+      const old = stepImageCache.get(oldestKey);
+      stepImageCache.delete(oldestKey);
+      if (old?.url) { try { URL.revokeObjectURL(old.url); } catch { /* ignore */ } }
+    }
+    return entry.promise;
+  }
+
+  function observeStepImage(button, load) {
+    if (typeof IntersectionObserver !== 'function') {
+      load();
+      return;
+    }
+    if (!stepImageObserver) {
+      stepImageObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const node = entry.target;
+          stepImageObserver?.unobserve(node);
+          const callback = node.__cxLoadImage;
+          node.__cxLoadImage = null;
+          if (typeof callback === 'function') callback();
+        }
+      }, {rootMargin: '320px 0px'});
+    }
+    button.__cxLoadImage = load;
+    stepImageObserver.observe(button);
+  }
+
+  function releaseStepImageNodes(node) {
+    if (!node || !stepImageObserver) return;
+    for (const button of node.querySelectorAll('.cx-user-image')) {
+      button.__cxLoadImage = null;
+      try { stepImageObserver.unobserve(button); } catch { /* ignore */ }
+    }
+  }
+
+  async function loadStepImageInto(button, ctx) {
+    if (!button.isConnected) return;
+    if (button.dataset.state === 'ok') return;
+    button.dataset.state = 'loading';
+    button.textContent = '';
+    button.append(spinnerSpan());
+    try {
+      const url = await fetchStepImageUrl(ctx.conversationId, ctx.messageId, ctx.index);
+      if (!button.isConnected || button.dataset.state === 'error') return;
+      button.textContent = '';
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = ctx.alt || '用户图片';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.draggable = false;
+      button.append(img);
+      button.dataset.state = 'ok';
+      button.onclick = () => {
+        const items = (ctx.images || []).map((image, position) => ({
+          conversationId: ctx.conversationId,
+          messageId: ctx.messageId,
+          index: Number.isInteger(image?.index) ? image.index : position,
+          mimeType: image?.mimeType || '',
+          label: `图片 ${position + 1}`
+        }));
+        openImageViewer({items, index: ctx.position});
+      };
+    } catch (error) {
+      if (!button.isConnected) return;
+      button.textContent = '';
+      button.append(el('span', 'cx-user-image-note', '加载失败，点击重试'));
+      button.dataset.state = 'error';
+      button.onclick = () => {
+        button.dataset.state = 'loading';
+        const key = stepImageKey(ctx.conversationId, ctx.messageId, ctx.index);
+        const old = stepImageCache.get(key);
+        if (old?.url) { try { URL.revokeObjectURL(old.url); } catch { /* ignore */ } }
+        stepImageCache.delete(key);
+        loadStepImageInto(button, ctx);
+      };
+    }
+  }
+
+  function annotateStepImages(card, step, conversationId) {
+    const images = Array.isArray(step.images) ? step.images : [];
+    if (!images.length) return;
+    const conv = String(conversationId || '');
+    const grid = el('div', 'cx-user-images');
+    grid.dataset.count = String(images.length);
+    images.forEach((image, position) => {
+      const index = Number.isInteger(image?.index) ? image.index : position;
+      const button = el('button', 'cx-user-image');
+      button.type = 'button';
+      button.dataset.state = 'loading';
+      button.dataset.imageIndex = String(index);
+      button.setAttribute('aria-label', `查看图片 ${position + 1}`);
+      button.append(spinnerSpan());
+      grid.append(button);
+      const ctx = {
+        conversationId: conv,
+        messageId: step.id,
+        index,
+        images,
+        position,
+        alt: `图片 ${position + 1}`
+      };
+      observeStepImage(button, () => { loadStepImageInto(button, ctx); });
+    });
+    card.append(grid);
+  }
+
   // ---------- render: user / thought / round ----------
-  function renderUserStep(step) {
+  // ---------- full-screen image viewer (pinch / double-tap zoom, swipe, download) ----------
+  let imageViewerWired = false;
+
+  function resetViewerTransform() {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    viewer.scale = 1;
+    viewer.tx = 0;
+    viewer.ty = 0;
+    viewer.pinch = null;
+    viewer.drag = null;
+    viewer.swipe = null;
+    viewer.tap = null;
+  }
+
+  function clampViewerPan() {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    if (viewer.scale <= 1.001) {
+      viewer.scale = 1;
+      viewer.tx = 0;
+      viewer.ty = 0;
+      return;
+    }
+    const img = $('imageViewerCanvas')?.querySelector('.cx-image-viewer-img');
+    if (!img) {
+      viewer.tx = 0;
+      viewer.ty = 0;
+      return;
+    }
+    const w = img.offsetWidth || 0;
+    const h = img.offsetHeight || 0;
+    const maxX = Math.max(0, (w * (viewer.scale - 1)) / 2) + 24;
+    const maxY = Math.max(0, (h * (viewer.scale - 1)) / 2) + 24;
+    viewer.tx = Math.max(-maxX, Math.min(maxX, viewer.tx));
+    viewer.ty = Math.max(-maxY, Math.min(maxY, viewer.ty));
+  }
+
+  function applyViewerTransform() {
+    const viewer = state.imageViewer;
+    const img = $('imageViewerCanvas')?.querySelector('.cx-image-viewer-img');
+    if (!viewer || !img) return;
+    img.classList.toggle('is-dragging', Boolean(viewer.drag));
+    img.style.transform = `translate3d(${Math.round(viewer.tx)}px, ${Math.round(viewer.ty)}px, 0) scale(${viewer.scale})`;
+  }
+
+  function setViewerZoom(scale) {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    viewer.scale = Math.max(1, Math.min(5, Number(scale) || 1));
+    if (viewer.scale <= 1.001) {
+      viewer.scale = 1;
+      viewer.tx = 0;
+      viewer.ty = 0;
+    }
+    clampViewerPan();
+    applyViewerTransform();
+  }
+
+  function currentViewerItem() {
+    const viewer = state.imageViewer;
+    if (!viewer) return null;
+    return viewer.items[viewer.index] || null;
+  }
+
+  function updateImageViewerChrome() {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    const item = currentViewerItem();
+    const count = viewer.items.length;
+    const title = $('imageViewerTitle');
+    if (title) {
+      const base = item?.name || (item?.label ? String(item.label).replace(/（本地预览）/, '') : '图片查看');
+      title.textContent = count > 1 ? `${base} · ${viewer.index + 1}/${count}` : base;
+    }
+    const prev = $('imageViewerPrev');
+    const next = $('imageViewerNext');
+    if (prev) prev.hidden = count <= 1;
+    if (next) next.hidden = count <= 1;
+    const download = $('imageViewerDownload');
+    if (download) {
+      download.disabled = !item?.url || item.status !== 'ok';
+      download.classList.toggle('is-disabled', !item?.url || item.status !== 'ok');
+    }
+    const foot = $('imageViewerFoot');
+    if (foot) {
+      const bits = [];
+      if (item?.width > 0 && item?.height > 0) bits.push(`${item.width}×${item.height}`);
+      if (item?.size > 0) bits.push(formatBytesText(item.size));
+      if (item?.conversationId) bits.push('双指缩放 · 双击放大 · 左右滑动切换');
+      else if (item?.url) bits.push('本地预览 · 双指缩放');
+      foot.textContent = bits.join(' · ');
+    }
+  }
+
+  async function loadViewerItem(index) {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    const item = viewer.items[index];
+    if (!item) return;
+    if (item.url) {
+      item.status = 'ok';
+      renderImageViewer();
+      return;
+    }
+    if (item.status === 'loading' && item.loadingPromise) return;
+    if (!item.conversationId || !item.messageId || !Number.isInteger(item.index)) {
+      item.status = 'error';
+      item.error = '图片地址无效';
+      renderImageViewer();
+      return;
+    }
+    const cached = stepImageCache.get(stepImageKey(item.conversationId, item.messageId, item.index));
+    if (cached?.status === 'ok' && cached.url) {
+      item.url = cached.url;
+      item.status = 'ok';
+      renderImageViewer();
+      return;
+    }
+    item.status = 'loading';
+    item.error = '';
+    item.loadingPromise = fetchStepImageUrl(item.conversationId, item.messageId, item.index)
+      .then((url) => {
+        if (state.imageViewer !== viewer) return;
+        item.url = url;
+        item.status = 'ok';
+        item.error = '';
+        renderImageViewer();
+      })
+      .catch((error) => {
+        if (state.imageViewer !== viewer) return;
+        item.status = 'error';
+        item.error = String(error?.message || error || '图片加载失败');
+        renderImageViewer();
+      })
+      .finally(() => { item.loadingPromise = null; });
+    renderImageViewer();
+  }
+
+  function renderImageViewer() {
+    const viewer = state.imageViewer;
+    const overlay = $('imageViewer');
+    const canvas = $('imageViewerCanvas');
+    if (!viewer || !overlay || !canvas || overlay.hidden) return;
+    const item = currentViewerItem();
+    updateImageViewerChrome();
+    canvas.textContent = '';
+    if (!item) return;
+    if (item.status === 'loading') {
+      const wrap = el('div', 'cx-image-viewer-ready');
+      const spin = el('span', 'cx-image-viewer-spinner');
+      spin.setAttribute('aria-hidden', 'true');
+      wrap.append(spin);
+      canvas.append(wrap);
+      return;
+    }
+    if (item.status === 'error') {
+      const wrap = el('div', 'cx-image-viewer-note');
+      wrap.append(el('div', '', item.error || '图片加载失败'));
+      const retry = el('button', 'cx-btn cx-image-viewer-retry', '重试');
+      retry.type = 'button';
+      retry.addEventListener('click', () => {
+        if (state.imageViewer !== viewer) return;
+        item.status = 'loading';
+        item.error = '';
+        item.loadingPromise = null;
+        renderImageViewer();
+        loadViewerItem(viewer.index);
+      });
+      wrap.append(retry);
+      canvas.append(wrap);
+      return;
+    }
+    const img = document.createElement('img');
+    img.className = 'cx-image-viewer-img';
+    img.src = item.url;
+    img.alt = item.name || item.label || '图片';
+    img.draggable = false;
+    img.onload = () => {
+      item.width = img.naturalWidth || item.width;
+      item.height = img.naturalHeight || item.height;
+      if (state.imageViewer === viewer) updateImageViewerChrome();
+    };
+    canvas.append(img);
+    applyViewerTransform();
+  }
+
+  function goToViewerIndex(next) {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    const count = viewer.items.length;
+    if (count < 2) return;
+    viewer.index = ((Number(next) % count) + count) % count;
+    resetViewerTransform();
+    renderImageViewer();
+    loadViewerItem(viewer.index);
+  }
+
+  function downloadViewerImage() {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    const item = viewer.items[viewer.index];
+    if (!item?.url || item.status !== 'ok') return;
+    const mime = String(item.mimeType || '').toLowerCase();
+    const nameExt = (/\.[a-z0-9]+$/i.exec(item.name || '') || [''])[0].slice(1).toLowerCase();
+    const ext = mime === 'image/jpeg' ? 'jpg'
+      : (mime.split('/')[1] || '').replace(/[^a-z0-9]/gi, '') || nameExt || 'png';
+    const base = String(item.name || '').replace(/\.[a-z0-9]+$/i, '').replace(/[\\/:*?"<>|]+/g, '_').trim() || `image-${viewer.index + 1}`;
+    // Synchronous anchor click keeps the user gesture so the browser allows
+    // the download (an awaited fetch before click can lose that activation).
+    const anchor = document.createElement('a');
+    anchor.href = item.url;
+    anchor.download = `${base}.${ext}`;
+    anchor.rel = 'noopener';
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+  }
+
+  function closeImageViewer() {
+    const overlay = $('imageViewer');
+    if (!overlay || overlay.hidden) return;
+    state.imageViewer = null;
+    overlay.hidden = true;
+    document.body.classList.remove('cx-image-viewer-open');
+    const canvas = $('imageViewerCanvas');
+    if (canvas) canvas.textContent = '';
+    trackOverlayClosed('imageViewer');
+  }
+
+  function openImageViewer({items, index = 0} = {}) {
+    const overlay = $('imageViewer');
+    if (!overlay || !Array.isArray(items) || !items.length) return;
+    closeAttachSheet();
+    const start = Math.max(0, Math.min(items.length - 1, Number(index) || 0));
+    state.imageViewer = {
+      items: items.map((entry) => ({
+        conversationId: entry.conversationId || '',
+        messageId: entry.messageId || '',
+        index: Number.isInteger(entry.index) ? entry.index : undefined,
+        mimeType: entry.mimeType || '',
+        label: entry.label || '',
+        name: entry.name || '',
+        url: entry.url || '',
+        size: Number(entry.size) || 0,
+        width: Number(entry.width) || 0,
+        height: Number(entry.height) || 0,
+        status: entry.url ? 'ok' : 'loading',
+        error: '',
+        loadingPromise: null
+      })),
+      index: start,
+      scale: 1,
+      tx: 0,
+      ty: 0,
+      pinch: null,
+      drag: null,
+      swipe: null,
+      tap: null,
+      lastTapAt: 0,
+      lastTapX: 0,
+      lastTapY: 0
+    };
+    wireImageViewer();
+    overlay.hidden = false;
+    document.body.classList.add('cx-image-viewer-open');
+    trackOverlayOpen('imageViewer', closeImageViewer);
+    renderImageViewer();
+    if (!state.imageViewer.items[start].url) loadViewerItem(start);
+  }
+
+  function viewerTouchDistance(a, b) {
+    const dx = a.clientX - b.clientX;
+    const dy = a.clientY - b.clientY;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  function wireImageViewer() {
+    if (imageViewerWired) return;
+    imageViewerWired = true;
+    const overlay = $('imageViewer');
+    if (!overlay) return;
+    $('imageViewerClose')?.addEventListener('click', closeImageViewer);
+    $('imageViewerDownload')?.addEventListener('click', () => { downloadViewerImage(); });
+    $('imageViewerPrev')?.addEventListener('click', () => goToViewerIndex((state.imageViewer?.index ?? 0) - 1));
+    $('imageViewerNext')?.addEventListener('click', () => goToViewerIndex((state.imageViewer?.index ?? 0) + 1));
+    const stage = $('imageViewerStage');
+    if (!stage) return;
+    stage.addEventListener('touchstart', (event) => {
+      const viewer = state.imageViewer;
+      if (!viewer) return;
+      if (event.touches.length === 2) {
+        if (event.cancelable) event.preventDefault();
+        event.stopPropagation();
+        viewer.pinch = {
+          startDist: Math.max(1, viewerTouchDistance(event.touches[0], event.touches[1])),
+          startScale: viewer.scale
+        };
+        viewer.drag = null;
+        viewer.swipe = null;
+        viewer.tap = null;
+        return;
+      }
+      if (event.touches.length === 1) {
+        const touch = event.touches[0];
+        viewer.tap = {startX: touch.clientX, startY: touch.clientY, at: Date.now()};
+        if (viewer.scale > 1) {
+          viewer.drag = {startX: touch.clientX, startY: touch.clientY, startTx: viewer.tx, startTy: viewer.ty};
+          viewer.swipe = null;
+        } else {
+          viewer.swipe = {startX: touch.clientX, startY: touch.clientY, lastX: touch.clientX, lastY: touch.clientY, at: Date.now()};
+          viewer.drag = null;
+        }
+      }
+    }, {passive: false});
+    stage.addEventListener('touchmove', (event) => {
+      const viewer = state.imageViewer;
+      if (!viewer) return;
+      if (event.touches.length === 2 && viewer.pinch) {
+        if (event.cancelable) event.preventDefault();
+        event.stopPropagation();
+        const dist = viewerTouchDistance(event.touches[0], event.touches[1]);
+        setViewerZoom(viewer.pinch.startScale * (dist / viewer.pinch.startDist));
+        return;
+      }
+      if (event.touches.length === 1) {
+        const touch = event.touches[0];
+        if (viewer.drag) {
+          if (event.cancelable) event.preventDefault();
+          viewer.tx = viewer.drag.startTx + toLayoutPx(touch.clientX - viewer.drag.startX);
+          viewer.ty = viewer.drag.startTy + toLayoutPx(touch.clientY - viewer.drag.startY);
+          clampViewerPan();
+          applyViewerTransform();
+        } else if (viewer.swipe) {
+          viewer.swipe.lastX = touch.clientX;
+          viewer.swipe.lastY = touch.clientY;
+        }
+      }
+    }, {passive: false});
+    const endTouch = (event) => {
+      const viewer = state.imageViewer;
+      if (!viewer) return;
+      if (viewer.pinch && event.touches.length < 2) {
+        viewer.pinch = null;
+        clampViewerPan();
+        applyViewerTransform();
+      }
+      if (event.touches.length !== 0) return;
+      const swipe = viewer.swipe;
+      const tap = viewer.tap;
+      const touch = event.changedTouches?.[0];
+      viewer.swipe = null;
+      viewer.drag = null;
+      viewer.tap = null;
+      if (tap) {
+        const tapX = touch?.clientX ?? tap.startX;
+        const tapY = touch?.clientY ?? tap.startY;
+        const moved = Math.hypot(tapX - tap.startX, tapY - tap.startY);
+        const tapDt = Date.now() - tap.at;
+        if (moved < 14 && tapDt < 320) {
+          if (Date.now() - viewer.lastTapAt < 320 && Math.abs(tapX - viewer.lastTapX) < 30 && Math.abs(tapY - viewer.lastTapY) < 30) {
+            viewer.lastTapAt = 0;
+            setViewerZoom(viewer.scale > 1 ? 1 : 2.5);
+            applyViewerTransform();
+            return;
+          }
+          viewer.lastTapAt = Date.now();
+          viewer.lastTapX = tapX;
+          viewer.lastTapY = tapY;
+        }
+      }
+      if (swipe) {
+        const dx = (swipe.lastX ?? swipe.startX) - swipe.startX;
+        const dy = (swipe.lastY ?? swipe.startY) - swipe.startY;
+        if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.2 && viewer.items.length > 1) {
+          goToViewerIndex(viewer.index + (dx < 0 ? 1 : -1));
+          return;
+        }
+        if (dy > 100 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+          closeImageViewer();
+          return;
+        }
+      }
+      applyViewerTransform();
+    };
+    stage.addEventListener('touchend', endTouch);
+    stage.addEventListener('touchcancel', endTouch);
+    stage.addEventListener('wheel', (event) => {
+      const viewer = state.imageViewer;
+      if (!viewer) return;
+      if (event.cancelable) event.preventDefault();
+      setViewerZoom(viewer.scale * Math.exp(-event.deltaY * 0.0015));
+    }, {passive: false});
+    stage.addEventListener('dblclick', (event) => {
+      const viewer = state.imageViewer;
+      if (!viewer) return;
+      event.preventDefault();
+      setViewerZoom(viewer.scale > 1 ? 1 : 2.5);
+    });
+    stage.addEventListener('mousedown', (event) => {
+      const viewer = state.imageViewer;
+      if (!viewer || viewer.scale <= 1 || event.button !== 0) return;
+      viewer.drag = {startX: event.clientX, startY: event.clientY, startTx: viewer.tx, startTy: viewer.ty};
+      applyViewerTransform();
+      event.preventDefault();
+    });
+    window.addEventListener('mousemove', (event) => {
+      const viewer = state.imageViewer;
+      if (!viewer?.drag) return;
+      viewer.tx = viewer.drag.startTx + toLayoutPx(event.clientX - viewer.drag.startX);
+      viewer.ty = viewer.drag.startTy + toLayoutPx(event.clientY - viewer.drag.startY);
+      clampViewerPan();
+      applyViewerTransform();
+    });
+    window.addEventListener('mouseup', () => {
+      const viewer = state.imageViewer;
+      if (!viewer?.drag) return;
+      viewer.drag = null;
+      applyViewerTransform();
+    });
+  }
+
+  function renderUserStep(step, conversationId = '') {
     const card = el('article', 'cx-user');
     const head = el('div', 'cx-user-head');
     head.append(el('span', 'cx-user-role', '用户'));
     head.append(el('time', 'cx-user-time', clockText(step.at)));
     card.append(head);
     const text = step.text?.text || '';
-    if (!text) {
+    const images = Array.isArray(step.images) ? step.images : [];
+    if (!text && !images.length) {
       card.append(el('div', 'cx-user-text', '（空输入）'));
       return card;
     }
-    const wrap = el('div', 'cx-user-text');
-    appendPlainWithFileRefs(wrap, text);
-    const long = text.length > USER_CLAMP || step.text.truncated;
-    if (!long) {
-      card.append(wrap);
-      return card;
-    }
-    const isOpen = state.moreOpen.has(step.id);
-    if (!isOpen) wrap.classList.add('is-clamped');
-    card.append(wrap);
-    const more = document.createElement('button');
-    more.type = 'button';
-    more.className = 'cx-more';
-    more.textContent = isOpen ? '收起' : `展开全部（${countText(text.length)} 字）`;
-    more.addEventListener('click', () => {
-      if (state.moreOpen.has(step.id)) {
-        state.moreOpen.delete(step.id);
-        wrap.classList.add('is-clamped');
-        more.textContent = `展开全部（${countText(text.length)} 字）`;
+    if (text) {
+      const wrap = el('div', 'cx-user-text');
+      appendPlainWithFileRefs(wrap, text);
+      const long = text.length > USER_CLAMP || step.text.truncated;
+      if (!long) {
+        card.append(wrap);
       } else {
-        state.moreOpen.add(step.id);
-        wrap.classList.remove('is-clamped');
-        more.textContent = '收起';
+        const isOpen = state.moreOpen.has(step.id);
+        if (!isOpen) wrap.classList.add('is-clamped');
+        card.append(wrap);
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'cx-more';
+        more.textContent = isOpen ? '收起' : `展开全部（${countText(text.length)} 字）`;
+        more.addEventListener('click', () => {
+          if (state.moreOpen.has(step.id)) {
+            state.moreOpen.delete(step.id);
+            wrap.classList.add('is-clamped');
+            more.textContent = `展开全部（${countText(text.length)} 字）`;
+          } else {
+            state.moreOpen.add(step.id);
+            wrap.classList.remove('is-clamped');
+            more.textContent = '收起';
+          }
+        });
+        card.append(more);
+        if (step.text.truncated) card.append(el('div', 'cx-inline-note', `输入较长：仅保留前 ${countText(text.length)} 个字符`));
       }
-    });
-    card.append(more);
-    if (step.text.truncated) card.append(el('div', 'cx-inline-note', `输入较长：仅保留前 ${countText(text.length)} 个字符`));
+    }
+    annotateStepImages(card, step, conversationId);
     return card;
   }
 
@@ -10479,6 +12207,10 @@ ${session.projectName}` : ''}`;
   let timelineConversationId = '';
 
   function resetTimelineState() {
+    if (stepImageObserver) {
+      try { stepImageObserver.disconnect(); } catch { /* ignore */ }
+      stepImageObserver = null;
+    }
     timelineNodes = new Map();
     timelineLiveNode = null;
     timelineConversationId = '';
@@ -10537,6 +12269,10 @@ ${session.projectName}` : ''}`;
     }
     restoredOpenKeys = null;
     if (conversationChanged) {
+      if (stepImageObserver) {
+        try { stepImageObserver.disconnect(); } catch { /* ignore */ }
+        stepImageObserver = null;
+      }
       timelineNodes = new Map();
       timelineLiveNode = null;
       timelineConversationId = viewId;
@@ -10548,6 +12284,7 @@ ${session.projectName}` : ''}`;
     const ordered = [];
     const nextNodes = new Map();
     const activeKeys = new Set();
+    const stepConversationId = trace?.conversation?.id || viewId;
     for (const step of steps) {
       const key = stepNodeKey(step);
       activeKeys.add(key);
@@ -10566,7 +12303,8 @@ ${session.projectName}` : ''}`;
         if (oldOpen.length) stepOpenKeys = new Set([...openKeys, ...oldOpen]);
         dropNodeFoldKeys(oldNode);
       }
-      const node = step.kind === 'user' ? renderUserStep(step) : renderRoundStep(step, stepOpenKeys);
+      if (oldNode) releaseStepImageNodes(oldNode);
+      const node = step.kind === 'user' ? renderUserStep(step, stepConversationId) : renderRoundStep(step, stepOpenKeys);
       node.dataset.stepKey = key;
       nextNodes.set(key, {node, sig});
       ordered.push(node);
@@ -10574,6 +12312,7 @@ ${session.projectName}` : ''}`;
     for (const [key, record] of timelineNodes) {
       if (activeKeys.has(key)) continue;
       dropNodeFoldKeys(record.node);
+      releaseStepImageNodes(record.node);
       if (record.node?.parentNode === timeline) record.node.remove();
     }
     const stepSet = new Set(ordered);
@@ -10682,6 +12421,7 @@ ${session.projectName}` : ''}`;
 
   function render(data) {
     state.detailLoading = false;
+    if (renderNewSessionDraftState(data)) return;
     if (renderPendingState(data)) return;
     renderNotice(data);
     const viewId = data.selected || '';
@@ -10918,6 +12658,7 @@ ${session.projectName}` : ''}`;
 
   // 手机与触屏设备（平板/横屏等粗指针设备）启用页面内捏合缩放
   function pinchZoomEnabled() {
+    if (state.imageViewer) return false;
     if (isMobileView()) return true;
     try { return window.matchMedia('(pointer: coarse)').matches; } catch { return false; }
   }
@@ -10991,6 +12732,15 @@ ${session.projectName}` : ''}`;
         if (polling.paused) {
           resumeAllLoops();
           return;
+        }
+        const context = composerContext();
+        if (context && !context.draft && !context.subagent
+          && (!state.composerOptions?.available || state.composerOptions?.error)) {
+          clearComposerOptionsRetry();
+          loadComposerOptions(context.conversationId, context.workspace, {force: true});
+        }
+        if (state.newSessionOpen && (!state.newSessionOptions?.available || state.newSessionOptions?.error)) {
+          refreshNewSessionOptions();
         }
         if (state.stream.enabled) {
           state.stream.failures = 0;
@@ -11109,6 +12859,7 @@ ${session.projectName}` : ''}`;
       },
       optionsFor: () => {
         const context = composerContext();
+        if (context?.draft) return Promise.resolve(state.composerOptions || {available: true, modes: FALLBACK_MODES, models: [], skills: [], commands: []});
         return loadOptions({conversation: context?.conversationId || '', workspace: context?.workspace || ''});
       }
     });
@@ -11118,13 +12869,6 @@ ${session.projectName}` : ''}`;
       includeModes: true,
       allow: () => state.fullscreenMode !== 'queue',
       onMode: (modeId) => {
-        if (state.fullscreenMode === 'newSession') {
-          state.newSessionMode = modeId;
-          renderNewSessionModes(state.newSessionOptions?.modes?.length ? state.newSessionOptions.modes : FALLBACK_MODES);
-          saveNewSessionPrefs();
-          updateFullscreenMeta();
-          return;
-        }
         state.composerMode = modeId;
         const select = $('composerMode');
         if (select) select.value = modeId;
@@ -11133,24 +12877,10 @@ ${session.projectName}` : ''}`;
         renderComposerSettings();
       },
       optionsFor: () => {
-        if (state.fullscreenMode === 'newSession') {
-          return loadOptions({workspace: $('newSessionWorkspace')?.value || state.newSessionWorkspace});
-        }
         const context = composerContext();
+        if (context?.draft) return Promise.resolve(state.composerOptions || {available: true, modes: FALLBACK_MODES, models: [], skills: [], commands: []});
         return loadOptions({conversation: context?.conversationId || '', workspace: context?.workspace || ''});
       }
-    });
-    newSessionSlash = setupSlashMenu({
-      input: $('newSessionPrompt'),
-      menu: $('newSessionSlash'),
-      includeModes: true,
-      onMode: (modeId) => {
-        state.newSessionMode = modeId;
-        renderNewSessionModes(state.newSessionOptions?.modes?.length ? state.newSessionOptions.modes : FALLBACK_MODES);
-        saveNewSessionPrefs();
-        updateFullscreenMeta();
-      },
-      optionsFor: () => loadOptions({workspace: $('newSessionWorkspace')?.value || state.newSessionWorkspace})
     });
     composerMention = setupMentionMenu({
       input: $('composerInput'),
@@ -11161,7 +12891,7 @@ ${session.projectName}` : ''}`;
       },
       workspaceFor: () => {
         const context = composerContext();
-        return context ? {conversation: context.conversationId, workspace: context.workspace} : null;
+        return context ? {conversation: context.draft ? '' : context.conversationId, workspace: context.workspace} : null;
       }
     });
     composerFullscreenMention = setupMentionMenu({
@@ -11169,21 +12899,8 @@ ${session.projectName}` : ''}`;
       menu: $('composerFullscreenMention'),
       allow: () => state.fullscreenMode !== 'queue',
       workspaceFor: () => {
-        if (state.fullscreenMode === 'newSession') {
-          const workspace = ($('newSessionWorkspace')?.value || state.newSessionWorkspace || '').trim();
-          return workspace ? {workspace} : null;
-        }
         const context = composerContext();
-        return context ? {conversation: context.conversationId, workspace: context.workspace} : null;
-      }
-    });
-    newSessionMention = setupMentionMenu({
-      input: $('newSessionPrompt'),
-      menu: $('newSessionMention'),
-      allow: () => state.newSessionOpen,
-      workspaceFor: () => {
-        const workspace = ($('newSessionWorkspace')?.value || state.newSessionWorkspace || '').trim();
-        return workspace ? {workspace} : null;
+        return context ? {conversation: context.draft ? '' : context.conversationId, workspace: context.workspace} : null;
       }
     });
 
@@ -11216,6 +12933,7 @@ ${session.projectName}` : ''}`;
       btn.addEventListener('click', () => applyStatusFilter(btn.dataset.filter || 'all'));
     }
     bindSessionSwipe();
+    setupSessionLongPress();
     updateSideFilterUi();
     $('projectGroupClose').addEventListener('click', closeProjectGroupModal);
     $('projectGroupCancel').addEventListener('click', closeProjectGroupModal);
@@ -11229,6 +12947,22 @@ ${session.projectName}` : ''}`;
     $('projectGroupModal').addEventListener('keydown', (event) => {
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') closeProjectGroupModal();
+    });
+    $('sessionRenameClose')?.addEventListener('click', closeSessionRename);
+    $('sessionRenameCancel')?.addEventListener('click', closeSessionRename);
+    $('sessionRenameBackdrop')?.addEventListener('click', () => {
+      if (Date.now() < longPressUi.ignoreClickUntil) return;
+      closeSessionRename();
+    });
+    $('sessionRenameSave')?.addEventListener('click', saveSessionRename);
+    $('sessionRenameInput')?.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); saveSessionRename(); }
+      else if (event.key === 'Escape') { event.preventDefault(); closeSessionRename(); }
+    });
+    $('sessionRenameModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeSessionRename();
     });
     $('confirmClose').addEventListener('click', closeConfirmDialog);
     $('confirmCancel').addEventListener('click', closeConfirmDialog);
@@ -11246,7 +12980,6 @@ ${session.projectName}` : ''}`;
     $('newSessionCancel').addEventListener('click', closeNewSession);
     $('newSessionBackdrop').addEventListener('click', closeNewSession);
     $('newSessionSubmit').addEventListener('click', submitNewSession);
-    $('newSessionPromptExpand').addEventListener('click', openNewSessionFullscreen);
     loadNewSessionPrefs();
     const workspaceInput = $('newSessionWorkspace');
     const workspacePicker = workspaceInput?.closest('.cx-workspace-picker');
@@ -11269,8 +13002,6 @@ ${session.projectName}` : ''}`;
     workspaceInput.addEventListener('change', () => {
       state.newSessionWorkspace = workspaceInput.value.trim();
       state.newSessionOptions = null;
-      newSessionSlash?.close();
-      newSessionMention?.close();
       saveNewSessionPrefs();
       updateFullscreenMeta();
       refreshNewSessionOptions();
@@ -11371,17 +13102,6 @@ ${session.projectName}` : ''}`;
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') closeNewSession();
     });
-    $('newSessionPrompt').addEventListener('keydown', (event) => {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (newSessionSlash?.handleKey(event)) return;
-      if (newSessionMention?.handleKey(event)) return;
-      if (event.key === 'Escape') { event.preventDefault(); closeNewSession(); return; }
-      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-        event.preventDefault();
-        submitNewSession();
-      }
-    });
-
     const composerInput = $('composerInput');
     composerInput.addEventListener('input', () => {
       if (state.composerNote) {
@@ -11404,18 +13124,107 @@ ${session.projectName}` : ''}`;
     $('composerSend').addEventListener('click', () => sendComposerMessage());
     $('composerStop').addEventListener('click', stopConversation);
     $('composerExpand').addEventListener('click', openFullscreenInput);
-    $('composerPlus')?.addEventListener('click', () => {
-      const el = $('composerInput');
-      if (!el || el.disabled) return;
-      el.focus();
-      const start = el.selectionStart == null ? el.value.length : el.selectionStart;
-      const end = el.selectionEnd == null ? start : el.selectionEnd;
-      const before = el.value.slice(0, start);
-      const prefix = before && !/\s$/.test(before) ? ' ' : '';
-      el.value = `${before}${prefix}@${el.value.slice(end)}`;
-      const pos = before.length + prefix.length + 1;
-      try { el.setSelectionRange(pos, pos); } catch { /* ignore */ }
-      el.dispatchEvent(new Event('input', { bubbles: true }));
+    $('composerPlus')?.addEventListener('click', () => openAttachSheet());
+    $('composerFullscreenAttach')?.addEventListener('click', () => openAttachSheet());
+    $('attachSheetBackdrop')?.addEventListener('click', closeAttachSheet);
+    for (const item of document.querySelectorAll('#attachSheet [data-attach-action]')) {
+      item.addEventListener('click', (event) => {
+        const action = item.dataset.attachAction || '';
+        // camera / image / file rows host the real file input as a transparent
+        // full-row overlay; the tap lands on the native control directly, so
+        // the sheet must stay visible until after the picker opens (hiding it
+        // here would cancel the activation in mobile browsers).
+        if (action === 'camera' || action === 'image' || action === 'file') {
+          const input = item.querySelector('input[type=file]');
+          if (event && input && event.target !== input) {
+            // Overlay was not the hit target (keyboard, zoom/hit-testing quirk
+            // or some PWA shells): trigger the picker explicitly inside the
+            // same user gesture instead of relying on label forwarding.
+            event.preventDefault();
+            openPickerInput(input);
+          }
+          // Label-level probe covers shells where the input click is swallowed.
+          probeBrokenPicker();
+          setTimeout(() => { closeAttachSheet(); }, 200);
+          return;
+        }
+        closeAttachSheet();
+        if (action === 'mention') {
+          insertMentionToken();
+        } else if (action === 'skill') {
+          openSlashPicker('skill');
+        } else if (action === 'command') {
+          openSlashPicker('command');
+        }
+      });
+    }
+    $('attachPlanRow')?.addEventListener('click', () => {
+      setComposerPlanMode(state.composerMode !== 'plan');
+    });
+    for (const picker of [$('composerCameraInput'), $('composerImageInput'), $('composerFileInput')]) {
+      if (!picker) continue;
+      picker.addEventListener('click', () => {
+        probeBrokenPicker();
+        // Close the sheet shortly after the native chooser is invoked; change
+        // still fires on the input even once its panel is hidden.
+        setTimeout(() => { closeAttachSheet(); }, 200);
+      });
+      picker.addEventListener('change', (event) => {
+        notePickerActivity('change');
+        const files = Array.from(event.currentTarget?.files || []);
+        if (event.currentTarget) event.currentTarget.value = '';
+        closePwaOpenFallback();
+        closeAttachSheet();
+        if (files.length) addAttachmentFiles(files);
+      });
+    }
+    window.addEventListener('blur', () => notePickerActivity('blur'));
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) notePickerActivity('hidden');
+    });
+    // Native visible file inputs inside the PWA fallback modal: if the shell
+    // does support plain native pickers, users can still upload from here.
+    for (const picker of [$('pwaNativeCamera'), $('pwaNativeImage'), $('pwaNativeFile')]) {
+      if (!picker) continue;
+      picker.addEventListener('change', (event) => {
+        const files = Array.from(event.currentTarget?.files || []);
+        if (event.currentTarget) event.currentTarget.value = '';
+        closePwaOpenFallback();
+        if (files.length) addAttachmentFiles(files);
+      });
+    }
+    $('pwaOpenClose')?.addEventListener('click', closePwaOpenFallback);
+    $('pwaOpenBackdrop')?.addEventListener('click', closePwaOpenFallback);
+    $('pwaOpenCopy')?.addEventListener('click', copyPwaLink);
+    $('pwaOpenBrowser')?.addEventListener('click', () => {
+      const href = String(location.href || '');
+      if (!href) return;
+      const intent = pwaBrowserIntentUrl(href);
+      const note = $('pwaOpenNote');
+      if (note) {
+        note.hidden = false;
+        note.textContent = '若未自动跳转到浏览器，请点击「复制链接」后粘贴到浏览器标签页打开';
+      }
+      try { location.href = intent; } catch { /* fallback link is shown in the modal */ }
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      const sheet = $('attachSheet');
+      if (sheet && !sheet.hidden) {
+        event.preventDefault();
+        closeAttachSheet();
+        return;
+      }
+      const pwaModal = $('pwaOpenModal');
+      if (pwaModal && !pwaModal.hidden) {
+        event.preventDefault();
+        closePwaOpenFallback();
+        return;
+      }
+      if (state.imageViewer) {
+        event.preventDefault();
+        closeImageViewer();
+      }
     });
     $('composerFold').addEventListener('click', () => setComposerCollapsed(true));
     $('composerUnfold').addEventListener('click', () => setComposerCollapsed(false));
@@ -11427,10 +13236,7 @@ ${session.projectName}` : ''}`;
         note.hidden = true;
         note.textContent = '';
       }
-      if (state.fullscreenMode === 'newSession') {
-        const source = $('newSessionPrompt');
-        if (source) source.value = fullscreenInput.value;
-      } else if (state.fullscreenMode === 'queue') {
+      if (state.fullscreenMode === 'queue') {
         const turnId = state.fullscreenQueueTurnId;
         if (turnId) state.queueDrafts.set(turnId, fullscreenInput.value);
         updateFullscreenAction();
