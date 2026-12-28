@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.47（引擎 0.2.72：修复失败重试后上下文丢失与 `Cursor stable history shrank`，失败时保留中途思考与工具卡片，issue #69）
+
+- **现象**（issue #69）：长任务运行 10 多分钟后遇到网络/上游失败，客户端重试后中途思考与执行上下文被丢弃、agent 从头重做（界面显示 `Server error / The server failed 4 times`）；本机历史 `bridge.db` 与 Cursor Agent Host 日志还出现 `protocol error: Cursor stable history shrank from N to M roots`（如 8→7、3→2 roots）。
+- **根因**：引擎 `cursor/compile/run.rs` 对带 `input_id`（`cursor:user:<message_id>`）的用户输入重发一律经 `store.anchor_input`（`ON CONFLICT DO NOTHING`）固定回首次请求的轮前 checkpoint，`match_checkpoint_prefix` 只按 `initial_messages`（request-context + 用户消息）向前匹配，停在该轮用户消息之后，跳过分支上已提交的全部工具轮次（模型上下文只剩用户消息）；若重试请求携带最新 `conversation_state`（Cursor 处理 `ConversationCheckpointUpdate` 后重发 `UserMessageAction` 的形态），`CheckpointBuilder.base` 的根消息数量多于 run checkpoint，`checkpoint/roots.rs::project_roots` 报 `Cursor stable history shrank from N to M roots`。另外 `cursor/conversation/output.rs` 在 `RunOutcome::Failed` 时直接 `worker.abort()`，失败尝试已流出的思考/文本与未完成工具调用（`StepBuffer::finish_model_attempt` 保留的 partial steps）不会随 checkpoint 下发，客户端 `resumeFromCheckpoint` 重建时整段丢弃。
+- **修复（引擎 0.2.72 / `cursor-byok-enhanced` `53b8722`）**：
+  - **重发已存在输入按 Resume 续跑（`cursor/compile/run.rs`）**：带 `input_id` 的 `UserMessageAction` / `StartPlanAction` 若 `runtime:{event_id}` 已存在于 store、客户端 `conversation_state` 已包含该 runtime 事件（带进度的重试）且分支末尾不是已完成的 assistant 终答（`retries_existing_runtime`），不再用锚点覆盖 base，直接以客户端 `conversation_state` 导入的 checkpoint 为 base；不新建 turn / 不重写 runtime 消息，`decode_pending_round` 按严格 Resume 守卫（副作用工具不重放、优先 store 结清结果 / head），`RunAction::Resume`。编辑重发（同 message_id 不同文本 → 不同 `event_id`）与陈旧状态（不含该 runtime 事件）保持原有锚点行为；`classified Cursor RunRequest action` 日志新增 `resumed_existing_input`。
+  - **失败保留 partial steps（`cursor/conversation/output.rs`）**：`RunOutcome::Failed` 时在 `worker.abort()` 前把失败尝试保留的 partial text/thinking 与未完成工具调用（`compat::failure_with_message` 标记为失败并下发工具完成事件）追加到 pending steps，并以最后已提交 checkpoint（`head_checkpoint`）best-effort 发布一次 `Settled` checkpoint（无 partial steps 不发布；发布失败/超时仅 warn，不覆盖原始 provider 错误）；客户端重试重建时保留中途思考与失败工具卡片，且这些步骤作为后续 turn 步骤的不可变前缀。
+- **构建与资产**：四个构建脚本与 CI 固定 `engine-0.2.72`（commit `53b87229ba7fbb46ac72b8c186a771d981f5fb6d`）；五平台引擎重建（darwin arm64/x64 来自 engine-assets 工作流 run 52236947998 产物，linux x64/arm64 与 win32-x64 本机 Docker builder 构建并在 Windows 本机 `--version` 校验通过）；`integrity.json` `engineVersion` 0.2.72、各平台摘要与 `engineAssets` 更新指向 `v0.3.47`。
+- **验证**：引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（**546 passed / 0 failed / 7 ignored**，新增 `server/tests/resend_after_failure.rs` 4 项：失败后同 id 重发带最新 checkpoint 保留已提交工具轮；陈旧无状态重发不触发 shrank；失败尝试含 thinking/partial text/未完成 Shell 调用发布 3 步失败 checkpoint 且原错误保留、Resume 后步骤前缀不变；同 id 改文本编辑重发仍截断回轮前状态）；桥接 `node --test test/*.test.js` **659 项：565 通过、94 平台跳过（Windows 本机）、0 失败**。
+- 版本号升至 0.3.47（引擎 0.2.72）。
+
 ## 0.3.46（引擎 0.2.71 不变：快速隧道 HTTP 429 限流识别、慢速退避与冷却保持）
 
 - **现象**（Windows 本机远程控制开启快速隧道）：首次创建即报 `quick tunnel provisioning failed with status 429`；监管器按普通崩溃退避（1s→2s→4s→…→30s）在约 2 分钟内连续请求 11 次均 429，期间手动「重启隧道」还会把退避重置回 1s，约 2 分钟后才成功分配 `trycloudflare.com` 地址（隧道随后连接与 `/healthz` 均正常）。

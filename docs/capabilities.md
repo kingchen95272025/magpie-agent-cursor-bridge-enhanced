@@ -29,6 +29,7 @@
 | RunRequest 动作显式分类：InjectContext / StartPlan / SubscriptionNotification 成为新 turn，不再把追问误当 Resume 重放旧 pending 工具轮；Cancel 走 runtime 取消并支持旧 request/run id 别名跨 transport 定位；迟到工具结果忽略；新增不含正文的接收、排队、模型上下文与工具派发诊断日志（issue #46/#47） | ✅ 0.2.99（引擎 0.2.46） |
 | 取消结清 pending 工具轮（含客户端 `interrupted_pending_tool_call_resolutions`）、Resume 只读可重放/有副作用不重放（优先 store 结清结果与 checkpoint head）、重放看门狗（120 秒超时结清 + abort + 迟到结果丢弃）、用户消息/注入/后台完成在 prepare/finalizing 不丢（请求模板回退、ForwardAction Start、pending auto-start、拒绝不占去重名额、execution run id 别名）、轻量内存库命名共享库 + 锚点连接防重建丢 schema、诊断字段与 `CURSOR_BRIDGE_LOG_FILTER`（issue #45/#46/#47） | ✅ 0.3.2（引擎 0.2.49） |
 | 取消/被取代后旧代后台任务完成通知不再启动新模型循环（只消费不执行、空回合正常关流）；新增流级/归属诊断日志（issue #45） | ✅ 0.3.6（引擎 0.2.51） |
+| 网络/上游失败重试上下文保持：同 message_id 用户输入重发且客户端 `conversation_state` 已含该 runtime 事件时按 Resume 续跑（保留已提交工具轮，不再触发 `Cursor stable history shrank`）；失败时补发携带失败尝试 partial 思考/文本与未完成工具调用的 checkpoint（issue #69） | ✅ 0.3.47（引擎 0.2.72） |
 | 根会话与子代理的大 MCP 目录统一按 8,000 tokens 阈值精简渲染（缺 `GetMcpTools` 的 Ask/Plan/Debug/Multitask 模式自动补工具定义），规则内容去重，避免 `request-context` 不可压缩导致 `context overflow after compaction`；默认 Context 档位跟随模型声明的上下文窗口（1M → 默认 1M，不再固定 200K）（issue #55） | ✅ 0.3.12（引擎 0.2.55） |
 | Tab 补全 / 行内补全 | 沿用 Grok Build 原路径 |
 
