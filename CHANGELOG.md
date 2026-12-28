@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.48（引擎 0.2.72 不变：远程控制页 PWA 安装适配，Chromium 内核浏览器可「安装网页应用」到桌面）
+
+- **现象**：在小米手机浏览器打开远程控制页，「添加到桌面」弹窗里「安装网页应用」为灰色不可选（提示「该页面不支持作为应用安装」），只能「创建快捷方式」。
+- **原因**：页面此前没有 Web App Manifest、应用图标与 Service Worker，且 CSP 为 `default-src 'none'` 未放行 manifest / worker，Chromium 内核浏览器（小米浏览器、Chrome、Edge 等）的 PWA 可安装性判定失败。另外局域网 `http://<局域网IP>:<端口>` 不是安全上下文，浏览器本来就不提供「安装网页应用」。
+- **修复**：
+  - **PWA 资源（`control/pwa/`）**：新增 `manifest.webmanifest`（`name` / `short_name: 远程控制`、`display: standalone`、`id`/`start_url`/`scope` 为 `/`、`theme_color #2B5BFF`、`background_color #F1F4F9`、192/512 `any` 与 512 `maskable` 图标）；图标由 `ui/cursor.svg` 生成（8-bit PNG；maskable 为全出血深底 + 居中图形）；新增透传型 `sw.js`：`install` 时 `skipWaiting`、`activate` 时清理旧壳缓存并 `clients.claim()`，`fetch` 只处理同源页面导航（网络优先，页面壳作离线兜底），**不拦截 API、不缓存任何业务数据与凭据**。
+  - **执行服务（`control/execution-server.js`）**：静态资源表新增 `/manifest.webmanifest`（`application/manifest+json`）、`/sw.js`（`text/javascript`）与三个图标（`image/png`）；页面 CSP 增加 `manifest-src 'self'; worker-src 'self'`。
+  - **页面与脚本（`control/execution.html` / `control/execution-ui.js`）**：`<head>` 增加 `<link rel="manifest">`、`theme-color`、`icon`、`apple-touch-icon`、`mobile-web-app-capable` 等声明；页面脚本仅在安全上下文（HTTPS / localhost）注册 `/sw.js`（scope `/`），注册失败静默，不影响原有登录与轮询。
+  - **文档**：`docs/remote-control.md` 增加「添加到桌面 / 安装为网页应用」说明与小米浏览器「安装网页应用」灰置条目（必须 HTTPS 隧道地址或 localhost；快速隧道换址后已安装应用会指向旧域名，长期使用建议固定域名隧道）；README 同步。
+- **验证**：`test/execution.test.js` 扩展断言（manifest 字段与 MIME、192/512/maskable 图标 200 且 `image/png`、`/sw.js` 200 且 `javascript`、页面 `rel="manifest"` 与 `theme-color`、CSP `manifest-src` / `worker-src`、脚本含 `serviceWorker.register('/sw.js'`）；全量 `node --test test/*.test.js` **659 项：630 通过、29 平台跳过、0 失败**；用 ego lite（Chromium 内核）打开临时执行服务经 CDP 实测：`Page.getAppManifest` 无错误、`Page.getInstallabilityErrors` 返回空数组、Service Worker 已激活并接管页面（`navigator.serviceWorker.controller` 为 `/sw.js`）。
+- 版本号升至 0.3.48（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.47（引擎 0.2.72：修复失败重试后上下文丢失与 `Cursor stable history shrank`，失败时保留中途思考与工具卡片，issue #69）
 
 - **现象**（issue #69）：长任务运行 10 多分钟后遇到网络/上游失败，客户端重试后中途思考与执行上下文被丢弃、agent 从头重做（界面显示 `Server error / The server failed 4 times`）；本机历史 `bridge.db` 与 Cursor Agent Host 日志还出现 `protocol error: Cursor stable history shrank from N to M roots`（如 8→7、3→2 roots）。

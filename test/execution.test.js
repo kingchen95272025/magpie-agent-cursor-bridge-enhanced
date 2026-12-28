@@ -580,10 +580,14 @@ test('standalone execution server serves the page and state API on its own port'
   assert.match(page.headers['content-security-policy'], /script-src 'self';/);
   assert.doesNotMatch(page.headers['content-security-policy'], /script-src[^;]*'unsafe-inline'/);
   assert.match(page.headers['content-security-policy'], /connect-src 'self'/);
+  assert.match(page.headers['content-security-policy'], /manifest-src 'self'/);
+  assert.match(page.headers['content-security-policy'], /worker-src 'self'/);
   assert.doesNotMatch(page.headers['content-security-policy'], /frame-ancestors 'self'/);
   assert.doesNotMatch(page.body, /__CONTROL_TOKEN__|__CONTROL_PORT__/);
   assert.doesNotMatch(page.body, /__BRIDGE_TOKEN__/);
   assert.match(page.body, /src="execution-ui\.js"/);
+  assert.match(page.body, /rel="manifest" href="\/manifest\.webmanifest"/);
+  assert.match(page.body, /name="theme-color"/);
   assert.doesNotMatch(page.body, /backLink|实时执行过程监控页/);
   for (const pathname of ['/execution.html', '/execution', '/index.html']) {
     assert.equal((await request(port, {path: pathname})).status, 200, `page alias: ${pathname}`);
@@ -592,9 +596,31 @@ test('standalone execution server serves the page and state API on its own port'
   const script = await request(port, {path: '/execution-ui.js'});
   assert.equal(script.status, 200);
   assert.match(script.headers['content-type'], /javascript/);
+  assert.match(script.body, /serviceWorker\.register\('\/sw\.js'/);
   const css = await request(port, {path: '/execution.css'});
   assert.equal(css.status, 200);
   assert.match(css.headers['content-type'], /text\/css/);
+
+  const manifest = await request(port, {path: '/manifest.webmanifest'});
+  assert.equal(manifest.status, 200);
+  assert.match(manifest.headers['content-type'], /application\/manifest\+json/);
+  const appManifest = JSON.parse(manifest.body);
+  assert.equal(appManifest.display, 'standalone');
+  assert.equal(appManifest.start_url, '/');
+  assert.equal(appManifest.scope, '/');
+  assert.equal(appManifest.short_name, '远程控制');
+  assert.ok(appManifest.icons.some((icon) => icon.sizes === '192x192' && icon.type === 'image/png' && icon.purpose === 'any'));
+  assert.ok(appManifest.icons.some((icon) => icon.sizes === '512x512' && icon.type === 'image/png' && icon.purpose === 'any'));
+  assert.ok(appManifest.icons.some((icon) => icon.sizes === '512x512' && icon.type === 'image/png' && icon.purpose === 'maskable'));
+  for (const icon of appManifest.icons) {
+    const response = await request(port, {path: icon.src});
+    assert.equal(response.status, 200, `manifest icon: ${icon.src}`);
+    assert.equal(response.headers['content-type'], 'image/png');
+  }
+  const sw = await request(port, {path: '/sw.js'});
+  assert.equal(sw.status, 200);
+  assert.match(sw.headers['content-type'], /javascript/);
+  assert.match(sw.body, /addEventListener\('fetch'/);
   assert.equal((await request(port, {path: '/api/unknown'})).status, 403, 'unknown API paths stay behind the token');
 
   const evilHost = await request(port, {path: '/', headers: {host: 'evil.example'}});

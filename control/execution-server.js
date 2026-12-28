@@ -65,7 +65,14 @@ const WORKSPACE_INDEX_TTL = 30000;
 const workspaceIndexCache = new Map();
 const ASSETS = new Map([
   ['/execution.css', {file: 'execution.css', type: 'text/css; charset=utf-8'}],
-  ['/execution-ui.js', {file: 'execution-ui.js', type: 'text/javascript; charset=utf-8'}]
+  ['/execution-ui.js', {file: 'execution-ui.js', type: 'text/javascript; charset=utf-8'}],
+  // PWA installability assets (Chromium-based browsers offer "安装网页应用"
+  // only with a linked manifest, 192/512 icons and a fetch-handling worker).
+  ['/manifest.webmanifest', {file: 'pwa/manifest.webmanifest', type: 'application/manifest+json; charset=utf-8'}],
+  ['/sw.js', {file: 'pwa/sw.js', type: 'text/javascript; charset=utf-8'}],
+  ['/pwa/icon-192.png', {file: 'pwa/icon-192.png', type: 'image/png'}],
+  ['/pwa/icon-512.png', {file: 'pwa/icon-512.png', type: 'image/png'}],
+  ['/pwa/icon-maskable-512.png', {file: 'pwa/icon-maskable-512.png', type: 'image/png'}]
 ]);
 
 function normalizeHostname(value) {
@@ -184,7 +191,7 @@ function originAllowed(port, access, origin) {
 }
 
 function pageCsp() {
-  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }
 
 function readJson(file) {

@@ -9143,6 +9143,16 @@ ${session.projectName}` : ''}`;
     });
   }
 
+  // PWA 安装适配：注册透传型 Service Worker，让 Chromium 内核浏览器（小米浏览器、
+  // Chrome、Edge 等）把远程控制页识别为可安装的网页应用。仅在安全上下文（HTTPS /
+  // 本机 localhost）注册；Worker 不拦截 API，登录态与实时轮询不受影响。
+  function registerPwaServiceWorker() {
+    if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+    try {
+      navigator.serviceWorker.register('/sw.js', {scope: '/'}).catch(() => {});
+    } catch { /* ignore */ }
+  }
+
   initSidebar();
   initLocationState();
   initDisplaySettings();
@@ -9150,4 +9160,5 @@ ${session.projectName}` : ''}`;
   wire();
   renderNotice(null);
   startSession();
+  registerPwaServiceWorker();
 })();
