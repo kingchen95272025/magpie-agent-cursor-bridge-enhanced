@@ -561,10 +561,22 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
       .replace('<meta name="android-navigation-bar-color" content="#FFFFFF">', `<meta name="android-navigation-bar-color" content="${colors.navColor}">`);
   };
 
-  const themedManifest = (theme = 'light') => {
+  // Xiaomi's browser PWA shell ignores light theme_color (it dims it ~40% and
+  // keeps white status icons, leaving a grey bar) and never colors the bottom
+  // navigation bar. Serving that shell a fullscreen manifest hides both system
+  // bars so the page paints its own light/dark theme edge to edge; other
+  // browsers keep standalone with dynamic theme_color.
+  const isXiaomiBrowser = (req) => /XiaoMi\/MiuiBrowser|MiuiBrowser|MIBrowser/i.test(String(req.headers['user-agent'] || ''));
+
+  const themedManifest = (theme = 'light', req = null) => {
     const colors = PWA_THEME[theme] || PWA_THEME.light;
     const base = JSON.parse(fs.readFileSync(path.join(here, 'pwa/manifest.webmanifest'), 'utf8'));
-    return `${JSON.stringify({...base, theme_color: colors.themeColor, background_color: colors.backgroundColor}, null, 2)}\n`;
+    const manifest = {...base, theme_color: colors.themeColor, background_color: colors.backgroundColor};
+    if (req && isXiaomiBrowser(req)) {
+      manifest.display = 'fullscreen';
+      manifest.display_override = ['fullscreen'];
+    }
+    return `${JSON.stringify(manifest, null, 2)}\n`;
   };
 
   const sha256 = (value) => createHash('sha256').update(String(value), 'utf8').digest();
@@ -729,7 +741,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
       const asset = ASSETS.get(url.pathname);
       if (req.method === 'GET' && asset) {
         if (asset.file === 'pwa/manifest.webmanifest') {
-          return sendText(res, 200, themedManifest(requestedTheme(req, url)), asset.type);
+          return sendText(res, 200, themedManifest(requestedTheme(req, url), req), asset.type);
         }
         return sendText(res, 200, fs.readFileSync(path.join(here, asset.file)), asset.type);
       }

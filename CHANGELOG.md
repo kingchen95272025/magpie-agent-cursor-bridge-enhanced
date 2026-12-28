@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.52（引擎 0.2.72 不变：小米浏览器网页应用改为沉浸全屏，规避外壳状态栏压暗与白底导航条）
+
+- **现象**：0.3.51 重新安装网页应用后，小米浏览器里浅色主题的状态栏仍为灰色 `#999999`（外壳始终使用白色状态栏图标，并把浅色 `theme_color` 压暗约 40%）；`viewport-fit=cover` 未生效（外壳不支持内容延伸到状态栏），底部导航条也不读取 `theme_color` 恒为白色。
+- **原因**：小米浏览器 PWA 外壳的系统栏绘制限制，网页侧无法让独立模式下的浅色状态栏变白。
+- **修复**：
+  - **小米 UA 下发沉浸全屏清单（`control/execution-server.js`）**：新增 `isXiaomiBrowser(req)`（UA 匹配 `XiaoMi/MiuiBrowser` / `MiuiBrowser` / `MIBrowser`）；命中的请求由 `/manifest.webmanifest` 输出 `display: "fullscreen"` + `display_override: ["fullscreen"]`（主题色/背景色仍按主题动态下发），其他浏览器保持 `standalone` 不变。
+  - **全屏安全留白（`control/execution.css`）**：新增 `@media (display-mode: fullscreen)` 规则，为侧栏头部（32px）、顶栏（26px）、文件查看器头部（30px）、全屏输入头部（26px）增加顶部呼吸位，避免摄像头挖孔 / 屏幕顶边遮挡标题行；全屏下页面以自身浅/暗主题铺满，切换主题即时一致，下滑可临时呼出系统栏。
+- **验证**：`test/execution.test.js` 29/29（新增小米 UA manifest 为 `fullscreen` + `display_override`、Chrome UA 保持 `standalone` 断言）；全量 `node --test test/*.test.js` 659 项 630 通过、29 平台跳过、0 失败；`/manifest.webmanifest?v=<version>&theme=light` 带小米 UA 返回 `display: fullscreen`、`theme_color #FFFFFF`，带 Chrome UA 返回 `display: standalone`。
+- **已知边界**：`display` 变更需卸载重装网页应用才会被外壳采用；全屏模式下系统状态栏/导航条隐藏（下滑可临时呼出），属于用沉浸体验换取颜色完全一致的取舍；其他浏览器（Chrome / Edge）保持独立模式并使用动态主题色。
+- 版本号升至 0.3.52（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.51（引擎 0.2.72 不变：状态栏 / 底部导航条按页面黑白主题动态下发与跟随）
 
 - **现象**：小米手机安装网页应用后，状态栏在浅/暗主题下都呈灰色 `#999999`（实测白色 `theme_color` 被外壳压暗约 ×0.6），暗黑主题下底部导航条仍为白色；切换黑白主题时系统栏不跟随变化。

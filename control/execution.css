@@ -1748,3 +1748,12 @@ html[data-zoom-ultra="1"] .cx-new-group-btn { width: 100%; flex: 1 1 auto; }
   .cx-skeleton-line,
   .cx-empty[data-loading="1"]::before { animation: none !important; }
 }
+
+/* 沉浸全屏（小米浏览器网页应用等 fullscreen 形态）：系统状态栏已隐藏，
+   顶部为摄像头挖孔预留呼吸位，避免标题行贴顶或被挖孔遮挡。 */
+@media (display-mode: fullscreen) {
+  .cx-side-head { padding-top: calc((32px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)); }
+  .cx-topbar { padding-top: calc((26px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)); }
+  .cx-file-viewer-head { padding-top: calc((30px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)); }
+  .cx-fullscreen-head { padding-top: calc((26px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)); }
+}

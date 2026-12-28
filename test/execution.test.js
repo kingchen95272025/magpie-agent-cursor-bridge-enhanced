@@ -642,6 +642,21 @@ test('standalone execution server serves the page and state API on its own port'
   const darkQueryManifest = await request(port, {path: `/manifest.webmanifest?v=${appVersion}&theme=dark`});
   assert.equal(JSON.parse(darkQueryManifest.body).theme_color, '#191C24');
   assert.equal(JSON.parse(darkQueryManifest.body).background_color, '#101217');
+  // Xiaomi's browser shell dims light theme colors and never colors the bottom
+  // bar, so it gets a fullscreen manifest; other browsers stay standalone.
+  const xiaomiManifest = await request(port, {
+    path: `/manifest.webmanifest?v=${appVersion}&theme=light`,
+    headers: {'user-agent': 'Mozilla/5.0 (Linux; Android 15; 23127PN0CC) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/109.0.0.0 Mobile Safari/537.36 XiaoMi/MiuiBrowser/18.3.391120'}
+  });
+  const xiaomiApp = JSON.parse(xiaomiManifest.body);
+  assert.equal(xiaomiApp.display, 'fullscreen');
+  assert.deepEqual(xiaomiApp.display_override, ['fullscreen']);
+  assert.equal(xiaomiApp.theme_color, '#FFFFFF');
+  const chromeManifest = await request(port, {
+    path: `/manifest.webmanifest?v=${appVersion}&theme=dark`,
+    headers: {'user-agent': 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'}
+  });
+  assert.equal(JSON.parse(chromeManifest.body).display, 'standalone');
   assert.equal((await request(port, {path: '/api/unknown'})).status, 403, 'unknown API paths stay behind the token');
 
   const evilHost = await request(port, {path: '/', headers: {host: 'evil.example'}});
