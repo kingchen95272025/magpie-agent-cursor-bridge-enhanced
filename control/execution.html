@@ -31,7 +31,7 @@
       <div class="cx-side-head-actions">
         <button id="projectCollapseAll" class="cx-collapse-all" type="button" title="收起所有项目与会话分组">全部收起</button>
         <label class="cx-follow" title="自动跟随最近活跃的主会话；点选主会话或子代理后暂停跟随"><input id="followToggle" type="checkbox" checked> 跟随活跃</label>
-        <button id="sidebarDisplaySettings" class="cx-display-toggle cx-side-display-toggle" type="button" aria-label="显示设置" title="显示设置"></button>
+        <button id="sidebarDisplaySettings" class="cx-display-toggle cx-side-display-toggle" type="button" aria-label="设置" title="设置"></button>
         <button id="sidebarLogout" class="cx-logout-btn cx-side-logout" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
         <button id="sidebarThemeToggle" class="cx-theme-toggle cx-side-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
         <button id="closeList" class="cx-close-list" type="button" hidden aria-label="关闭侧栏并返回会话"></button>
@@ -78,7 +78,7 @@
         <div class="cx-top-right">
           <span class="cx-host-tag cx-top-host" id="topHostTag" hidden></span>
           <span class="cx-live" id="liveStatus"><span class="cx-dot" id="liveDot" data-state="idle"></span><span id="liveText">读取中…</span></span>
-          <button id="displaySettingsOpen" class="cx-display-toggle" type="button" aria-label="显示设置" title="显示设置"></button>
+          <button id="displaySettingsOpen" class="cx-display-toggle" type="button" aria-label="设置" title="设置"></button>
           <button id="logoutBtn" class="cx-logout-btn" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
           <button id="themeToggle" class="cx-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
         </div>
@@ -266,10 +266,19 @@
   <div class="cx-modal-backdrop" id="displaySettingsBackdrop"></div>
   <section class="cx-modal-card" role="dialog" aria-modal="true" aria-labelledby="displaySettingsTitle">
     <header class="cx-modal-head">
-      <span class="cx-modal-title" id="displaySettingsTitle">显示设置</span>
-      <button id="displaySettingsClose" class="cx-icon-btn" type="button" aria-label="关闭显示设置"></button>
+      <span class="cx-modal-title" id="displaySettingsTitle">设置</span>
+      <button id="displaySettingsClose" class="cx-icon-btn" type="button" aria-label="关闭设置"></button>
     </header>
     <div class="cx-modal-body">
+      <div class="cx-field">
+        <span class="cx-field-label" id="displayDensityLabel">对话密度</span>
+        <div class="cx-seg" id="displayDensity" role="group" aria-labelledby="displayDensityLabel">
+          <button type="button" class="cx-seg-btn" data-density="compact" aria-pressed="false" title="工具调用只显示单行摘要，不展开细节">精简</button>
+          <button type="button" class="cx-seg-btn" data-density="balanced" aria-pressed="true" title="默认折叠，可按需展开查看参数与结果（默认）">平衡</button>
+          <button type="button" class="cx-seg-btn" data-density="detailed" aria-pressed="false" title="所有思考过程与工具调用全部展开，显示完整细节">详细</button>
+        </div>
+        <p class="cx-field-hint cx-display-hint" id="displayDensityHint">选择 Agent 工具调用在对话中显示的详细程度。平衡（默认）：工具调用默认折叠，可按需展开查看参数与结果。</p>
+      </div>
       <div class="cx-field">
         <div class="cx-range-head">
           <label class="cx-field-label" for="displayFontSize">字体大小</label>
@@ -372,6 +381,7 @@
   <div class="cx-file-viewer-body" id="fileViewerBody"></div>
   <footer class="cx-file-viewer-foot" id="fileViewerFoot"></footer>
 </div>
+<div class="cx-zoom-hud" id="zoomHud" aria-hidden="true"><span id="zoomHudText">缩放 100%</span></div>
 <div class="cx-access-gate" id="accessGate" hidden>
   <form class="cx-access-card" id="accessGateForm" autocomplete="off">
     <div class="cx-access-tabs" role="tablist" aria-label="登录方式" id="accessGateTabs">

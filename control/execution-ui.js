@@ -33,14 +33,17 @@
   const CONVERSATION_MODES_STORAGE = 'bridge-execution-conversation-modes';
   const FONT_SIZE_STORAGE = 'bridge-execution-font-size';
   const ZOOM_STORAGE = 'bridge-execution-zoom';
+  const DENSITY_STORAGE = 'bridge-execution-density';
   const FONT_SIZE_DEFAULT = 100;
   const FONT_SIZE_MIN = 80;
   const FONT_SIZE_MAX = 160;
   const ZOOM_DEFAULT = 100;
   const ZOOM_MIN = 50;
   const ZOOM_MAX = 200;
+  const DENSITY_DEFAULT = 'balanced';
+  const DENSITY_MODES = ['compact', 'balanced', 'detailed'];
   const SIZE_STEP = 5;
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom'];
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity'];
   let composerSlash = null;
   let composerFullscreenSlash = null;
   let newSessionSlash = null;
@@ -190,6 +193,49 @@
     return Number(visualPx) / displayTotalZoom();
   }
 
+  // ---------- 对话密度：精简 / 平衡 / 详细（参考 Cursor 的 Conversation Density） ----------
+  // 只作用于会话详情里思考块与工具调用卡片的默认可视程度：
+  //   精简：工具调用只显示单行摘要并锁定折叠；出错 / 等待中的卡片仍自动展开，便于排障
+  //   平衡：沿用原有规则（默认折叠、可展开；首次出错 / 等待中自动展开）
+  //   详细：所有思考过程与工具调用卡片全部展开
+  // 根节点 html[data-density] 供 CSS 使用；用户手动展开 / 收起记录在 state.foldOverrides。
+  function normalizeDensity(value) {
+    return typeof value === 'string' && DENSITY_MODES.includes(value) ? value : '';
+  }
+
+  function densityDescription(value) {
+    if (value === 'compact') return '精简：工具调用只显示单行摘要，不展开细节。';
+    if (value === 'detailed') return '详细：所有思考过程与工具调用全部展开，显示完整细节。';
+    return '平衡（默认）：工具调用默认折叠，可按需展开查看参数与结果。';
+  }
+
+  function applyDensityAttribute() {
+    document.documentElement.dataset.density = state.conversationDensity;
+  }
+
+  // 切换档位时清空用户手动折叠覆盖，并丢弃从旧 DOM 继承的展开态，让新档位默认立即生效。
+  function resetFoldStateForDensity() {
+    state.foldOverrides.clear();
+    state.foldReset = true;
+  }
+
+  // 用户在设置里切换档位：本地立即生效并重渲染当前会话详情，sync=true 再同步服务端。
+  function setConversationDensity(value, {sync = false} = {}) {
+    const next = normalizeDensity(value);
+    if (!next) return false;
+    const changed = state.conversationDensity !== next;
+    if (changed) {
+      state.conversationDensity = next;
+      resetFoldStateForDensity();
+      try { localStorage.setItem(DENSITY_STORAGE, next); } catch { /* storage is optional */ }
+      applyDensityAttribute();
+      if (state.data?.trace) render(state.data);
+    }
+    updateDisplayControls();
+    if (sync) queueSettingSync('conversationDensity', state.conversationDensity);
+    return changed;
+  }
+
   function updateDisplayControls() {
     const font = $('displayFontSize');
     if (font && font.value !== String(state.fontSize)) font.value = String(state.fontSize);
@@ -201,6 +247,14 @@
     if (zoomValue) zoomValue.textContent = `${state.zoom}%`;
     const summary = $('displayScaleSummary');
     if (summary) summary.textContent = `当前总缩放：${Math.round(displayTotalZoom() * 100)}%（字体大小 × 缩放比例）`;
+    for (const button of document.querySelectorAll('#displayDensity .cx-seg-btn')) {
+      const active = button.dataset.density === state.conversationDensity;
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    const densityHint = $('displayDensityHint');
+    if (densityHint) {
+      densityHint.textContent = `选择 Agent 工具调用在对话中显示的详细程度。${densityDescription(state.conversationDensity)}`;
+    }
   }
 
   function applyDisplayScale({relayout = true} = {}) {
@@ -281,6 +335,11 @@
     if (storedFont !== null) state.fontSize = storedFont;
     const storedZoom = readStoredSize(ZOOM_STORAGE, ZOOM_MIN, ZOOM_MAX);
     if (storedZoom !== null) state.zoom = storedZoom;
+    try {
+      const storedDensity = normalizeDensity(localStorage.getItem(DENSITY_STORAGE) || '');
+      if (storedDensity) state.conversationDensity = storedDensity;
+    } catch { /* storage is optional */ }
+    applyDensityAttribute();
     for (const button of document.querySelectorAll('.cx-display-toggle')) {
       if (button.firstChild) continue;
       button.append(svgIcon('sliders'));
@@ -307,12 +366,22 @@
     let changed = false;
     if (state.fontSize !== FONT_SIZE_DEFAULT) { state.fontSize = FONT_SIZE_DEFAULT; changed = true; }
     if (state.zoom !== ZOOM_DEFAULT) { state.zoom = ZOOM_DEFAULT; changed = true; }
+    if (state.conversationDensity !== DENSITY_DEFAULT) {
+      state.conversationDensity = DENSITY_DEFAULT;
+      resetFoldStateForDensity();
+      try { localStorage.setItem(DENSITY_STORAGE, state.conversationDensity); } catch { /* storage is optional */ }
+      applyDensityAttribute();
+      changed = true;
+      if (state.data?.trace) render(state.data);
+    }
     if (changed) {
       saveDisplayLocal();
       applyDisplayScale();
     }
+    updateDisplayControls();
     queueSettingSync('fontSize', state.fontSize);
     queueSettingSync('zoom', state.zoom);
+    queueSettingSync('conversationDensity', state.conversationDensity);
   }
 
   function openDisplaySettings() {
@@ -873,6 +942,9 @@
     jumpPosition: null,
     fontSize: FONT_SIZE_DEFAULT,
     zoom: ZOOM_DEFAULT,
+    conversationDensity: DENSITY_DEFAULT,
+    foldOverrides: new Map(),
+    foldReset: false,
     mdPreview: new Set(),
     fileChanges: new Map(),
     fileViewer: null,
@@ -1961,6 +2033,9 @@
   // shape the settings API expects. Absent/empty values are not uploaded.
   function localSettingValue(key) {
     try {
+      if (key === 'conversationDensity') {
+        return normalizeDensity(localStorage.getItem(DENSITY_STORAGE) || '') || undefined;
+      }
       if (key === 'theme') {
         const value = localStorage.getItem(THEME_STORAGE);
         return value === 'dark' || value === 'light' ? value : undefined;
@@ -2027,6 +2102,28 @@
   }
 
   function applyRemoteSetting(key, value) {
+    if (key === 'conversationDensity') {
+      const next = normalizeDensity(value);
+      if (!next) return false;
+      let changed = false;
+      try {
+        if (localStorage.getItem(DENSITY_STORAGE) !== next) {
+          localStorage.setItem(DENSITY_STORAGE, next);
+          changed = true;
+        }
+      } catch { /* optional */ }
+      if (state.conversationDensity !== next) {
+        state.conversationDensity = next;
+        resetFoldStateForDensity();
+        changed = true;
+      }
+      if (changed) {
+        applyDensityAttribute();
+        if (state.data?.trace) render(state.data);
+      }
+      updateDisplayControls();
+      return changed;
+    }
     if (key === 'layout') {
       const normalized = normalizeProjectLayout(value);
       const current = state.projectLayout ? normalizeProjectLayout(state.projectLayout) : null;
@@ -6465,17 +6562,51 @@ ${session.projectName}` : ''}`;
   }
 
   // ---------- lazy folds ----------
-  function makeFold(className, key, {open = false} = {}) {
+  // 折叠区最终展开状态：用户手动覆盖 > 详细档全部展开 > 原规则（openKeys 保留展开态 + 首次出错 / 等待中自动展开）。
+  function foldOpen(key, openKeys, autoOpen = false) {
+    const override = state.foldOverrides.get(key);
+    if (override !== undefined) return override;
+    if (state.conversationDensity === 'detailed') return true;
+    return openKeys.has(key) || Boolean(autoOpen);
+  }
+
+  // 精简档只把「正常结果」的工具卡片锁成单行摘要；出错 / 等待中的卡片保持可展开，方便排障。
+  function toolCardLocked(pending, error) {
+    return state.conversationDensity === 'compact' && !pending && !error;
+  }
+
+  function makeFold(className, key, {open = false, locked = false} = {}) {
     const details = document.createElement('details');
     details.className = className;
     details.dataset.fold = key;
-    if (open) details.open = true;
+    if (locked) details.dataset.locked = '1';
+    if (open && !locked) details.open = true;
+    if (locked) {
+      // 精简档锁定的卡片只保留单行摘要：拦截点击 / 键盘展开；摘要行上的操作按钮各管各的，不受影响。
+      details.addEventListener('click', (event) => {
+        if (event.target?.closest?.('.cx-file-actions, button, a')) return;
+        event.preventDefault();
+      });
+      details.addEventListener('keydown', (event) => {
+        if (event.target?.tagName !== 'SUMMARY') return;
+        if (event.key === 'Enter' || event.key === ' ') event.preventDefault();
+      });
+    } else {
+      // 只有用户亲手展开 / 收起才记为显式覆盖：重渲染后按覆盖值保持，不被密度默认值顶回。
+      details.addEventListener('click', (event) => {
+        if (event.defaultPrevented) return;
+        if (!event.target?.closest?.('summary')) return;
+        queueMicrotask(() => {
+          state.foldOverrides.set(key, details.open);
+        });
+      });
+    }
     details.addEventListener('toggle', () => { if (details.open) hydrate(details); });
     return details;
   }
 
   function hydrate(details) {
-    if (details.dataset.hydrated === '1') return;
+    if (details.dataset.hydrated === '1' || details.dataset.locked === '1') return;
     const builder = state.folds.get(details.dataset.fold);
     if (!builder) return;
     const body = details.querySelector('[data-body]');
@@ -6702,7 +6833,7 @@ ${session.projectName}` : ''}`;
 
   function renderThought(round, thinking, openKeys) {
     const key = `think:${round.id}`;
-    const details = makeFold('cx-thought', key, {open: openKeys.has(key)});
+    const details = makeFold('cx-thought', key, {open: foldOpen(key, openKeys)});
     const summary = document.createElement('summary');
     const icon = el('span', 'cx-thought-icon');
     icon.append(svgIcon('sparkle'));
@@ -7459,7 +7590,7 @@ ${session.projectName}` : ''}`;
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const details = makeFold('cx-card cx-file', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-file', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const stats = [];
@@ -7550,7 +7681,7 @@ ${session.projectName}` : ''}`;
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const details = makeFold('cx-card cx-file cx-replace', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-file cx-replace', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const stats = [];
@@ -7640,7 +7771,7 @@ ${session.projectName}` : ''}`;
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const details = makeFold('cx-card cx-file cx-delete', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-file cx-delete', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     details.append(fileSummary({
@@ -7672,7 +7803,7 @@ ${session.projectName}` : ''}`;
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const details = makeFold('cx-card cx-file cx-read', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-file cx-read', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const offset = args.offset > 0 ? args.offset : 0;
@@ -7770,7 +7901,7 @@ ${session.projectName}` : ''}`;
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const details = makeFold('cx-card cx-shell', key, {open: openKeys.has(key) || (firstTime && (pending || error))});
+    const details = makeFold('cx-card cx-shell', key, {open: foldOpen(key, openKeys, firstTime && (pending || error)), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const status = toolStatusMeta(call);
@@ -7865,7 +7996,7 @@ ${session.projectName}` : ''}`;
     const meta = pending ? status.text
       : error ? status.text
         : `${countText(lines.length)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`;
-    const details = makeFold('cx-card cx-search', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-search', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     details.append(cardSummary({icon, title, sub, meta, metaState: pending ? 'waiting' : (error ? 'error' : '')}));
@@ -7929,7 +8060,7 @@ ${session.projectName}` : ''}`;
       main.append(el('span', 'cx-task-go', '查看子代理 →'));
       main.addEventListener('click', () => navigateTo(sub.conversationId));
       card.append(main);
-      const details = makeFold('cx-task-more', key, {open: openKeys.has(key) || (firstTime && error)});
+      const details = makeFold('cx-task-more', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
       const summary = document.createElement('summary');
       const chev = el('span', 'cx-chevron');
       chev.append(svgIcon('chevron'));
@@ -7943,7 +8074,7 @@ ${session.projectName}` : ''}`;
       return card;
     }
 
-    const card = makeFold('cx-card cx-task-card', key, {open: openKeys.has(key) || (firstTime && (pending || error))});
+    const card = makeFold('cx-card cx-task-card', key, {open: foldOpen(key, openKeys, firstTime && (pending || error)), locked: toolCardLocked(pending, error)});
     if (pending) card.dataset.state = 'pending';
     else if (error) card.dataset.state = 'error';
     card.append(cardSummary({
@@ -7982,7 +8113,7 @@ ${session.projectName}` : ''}`;
       const existingDraftKey = [...state.askDrafts.entries()].find(([, draft]) => draft.toolCallId === call.id);
       if (existingDraftKey) state.askDrafts.delete(existingDraftKey[0]);
     }
-    const details = makeFold('cx-card cx-ask', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-ask', key, {open: foldOpen(key, openKeys, firstTime && error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const status = toolStatusMeta(call);
@@ -8064,7 +8195,7 @@ ${session.projectName}` : ''}`;
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const details = makeFold('cx-card', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const status = toolStatusMeta(call);
@@ -8168,7 +8299,7 @@ ${session.projectName}` : ''}`;
     if (completed) metaBits.push(`${countText(completed)} 完成`);
     if (active) metaBits.push(`${countText(active)} 进行中`);
     if (waiting) metaBits.push(`${countText(waiting)} 待办`);
-    const details = makeFold('cx-card cx-todo', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-todo', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const status = toolStatusMeta(call);
@@ -8221,7 +8352,7 @@ ${session.projectName}` : ''}`;
     state.seen.add(key);
     const summary = args.finalSummary;
     const status = toolStatusMeta(call);
-    const details = makeFold('cx-card cx-step', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-step', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     details.append(cardSummary({
@@ -8268,7 +8399,7 @@ ${session.projectName}` : ''}`;
     const stamp = /is:\s*(.+)$/m.exec(resultText)?.[1]?.trim() || '';
     const shortStamp = stamp ? stamp.replace('T', ' ').split('.')[0].slice(0, 19) : '';
     const status = toolStatusMeta(call);
-    const details = makeFold('cx-card cx-datetime', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-datetime', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     details.append(cardSummary({
@@ -8309,7 +8440,7 @@ ${session.projectName}` : ''}`;
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
     const status = toolStatusMeta(call);
-    const details = makeFold('cx-card cx-computer', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-computer', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     details.append(cardSummary({
@@ -8351,7 +8482,7 @@ ${session.projectName}` : ''}`;
       sub = project && !/^_+$/.test(project) ? project : '';
     }
     const status = toolStatusMeta(call);
-    const details = makeFold('cx-card cx-mcp', key, {open: openKeys.has(key) || (firstTime && error)});
+    const details = makeFold('cx-card cx-mcp', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     details.append(cardSummary({
@@ -8659,7 +8790,8 @@ ${session.projectName}` : ''}`;
 
   function renderTimeline(trace) {
     const timeline = $('timeline');
-    const openKeys = new Set([...timeline.querySelectorAll('details[data-fold][open]')].map((node) => node.dataset.fold));
+    const openKeys = state.foldReset ? new Set() : new Set([...timeline.querySelectorAll('details[data-fold][open]')].map((node) => node.dataset.fold));
+    state.foldReset = false;
     state.folds.clear();
     state.fileChanges = buildFileChanges(trace);
     const fragment = document.createDocumentFragment();
@@ -8762,6 +8894,8 @@ ${session.projectName}` : ''}`;
       state.selected = selected;
       state.seen.clear();
       state.folds.clear();
+      state.foldOverrides.clear();
+      state.foldReset = true;
       state.mdPreview.clear();
       state.fileChanges = new Map();
       state.queueEditing = '';
@@ -8885,6 +9019,32 @@ ${session.projectName}` : ''}`;
   // 松手后吸附到 5% 步进并写入服务端同步。iOS Safari 的 gesture 事件一并阻止，
   // 避免系统级页面缩放与页面内缩放同时发生。
   const pinchUi = {active: false, startDist: 0, startZoom: ZOOM_DEFAULT, frame: 0, pending: null};
+  const zoomHudUi = {hideTimer: 0};
+
+  // 捏合过程中的比例提示：实时显示当前「缩放比例」，松手后停留约 0.7 秒再淡出。
+  function paintZoomHud() {
+    const text = $('zoomHudText');
+    if (text) text.textContent = `缩放 ${state.zoom}%`;
+  }
+
+  function showZoomHud() {
+    const node = $('zoomHud');
+    if (!node) return;
+    clearTimeout(zoomHudUi.hideTimer);
+    zoomHudUi.hideTimer = 0;
+    paintZoomHud();
+    node.classList.add('is-shown');
+  }
+
+  function hideZoomHudSoon(delay = 700) {
+    const node = $('zoomHud');
+    if (!node) return;
+    clearTimeout(zoomHudUi.hideTimer);
+    zoomHudUi.hideTimer = setTimeout(() => {
+      zoomHudUi.hideTimer = 0;
+      node.classList.remove('is-shown');
+    }, delay);
+  }
 
   function touchDistance(touches) {
     const a = touches[0];
@@ -8898,6 +9058,7 @@ ${session.projectName}` : ''}`;
     state.zoom = next;
     saveDisplayLocal();
     applyDisplayScale();
+    paintZoomHud();
   }
 
   function schedulePinchApply(value) {
@@ -8924,6 +9085,7 @@ ${session.projectName}` : ''}`;
     const snapped = clampZoom(state.zoom);
     if (snapped !== state.zoom) setPinchZoom(snapped);
     if (sync && state.zoom !== pinchUi.startZoom) queueSettingSync('zoom', state.zoom);
+    hideZoomHudSoon();
   }
 
   function startPinchZoom(touches) {
@@ -8932,6 +9094,7 @@ ${session.projectName}` : ''}`;
     pinchUi.startDist = Math.max(1, touchDistance(touches));
     pinchUi.startZoom = state.zoom;
     pinchUi.pending = null;
+    showZoomHud();
   }
 
   // 手机与触屏设备（平板/横屏等粗指针设备）启用页面内捏合缩放
@@ -9053,6 +9216,9 @@ ${session.projectName}` : ''}`;
     if (zoomRange) {
       zoomRange.addEventListener('input', () => applyDisplayValue('zoom', zoomRange.value));
       zoomRange.addEventListener('change', () => queueSettingSync('zoom', state.zoom));
+    }
+    for (const button of document.querySelectorAll('#displayDensity .cx-seg-btn')) {
+      button.addEventListener('click', () => setConversationDensity(button.dataset.density, {sync: true}));
     }
     setupPinchZoom();
     $('sidebarLogout')?.addEventListener('click', logoutConnection);

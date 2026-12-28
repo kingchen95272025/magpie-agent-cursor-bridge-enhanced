@@ -898,6 +898,32 @@ test('execution UI settings normalize display scale font size and zoom', (t) => 
   assert.equal(fresh.migrate({fontSize: 10}).changed, false, 'existing keys are not overwritten by later devices');
 });
 
+test('execution UI settings normalize conversation density', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-density-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const store = createExecutionUiSettingsStore({root, now: () => 1});
+  assert.equal(store.set('conversationDensity', 'compact').settings.conversationDensity, 'compact');
+  assert.equal(store.set('conversationDensity', 'detailed').changed, true);
+  assert.equal(store.set('conversationDensity', 'detailed').changed, false);
+  assert.equal(store.set('conversationDensity', 'balanced').settings.conversationDensity, 'balanced');
+  for (const bad of [null, undefined, '', 'Detailed ', 'COMPACT', ' detailed', 1, true, {}, ['compact']]) {
+    assert.throws(() => store.set('conversationDensity', bad), (error) => error.statusCode === 400);
+  }
+  const reloaded = createExecutionUiSettingsStore({root});
+  assert.equal(reloaded.snapshot().settings.conversationDensity, 'balanced');
+
+  const migrateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-density-migrate-'));
+  t.after(() => fs.rmSync(migrateRoot, {recursive: true, force: true}));
+  const fresh = createExecutionUiSettingsStore({root: migrateRoot});
+  const adopted = fresh.migrate({conversationDensity: 'detailed', theme: 'dark'});
+  assert.equal(adopted.changed, true);
+  assert.deepEqual(adopted.adopted, ['theme', 'conversationDensity']);
+  assert.equal(adopted.settings.conversationDensity, 'detailed');
+  const later = createExecutionUiSettingsStore({root: migrateRoot});
+  assert.equal(later.migrate({conversationDensity: 'compact'}).changed, false);
+  assert.equal(later.snapshot().settings.conversationDensity, 'detailed', 'existing server density is not overwritten by later devices');
+});
+
 test('execution settings endpoints persist display scale values', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
@@ -919,6 +945,61 @@ test('execution settings endpoints persist display scale values', {skip: SKIP}, 
   const own = JSON.parse((await request(port, {path: '/api/execution/settings', headers})).body);
   assert.equal(own.settings.fontSize, 135);
   assert.equal(own.settings.zoom, 90);
+});
+
+test('execution settings endpoints persist conversation density', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => {
+    if (!server.listening) return resolve();
+    server.close(() => resolve());
+  }));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const put = JSON.parse((await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'conversationDensity', value: 'detailed'})})).body);
+  assert.equal(put.ok, true);
+  assert.equal(put.changed, true);
+  assert.equal(put.settings.conversationDensity, 'detailed');
+  assert.equal((await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'conversationDensity', value: 'verbose'})})).status, 400);
+  assert.equal((await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'conversationDensity', value: 2})})).status, 400);
+  const own = JSON.parse((await request(port, {path: '/api/execution/settings', headers})).body);
+  assert.equal(own.settings.conversationDensity, 'detailed');
+  const putBack = JSON.parse((await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'conversationDensity', value: 'balanced'})})).body);
+  assert.equal(putBack.settings.conversationDensity, 'balanced');
+});
+
+test('execution page ships conversation density controls and fold hooks', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  assert.match(html, /id="displayDensity"/);
+  assert.match(html, /data-density="compact"/);
+  assert.match(html, /data-density="balanced"/);
+  assert.match(html, /data-density="detailed"/);
+  assert.match(html, /id="displayDensityHint"/);
+  assert.match(script, /const DENSITY_STORAGE = 'bridge-execution-density';/);
+  assert.match(script, /'conversationDensity'/);
+  assert.match(script, /function foldOpen\(/);
+  assert.match(script, /function toolCardLocked\(/);
+  assert.match(script, /details\.dataset\.locked = '1'/);
+  assert.match(script, /state\.foldOverrides\.clear\(\)/);
+  assert.match(css, /\.cx-seg-btn/);
+  assert.match(css, /\.cx-card\[data-locked="1"\]/);
+});
+
+test('execution page shows a transient zoom HUD while pinch zooming', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  assert.match(html, /id="zoomHud"/);
+  assert.match(html, /id="zoomHudText"/);
+  assert.match(script, /function showZoomHud\(/);
+  assert.match(script, /function hideZoomHudSoon\(/);
+  assert.match(script, /startPinchZoom\(touches\) \{[\s\S]*?showZoomHud\(\);/);
+  assert.match(script, /hideZoomHudSoon\(\);/);
+  assert.match(script, /paintZoomHud\(\);/);
+  assert.match(css, /\.cx-zoom-hud \{/);
+  assert.match(css, /\.cx-zoom-hud\.is-shown/);
 });
 
 test('execution settings endpoints persist per-key updates and expose the revision', {skip: SKIP}, async (t) => {
@@ -2115,8 +2196,9 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('composerCollapsed'/);
   assert.match(script, /queueSettingSync\('newSession'/);
   assert.match(script, /queueSettingSync\('conversationModes'/);
+  assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v2'/);
@@ -2399,7 +2481,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'conversationDensity'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);

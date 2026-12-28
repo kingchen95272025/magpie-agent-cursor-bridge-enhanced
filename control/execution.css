@@ -441,6 +441,13 @@ body.cx-project-dragging, body.cx-project-dragging * { cursor: grabbing !importa
 .cx-card-body { min-width: 0; }
 .cx-chevron { display: inline-flex; color: var(--muted-2); flex-shrink: 0; transition: transform .15s; margin-left: 2px; }
 details[open] > summary .cx-chevron { transform: rotate(90deg); }
+/* 对话密度「精简」：锁定的工具卡片只保留单行摘要，不显示折叠箭头、点击不展开 */
+.cx-card[data-locked="1"] > summary { cursor: default; }
+.cx-card[data-locked="1"] > summary:hover { background: transparent; }
+.cx-card[data-locked="1"] .cx-chevron { display: none; }
+.cx-task-more[data-locked="1"] > summary { cursor: default; }
+.cx-task-more[data-locked="1"] > summary:hover { color: var(--cx-muted); background: transparent; }
+.cx-task-more[data-locked="1"] .cx-chevron { display: none; }
 
 .cx-icon { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 10px; background: var(--cx-accent-wash); color: var(--cx-accent); flex-shrink: 0; }
 .cx-icon svg { width: 16px; height: 16px; }
@@ -820,6 +827,12 @@ details[open] > summary .cx-chevron { transform: rotate(90deg); }
 .cx-range { width: 100%; height: 30px; margin: 0; accent-color: var(--cx-accent); cursor: pointer; }
 .cx-range-scale { display: flex; justify-content: space-between; margin-top: -4px; font-size: 11px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
 .cx-display-hint { white-space: normal; overflow: visible; line-height: 1.55; }
+/* 对话密度三段选择 */
+.cx-seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; border: 1px solid var(--cx-line); border-radius: 14px; background: var(--card-2); }
+.cx-seg-btn { appearance: none; height: 36px; padding: 0 8px; border: 0; border-radius: 10px; background: transparent; color: var(--cx-muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background .14s, color .14s, box-shadow .14s; }
+.cx-seg-btn:hover { color: var(--cx-fg); }
+.cx-seg-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--cx-accent-wash); }
+.cx-seg-btn[aria-pressed="true"] { background: var(--cx-card); color: var(--cx-accent); box-shadow: var(--sh-card); }
 .cx-select { width: 100%; height: 40px; border: 1px solid var(--cx-line); border-radius: 12px; background: var(--card-2); color: var(--cx-fg); font: inherit; font-size: 13px; padding: 0 12px; box-shadow: none; transition: border-color .14s, box-shadow .14s; }
 .cx-select:hover { border-color: var(--line-strong); }
 .cx-select:focus { outline: none; border-color: var(--cx-accent); background: var(--cx-card); box-shadow: 0 0 0 3px var(--cx-accent-wash); }
@@ -1480,7 +1493,7 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-app { padding: 0; gap: 0; }
   .cx-stream { padding: 12px 12px calc(var(--cx-composer-h, 140px) + 18px); }
 
-  /* 手机一级页头部：品牌大标题 + 副标；首行「品牌（含主机名）+ 退出连接/主题（紧跟主机名）+ 返回按钮（最右，留白防误触）」，次行「全部收起 + 跟随活跃 + 显示设置」 */
+  /* 手机一级页头部：品牌大标题 + 副标；首行「品牌（含主机名）+ 退出连接/主题（紧跟主机名）+ 返回按钮（最右，留白防误触）」，次行「全部收起 + 跟随活跃 + 设置」 */
   .cx-side-head { padding: calc((12px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)) 16px 10px; column-gap: 6px; row-gap: 8px; align-items: center; }
   /* 品牌区按内容宽度收缩（不再撑满）：退出连接与主题按钮紧随主机名胶囊之后；关闭按钮 margin-left:auto 单独靠右，避免相邻误触 */
   .cx-side-brand { order: 1; flex: 0 1 auto; }
@@ -1636,7 +1649,7 @@ body.cx-fullscreen-open { overflow: hidden; }
 
 /* 缩放自适应分层（有效宽度 = 视口宽 / --cx-zoom）
  * tight  ≤ 340px：收起次要信息、多列改单列，避免高倍率下挤压
- * ultra  ≤ 210px：输入行与弹窗按钮让位（保留输入框、发送/停止与显示设置）
+ * ultra  ≤ 210px：输入行与弹窗按钮让位（保留输入框、发送/停止与设置）
  */
 html[data-zoom-tight="1"] .cx-context-ring { display: none; }
 html[data-zoom-tight="1"] .cx-top-right .cx-top-host,
@@ -1712,11 +1725,16 @@ html[data-zoom-ultra="1"] .cx-new-group-btn { width: 100%; flex: 1 1 auto; }
   .cx-access-submit { height: 46px; border-radius: 14px; font-size: 14.5px; }
 }
 
-/* 显示设置（字体大小 / 缩放比例）：手机端放大滑块触控高度 */
+/* 设置（字体大小 / 缩放比例）：手机端放大滑块触控高度 */
 @media (max-width: 860px) {
   .cx-range { height: 42px; }
   .cx-range-value { font-size: 14px; }
 }
+
+/* 双指捏合缩放时的比例提示：捏合中实时更新，松手后停留片刻再淡出。
+   尺寸除以 --cx-zoom 抵消页面整体缩放，提示框视觉大小恒定。 */
+.cx-zoom-hud { position: fixed; left: 50%; top: 50%; z-index: 150; transform: translate(-50%, -50%) scale(.94); padding: calc(9px / var(--cx-zoom, 1)) calc(16px / var(--cx-zoom, 1)); border-radius: calc(14px / var(--cx-zoom, 1)); background: rgba(18, 22, 32, .82); color: #fff; font-size: calc(15px / var(--cx-zoom, 1)); font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: .01em; white-space: nowrap; pointer-events: none; opacity: 0; transition: opacity .18s ease, transform .18s ease; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
+.cx-zoom-hud.is-shown { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 
 /* ---------- 页面切换过渡与加载反馈（骨架屏 / 旋转指示） ---------- */
 @keyframes cx-pane-in-right { from { opacity: 0; transform: translate3d(18px, 0, 0); } to { opacity: 1; transform: none; } }
@@ -1746,6 +1764,7 @@ html[data-zoom-ultra="1"] .cx-new-group-btn { width: 100%; flex: 1 1 auto; }
   .cx-timeline.cx-trace-enter,
   .cx-skeleton-line,
   .cx-empty[data-loading="1"]::before { animation: none !important; }
+  .cx-zoom-hud { transition: none; }
 }
 
 /* 沉浸全屏（小米浏览器网页应用等 fullscreen 形态）：系统状态栏已隐藏，

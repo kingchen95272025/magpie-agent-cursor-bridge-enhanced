@@ -106,6 +106,7 @@
 | 小米浏览器浅色默认白色兜底：`isXiaomiBrowser(req, url)` 同时识别小米 UA 与 `shell=xiaomi` 标记（页面 HTML 与前端自动补链）；浅色主题不再输出 `theme-color` / `android-navigation-bar-color` meta 与 manifest `theme_color`（交给外壳默认白色状态栏，避免被压暗成灰色），暗黑主题继续下发 `#191C24`/`#101217`；`paintTheme` 用 `applyThemeMeta`（null 删除、缺失创建）并同步 manifest 链接 `theme` 与 `shell` 参数；manifest 请求输出排查日志 | ✅ 0.3.53（引擎 0.2.72 不变） |
 | 远程控制页跳转按钮（↑/↓）位置：默认固定在会话右下角（桌面 right 20px / 移动端 right 12px + 输入岛上方 `--cx-jump-bottom`），仍支持手动拖动；位置仅保存本机 `localStorage`（键 `bridge-execution-jump-position-v2`，启动清理旧跨设备键），不进服务端同步（`SERVER_SETTING_KEYS` 无 `jumpPosition`），不应用远端值 | ✅ 0.3.54（引擎 0.2.72 不变） |
 | 远程控制页侧栏活跃会话栏：有活跃会话时动态显示（含计数与卡片），无活跃会话或筛选「已完成」时整栏隐藏（初始 HTML `hidden` 防闪烁）；移除「暂无正在工作的会话」空态文案与对应样式；会话搜索栏上外边距与下外边距对齐（桌面 2px+头部 10px=12px，移动端上下各 10px） | ✅ 0.3.55（引擎 0.2.72 不变） |
+| 远程控制页对话密度设置（参考 Cursor Conversation Density）：设置弹层三档「精简 / 平衡 / 详细」（`conversationDensity`，默认 `balanced`，服务端同步 + localStorage 首屏）；精简档工具调用卡片锁定单行摘要（出错/等待中仍自动展开、AskQuestion 可交互）、平衡档同原行为、详细档所有思考与全部工具卡片默认全展开；手动展开/收起跨轮询重渲染保持，切档/切会话重置；「显示设置」改名「设置」；手机端双指捏合时实时显示「缩放 N%」提示、松手约 0.7 秒后淡出 | ✅ 0.3.56（引擎 0.2.72 不变） |
 | 执行页控制（经本机 Cursor Agent Host daemon，Windows 经命名管道）：新建会话（工作区/5 种运行模式/模型与参数/斜杠命令与技能）、发送消息、停止当前回合、`AskQuestion` 回答、运行中消息队列编辑/删除/立即发送/重排及全屏编辑 | ✅ 0.3.25（Windows 管道检测修复，引擎 0.2.63 不变） |
 
 ## 平台、客户端接入与官方功能
