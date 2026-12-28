@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.61（引擎 0.2.72 不变：SVG 图片预览、提交信息全屏输入、.mdc 规则文件预览）
+
+- **SVG 文件默认图片预览**（`control/execution-ui.js` / `control/execution.css`）：文件查看器支持按 `data:image/svg+xml` 渲染 SVG（`<img>` 展示，不注入 DOM；文本 ≤ 640K 字符且含 `<svg` 才启用）。标签页顺序「图片 / 变更 / 代码」，SVG 一律默认选中「图片」；文本来源取 `sourceText`，否则取 diff 的变更后文本（`viewerDiff` 新增 `afterText`），覆盖工作区差异/提交记录 diff（`openWorkspaceDiff` 对 SVG 额外传 `sourceText`）、文件面板预览、文件引用与工具卡片全屏（写文件/替换/读文件）等入口。点击图片复用全屏图片查看器（双指缩放、双击放大、拖动、保存 `.svg`）；渲染失败时提示切换到变更/代码视图。
+- **Git 提交信息栏加大 + 全屏输入**（`control/execution-ui.js` / `control/execution.css` / `control/execution.html`）：源代码管理底部提交框加高（`min-height` 84px、`max-height` 220px、`rows=3`，手机端 96px 与 16px 字号），占位提示「提交信息（第一行是标题，空行后可写正文）」，右上角新增全屏展开按钮（`#wsCommitExpand`，随输入框禁用状态同步）。全屏面板 `#commitFullscreen` 复用 `.cx-fullscreen` 样式（标题「提交信息」、通栏输入框、字数与 `Ctrl/⌘ + Enter 提交` 提示、「完成」按钮），输入实时同步到面板输入框与 `sessionStorage` 草稿，`Ctrl/⌘ + Enter` 走既有主操作（暂存/提交），Esc 与手机返回手势只关闭全屏（不误退工作区），关闭工作区时一并收起。
+- **`.mdc` 规则文件按 Markdown 预览**（`control/execution-ui.js`）：`isMarkdownPath` 加入 `mdc`（Cursor 规则文件），文件面板 / 文件引用 / 工具卡片全屏 / diff 等入口默认进入「预览 / 源码」双视图；源码高亮排除列表同步加入 `mdc`（与 `.md` 一样不做通用代码高亮）；`renderMarkdown` 新增 YAML frontmatter 识别（首行 `---` 起、到下一个 `---` 止且块内全为 YAML 风格行，避免误判普通正文），frontmatter 渲染为灰底代码块（`cx-md-frontmatter`），后续正文照常渲染。
+- **Esc 层级修复**（`control/execution-ui.js`）：图片查看器叠在文件查看器 / 工作区之上时 Esc 只关闭最上层（`stopImmediatePropagation`）；文件查看器叠在工作区面板上时 Esc 只关闭文件查看器，不再连带返回工作区上一级。
+- **验证**：全量 `node --test test/*.test.js` 712 项 682 通过 / 0 失败 / 30 Windows 跳过（新增 SVG 图片模式、`.mdc` 预览与 frontmatter、提交全屏面板与样式断言）；真实页面（隔离执行服务 + ego 浏览器，桌面 1650×870 与手机 375×812 视口）验证：SVG 差异行与文件面板默认图片、图片/变更/代码标签切换、点击全屏缩放与保存按钮、提交框加大与全屏输入实时同步/完成/Esc、`.mdc` frontmatter 代码块与标题/列表/代码块渲染、Esc 逐层关闭（图片 → 文件 → 工作区）。
+- 版本号升至 0.3.61（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.60（引擎 0.2.72 不变：远程控制会话文件附件落盘位置改到 Cursor 项目目录）
 
 - **附件落盘位置调整**（`control/execution-uploads.js` / `control/execution-server.js`）：上传的非内联文件附件不再复制到 `<当前工作区>/.magpie-uploads/`（会在 git 仓库里产生未跟踪目录），改为复制到 `~/.cursor/projects/<slug(工作区绝对路径)>/magpie-uploads/<附件id>__<文件名>`。slug 规则与 Cursor 内置项目目录一致（非字母数字替换为 `-`、合并连续 `-`、去首尾 `-`，对应 Cursor `resolveWorkspaceReadRoots` 的 `~/.cursor/projects/<slug>` 读根），模型 Read 工具可直接读取消息中的本地路径；消息 `[上传文件] … 本地路径：…` 与 `selectedContext.files` 内联文本路径同步指向新位置。

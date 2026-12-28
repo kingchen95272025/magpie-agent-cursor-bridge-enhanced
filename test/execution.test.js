@@ -2614,6 +2614,10 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="fileViewerClose"/);
   assert.match(page, /id="fileViewerFoot"/);
   assert.match(page, /id="fileViewerBadge"/);
+  assert.match(page, /id="commitFullscreen" hidden>/);
+  assert.match(page, /id="commitFullscreenInput"/);
+  assert.match(page, /id="commitFullscreenDone"/);
+  assert.match(page, /id="commitFullscreenClose"/);
   assert.match(page, /data-pane="list"/);
   assert.match(page, /每项目默认 5 个/);
   assert.doesNotMatch(page, /backLink/);
@@ -2699,8 +2703,20 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function tokenizeCode/);
   assert.match(script, /function openFileViewer/);
   assert.match(script, /function renderFileViewer/);
+  // SVG 在文件查看器里默认按图片渲染（可切换变更 / 代码）
+  assert.match(script, /function isSvgPath/);
+  assert.match(script, /function svgImageText/);
+  assert.match(script, /function svgDataUrl/);
+  assert.match(script, /view\.modes\.push\(\{id: 'image', label: '图片'\}\)/);
+  assert.match(script, /const preferred = view\.image \? 'image' : options\.defaultMode/);
+  assert.match(script, /cx-svg-preview-img/);
+  assert.match(script, /isSvgPath\(resolvedPath\) && data\.after/);
   assert.match(script, /function toggleMdPreview/);
   assert.match(script, /function viewerDiff/);
+  // .mdc 规则文件同样按 Markdown 预览，frontmatter 渲染成代码块
+  assert.match(script, /\['md', 'markdown', 'mdx', 'mdc'\]\.includes\(pathExtension\(path\)\)/);
+  assert.match(script, /function frontmatterLength/);
+  assert.match(script, /cx-md-pre cx-md-frontmatter/);
   assert.match(script, /function appendDiffRows/);
   assert.match(script, /function scanCodeTokens/);
   assert.match(script, /function appendTerminalTokens/);
@@ -3368,4 +3384,11 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   // 双击会话标题回到顶部
   assert.match(js, /lastTitleClick < 380/);
   assert.match(css, /#fixedTitle, \.cx-crumb-current \{ cursor: pointer;/);
+  // 提交信息栏加大 + 全屏输入
+  assert.match(js, /id = 'wsCommitExpand'/);
+  assert.match(js, /function openCommitFullscreen/);
+  assert.match(js, /function closeCommitFullscreen/);
+  assert.match(js, /trackOverlayOpen\('commitFullscreen', closeCommitFullscreen\)/);
+  assert.match(css, /\.cx-ws-commit-field \{ position: relative; \}/);
+  assert.match(css, /\.cx-ws-commit-input \{ width: 100%; resize: vertical; min-height: 84px;/);
 });

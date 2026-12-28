@@ -791,10 +791,29 @@
     return text.split('|').map((cell) => cell.trim());
   }
 
+  // YAML frontmatter（.mdc 规则文件常见）：首行 --- 起，到下一个 --- 止；块内每一行都必须是
+  // YAML 风格（key: value / 列表项 / 注释），否则视为普通正文不按 frontmatter 处理。
+  function frontmatterLength(lines) {
+    if (lines.length < 3 || !/^---\s*$/.test(lines[0])) return 0;
+    for (let i = 1; i < lines.length; i += 1) {
+      if (/^---\s*$/.test(lines[i])) return i > 1 ? i + 1 : 0;
+      const line = lines[i];
+      if (line.trim() && !/^(\s*[\w.-]+\s*:.*|\s+-.*|\s+#.*)$/.test(line)) return 0;
+    }
+    return 0;
+  }
+
   function renderMarkdown(text) {
     const fragment = document.createDocumentFragment();
     const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
     let i = 0;
+    const frontmatter = frontmatterLength(lines);
+    if (frontmatter) {
+      const pre = el('pre', 'cx-md-pre cx-md-frontmatter');
+      pre.append(el('code', '', lines.slice(0, frontmatter).join('\n')));
+      fragment.append(pre);
+      i = frontmatter;
+    }
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i += 1; continue; }
@@ -10271,7 +10290,26 @@ ${session.projectName}` : ''}`;
   }
 
   function isMarkdownPath(path) {
-    return ['md', 'markdown', 'mdx'].includes(pathExtension(path));
+    // .mdc 是 Cursor 规则文件（YAML frontmatter + Markdown 正文），同样按 Markdown 预览
+    return ['md', 'markdown', 'mdx', 'mdc'].includes(pathExtension(path));
+  }
+
+  function isSvgPath(path) {
+    return pathExtension(path) === 'svg';
+  }
+
+  // SVG 在文件查看器里渲染成图片：文本过大时不生成 data URL，避免卡顿
+  const SVG_IMAGE_MAX_CHARS = 640 * 1024;
+
+  function svgImageText(view) {
+    if (!isSvgPath(view.path)) return '';
+    const text = view.sourceText !== null ? view.sourceText : String(view.diff?.afterText || '');
+    if (!text || text.length > SVG_IMAGE_MAX_CHARS) return '';
+    return /<svg[\s>]/i.test(text) ? text : '';
+  }
+
+  function svgDataUrl(text) {
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(String(text || ''))}`;
   }
 
   function lcsDiffRows(oldLines, newLines, oldOffset = 0, newOffset = 0) {
@@ -10556,7 +10594,7 @@ ${session.projectName}` : ''}`;
         {kind: 'number', source: '\\b\\d+(?:\\.\\d+)?\\b'},
         {kind: 'keyword', source: '\\b(?:true|false|null)\\b'}
       ]);
-    } else if (ext && !['md', 'markdown', 'mdx', 'txt'].includes(ext)) {
+    } else if (ext && !['md', 'markdown', 'mdx', 'mdc', 'txt'].includes(ext)) {
       entries = make([
         {kind: 'comment', source: '\\/\\*[\\s\\S]*?\\*\\/'},
         {kind: 'comment', source: '//[^\\n]*'},
@@ -10681,6 +10719,7 @@ ${session.projectName}` : ''}`;
       highlight,
       beforeTokens: highlight ? tokenizeCode(beforeText, ext) : null,
       afterTokens: highlight ? tokenizeCode(afterText, ext) : null,
+      afterText: String(afterText || ''),
       note
     };
   }
@@ -10732,6 +10771,7 @@ ${session.projectName}` : ''}`;
     body.textContent = '';
     body.classList.toggle('is-md', view.mode === 'preview');
     body.classList.toggle('is-terminal', view.mode === 'terminal');
+    body.classList.toggle('is-image', view.mode === 'image');
     const foot = $('fileViewerFoot');
     if (foot) foot.textContent = '';
     if (view.loading) {
@@ -10744,7 +10784,26 @@ ${session.projectName}` : ''}`;
       if (foot) foot.append(el('span', '', 'Esc 关闭'));
       return;
     }
-    if (view.mode === 'terminal') {
+    if (view.mode === 'image') {
+      const url = svgDataUrl(view.image?.svgText || '');
+      const wrap = el('div', 'cx-svg-preview');
+      const img = document.createElement('img');
+      img.className = 'cx-svg-preview-img';
+      img.alt = name || 'SVG 图片';
+      img.draggable = false;
+      img.src = url;
+      img.addEventListener('error', () => {
+        wrap.textContent = '';
+        wrap.append(el('div', 'cx-empty-body cx-file-viewer-error', '图片渲染失败，可切换到变更或代码视图查看源码'));
+      });
+      img.addEventListener('click', () => {
+        if (!img.naturalWidth && !img.naturalHeight) return;
+        openImageViewer({items: [{url, name: name || 'image.svg', label: 'SVG 预览', mimeType: ''}], index: 0});
+      });
+      wrap.append(img);
+      body.append(wrap);
+      if (foot) foot.append(el('span', '', '点击图片可全屏缩放'));
+    } else if (view.mode === 'terminal') {
       const term = el('div', 'cx-terminal');
       const cmd = el('div', 'cx-terminal-cmd');
       cmd.append(el('span', 'cx-terminal-prompt', '$'));
@@ -10825,16 +10884,23 @@ ${session.projectName}` : ''}`;
       diff: options.diff || null,
       rowCap: Number(options.rowCap) > 0 ? Number(options.rowCap) : 0,
       terminal: options.terminal || null,
+      image: null,
       modes: [],
       mode: ''
     };
+    if (!view.loading && !view.errorText) {
+      const svgText = svgImageText(view);
+      if (svgText) view.image = {svgText};
+    }
+    if (view.image) view.modes.push({id: 'image', label: '图片'});
     if (view.terminal) view.modes.push({id: 'terminal', label: '终端'});
     if (view.diff) view.modes.push({id: 'diff', label: '变更'});
     if (view.markdown && view.sourceText !== null) view.modes.push({id: 'preview', label: '预览'});
     if (view.sourceText !== null) view.modes.push({id: 'source', label: view.markdown ? '源码' : '代码'});
     if (!view.loading && !view.errorText && !view.modes.length) return 0;
-    view.mode = view.modes.some((mode) => mode.id === options.defaultMode)
-      ? options.defaultMode
+    const preferred = view.image ? 'image' : options.defaultMode;
+    view.mode = view.modes.some((mode) => mode.id === preferred)
+      ? preferred
       : (view.modes[0]?.id || '');
     view.seq = ++viewerSeq;
     state.fileViewer = view;
@@ -11122,6 +11188,8 @@ ${session.projectName}` : ''}`;
     if (!ws.open) return;
     if (confirmUi.busy) return;
     if (state.fileViewer) closeFileViewer();
+    const commitOverlay = $('commitFullscreen');
+    if (commitOverlay && !commitOverlay.hidden) closeCommitFullscreen({sync: false});
     const modal = $('confirmModal');
     if (modal && !modal.hidden) closeConfirmDialog();
     const entries = [...ws.stack].reverse();
@@ -11613,11 +11681,13 @@ ${session.projectName}` : ''}`;
       if (data.scope === 'commit') metaParts.unshift('提交变更');
       const resolvedPath = String(data.path || entry.path);
       const title = data.origPath ? `${splitPath(data.origPath).name} → ${splitPath(resolvedPath).name}` : splitPath(resolvedPath).name;
+      const svgSource = isSvgPath(resolvedPath) && data.after ? String(data.after) : null;
       openFileViewer({
         path: resolvedPath,
         title,
         meta: metaParts.join(' · '),
         diff,
+        sourceText: svgSource,
         rowCap: WS_DIFF_ROW_CAP,
         defaultMode: 'diff'
       });
@@ -11753,12 +11823,13 @@ ${session.projectName}` : ''}`;
     const conflicts = (status.operation?.conflicts || 0) + (totals.conflicted || 0);
     const hasChanges = (totals.unstaged + totals.staged + conflicts) > 0;
     const box = el('div', 'cx-ws-commit-box');
+    const field = el('div', 'cx-ws-commit-field');
     const input = document.createElement('textarea');
     input.id = 'wsCommitInput';
     input.className = 'cx-ws-commit-input';
-    input.rows = 1;
+    input.rows = 3;
     input.maxLength = 5000;
-    input.placeholder = hasChanges ? '提交信息' : '没有更改';
+    input.placeholder = hasChanges ? '提交信息（第一行是标题，空行后可写正文）' : '没有更改';
     input.value = ws.commitMessage || '';
     input.disabled = !hasChanges || conflicts > 0 || Boolean(ws.busy);
     input.addEventListener('input', () => {
@@ -11772,7 +11843,17 @@ ${session.projectName}` : ''}`;
         wsPrimaryCommitAction();
       }
     });
-    box.append(input);
+    field.append(input);
+    const expand = el('button', 'cx-icon-btn cx-ws-commit-expand');
+    expand.id = 'wsCommitExpand';
+    expand.type = 'button';
+    expand.title = '全屏输入';
+    expand.setAttribute('aria-label', '全屏输入提交信息');
+    expand.append(svgIcon('expand'));
+    expand.disabled = input.disabled;
+    expand.addEventListener('click', openCommitFullscreen);
+    field.append(expand);
+    box.append(field);
     const row = el('div', 'cx-ws-commit-actions');
     const primary = el('button', 'cx-ws-btn cx-ws-btn-primary', '全部暂存');
     primary.id = 'wsCommitPrimary';
@@ -11829,7 +11910,58 @@ ${session.projectName}` : ''}`;
       else if (message.length > 5000) hintText = '提交信息过长（最多 5000 字符）';
     }
     if (input) input.disabled = !hasChanges || conflicts > 0 || busy;
+    const expand = $('wsCommitExpand');
+    if (expand) expand.disabled = !hasChanges || conflicts > 0 || busy;
     if (hint) hint.textContent = hintText;
+  }
+
+  // ----- commit message fullscreen input -----
+
+  function updateCommitFullscreenMeta() {
+    const ws = wsState();
+    const input = $('commitFullscreenInput');
+    const meta = $('commitFullscreenMeta');
+    if (meta) {
+      const length = input ? input.value.length : String(ws.commitMessage || '').length;
+      meta.textContent = `${length} / 5000 · Ctrl/⌘ + Enter 提交`;
+    }
+    const done = $('commitFullscreenDone');
+    if (done) done.textContent = ws.busy === 'commit' || ws.busy === 'commit-push' ? '提交中…' : '完成';
+  }
+
+  function syncCommitFullscreenInput() {
+    const input = $('commitFullscreenInput');
+    if (!input) return;
+    const ws = wsState();
+    ws.commitMessage = input.value;
+    wsSaveCommitDraft();
+    const panelInput = $('wsCommitInput');
+    if (panelInput && panelInput.value !== input.value) panelInput.value = input.value;
+    updateCommitFullscreenMeta();
+    syncWsCommitControls();
+  }
+
+  function openCommitFullscreen() {
+    const overlay = $('commitFullscreen');
+    const input = $('commitFullscreenInput');
+    if (!overlay || !input) return;
+    const ws = wsState();
+    if (!ws.open || !ws.status) return;
+    input.value = ws.commitMessage || '';
+    updateCommitFullscreenMeta();
+    overlay.hidden = false;
+    document.body.classList.add('cx-fullscreen-open');
+    trackOverlayOpen('commitFullscreen', closeCommitFullscreen);
+    setTimeout(() => input.focus(), 30);
+  }
+
+  function closeCommitFullscreen({sync = true} = {}) {
+    const overlay = $('commitFullscreen');
+    if (!overlay || overlay.hidden) return;
+    if (sync) syncCommitFullscreenInput();
+    overlay.hidden = true;
+    document.body.classList.remove('cx-fullscreen-open');
+    trackOverlayClosed('commitFullscreen');
   }
 
   function wsPrimaryCommitAction() {
@@ -14352,6 +14484,30 @@ ${session.projectName}` : ''}`;
       if (!wsRefreshBtn.firstChild) wsRefreshBtn.append(svgIcon('refresh'));
       wsRefreshBtn.addEventListener('click', refreshCurrentWorkspaceView);
     }
+    const commitFullscreenCloseBtn = $('commitFullscreenClose');
+    if (commitFullscreenCloseBtn) {
+      if (!commitFullscreenCloseBtn.firstChild) commitFullscreenCloseBtn.append(svgIcon('close'));
+      commitFullscreenCloseBtn.addEventListener('click', () => closeCommitFullscreen());
+    }
+    $('commitFullscreenDone')?.addEventListener('click', () => closeCommitFullscreen());
+    const commitFullscreenInput = $('commitFullscreenInput');
+    if (commitFullscreenInput) {
+      commitFullscreenInput.addEventListener('input', syncCommitFullscreenInput);
+      commitFullscreenInput.addEventListener('keydown', (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          closeCommitFullscreen();
+          return;
+        }
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          closeCommitFullscreen();
+          wsPrimaryCommitAction();
+        }
+      });
+    }
     try { state.composerCollapsed = localStorage.getItem(COMPOSER_COLLAPSED_STORAGE) === '1'; } catch { /* storage is optional */ }
     applyComposerCollapsed();
     const follow = $('followToggle');
@@ -14896,6 +15052,8 @@ ${session.projectName}` : ''}`;
       }
       if (state.imageViewer) {
         event.preventDefault();
+        // 图片查看器可能叠在文件查看器 / 工作区面板之上：Esc 只关闭最上层
+        event.stopImmediatePropagation();
         closeImageViewer();
       }
     });
@@ -14948,11 +15106,19 @@ ${session.projectName}` : ''}`;
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !state.fileViewer) return;
       event.preventDefault();
+      // 工作区面板在文件查看器之下：Esc 只关闭文件查看器，不连带返回上一级
+      event.stopImmediatePropagation();
       closeFileViewer();
     });
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !state.workspace.open) return;
       if (state.fileViewer) return;
+      const commitOverlay = $('commitFullscreen');
+      if (commitOverlay && !commitOverlay.hidden) {
+        event.preventDefault();
+        closeCommitFullscreen();
+        return;
+      }
       const confirmModal = $('confirmModal');
       if (confirmModal && !confirmModal.hidden) return;
       event.preventDefault();

@@ -403,6 +403,21 @@
     <div class="cx-fullscreen-note" id="composerFullscreenNote" hidden></div>
   </div>
 </div>
+<div class="cx-fullscreen" id="commitFullscreen" hidden>
+  <div class="cx-fullscreen-head">
+    <span class="cx-fullscreen-title" id="commitFullscreenTitle">提交信息</span>
+    <button id="commitFullscreenClose" class="cx-icon-btn" type="button" aria-label="退出全屏输入"></button>
+  </div>
+  <div class="cx-fullscreen-body">
+    <textarea id="commitFullscreenInput" class="cx-fullscreen-input" maxlength="5000" placeholder="输入提交信息：第一行是标题，空行后可写正文" title="Ctrl/⌘ + Enter 提交，Esc 退出全屏"></textarea>
+  </div>
+  <div class="cx-fullscreen-foot">
+    <div class="cx-fullscreen-foot-row">
+      <span class="cx-fullscreen-meta" id="commitFullscreenMeta"></span>
+      <button id="commitFullscreenDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </div>
+  </div>
+</div>
 <div class="cx-file-viewer" id="fileViewer" hidden>
   <header class="cx-file-viewer-head">
     <div class="cx-file-viewer-heading">
