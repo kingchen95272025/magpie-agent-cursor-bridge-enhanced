@@ -1935,6 +1935,8 @@ body.cx-image-viewer-open { overflow: hidden; }
 .cx-ws-open:hover { color: var(--cx-accent); background: var(--cx-accent-wash); }
 .cx-ws-open svg { width: 17px; height: 17px; }
 .cx-ws-open[hidden] { display: none; }
+/* 会话顶栏不再显示主机名胶囊（左侧栏保留 #sideHostTag） */
+#topHostTag { display: none; }
 
 .cx-ws { position: fixed; inset: 0; z-index: 65; display: flex; flex-direction: column; background: var(--cx-bg); color: var(--cx-fg); }
 .cx-ws[hidden] { display: none; }
@@ -2089,7 +2091,13 @@ body.cx-image-viewer-open { overflow: hidden; }
   /* 手机会话页右上角不再重复退出连接/主题切换：左侧栏已有同款按钮 */
   .cx-top-right #logoutBtn,
   .cx-top-right #themeToggle { display: none; }
-  .cx-ws-open { width: 36px; height: 36px; border-radius: 10px; }
+  /* 工作区与设置按钮加大点击区域（顺序为 设置 → 工作区，工作区靠右） */
+  .cx-top-right #displaySettingsOpen,
+  .cx-top-right #workspaceOpen,
+  .cx-ws-open { width: 42px; height: 42px; border-radius: 13px; }
+  .cx-top-right #displaySettingsOpen svg,
+  .cx-top-right #workspaceOpen svg,
+  .cx-ws-open svg { width: 22px; height: 22px; }
   .cx-ws-head { padding: calc((10px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)) 10px 8px; gap: 6px; }
   .cx-ws-notice { margin: 8px 10px 0; }
   .cx-ws-body { padding: 10px 10px 22px; }

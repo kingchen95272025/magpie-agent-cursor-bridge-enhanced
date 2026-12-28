@@ -353,7 +353,7 @@
     applyDensityAttribute();
     for (const button of document.querySelectorAll('.cx-display-toggle')) {
       if (button.firstChild) continue;
-      button.append(svgIcon('sliders'));
+      button.append(svgIcon('gear'));
     }
     applyDisplayScale({relayout: false});
   }
@@ -572,6 +572,9 @@
       add('path', {d: 'M2.2 5h6.3M11.5 5h2.3M2.2 11h2.3M6.5 11h7.3'});
       add('circle', {cx: '10', cy: '5', r: '1.6'});
       add('circle', {cx: '5', cy: '11', r: '1.6'});
+    } else if (name === 'gear') {
+      add('path', {d: 'M6.4 1.9h3.2l.35 1.5c.36.12.7.28 1.02.5l1.4-.65 2.26 2.26-.65 1.4c.22.32.38.66.5 1.02l1.5.35v3.2l-1.5.35c-.12.36-.28.7-.5 1.02l.65 1.4-2.26 2.26-1.4-.65c-.32.22-.66.38-1.02.5l-.35 1.5H6.4l-.35-1.5c-.36-.12-.7-.28-1.02-.5l-1.4.65-2.26-2.26.65-1.4c-.22-.32-.38-.66-.5-1.02l-1.5-.35V6.8l1.5-.35c.12-.36.28-.7.5-1.02l-.65-1.4L3.63 1.77l1.4.65c.32-.22.66-.38 1.02-.5z'});
+      add('circle', {cx: '8', cy: '8', r: '2.2'});
     } else if (name === 'trash') {
       add('path', {d: 'M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.2h5.8l.6-8.2M6.8 7v3.6M9.2 7v3.6'});
     } else if (name === 'image') {

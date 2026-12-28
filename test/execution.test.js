@@ -3358,4 +3358,11 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(js, /'cx-ws-panel-open'/);
   // 手机会话页顶栏不再重复退出/主题按钮，左侧栏保留
   assert.match(css, /\.cx-top-right #logoutBtn,\s*\.cx-top-right #themeToggle \{ display: none; \}/);
+  // 顶栏顺序：设置（齿轮）在左、工作区在右；顶栏主机名隐藏，手机端图标加大
+  assert.ok(html.indexOf('id="displaySettingsOpen"') < html.indexOf('id="workspaceOpen"'));
+  assert.match(css, /#topHostTag \{ display: none; \}/);
+  assert.match(css, /\.cx-top-right #displaySettingsOpen,\s*\.cx-top-right #workspaceOpen,\s*\.cx-ws-open \{ width: 42px; height: 42px; border-radius: 13px; \}/);
+  assert.match(css, /\.cx-top-right #displaySettingsOpen svg,\s*\.cx-top-right #workspaceOpen svg,\s*\.cx-ws-open svg \{ width: 22px; height: 22px; \}/);
+  assert.match(js, /button\.append\(svgIcon\('gear'\)\)/);
+  assert.match(js, /name === 'gear'/);
 });
