@@ -106,7 +106,8 @@ function makeManager(root, spawner, overrides = {}) {
     manager,
     setHealthy: (value) => { healthy = value; },
     setBinary: (value) => { binary = value; },
-    advance: (ms) => { clock += ms; }
+    advance: (ms) => { clock += ms; },
+    now: () => clock
   };
 }
 
@@ -405,6 +406,7 @@ test('readExecutionTunnelStatus exposes state without secrets', (t) => {
   assert.equal(status.notify.passwordSet, false);
   assert.equal(status.notify.problem, '');
   assert.equal(status.notify.lastNotifiedUrl, '');
+  assert.equal(status.retryAt, '');
 });
 
 // ---------- control console API ----------
@@ -761,6 +763,159 @@ test('a quick tunnel that never prints a URL is killed and restarted after the s
   assert.equal(state.status, 'running');
   assert.equal(state.url, 'https://recovered-tunnel.trycloudflare.com');
   await manager.shutdown();
+});
+
+test('a quick tunnel rate-limited with HTTP 429 explains it, backs off slowly and honors the cooldown across restarts', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const {manager, advance, now} = makeManager(root, spawner);
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  writeBridgeSettings(root, settings);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+
+  const rateLimitExit = (index) => {
+    const child = spawner.children[index];
+    spawner.alive.delete(child.pid);
+    child.stderr.emit('data', Buffer.from('INF Requesting new quick Tunnel on trycloudflare.com...\nquick tunnel provisioning failed with status 429\n'));
+    child.emit('exit', 1);
+  };
+
+  // cloudflared's provisioning API rejects the egress IP: explain the limit
+  // instead of surfacing the raw cloudflared line and wait 30s (not 1s).
+  rateLimitExit(0);
+  assert.equal(now(), 1_000_000);
+  let state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'error');
+  assert.equal(state.restarts, 1);
+  assert.match(state.lastError, /Cloudflare 快速隧道创建被限流（HTTP 429 Too Many Requests）/);
+  assert.match(state.lastError, /固定域名/);
+  assert.doesNotMatch(state.lastError, /隧道进程已退出/);
+  assert.equal(state.retryAt, new Date(1_030_000).toISOString());
+  assert.equal(state.rateLimitedUntil, new Date(1_030_000).toISOString());
+
+  // The normal 1s crash backoff is not used for rate limits.
+  advance(1_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 1);
+  advance(29_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 2);
+  state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'starting');
+  assert.equal(state.retryAt, '');
+  assert.equal(state.rateLimitedUntil, '');
+
+  // A second 429 doubles the wait (60s).
+  rateLimitExit(1);
+  state = readExecutionTunnelState(root);
+  assert.equal(state.retryAt, new Date(1_090_000).toISOString());
+
+  // A manual off→on toggle (console 重启隧道) does not bypass the cooldown.
+  await manager.reconcile({...settings, executionTunnel: 'off'});
+  assert.equal(readExecutionTunnelState(root).status, 'stopped');
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 2, 'an off→on toggle must not hit the rate-limited API early');
+  state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'error');
+  assert.match(state.lastError, /限流/);
+  assert.equal(state.retryAt, new Date(1_090_000).toISOString());
+
+  advance(59_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 2);
+  advance(1_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 3);
+
+  // Third 429: 120s. Once a URL arrives the rate-limit state is cleared and a
+  // later ordinary crash is back on the normal 1s backoff.
+  rateLimitExit(2);
+  assert.equal(readExecutionTunnelState(root).retryAt, new Date(1_210_000).toISOString());
+  advance(120_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 4);
+  spawner.children[3].stdout.emit('data', Buffer.from('INF https://recovered-429.trycloudflare.com\n'));
+  await tick();
+  state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'running');
+  assert.equal(state.url, 'https://recovered-429.trycloudflare.com');
+  assert.equal(state.rateLimitedUntil, '');
+  // Surviving the 8s grace window resets the ordinary crash backoff.
+  advance(9_000);
+  await manager.reconcile(settings);
+  spawner.alive.delete(spawner.children[3].pid);
+  spawner.children[3].emit('exit', 1);
+  state = readExecutionTunnelState(root);
+  assert.equal(state.retryAt, new Date(1_220_000).toISOString(), 'ordinary crashes keep the 1s backoff');
+  advance(1_000);
+  await manager.reconcile(settings);
+  assert.equal(spawner.spawnCalls.length, 5);
+  await manager.shutdown();
+});
+
+test('quick tunnel 429 retries double up to the configured maximum backoff', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const {manager, advance, now} = makeManager(root, spawner, {
+    quickRateLimitBackoffMs: 1_000,
+    quickRateLimitMaxBackoffMs: 3_000
+  });
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  await manager.reconcile(settings);
+  const delays = [];
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const child = spawner.children[attempt];
+    spawner.alive.delete(child.pid);
+    child.stderr.emit('data', Buffer.from('quick tunnel provisioning failed with status 429: Too Many Requests\n'));
+    child.emit('exit', 1);
+    const state = readExecutionTunnelState(root);
+    assert.equal(state.status, 'error');
+    assert.match(state.lastError, /HTTP 429 Too Many Requests/);
+    const delay = Date.parse(state.retryAt) - now();
+    delays.push(delay);
+    advance(delay);
+    await manager.reconcile(settings);
+  }
+  assert.deepEqual(delays, [1_000, 2_000, 3_000, 3_000]);
+  assert.equal(spawner.spawnCalls.length, 5);
+  await manager.shutdown();
+});
+
+test('a quick tunnel 429 cooldown survives a bridge restart', async (t) => {
+  const root = tempRoot(t);
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  const spawner1 = makeSpawner();
+  const one = makeManager(root, spawner1);
+  await one.manager.reconcile(settings);
+  const child = spawner1.children[0];
+  spawner1.alive.delete(child.pid);
+  child.stderr.emit('data', Buffer.from('quick tunnel provisioning failed with status 429\n'));
+  child.emit('exit', 1);
+  const limited = readExecutionTunnelState(root);
+  assert.match(limited.lastError, /限流/);
+  assert.equal(limited.retryAt, new Date(1_030_000).toISOString());
+  await one.manager.shutdown();
+
+  // 重启桥接控制台: the new supervisor must wait out the saved cooldown.
+  const spawner2 = makeSpawner();
+  const two = makeManager(root, spawner2);
+  await two.manager.reconcile(settings);
+  assert.equal(spawner2.spawnCalls.length, 0, 'no provisioning request right after a bridge restart');
+  let state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'error');
+  assert.match(state.lastError, /限流/);
+  assert.equal(state.retryAt, new Date(1_030_000).toISOString());
+
+  two.advance(29_000);
+  await two.manager.reconcile(settings);
+  assert.equal(spawner2.spawnCalls.length, 0);
+  two.advance(1_000);
+  await two.manager.reconcile(settings);
+  assert.equal(spawner2.spawnCalls.length, 1);
+  state = readExecutionTunnelState(root);
+  assert.equal(state.status, 'starting');
+  await two.manager.shutdown();
 });
 
 test('a failed URL notification is recorded and retried after the retry window', async (t) => {

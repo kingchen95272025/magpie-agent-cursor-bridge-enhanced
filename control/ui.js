@@ -1932,6 +1932,10 @@ Rules:
     if (!armed && !desiredOn) messages.push('先在上方「连接密钥」新增并启用密钥，才能开启公网隧道');
     if (cloudflared.available === false && !desiredOn && !info.install?.error) messages.push('未检测到 cloudflared：点「安装 cloudflared」自动下载并校验');
     if (hint) {
+      const retryAt = Date.parse(info.retryAt || '');
+      if (Number.isFinite(retryAt) && retryAt > Date.now()) {
+        messages.push(`约 ${Math.ceil((retryAt - Date.now()) / 1000)} 秒后自动重试`);
+      }
       hint.hidden = messages.length === 0;
       hint.textContent = messages.join(' · ');
     }

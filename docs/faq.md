@@ -109,6 +109,7 @@
 | Windows 日志出现 `EADDRINUSE` 或 agent id 重复 | Magpie 插件列表登记了两份本插件 | 在 Magpie 插件页保留一份，移除 `%LOCALAPPDATA%\magpie-cursor-bridge` 或仓库路径的其余登记 |
 | Windows 控制台「后台服务」显示未加载 | 登录自启文件被删除，或从未完成「启动」 | 检查 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\local.magpie.cursor-bridge.vbs`；若曾因安全软件拦截而回退，另查 `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v local.magpie.cursor-bridge`。重新点「启动」会重新注册 |
 | Windows setup 提示「启动文件夹自启动不可用」 | 安全软件拦截 Startup 目录中的 `.vbs` | 属预期回退：安装器改用 `HKCU` Run 注册表项，后台照常启动；若同时提示「未能注册登录自启动」，把安装目录加入安全软件白名单后重跑 setup 或点「启动」 |
+| Windows 开启远程控制快速隧道报「HTTP 429 Too Many Requests / quick tunnel provisioning failed with status 429」 | 非 Windows 适配问题：cloudflared 调用 Cloudflare 快速隧道创建接口（`api.trycloudflare.com`）被按网络出口 IP 限流（共享 NAT / 代理 / VPN 出口或短时间内创建过多） | 升级到 0.3.46：自动识别 429 并显示中文原因，按 30 秒→60 秒→…→5 分钟专用退避重试，手动重启不绕过冷却，界面显示下次重试时间；通常几分钟内恢复，持续 429 时切换代理/VPN 出口或改用固定域名隧道 |
 
 ## Linux
 

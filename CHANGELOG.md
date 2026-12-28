@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.46（引擎 0.2.71 不变：快速隧道 HTTP 429 限流识别、慢速退避与冷却保持）
+
+- **现象**（Windows 本机远程控制开启快速隧道）：首次创建即报 `quick tunnel provisioning failed with status 429`；监管器按普通崩溃退避（1s→2s→4s→…→30s）在约 2 分钟内连续请求 11 次均 429，期间手动「重启隧道」还会把退避重置回 1s，约 2 分钟后才成功分配 `trycloudflare.com` 地址（隧道随后连接与 `/healthz` 均正常）。
+- **定位**：不是 Windows 适配问题——429 由 cloudflared 请求 Cloudflare 快速隧道创建接口（`api.trycloudflare.com`）时返回，属 Cloudflare 对当前网络出口 IP 的限流（共享 NAT / 代理 / VPN 出口，或短时间创建隧道过多）；同一次启动中 cloudflared precheck 全部 PASS，同一二进制等待约 2 分钟后同一命令成功，直接 `curl https://api.trycloudflare.com/tunnel`（不经过 cloudflared）同样返回 `HTTP/1.1 429` 与 `error code: 1015`（`Server: cloudflare`），说明是 Cloudflare 对该出口 IP 的站点级限流；日志中的 Windows 提示（不加载系统根证书池、不自动更新）均为信息级。桥接侧问题是：直接透传原始英文报错、对 429 沿用 1s→30s 崩溃退避持续打创建接口、手动 off→on / 重启隧道会重置退避。
+- **修复（`lib/execution-tunnel.js`）**：
+  - **识别与中文说明**：快速隧道子进程输出匹配 `quick tunnel provisioning failed with status 429` 或 `failed to request quick Tunnel ... 429` 时，`lastError` 改为「Cloudflare 快速隧道创建被限流（HTTP 429 Too Many Requests）：当前网络出口（共享 IP / 代理 / VPN）短时间内创建隧道过多或出口已被 Cloudflare 限流；已自动放慢重试，也可切换网络/代理出口、等待一段时间或改用固定域名隧道」。
+  - **专用慢速退避**：429 退出使用独立计数与退避，`QUICK_RATE_LIMIT_BACKOFF_MS` 30 秒起步、每次翻倍、`QUICK_RATE_LIMIT_MAX_BACKOFF_MS` 5 分钟封顶（30s→60s→120s→240s→300s）；普通崩溃退出、启动超时仍为 1s→30s；两者均可在管理器构造参数注入（测试）。
+  - **冷却保持**：429 冷却截止时间 `rateLimitedUntil` 在控制台 off→on / 重启隧道 / 配置变化时不重置，并写入 `execution-tunnel.json` 跨桥接重启保持，冷却结束后才重新拉起 cloudflared；拿到隧道地址、非 429 退出、启动超时、spawn 失败、切换到固定域名 provider 或冷却过期后停机时清零计数。
+  - **状态与界面**：状态文件与 `GET /api/execution-tunnel` 新增 `retryAt`（下次自动重试时间 ISO，普通崩溃退避同样携带）与内部 `rateLimitedUntil`；控制台「远程控制」错误提示按 `retryAt` 追加「约 N 秒后自动重试」（随 4 秒轮询刷新）。
+- **测试**：`test/execution-tunnel.test.js` 新增 3 项（429 中文提示、30s→60s→120s 退避、off→on 不绕过冷却、拿到地址后恢复普通 1s 退避；退避翻倍与封顶；429 冷却跨桥接重启保持），状态测试补 `retryAt: ''` 断言；全量 `node --test test/*.test.js` **659 项：565 通过、94 平台跳过（Windows 本机）、0 失败**。
+- 版本号升至 0.3.46（引擎 0.2.71 不变，引擎资产仍指向 v0.3.45）；README、docs/install、docs/capabilities、docs/console、docs/remote-control、docs/remote-control-design、docs/faq 同步。
+
 ## 0.3.45（引擎 0.2.71：Statsig bootstrap 按客户端类型过滤，后台 CLI worker 的 false 不再污染 gate memory；local 回退以桌面 gateMirror 兜底，修复 issue #64 第四次被踢回旧窗口）
 
 - **现象**（issue #64 第四次跟进）：升级到 0.3.43/0.3.44（引擎 0.2.70）后真机再次复现被踢回内置 Agents Window：

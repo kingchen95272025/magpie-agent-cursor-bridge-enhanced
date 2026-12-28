@@ -341,13 +341,15 @@ armed    = required && enabled.length > 0
   "url": "https://xxxx.trycloudflare.com",
   "lastAutoUrl": "https://xxxx.trycloudflare.com",
   "restarts": 0,
+  "retryAt": "",
+  "rateLimitedUntil": "",
   "lastError": "",
   "warning": "",
   "updatedAt": 1798272000000
 }
 ```
 
-- `status ∈ {stopped, waiting, starting, running, error}`；`warning` 用于非致命提示（如固定域名模式下执行端口已变更，见 §8.6）。
+- `status ∈ {stopped, waiting, starting, running, error}`；`warning` 用于非致命提示（如固定域名模式下执行端口已变更，见 §8.6）；`retryAt` 为下次自动重试时间（ISO，仅 `status=error` 且等待退避/冷却时非空），`rateLimitedUntil` 为快速隧道 429 限流冷却截止时间（ISO，防手动/桥接重启绕过冷却）。
 - 日志 `<config>/execution-tunnel.log`（0600），追加写入并受 `logsMaxMB` 裁剪；合并 cloudflared 的 stdout/stderr，同时供 URL/注册行解析；不启用 debug 日志级别。
 
 ### 8.3 监管器集成
@@ -385,6 +387,7 @@ armed    = required && enabled.length > 0
 ### 8.6 失败恢复、端口变化、provider 切换、停止
 
 - **崩溃/退出**：指数退避重启（1s → 2s → … 上限 30s），`restarts++`；`lastError` 取日志末尾摘要；`quick` 重启会得到新 URL → 覆盖回填，旧书签失效。
+- **快速隧道 429 限流**：cloudflared 输出 `quick tunnel provisioning failed with status 429`（或 `failed to request quick Tunnel ... 429`）时走独立退避 30s→60s→120s→240s→5min 封顶与冷却保持，详见 §22。
 - **连续健康失败**：可选与 execution-service 类似的处理（子进程存活但日志长时间无注册行 → 重启阈值）；最低要求为进程存活 + 注册/URL 判定。
 - **配置签名**：`provider | hostname | configPath | executionTunnelBinary | executionPort | sha256(token 文件) | armed`。签名变化 → 停旧起新（切换 provider、改主机名、改 Token、改端口、开关访问控制都走这一条）。
 - **执行端口变化**：`quick` 自动重启并使用新端口；`named-token` / `named-config` 的回源不在本机（Cloudflare 后台 / 用户 `config.yml`），不重启但写 `warning='执行端口已变更：请把 Cloudflare 回源（或 config.yml 的 service）改为 http://127.0.0.1:<新端口>'`；控制台固定域名模式常驻显示「当前应配置的回源地址 + 复制」，`named-config` 还会读取配置中的 `hostname` / `service` 行做对照提示（不修改用户文件）。
@@ -779,7 +782,7 @@ resolveDefaultKey(settings):
 ## 19. 风险与限制
 
 - **Cloudflare 边缘可见明文**（TLS 在此终止）——已与用户确认接受；Clash/代理节点只见加密隧道。
-- 快速隧道：免费、无 SLA、重启换域名（旧书签/旧 origin Cookie 失效需重扫）；Cloudflare 偶发限流。
+- 快速隧道：免费、无 SLA、重启换域名（旧书签/旧 origin Cookie 失效需重扫）；Cloudflare 偶发限流（429 处理见 §22）。
 - 固定域名 · Token：Token 为账户级隧道凭据，等同密钥保护；端口变化需到 Cloudflare 后台同步回源地址。
 - 固定域名 · 本地配置：需要用户先完成 `cloudflared tunnel login/create/route dns`；`config.yml` 由用户维护，控制台不改写，端口变化需手动同步。
 - Cookie 依赖浏览器允许（隐私模式可能仅会话级）；清除站点数据/更换浏览器后需重新扫码或用 key 重新登录。
@@ -805,4 +808,13 @@ resolveDefaultKey(settings):
 - **执行页**：`GET /api/execution/state` 在完整响应与 `unchanged`（etag 命中）响应中都附带 `host`；`host` 不进入 `executionEtag` 的稳定缓存判定（unchanged 也回传 host），因此控制台改主机名后已打开的手机页面在下一轮轮询（1.2s）即可更新徽标与标题，无需刷新或重启执行服务。页面在侧栏品牌行（`#sideHostTag`）和详情顶栏（`#topHostTag`）各显示一个徽标，标题同步为 `<主机名> · 远程控制 · Grok Build（Cursor）· Magpie Bridge`。
 - **邮件**：`tunnelUrlSubject()/tunnelTestSubject()` 在 `【Grok Build 桥接】` 后插入 `<主机名> · `；正文新增 `主机：<自定义名>（<系统主机名>）` 行，自定义名与系统主机名相同或未设置时只展示一次。`sendTunnelUrlNoticeMail/sendTunnelTestMail` 从 `settings.hostLabel` 取自定义名称，`systemHostname` 可注入（测试用）。通知管理器的 `notifyConfigSignature` 不包含 `hostLabel`（改名称不影响投递成败，不必解除失败暂停）。
 - **测试**：`bridge-settings` 覆盖 `hostLabel` 校验与 `hostIdentity` 回退；`mail-notify` 覆盖主题/正文主机名、自定义名与系统名去重、无主机名退化；`execution` 覆盖状态 `host`（含 unchanged 与清除回退）；`execution-tunnel` 覆盖 `/api/status` 的 `overview.host` 与自定义保存/清除。
+
+## 22. 快速隧道 HTTP 429 限流处理（0.3.46）
+
+- **定位**：`quick tunnel provisioning failed with status 429` 是 cloudflared 向 Cloudflare 快速隧道创建接口（`api.trycloudflare.com`）申请随机域名时收到的 HTTP 429，属 Cloudflare 对网络出口 IP 的限流（共享 NAT / 代理 / VPN 出口或短时间创建过多），不是 Windows/平台适配问题；cloudflared precheck 全 PASS、同一二进制等待约 2 分钟后同一命令可成功，直接 `curl https://api.trycloudflare.com/tunnel` 同样返回 `HTTP/1.1 429` + `error code: 1015`（`Server: cloudflare`）。
+- **识别**：`QUICK_RATE_LIMIT_PATTERN` 匹配 `quick tunnel provisioning failed with status 429` 与 `failed to request quick Tunnel ... 429`；快速隧道子进程输出命中（`childRateLimited` / `outputBuffer`）后退出即判定为限流，`lastError = QUICK_RATE_LIMIT_MESSAGE`（中文说明 + 固定域名建议），不再显示原始英文行。
+- **退避**：独立计数 `rateLimitRetries` 与 `rateLimitDelay()`：`QUICK_RATE_LIMIT_BACKOFF_MS`（30s）起步、每次翻倍、`QUICK_RATE_LIMIT_MAX_BACKOFF_MS`（5min）封顶（30s→60s→120s→240s→300s）；普通崩溃/启动超时仍用 `backoffDelay()`（1s→30s）。两者均可通过管理器构造参数注入（测试）。
+- **冷却保持**：`rateLimitedUntil` 写入 `execution-tunnel.json`；`stopWithCleanup`（控制台 off→on / 重启隧道）、配置签名变化、以及新监管器进程启动（读回 `rateLimitedUntil`）都不会绕过冷却；`reconcileOnce` 在冷却期内保持 `status='error'` + 中文 `lastError` 并输出 `retryAt`，到期后才拉起 cloudflared。拿到 URL、非 429 退出、启动超时、spawn 失败、切换到固定域名 provider、冷却过期后停机时清零计数。
+- **状态与界面**：`stateSnapshot` 输出 `retryAt`（`status='error'`、无子进程且 `nextStartAt` 未到时为 ISO 时间，普通崩溃退避同样携带）与 `rateLimitedUntil`；`readExecutionTunnelStatus` 透出 `retryAt`；控制台 `renderExecutionTunnel` 按 `retryAt` 在提示后追加「约 N 秒后自动重试」（4 秒轮询刷新）。
+- **测试**：`execution-tunnel` 新增 3 项：429 中文提示 + 30s→60s→120s 退避 + off→on 不绕过 + 拿址后恢复 1s 普通退避；退避翻倍与封顶（注入 1s/3s）；429 冷却跨桥接重启保持。
 
