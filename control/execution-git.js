@@ -1053,6 +1053,24 @@ export function createGitService({
     };
   }
 
+  // Windows: fs.realpathSync and git can disagree on 8.3 short names / drive
+  // case. Canonicalize through the native realpath (long path) and compare
+  // case-insensitively so worktree occupancy checks stay consistent.
+  function canonicalPath(value) {
+    let out = String(value || '');
+    try { out = fs.realpathSync.native ? fs.realpathSync.native(out) : fs.realpathSync(out); } catch { return out; }
+    if (plat === 'win32') out = out.replace(/^\\\\\?\\/, '');
+    return out;
+  }
+
+  function sameDir(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const left = canonicalPath(a);
+    const right = canonicalPath(b);
+    return plat === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+  }
+
   async function parseWorktreeList(repo) {
     const res = await gitExec(repo.repoRoot, ['worktree', 'list', '--porcelain'], {timeout: 8000});
     const map = new Map();
@@ -1064,9 +1082,7 @@ export function createGitService({
       } else if (line.startsWith('branch ') && current) {
         const ref = line.slice('branch '.length).trim();
         if (ref.startsWith('refs/heads/')) {
-          let real = current;
-          try { real = fs.realpathSync(current); } catch { /* keep raw */ }
-          map.set(ref.slice('refs/heads/'.length), real);
+          map.set(ref.slice('refs/heads/'.length), canonicalPath(current));
         }
       } else if (line.trim() === '') {
         current = null;
@@ -1092,7 +1108,7 @@ export function createGitService({
         name,
         current: headMark === '*',
         upstream: upstream || '',
-        occupiedBy: occupied && occupied !== repo.repoRoot ? occupied : ''
+        occupiedBy: occupied && !sameDir(occupied, repo.repoRoot) ? occupied : ''
       });
     }
     const raw = await loadRawStatus(repo).catch(() => null);
@@ -1339,7 +1355,7 @@ export function createGitService({
       if (!localBranches.includes(name)) throw gitError('分支不存在', 404, 'branch_not_found');
       const worktrees = await parseWorktreeList(repo);
       const occupied = worktrees.get(name) || '';
-      if (occupied && occupied !== repo.repoRoot) throw gitError('该分支已在其他工作区签出', 409, 'branch_in_use');
+      if (occupied && !sameDir(occupied, repo.repoRoot)) throw gitError('该分支已在其他工作区签出', 409, 'branch_in_use');
       await gitRun(repo.repoRoot, ['switch', name], {timeout: 10000});
       return {status: await freshStatus(repo)};
     });

@@ -400,7 +400,8 @@ test('branches list and checkout respect other worktrees', {skip: SKIP}, async (
   assert.equal(listed.current, 'main');
   const taken = listed.branches.find((item) => item.name === 'taken');
   assert.ok(taken.occupiedBy);
-  assert.equal(taken.occupiedBy, fs.realpathSync(worktree));
+  const canonicalWorktree = (fs.realpathSync.native ? fs.realpathSync.native(worktree) : fs.realpathSync(worktree)).replace(/^\\\\\?\\/, '');
+  assert.equal(taken.occupiedBy, canonicalWorktree);
   const feature = listed.branches.find((item) => item.name === 'feature');
   assert.equal(feature.occupiedBy, '');
   await expectCode(svc.checkout(repo, {branch: 'taken'}), 'branch_in_use', 409);
