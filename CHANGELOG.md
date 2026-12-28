@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.60（引擎 0.2.72 不变：远程控制会话文件附件落盘位置改到 Cursor 项目目录）
+
+- **附件落盘位置调整**（`control/execution-uploads.js` / `control/execution-server.js`）：上传的非内联文件附件不再复制到 `<当前工作区>/.magpie-uploads/`（会在 git 仓库里产生未跟踪目录），改为复制到 `~/.cursor/projects/<slug(工作区绝对路径)>/magpie-uploads/<附件id>__<文件名>`。slug 规则与 Cursor 内置项目目录一致（非字母数字替换为 `-`、合并连续 `-`、去首尾 `-`，对应 Cursor `resolveWorkspaceReadRoots` 的 `~/.cursor/projects/<slug>` 读根），模型 Read 工具可直接读取消息中的本地路径；消息 `[上传文件] … 本地路径：…` 与 `selectedContext.files` 内联文本路径同步指向新位置。
+- **兼容旧数据**：旧版本已落盘在 `.magpie-uploads` 的未发送附件，下次发送时自动迁移到新目录并删除旧文件；过期清理同时识别新目录与旧 `.magpie-uploads` 目录。已发送附件的历史消息保持不变。
+- **验证**：`npm test` 712 项 682 通过 / 0 失败 / 30 Windows 跳过（新增 slug 编码与旧位置迁移用例，发送/清理用例改为断言新目录且工作区不生成 `.magpie-uploads`）；tunnel-1 真机实测上传后文件落盘 `~/.cursor/projects/<slug>/magpie-uploads/`、临时工作区保持空白。
+- 版本号升至 0.3.60（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.59（引擎 0.2.72 不变：远程控制页新增「工作区」面板——源代码管理 / 文件 / 检查项）
 
 - **工作区面板（参考 Orca 移动端会话右侧栏）**：会话页顶栏新增分支图标入口（`#workspaceOpen`），打开全屏「工作区」页（`#workspacePanel`，`z-index: 65`，低于确认弹窗 70 与文件查看器 110），首页三个入口：**源代码管理**、**文件**、**检查项**；手机系统返回手势逐级回退（预览/确认框 → 二级页 → 首页 → 会话）。

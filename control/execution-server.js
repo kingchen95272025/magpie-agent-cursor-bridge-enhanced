@@ -721,7 +721,7 @@ export function createExecutionServer({
   // Remote-chat attachments: uploaded files spool under data/execution-uploads
   // until sent; sent images are served from bridge.db (messages.payload_json)
   // through a small authenticated LRU cache.
-  const uploads = createUploadStore({dir: path.join(root, 'data', UPLOADS_DIR_NAME), now, log});
+  const uploads = createUploadStore({dir: path.join(root, 'data', UPLOADS_DIR_NAME), homeDir, now, log});
   const MESSAGE_IMAGE_CACHE_ENTRIES = 24;
   const MESSAGE_IMAGE_CACHE_BYTES = 64 * 1024 * 1024;
   const messageImageCache = new Map();
@@ -781,8 +781,8 @@ export function createExecutionServer({
       } else {
         fileCount += 1;
         if (fileCount > FILE_PER_MESSAGE_LIMIT) return {error: `单条消息最多 ${FILE_PER_MESSAGE_LIMIT} 个文件`};
-        // Place inside the conversation workspace so the model's scoped Read
-        // and Shell tools can reach the uploaded file.
+        // Place under ~/.cursor/projects/<slug(workspace)>/magpie-uploads so the
+        // model's Read tool can reach the file without dirtying the repository.
         const placed = uploads.placeInWorkspace(meta.id, workspace);
         const filePath = placed || path.join(uploads.dir, meta.id);
         notes.push(`[上传文件] ${meta.name}（${meta.mime} · ${formatAttachmentSize(meta.size)}）\n本地路径：${filePath}`);

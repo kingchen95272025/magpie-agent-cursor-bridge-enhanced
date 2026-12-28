@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {createHash, randomBytes} from 'node:crypto';
 
@@ -12,10 +13,25 @@ import {createHash, randomBytes} from 'node:crypto';
 // longer because the model may read them later by their local path.
 
 export const UPLOADS_DIR_NAME = 'execution-uploads';
-// Cursor's file tools are scoped to the conversation workspace, so uploaded
-// files must be reachable from inside it. A hidden managed directory keeps
-// them out of the way and makes the path in the message readable by the model.
+// Cursor's Read tool allows the conversation workspace plus its per-project
+// data folder <home>/.cursor/projects/<slug(workspace)> (see Cursor's
+// resolveWorkspaceReadRoots). Uploaded files are placed under that project
+// folder instead of polluting the repository with a .magpie-uploads directory.
+// WORKSPACE_UPLOADS_DIR is the legacy location, still cleaned up on expiry.
+export const CURSOR_PROJECT_UPLOADS_DIR = 'magpie-uploads';
 export const WORKSPACE_UPLOADS_DIR = '.magpie-uploads';
+
+// Same slug rule Cursor uses for ~/.cursor/projects/<slug>: replace every
+// non-alphanumeric character with '-', collapse runs, trim edge dashes.
+export function cursorProjectSlug(workspace) {
+  return String(workspace || '').replace(/[^a-zA-Z0-9]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+export function cursorProjectUploadsDir(workspace, homeDir = os.homedir()) {
+  const slug = cursorProjectSlug(workspace);
+  if (!slug) return '';
+  return path.join(homeDir, '.cursor', 'projects', slug, CURSOR_PROJECT_UPLOADS_DIR);
+}
 export const ATTACHMENT_ID = /^[a-f0-9]{24}$/;
 export const IMAGE_MAX_BYTES = 8 * 1024 * 1024;
 export const FILE_MAX_BYTES = 50 * 1024 * 1024;
@@ -151,7 +167,7 @@ export function readUploadBody(req, limit) {
   });
 }
 
-export function createUploadStore({dir, now = Date.now, log = () => {}} = {}) {
+export function createUploadStore({dir, homeDir = os.homedir(), now = Date.now, log = () => {}} = {}) {
   if (!dir) throw new Error('上传暂存目录未配置');
 
   const blobPath = (id) => path.join(dir, id);
@@ -177,32 +193,41 @@ export function createUploadStore({dir, now = Date.now, log = () => {}} = {}) {
     return (base.length > 80 ? base.slice(0, 80) : base) || fallback;
   }
 
-  // Copies a file attachment into <workspace>/.magpie-uploads/ so the model's
-  // workspace-scoped Read/Shell tools can reach it. The path is remembered in
-  // the spool metadata (and cleaned with it); when the workspace is missing or
-  // read-only the spool path stays in use.
+  // Copies a file attachment into Cursor's per-project data folder
+  // (~/.cursor/projects/<slug(workspace)>/magpie-uploads/) so the model's Read
+  // tool can reach it without creating .magpie-uploads inside the repository.
+  // The path is remembered in the spool metadata (and cleaned with it); when
+  // the workspace is missing the spool path stays in use. A legacy placement
+  // from an older version is migrated and its old file removed.
   function placeInWorkspace(id, workspace) {
     const meta = readMeta(id);
     if (!meta || meta.kind !== 'file') return '';
-    if (meta.placedPath) {
-      try { if (fs.existsSync(meta.placedPath)) return meta.placedPath; } catch { /* re-place below */ }
+    const previous = String(meta.placedPath || '');
+    if (previous) {
+      try {
+        if (fs.existsSync(previous) && path.basename(path.dirname(previous)) === CURSOR_PROJECT_UPLOADS_DIR) return previous;
+      } catch { /* re-place below */ }
     }
     const root = String(workspace || '').trim();
     if (!root || !path.isAbsolute(root)) return '';
     try {
       if (!fs.statSync(root).isDirectory()) return '';
     } catch { return ''; }
+    const targetDir = cursorProjectUploadsDir(root, homeDir);
+    if (!targetDir) return '';
     const buffer = readBlob(id);
     if (!buffer) return '';
     try {
-      const targetDir = path.join(root, WORKSPACE_UPLOADS_DIR);
       fs.mkdirSync(targetDir, {recursive: true, mode: 0o700});
       const target = path.join(targetDir, `${id}__${safeFileName(meta.name)}`);
       fs.writeFileSync(target, buffer, {mode: 0o600});
       writeMeta({...meta, placedPath: target, placedAt: now()});
+      if (previous && previous !== target && path.basename(path.dirname(previous)) === WORKSPACE_UPLOADS_DIR) {
+        try { fs.unlinkSync(previous); } catch { /* best effort legacy cleanup */ }
+      }
       return target;
     } catch (error) {
-      log(`workspace attachment placement failed: ${error?.message || error}`);
+      log(`project attachment placement failed: ${error?.message || error}`);
       return '';
     }
   }
@@ -210,9 +235,11 @@ export function createUploadStore({dir, now = Date.now, log = () => {}} = {}) {
   function removePlacedFile(meta) {
     const placed = String(meta?.placedPath || '');
     if (!placed) return;
-    // Never unlink arbitrary paths: only files under a managed
-    // .magpie-uploads directory are removed with their spool metadata.
-    if (path.basename(path.dirname(placed)) !== WORKSPACE_UPLOADS_DIR) return;
+    // Never unlink arbitrary paths: only files inside a managed uploads
+    // directory (new Cursor project folder or legacy .magpie-uploads) are
+    // removed together with their spool metadata.
+    const parentName = path.basename(path.dirname(placed));
+    if (parentName !== CURSOR_PROJECT_UPLOADS_DIR && parentName !== WORKSPACE_UPLOADS_DIR) return;
     try { fs.unlinkSync(placed); } catch { /* already gone */ }
   }
 

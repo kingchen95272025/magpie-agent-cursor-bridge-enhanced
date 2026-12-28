@@ -12,6 +12,8 @@ import {createExecutionServer} from '../control/execution-server.js';
 import {readExecutionTrace, readMessageImage} from '../control/execution.js';
 import {
   createUploadStore,
+  cursorProjectSlug,
+  cursorProjectUploadsDir,
   sniffImageMime,
   sanitizeAttachmentName,
   readUploadBody,
@@ -218,15 +220,20 @@ test('upload store cleanup expires unsent images, sent images and files on ttl',
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-upload-ws-'));
   t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-upload-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
   let clock = 1000;
-  const store = createUploadStore({dir, now: () => clock});
+  const store = createUploadStore({dir, homeDir: home, now: () => clock});
   const image = await store.saveFromRequest(fakeRequest(PNG_BYTES), {kind: 'image', name: 'a.png', width: 800, height: 600});
   const file = await store.saveFromRequest(fakeRequest(Buffer.from('hello')), {kind: 'file', name: 'note.txt'});
   assert.equal(store.readMeta(image.id).mime, 'image/png');
   assert.equal(store.readMeta(file.id).name, 'note.txt');
   const placed = store.placeInWorkspace(file.id, workspace);
-  assert.ok(placed.startsWith(path.join(workspace, '.magpie-uploads')));
+  const expectedDir = cursorProjectUploadsDir(workspace, home);
+  assert.ok(expectedDir.startsWith(path.join(home, '.cursor', 'projects', cursorProjectSlug(workspace), 'magpie-uploads')));
+  assert.ok(placed.startsWith(expectedDir));
   assert.ok(fs.existsSync(placed));
+  assert.equal(fs.existsSync(path.join(workspace, '.magpie-uploads')), false);
   assert.equal(store.placeInWorkspace(file.id, workspace), placed);
   store.markSent([image.id], {conversation: 'conv-1', messageId: 'm1', turnId: 't1', queued: false});
   store.markSent([file.id], {conversation: 'conv-1', messageId: 'm2', turnId: 't2', queued: false});
@@ -240,6 +247,32 @@ test('upload store cleanup expires unsent images, sent images and files on ttl',
   store.cleanup();
   assert.equal(store.readMeta(file.id), null);
   assert.equal(fs.existsSync(placed), false);
+});
+
+test('cursor project slug matches Cursor naming and migrates legacy placements', async (t) => {
+  assert.equal(cursorProjectSlug('/Users/demo/Code/hard-erp/erp.api.backed.domain'), 'Users-demo-Code-hard-erp-erp-api-backed-domain');
+  assert.equal(cursorProjectSlug('/Users/demo/.cache/magpie-verify'), 'Users-demo-cache-magpie-verify');
+  assert.equal(cursorProjectSlug('C:\\Users\\demo\\proj_1'), 'C-Users-demo-proj-1');
+  assert.equal(cursorProjectSlug('---'), '');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-upload-migrate-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-upload-home2-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-upload-ws2-'));
+  t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
+  const store = createUploadStore({dir, homeDir: home, now: () => 1000});
+  const file = await store.saveFromRequest(fakeRequest(Buffer.from('legacy')), {kind: 'file', name: 'old.txt'});
+  const legacyDir = path.join(workspace, '.magpie-uploads');
+  fs.mkdirSync(legacyDir, {recursive: true});
+  const legacyPath = path.join(legacyDir, `${file.id}__old.txt`);
+  fs.writeFileSync(legacyPath, 'legacy');
+  const meta = store.readMeta(file.id);
+  fs.writeFileSync(path.join(dir, `${file.id}.json`), JSON.stringify({...meta, placedPath: legacyPath, placedAt: 1000}));
+  const placed = store.placeInWorkspace(file.id, workspace);
+  assert.ok(placed.startsWith(cursorProjectUploadsDir(workspace, home)));
+  assert.ok(fs.existsSync(placed));
+  assert.equal(fs.existsSync(legacyPath), false);
 });
 
 test('attachments upload, fetch, delete and reject invalid payloads', {skip: SKIP}, async (t) => {
@@ -325,9 +358,10 @@ test('sending a message forwards images, inline text files and path notes to Age
   assert.match(args.text, /^看看这张图和文件/);
   assert.match(args.text, /\[附件\] 需求\.md、报告\.pdf/);
   assert.ok(!args.text.includes('本地路径：'));
-  // Uploaded files are placed inside the conversation workspace so the
-  // model's workspace-scoped tools can read them.
-  const placedDir = path.join(workspace, '.magpie-uploads');
+  // Uploaded files are placed under Cursor's per-project data folder
+  // (~/.cursor/projects/<slug(workspace)>/magpie-uploads), not inside the repo.
+  const placedDir = path.join(app.home, '.cursor', 'projects', cursorProjectSlug(workspace), 'magpie-uploads');
+  assert.equal(fs.existsSync(path.join(workspace, '.magpie-uploads')), false);
   const placedFiles = fs.readdirSync(placedDir).sort();
   assert.equal(placedFiles.length, 2);
   assert.ok(placedFiles.some((name) => name.startsWith(`${binaryFile.json.attachment.id}__`) && name.endsWith('报告.pdf')));
