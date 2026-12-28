@@ -524,6 +524,31 @@ export async function readExecutionProjectSessions(dbPath, {project = '', offset
   };
 }
 
+// Projects + active list + default main conversation, without reading any
+// conversation trace. The overview endpoint and its memo use this directly so
+// that a session switch no longer pays for a full project scan.
+export async function readExecutionOverview(dbPath, {limit = PROJECT_LIMIT_DEFAULT} = {}) {
+  if (!fs.existsSync(dbPath)) return {exists: false, selected: null, projects: [], active: [], allProjects: []};
+  let loaded;
+  try {
+    loaded = await loadMainProjects(dbPath);
+  } catch (error) {
+    if (isMissingSchema(error)) return {exists: true, selected: null, projects: [], active: [], allProjects: []};
+    throw error;
+  }
+  const cap = clampProjectLimit(limit);
+  const projects = loaded.map((project) => ({...project, sessions: project.sessions.slice(0, cap)}));
+  const active = [];
+  for (const project of loaded) {
+    for (const session of project.sessions) {
+      if (!session.running) continue;
+      active.push({...session, projectKey: project.key, projectName: project.name});
+    }
+  }
+  active.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+  return {exists: true, selected: pickDefaultMain(loaded) || null, projects, active, allProjects: loaded};
+}
+
 // ---------- main <-> subagent linking ----------
 // A Task subagent runs in its own conversation. Two links exist:
 //   1. the finished Task result starts with "Subagent name: ...\nSubagent ID:
@@ -1209,6 +1234,679 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     steps,
     live
   };
+}
+
+// ---------- per-conversation fingerprint / cheap live state ----------
+// The trace cache validates its entries against these rows instead of the
+// whole database file: sums (TEXT so 64-bit SQLite integers survive JSON),
+// status counts, row counts and the newest rowid/timestamps of every table
+// readExecutionTrace and its navigation depend on. tool_round_calls status is
+// included because pending tool rows drive the live "等待工具结果" state.
+export function conversationFingerprintSql(ids) {
+  const values = (Array.isArray(ids) ? ids : [])
+    .map((id) => String(id || '').trim())
+    .filter(validConversationId);
+  const unique = [...new Set(values)];
+  if (!unique.length) return '';
+  const base = 1700000000000;
+  const list = unique.map((id) => `(${quoteText(id)})`).join(', ');
+  return `WITH ids(id) AS (VALUES ${list})
+SELECT ids.id,
+  c.updated_at_ms AS conv_at, c.active_run_id AS conv_run,
+  (SELECT COUNT(*) FROM runs r WHERE r.conversation_id = ids.id) AS runs_n,
+  (SELECT CAST(COALESCE(SUM(r.updated_at_ms - ${base}), 0) AS TEXT) FROM runs r WHERE r.conversation_id = ids.id) AS runs_sum,
+  (SELECT COUNT(*) FROM runs r WHERE r.conversation_id = ids.id AND r.status = 'running') AS runs_running,
+  (SELECT COUNT(*) FROM tool_rounds tr JOIN runs r ON r.run_id = tr.run_id WHERE r.conversation_id = ids.id) AS rounds_n,
+  (SELECT CAST(COALESCE(SUM(tr.updated_at_ms - ${base}), 0) AS TEXT) FROM tool_rounds tr JOIN runs r ON r.run_id = tr.run_id WHERE r.conversation_id = ids.id) AS rounds_sum,
+  (SELECT COUNT(*) FROM tool_rounds tr JOIN runs r ON r.run_id = tr.run_id WHERE r.conversation_id = ids.id AND tr.status = 'pending') AS rounds_pending,
+  (SELECT COUNT(*) FROM tool_round_calls rc JOIN tool_rounds tr ON tr.round_id = rc.round_id JOIN runs r ON r.run_id = tr.run_id WHERE r.conversation_id = ids.id) AS calls_n,
+  (SELECT CAST(COALESCE(SUM(rc.completed_at_ms - ${base}), 0) AS TEXT) FROM tool_round_calls rc JOIN tool_rounds tr ON tr.round_id = rc.round_id JOIN runs r ON r.run_id = tr.run_id WHERE r.conversation_id = ids.id) AS calls_sum,
+  (SELECT COUNT(*) FROM tool_round_calls rc JOIN tool_rounds tr ON tr.round_id = rc.round_id JOIN runs r ON r.run_id = tr.run_id WHERE r.conversation_id = ids.id AND rc.status = 'pending') AS calls_pending,
+  (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = ids.id) AS msg_n,
+  (SELECT CAST(COALESCE(SUM(m.created_at_ms - ${base}), 0) AS TEXT) FROM messages m WHERE m.conversation_id = ids.id) AS msg_sum,
+  (SELECT COALESCE(MAX(m.rowid), 0) FROM messages m WHERE m.conversation_id = ids.id) AS msg_rowid,
+  (SELECT CAST(COALESCE(SUM(length(CAST(m.payload_json AS BLOB))), 0) AS TEXT) FROM messages m WHERE m.conversation_id = ids.id) AS msg_chars,
+  (SELECT COUNT(*) FROM llm_calls l WHERE l.conversation_id = ids.id) AS llm_n,
+  (SELECT CAST(COALESCE(SUM(COALESCE(l.finished_at_ms, l.created_at_ms) - ${base}), 0) AS TEXT) FROM llm_calls l WHERE l.conversation_id = ids.id) AS llm_sum,
+  (SELECT COUNT(*) FROM llm_calls l WHERE l.conversation_id = ids.id AND l.status = 'running') AS llm_running
+FROM ids LEFT JOIN conversations c ON c.conversation_id = ids.id
+ORDER BY ids.id;`;
+}
+
+export async function readConversationFingerprints(dbPath, conversationIds) {
+  const sql = conversationFingerprintSql(conversationIds);
+  if (!sql || !fs.existsSync(dbPath)) return [];
+  return query(dbPath, sql);
+}
+
+export function fingerprintRevision(rows, modelConfigsSignature = '') {
+  const sorted = (Array.isArray(rows) ? rows : []).slice().sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
+  return createHash('sha1').update(JSON.stringify({rows: sorted, configs: String(modelConfigsSignature || '')})).digest('hex').slice(0, 24);
+}
+
+// Global conversation signature used only for "unstable" cache entries
+// (unresolved Task subagents / subagents without a known parent) where a new
+// child conversation can appear without touching the parent's rows. It is a
+// cheap aggregate (measured ~0.01s), unlike the 0.84s Task-candidate scan.
+export async function readGlobalConversationsSignature(dbPath) {
+  if (!fs.existsSync(dbPath)) return '';
+  try {
+    const rows = await query(dbPath, `SELECT COUNT(*) AS n,
+      CAST(COALESCE(SUM(updated_at_ms - 1700000000000), 0) AS TEXT) AS sum_at,
+      COALESCE(MAX(updated_at_ms), 0) AS max_at,
+      COALESCE(MAX(rowid), 0) AS max_rowid
+      FROM conversations;`);
+    return JSON.stringify(rows[0] || {});
+  } catch {
+    return '';
+  }
+}
+
+export async function readModelConfigsSignature(dbPath) {
+  try {
+    const rows = await readModelConfigs(dbPath);
+    return createHash('sha1').update(JSON.stringify(rows)).digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+// Lightweight live indicator used by /live when no trace cache entry exists
+// (or the cached entry is stale). Mirrors readExecutionTrace's live derivation
+// so both endpoints return the exact same shape.
+export async function readExecutionLiveState(dbPath, conversationId) {
+  if (!validConversationId(conversationId) || !fs.existsSync(dbPath)) return {state: 'idle'};
+  const q = quoteText(conversationId);
+  const [runningCalls, pendingRows, runningRuns] = await Promise.all([
+    query(dbPath, `SELECT call_id, run_id, model_id, display_name, created_at_ms FROM llm_calls
+      WHERE conversation_id = ${q} AND status = 'running' ORDER BY created_at_ms, call_id;`),
+    query(dbPath, `SELECT tr.round_id, tr.run_id, tr.created_at_ms, tr.updated_at_ms, rc.call_id, rc.name, rc.status AS call_status
+      FROM tool_rounds tr JOIN runs r ON r.run_id = tr.run_id
+      LEFT JOIN tool_round_calls rc ON rc.round_id = tr.round_id
+      WHERE r.conversation_id = ${q} AND tr.status = 'pending'
+      ORDER BY tr.created_at_ms, tr.round_id, rc.call_index;`),
+    query(dbPath, `SELECT run_id, updated_at_ms FROM runs WHERE conversation_id = ${q} AND status = 'running'
+      ORDER BY updated_at_ms DESC LIMIT 1;`)
+  ]);
+  const runningCall = runningCalls[runningCalls.length - 1] || null;
+  if (runningCall) {
+    return {
+      state: 'model',
+      label: '模型生成中',
+      model: String(runningCall.display_name || runningCall.model_id || ''),
+      callId: String(runningCall.call_id || ''),
+      runId: String(runningCall.run_id || ''),
+      startedAt: Number(runningCall.created_at_ms) || 0
+    };
+  }
+  const rounds = [];
+  const byRound = new Map();
+  for (const row of pendingRows) {
+    const id = String(row.round_id || '');
+    let round = byRound.get(id);
+    if (!round) {
+      round = {
+        roundId: id,
+        runId: String(row.run_id || ''),
+        at: Number(row.created_at_ms) || 0,
+        updatedAt: Number(row.updated_at_ms) || 0,
+        pending: []
+      };
+      byRound.set(id, round);
+      rounds.push(round);
+    }
+    if (String(row.call_status || '') === 'pending') {
+      round.pending.push({callId: String(row.call_id || ''), name: String(row.name || '')});
+    }
+  }
+  rounds.sort((a, b) => b.at - a.at || a.roundId.localeCompare(b.roundId));
+  for (const round of rounds) {
+    if (!round.pending.length) continue;
+    return {
+      state: 'tool',
+      label: '等待客户端返回工具结果',
+      names: round.pending.map((call) => call.name),
+      callIds: round.pending.map((call) => call.callId),
+      runId: round.runId,
+      startedAt: round.at,
+      roundId: round.roundId
+    };
+  }
+  if (rounds.length) {
+    const round = rounds[0];
+    return {state: 'waiting', label: '等待客户端响应', runId: round.runId, startedAt: round.updatedAt, roundId: round.roundId};
+  }
+  const runningRun = runningRuns[0] || null;
+  if (runningRun) {
+    return {state: 'waiting', label: '等待客户端响应', runId: String(runningRun.run_id || ''), startedAt: Number(runningRun.updated_at_ms) || 0};
+  }
+  return {state: 'idle'};
+}
+
+export async function conversationExists(dbPath, conversationId) {
+  if (!validConversationId(conversationId) || !fs.existsSync(dbPath)) return false;
+  const rows = await query(dbPath, `SELECT 1 AS ok FROM conversations WHERE conversation_id = ${quoteText(conversationId)} LIMIT 1;`);
+  return rows.length > 0;
+}
+
+// ---------- P1: lightweight trace, window slicing, on-demand call details ----------
+const LIGHT_TEXT_KEEP = 2048;
+const WINDOW_DEFAULT_ROUNDS = 24;
+const WINDOW_DEFAULT_MAX_STEPS = 240;
+const STEP_ID_SAFE = /^[^\u0000-\u001f\u007f]{1,200}$/;
+
+export function validStepId(value) {
+  return STEP_ID_SAFE.test(String(value ?? '').trim());
+}
+
+function splitDiffLines(text) {
+  const normalized = String(text ?? '').replace(/\r\n/g, '\n');
+  if (!normalized) return [];
+  const lines = normalized.split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+
+function lcsDiffRows(oldLines, newLines, oldOffset = 0, newOffset = 0) {
+  const n = oldLines.length;
+  const m = newLines.length;
+  if (!n) return newLines.map((text, j) => ({type: 'add', text, oldNum: null, newNum: newOffset + j + 1, oldIndex: null, newIndex: newOffset + j}));
+  if (!m) return oldLines.map((text, i) => ({type: 'del', text, oldNum: oldOffset + i + 1, newNum: null, oldIndex: oldOffset + i, newIndex: null}));
+  const table = Array.from({length: n + 1}, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      table[i][j] = oldLines[i] === newLines[j]
+        ? table[i + 1][j + 1] + 1
+        : Math.max(table[i + 1][j], table[i][j + 1]);
+    }
+  }
+  const rows = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (oldLines[i] === newLines[j]) {
+      rows.push({type: 'same', text: oldLines[i], oldNum: oldOffset + i + 1, newNum: newOffset + j + 1, oldIndex: oldOffset + i, newIndex: newOffset + j});
+      i += 1;
+      j += 1;
+    } else if (table[i + 1][j] >= table[i][j + 1]) {
+      rows.push({type: 'del', text: oldLines[i], oldNum: oldOffset + i + 1, newNum: null, oldIndex: oldOffset + i, newIndex: null});
+      i += 1;
+    } else {
+      rows.push({type: 'add', text: newLines[j], oldNum: null, newNum: newOffset + j + 1, oldIndex: null, newIndex: newOffset + j});
+      j += 1;
+    }
+  }
+  while (i < n) {
+    rows.push({type: 'del', text: oldLines[i], oldNum: oldOffset + i + 1, newNum: null, oldIndex: oldOffset + i, newIndex: null});
+    i += 1;
+  }
+  while (j < m) {
+    rows.push({type: 'add', text: newLines[j], oldNum: null, newNum: newOffset + j + 1, oldIndex: null, newIndex: newOffset + j});
+    j += 1;
+  }
+  return rows;
+}
+
+function computeDiffRows(oldText, newText) {
+  const oldLines = splitDiffLines(oldText);
+  const newLines = splitDiffLines(newText);
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix
+    && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) suffix += 1;
+  const rows = [];
+  for (let i = 0; i < prefix; i += 1) {
+    rows.push({type: 'same', text: oldLines[i], oldNum: i + 1, newNum: i + 1, oldIndex: i, newIndex: i});
+  }
+  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
+  const newMid = newLines.slice(prefix, newLines.length - suffix);
+  if (oldMid.length * newMid.length <= 2000000) {
+    rows.push(...lcsDiffRows(oldMid, newMid, prefix, prefix));
+  } else {
+    for (let i = 0; i < oldMid.length; i += 1) {
+      rows.push({type: 'del', text: oldMid[i], oldNum: prefix + i + 1, newNum: null, oldIndex: prefix + i, newIndex: null});
+    }
+    for (let j = 0; j < newMid.length; j += 1) {
+      rows.push({type: 'add', text: newMid[j], oldNum: null, newNum: prefix + j + 1, oldIndex: null, newIndex: prefix + j});
+    }
+  }
+  for (let i = 0; i < suffix; i += 1) {
+    const oldIndex = oldLines.length - suffix + i;
+    const newIndex = newLines.length - suffix + i;
+    rows.push({type: 'same', text: oldLines[oldIndex], oldNum: oldIndex + 1, newNum: newIndex + 1, oldIndex, newIndex});
+  }
+  return rows;
+}
+
+function diffStats(rows) {
+  let added = 0;
+  let removed = 0;
+  for (const row of rows || []) {
+    if (row.type === 'add') added += 1;
+    else if (row.type === 'del') removed += 1;
+  }
+  return {added, removed};
+}
+
+function applyReplacement(text, oldText, newText, replaceAll) {
+  if (!oldText) return null;
+  const index = text.indexOf(oldText);
+  if (index < 0) return null;
+  if (replaceAll) return text.split(oldText).join(newText);
+  return text.slice(0, index) + newText + text.slice(index + oldText.length);
+}
+
+function serverCallKey(round, call) {
+  return `tool:${round.id}:${call.id || call.index}`;
+}
+
+function firstNonEmptyLineText(text) {
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (line.trim()) return line.trim();
+  }
+  return '';
+}
+
+function parseJsonArraySafe(raw) {
+  try {
+    const value = JSON.parse(raw || '[]');
+    return Array.isArray(value) ? value : [];
+  } catch { return []; }
+}
+
+function parseArgsObject(call) {
+  try {
+    const parsed = JSON.parse(call?.args?.text || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+function roundDetailHash(round) {
+  return createHash('sha1').update(JSON.stringify({
+    updatedAt: round.updatedAt || round.at || 0,
+    status: round.status || '',
+    thinking: [Number(round.thinking?.length) || 0, Boolean(round.thinking?.truncated)],
+    text: [Number(round.text?.length) || 0, Boolean(round.text?.truncated)]
+  })).digest('hex').slice(0, 16);
+}
+
+function callDetailHash(round, call) {
+  const fields = call.fields || {};
+  const fieldLens = {};
+  for (const key of Object.keys(fields).sort()) {
+    const value = fields[key];
+    if (value && typeof value === 'object' && typeof value.text === 'string') {
+      fieldLens[key] = [Number.isFinite(Number(value.length)) ? Number(value.length) : value.text.length, Boolean(value.truncated)];
+    } else if (typeof value === 'string') {
+      fieldLens[key] = [value.length, false];
+    }
+  }
+  return createHash('sha1').update(JSON.stringify({
+    updatedAt: round.updatedAt || round.at || 0,
+    status: call.status || '',
+    completedAt: call.completedAt ?? null,
+    args: [Number.isFinite(Number(call.args?.length)) ? Number(call.args.length) : 0, Boolean(call.args?.truncated)],
+    result: [Number.isFinite(Number(call.result?.length)) ? Number(call.result.length) : 0, Boolean(call.result?.truncated), Boolean(call.result?.isError)],
+    fields: fieldLens
+  })).digest('hex').slice(0, 16);
+}
+
+function traceFileChanges(trace) {
+  const changes = new Map();
+  const snapshots = new Map();
+  for (const step of trace?.steps || []) {
+    if (step.kind !== 'round') continue;
+    for (const call of step.calls || []) {
+      const key = serverCallKey(step, call);
+      const fields = call.fields || {};
+      const path = String(fields.path || '').trim();
+      if (!path) continue;
+      const pending = call.status === 'pending';
+      const isError = Boolean(call.result?.isError) || call.status === 'error';
+      const success = !pending && !isError;
+      if (call.name === 'Read') {
+        if (success && !fields.offset && !fields.limit && !call.result?.truncated) {
+          snapshots.set(path, {text: call.result?.text || '', truncated: false});
+        }
+        continue;
+      }
+      if (call.name === 'Write') {
+        const after = fields.contents?.text || '';
+        const afterTruncated = Boolean(fields.contents?.truncated);
+        const snapshot = snapshots.get(path);
+        const knownBefore = Boolean(snapshot && !snapshot.truncated);
+        const before = knownBefore ? snapshot.text : '';
+        const rows = computeDiffRows(before, after);
+        const counts = diffStats(rows);
+        const totalLines = Math.max(splitDiffLines(after).length, Number(fields.contentsLines) || 0);
+        changes.set(key, {
+          kind: 'Write', path, knownBefore, fullKnown: knownBefore,
+          before, after, oldText: '', newText: '', replaceAll: false,
+          beforeTruncated: false, afterTruncated,
+          added: knownBefore ? counts.added : totalLines,
+          removed: knownBefore ? counts.removed : 0
+        });
+        if (success && !afterTruncated) snapshots.set(path, {text: after, truncated: false});
+        continue;
+      }
+      if (call.name === 'StrReplace') {
+        const oldText = fields.oldString?.text || '';
+        const newText = fields.newString?.text || '';
+        const replaceAll = Boolean(fields.replaceAll);
+        const snapshot = snapshots.get(path);
+        const knownBefore = Boolean(snapshot && !snapshot.truncated);
+        const beforeFull = knownBefore ? snapshot.text : null;
+        const afterFull = beforeFull !== null ? applyReplacement(beforeFull, oldText, newText, replaceAll) : null;
+        const fullKnown = beforeFull !== null && afterFull !== null;
+        const beforeForDiff = fullKnown ? beforeFull : oldText;
+        const afterForDiff = fullKnown ? afterFull : newText;
+        const counts = diffStats(computeDiffRows(beforeForDiff, afterForDiff));
+        changes.set(key, {
+          kind: 'StrReplace', path, knownBefore, fullKnown,
+          before: beforeFull, after: afterFull, oldText, newText, replaceAll,
+          beforeTruncated: Boolean(fields.oldString?.truncated || fields.newString?.truncated),
+          afterTruncated: false,
+          added: counts.added, removed: counts.removed
+        });
+        if (success && afterFull !== null && !fields.oldString?.truncated && !fields.newString?.truncated) {
+          snapshots.set(path, {text: afterFull, truncated: false});
+        }
+        continue;
+      }
+      if (call.name === 'Delete') {
+        const snapshot = snapshots.get(path);
+        changes.set(key, {
+          kind: 'Delete', path, knownBefore: Boolean(snapshot), fullKnown: Boolean(snapshot),
+          before: snapshot?.text || '', after: '', oldText: '', newText: '', replaceAll: false,
+          beforeTruncated: false, afterTruncated: false, added: 0, removed: 0
+        });
+        if (success) snapshots.delete(path);
+      }
+    }
+  }
+  return changes;
+}
+
+function lightenFields(fields) {
+  const out = {};
+  const meta = {};
+  for (const [key, value] of Object.entries(fields || {})) {
+    if (value && typeof value === 'object' && typeof value.text === 'string') {
+      const text = value.text;
+      const length = Number.isFinite(Number(value.length)) ? Number(value.length) : text.length;
+      const truncated = Boolean(value.truncated);
+      const deferred = text.length > LIGHT_TEXT_KEEP;
+      meta[key] = {length, truncated, deferred};
+      out[key] = deferred ? {text: '', truncated, length, deferred: true} : {...value};
+    } else if (typeof value === 'string') {
+      const deferred = value.length > LIGHT_TEXT_KEEP;
+      meta[key] = {length: value.length, truncated: false, deferred};
+      out[key] = deferred ? '' : value;
+    } else {
+      out[key] = value;
+    }
+  }
+  return {fields: out, fieldMeta: meta};
+}
+
+function buildCallPreview(call, fields) {
+  const resultText = String(call.result?.text || '');
+  const parsedArgs = parseArgsObject(call);
+  let questions = parseJsonArraySafe(fields.questionsRaw || '');
+  if (!questions.length && Array.isArray(parsedArgs.questions)) questions = parsedArgs.questions;
+  const questionText = (question) => String(question?.prompt || question?.question || question?.title || question?.id || '');
+  let todos = parseJsonArraySafe(fields.todosRaw || '');
+  if (!todos.length && Array.isArray(parsedArgs.todos)) todos = parsedArgs.todos;
+  const targetScope = parsedArgs.target && typeof parsedArgs.target === 'object' ? String(parsedArgs.target.scope || '') : '';
+  const rawStamp = /is:\s*(.+)$/m.exec(resultText)?.[1]?.trim() || '';
+  const datetimeStamp = rawStamp ? rawStamp.replace('T', ' ').split('.')[0].slice(0, 19) : '';
+  const finalSummary = fields.finalSummary;
+  return {
+    commandHead: cleanLine(firstNonEmptyLineText(fields.command?.text || ''), 200),
+    queryHead: cleanLine(fields.query || '', 200),
+    sqlHead: cleanLine(fields.sql?.text || fields.query || '', 200),
+    firstQuestion: questionText(questions[0]),
+    resultLines: splitDiffLines(resultText).length,
+    resultHead: cleanLine(firstNonEmptyLineText(resultText), 200),
+    resultCancelled: /cancelled/i.test(resultText),
+    todos: {
+      total: todos.length,
+      completed: todos.filter((item) => item?.status === 'completed').length,
+      active: todos.filter((item) => item?.status === 'in_progress').length,
+      waiting: todos.filter((item) => item?.status && item.status !== 'completed' && item.status !== 'in_progress').length
+    },
+    targetScope,
+    datetimeStamp,
+    finalSummaryLength: Number(finalSummary?.length) || String(finalSummary?.text || '').length,
+    finalSummaryTruncated: Boolean(finalSummary?.truncated)
+  };
+}
+
+function fieldLength(field) {
+  return Number.isFinite(Number(field?.length)) ? Number(field.length) : String(field?.text || '').length;
+}
+
+export function lightenTrace(fullTrace) {
+  const fileChanges = traceFileChanges(fullTrace);
+  const steps = [];
+  for (const step of fullTrace?.steps || []) {
+    if (step.kind !== 'round') {
+      steps.push({...step});
+      continue;
+    }
+    const thinkingLength = fieldLength(step.thinking);
+    const thinking = {
+      text: '',
+      truncated: Boolean(step.thinking?.truncated),
+      length: thinkingLength,
+      deferred: thinkingLength > 0
+    };
+    const calls = (step.calls || []).map((call) => {
+      const originalFields = call.fields || {};
+      const {fields, fieldMeta} = lightenFields(originalFields);
+      const rawChange = fileChanges.get(serverCallKey(step, call)) || null;
+      const change = rawChange ? {
+        kind: rawChange.kind,
+        path: rawChange.path,
+        knownBefore: rawChange.knownBefore,
+        fullKnown: rawChange.fullKnown,
+        beforeTruncated: rawChange.beforeTruncated,
+        afterTruncated: rawChange.afterTruncated,
+        added: rawChange.added,
+        removed: rawChange.removed
+      } : null;
+      return {
+        index: call.index,
+        id: call.id,
+        name: call.name,
+        summary: call.summary,
+        status: call.status,
+        completedAt: call.completedAt,
+        durationMs: call.durationMs,
+        args: {length: fieldLength(call.args), truncated: Boolean(call.args?.truncated), deferred: true},
+        result: {
+          isError: Boolean(call.result?.isError),
+          length: fieldLength(call.result),
+          truncated: Boolean(call.result?.truncated),
+          deferred: true
+        },
+        fields,
+        fieldMeta,
+        preview: buildCallPreview(call, originalFields),
+        change,
+        subagent: call.subagent || null,
+        detailKey: `call:${encodeURIComponent(step.id)}:${call.index}`,
+        detailHash: callDetailHash(step, call)
+      };
+    });
+    steps.push({
+      kind: 'round',
+      id: step.id,
+      runId: step.runId,
+      index: step.index,
+      at: step.at,
+      updatedAt: step.updatedAt,
+      status: step.status,
+      modelCallId: step.modelCallId,
+      llm: step.llm || null,
+      thinking,
+      text: step.text ? {...step.text} : step.text,
+      calls,
+      detailKey: `round:${encodeURIComponent(step.id)}`,
+      detailHash: roundDetailHash(step)
+    });
+  }
+  return {
+    trace: {...fullTrace, detailMode: 'lazy', steps},
+    fileChanges
+  };
+}
+
+function stepCompare(a, b) {
+  const atDiff = (Number(a.at) || 0) - (Number(b.at) || 0);
+  if (atDiff) return atDiff;
+  if (a.kind !== b.kind) return a.kind === 'user' ? -1 : 1;
+  return String(a.id || '').localeCompare(String(b.id || ''));
+}
+
+function encodeWindowCursor(conversationId, step) {
+  return Buffer.from(JSON.stringify({
+    v: 1,
+    conversationId,
+    at: Number(step.at) || 0,
+    kind: step.kind,
+    id: String(step.id || '')
+  })).toString('base64url');
+}
+
+function decodeWindowCursor(raw) {
+  try {
+    const parsed = JSON.parse(Buffer.from(String(raw || ''), 'base64url').toString('utf8'));
+    if (!parsed || parsed.v !== 1) return null;
+    if (!parsed.conversationId || !parsed.kind || !parsed.id) return null;
+    return parsed;
+  } catch { return null; }
+}
+
+export function sliceTraceWindow(lightTrace, {conversationId = '', before = '', minRounds = WINDOW_DEFAULT_ROUNDS, maxSteps = WINDOW_DEFAULT_MAX_STEPS} = {}) {
+  const rawSteps = Array.isArray(lightTrace?.steps) ? lightTrace.steps : [];
+  const steps = rawSteps.slice().sort(stepCompare);
+  const totalRounds = steps.filter((step) => step.kind === 'round').length;
+  const roundsTarget = Math.min(100, Math.max(1, Math.floor(Number(minRounds) || WINDOW_DEFAULT_ROUNDS)));
+  const stepsCap = Math.min(1000, Math.max(10, Math.floor(Number(maxSteps) || WINDOW_DEFAULT_MAX_STEPS)));
+  let cursorMissed = false;
+  let endExclusive = steps.length;
+  const beforeRaw = String(before || '').trim();
+  if (beforeRaw) {
+    const decoded = decodeWindowCursor(beforeRaw);
+    if (!decoded || String(decoded.conversationId) !== String(conversationId)) {
+      cursorMissed = true;
+    } else {
+      const anchor = steps.findIndex((step) => step.kind === decoded.kind && String(step.id) === String(decoded.id));
+      if (anchor < 0) cursorMissed = true;
+      else endExclusive = anchor;
+    }
+  }
+  let start = endExclusive;
+  let rounds = 0;
+  let taken = 0;
+  for (let i = endExclusive - 1; i >= 0; i -= 1) {
+    start = i;
+    taken += 1;
+    if (steps[i].kind === 'round') rounds += 1;
+    if (taken >= stepsCap) break;
+    if (rounds >= roundsTarget) break;
+  }
+  if (start > 0 && start < steps.length && steps[start].kind !== 'user') start -= 1;
+  const windowSteps = steps.slice(start, endExclusive);
+  const hasMore = start > 0;
+  const oldestCursor = hasMore ? encodeWindowCursor(conversationId, steps[start]) : null;
+  return {
+    steps: windowSteps,
+    window: {
+      hasMore,
+      oldestCursor,
+      loadedSteps: windowSteps.length,
+      totalSteps: steps.length,
+      totalRounds,
+      minRounds: roundsTarget,
+      maxSteps: stepsCap,
+      cursorMissed
+    }
+  };
+}
+
+export function traceCallDetail(fullTrace, fileChanges, {roundId, index = null, callId = ''} = {}) {
+  const steps = Array.isArray(fullTrace?.steps) ? fullTrace.steps : [];
+  const round = steps.find((step) => step.kind === 'round' && String(step.id) === String(roundId));
+  if (!round) return null;
+  if (index === null || index === undefined) {
+    const thinkingText = String(round.thinking?.text || '');
+    return {
+      round: String(round.id),
+      index: null,
+      call: '',
+      detailHash: roundDetailHash(round),
+      thinking: {
+        text: thinkingText,
+        truncated: Boolean(round.thinking?.truncated),
+        length: Number.isFinite(Number(round.thinking?.length)) ? Number(round.thinking.length) : thinkingText.length
+      },
+      args: null,
+      fields: null,
+      result: null,
+      change: null
+    };
+  }
+  const call = (round.calls || []).find((item) => Number(item.index) === Number(index));
+  if (!call) return null;
+  if (callId && String(call.id || '') !== String(callId)) return null;
+  const raw = fileChanges instanceof Map ? fileChanges.get(serverCallKey(round, call)) : null;
+  const change = raw ? {
+    kind: raw.kind,
+    path: raw.path,
+    knownBefore: raw.knownBefore,
+    fullKnown: raw.fullKnown,
+    beforeTruncated: raw.beforeTruncated,
+    afterTruncated: raw.afterTruncated,
+    added: raw.added,
+    removed: raw.removed,
+    replaceAll: Boolean(raw.replaceAll),
+    before: raw.before ?? null,
+    after: raw.after ?? null,
+    oldText: raw.oldText ?? '',
+    newText: raw.newText ?? ''
+  } : null;
+  const argsText = String(call.args?.text || '');
+  const resultText = String(call.result?.text || '');
+  return {
+    round: String(round.id),
+    index: Number(call.index),
+    call: String(call.id || ''),
+    detailHash: callDetailHash(round, call),
+    thinking: null,
+    args: {
+      text: argsText,
+      truncated: Boolean(call.args?.truncated),
+      length: Number.isFinite(Number(call.args?.length)) ? Number(call.args.length) : argsText.length
+    },
+    fields: call.fields || {},
+    result: {
+      text: resultText,
+      truncated: Boolean(call.result?.truncated),
+      length: Number.isFinite(Number(call.result?.length)) ? Number(call.result.length) : resultText.length,
+      isError: Boolean(call.result?.isError)
+    },
+    change
+  };
+}
+
+export function mergeTraceSteps(existingSteps, incomingSteps) {
+  const map = new Map();
+  for (const step of existingSteps || []) map.set(`${step.kind}\u0000${step.id}`, step);
+  for (const step of incomingSteps || []) map.set(`${step.kind}\u0000${step.id}`, step);
+  return [...map.values()].sort(stepCompare);
 }
 
 export async function deleteExecutionConversations(dbPath, conversationIds) {

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.57（引擎 0.2.72 不变：远程控制页性能与实时性整改，接口拆分 + 分窗懒加载 + SSE 推送）
+
+- **服务端接口拆分与缓存（P0）**：新增 `GET /api/execution/overview`（概览/列表/活跃会话，`etag` 未变返回 `unchanged`）、`GET /api/execution/trace`（按会话 `etag`、`revision`）、`GET /api/execution/live`（轻量实时状态/交互/队列）；旧 `/api/execution/state` 兼容壳保留一个次版本；会话级 LRU 缓存 + 会话指纹（COUNT/SUM(TEXT)/状态计数/rowid/`msg_chars`/关联父子代理/全局签名/stat 门控/single-flight）、`/sessions` 复用 overview memo、队列写操作即时失效缓存、响应 gzip（>1KB）与静态资源 ETag/304。
+- **前端首帧、缓存与增量渲染（P0）**：会话级数据/滚动/折叠/草稿缓存，已访问会话切换同步无骨架；`applyEnvelope`、`ensureToken({force})` 单飞换 token、`apiFetch` 401/403 重试；overview/live/trace 独立循环与退避、`refreshNow` 一次性刷新；keyed timeline patch 复用步骤节点、渲染签名守卫、显式滚动容器与每会话滚动恢复、隐藏页保护、重复 watch 失败日志退避/去重、`rpcCall` 共享 http2 连接池。
+- **Trace 轻量化与懒加载（P1）**：`lightenTrace` 延迟大字段（`LIGHT_TEXT_KEEP=2048`）并下发 `fieldMeta/preview/change/detailHash/detailKey/subagent`；`/trace` 返回最近 `minRounds=24`、`maxSteps=240` 的窗口（游标分页、`cursorMissed`）；新增 `GET /api/execution/call` 按 `round/index/call` 懒加载步骤详情与 diff；前端“加载更早”（滚动锚点、focus 自动翻页、失败重试）、卡片摘要使用轻量字段、正文与全屏查看走 `/call` 详情（占位/错误重试/缓存）。
+- **SSE 实时推送与回退（P1.5）**：
+  - 新增 `GET /api/execution/stream`（`fetch + ReadableStream + TOKEN 头`，不使用 EventSource、token 不进 URL）：握手即发 `hello`（不等待 RPC/完整 trace），事件 `hello/live/trace-changed/settings-changed/ping/error`（每连接 `seq` 单调递增）；`streamHub` 共享 25s 心跳（每 tick 重验 Host/Origin/armed/remoteUrl/token/Cookie/plain-key/最新 TOTP）、2s 队列调度、DB 目录 `fs.watch` + 2.5s stat 兜底/去抖（dirty 只算 `ensureRevision`，不构建完整 trace）、共享 agent-host `subscribe`（交互去抖推送）、背压（每类保留最新快照、256KB/10s 断开）、每客户端桶 6/全局 64 限额（429 `too_many_streams` 不记认证失败）、12h 绝对寿命、`res.on('close')` 唯一清理、包装 `server.close` 先关闭全部流；设置变更广播 `settings-changed`。
+  - 前端 `state.stream` 状态机：完整 SSE 帧解析（`\r\n`/`\r`/`\n`、注释、多行 data、UTF-8 跨块、256KB buffer）、首帧 12s/稳态 60s 看门狗、`seq`/generation 去重、`trace-changed` single-flight + `pendingTraceRevision`、退避 1s→30s、连续 3 次失败回退 1s `/live` 轮询并在恢复后对齐、401/403 单飞换 token、429 不进登录门、`offline/online/visibilitychange/pagehide/pageshow` 暂停与恢复、切换会话重建流、`?stream=0` / localStorage 回滚开关；退出登录先 abort 流。
+- **Cloudflare 隧道缓存破坏**：实测隧道对 `.js/.css` 下发 `cache-control: max-age=14400`；页面引用 `execution.css` / `execution-ui.js` 增加 `?v=<version>-<size>-<mtime>` 指纹查询串，发版后旧浏览器缓存立即失效并加载新前端。
+- **验证**：`npm test` 672 项、643 通过 / 0 失败 / 29 Windows 跳过（新增 SSE 服务端/鉴权限额/心跳撤销/绝对寿命/pending/关闭清理、agent-host subscribe、前端 SSE 静态约束、静态资源指纹断言）；本机安装 `0.3.56-k7eZO4` 后经 `https://tunnel-1.230350.xyz` 真机验证：SSE 握手 49ms 收到 `hello`、初始 `live` 正常，真实发送消息实时更新（steps 4→6、无骨架、无报错），25s 心跳连续 >100 秒存活，cloudflared QUIC 闪断后客户端 1 秒内自动重连，离线/在线恢复、移动端 390×844、长会话 31→59 步加载更早、全屏详情懒加载、`?stream=0` 1s 轮询回退均通过。
+- 版本号升至 0.3.57（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.56（引擎 0.2.72 不变：远程控制页新增对话密度设置与捏合缩放比例提示，「显示设置」改名「设置」）
 
 - **对话密度（参考 Cursor 的 Conversation Density）**：远程控制页设置弹层新增「对话密度」三档「精简 / 平衡 / 详细」（新设置项 `conversationDensity`，默认 `balanced`；服务端按 key 持久化并多端同步，localStorage 首屏缓存 `bridge-execution-density`；严格校验三值之一，非法值 400，migrate 采纳首次设备本地值且不覆盖已有服务端值）：

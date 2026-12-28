@@ -217,6 +217,18 @@
   function resetFoldStateForDensity() {
     state.foldOverrides.clear();
     state.foldReset = true;
+    const entries = state.caches?.conversations;
+    if (entries) {
+      for (const entry of entries.values()) {
+        entry.ui.foldOverrides.clear();
+        entry.ui.foldsOpen = new Set();
+        entry.ui.foldReset = true;
+      }
+    }
+    resetTimelineState();
+    const timeline = $('timeline');
+    if (timeline) timeline.textContent = '';
+    state._forceTimeline = true;
   }
 
   // 用户在设置里切换档位：本地立即生效并重渲染当前会话详情，sync=true 再同步服务端。
@@ -957,7 +969,41 @@
     settingsFetching: false,
     settingsQueued: false,
     settingsMigrated: false,
-    pendingNewSessionPrefs: null
+    pendingNewSessionPrefs: null,
+    mode: null,
+    activeUiId: '',
+    caches: {
+      overview: {data: null, etag: '', at: 0},
+      conversations: new Map()
+    },
+    // P1.5 SSE 状态机：首帧/看门狗、seq 去重、退避重连与 1s /live 回退轮询。
+    stream: {
+      enabled: false,
+      localDisabled: false,
+      status: 'idle',
+      generation: 0,
+      attempt: 0,
+      conversationId: '',
+      controller: null,
+      reader: null,
+      decoder: null,
+      buffer: '',
+      lastSeq: -1,
+      helloSeen: false,
+      failures: 0,
+      retryDelayMs: 1000,
+      retryTimer: null,
+      watchdogTimer: null,
+      firstFrameTimer: null,
+      pendingTraceRevision: '',
+      pendingTraceRevisionId: '',
+      authRetried: false,
+      fallbackActive: false
+    },
+    _renderedTrace: null,
+    _renderedConversationId: '',
+    _restoreScroll: null,
+    _forceTimeline: false
   };
 
   // ---------- access session: input gate → POST /api/execution/auth → in-memory token ----------
@@ -1102,6 +1148,7 @@
   // the access gate is shown again (the remembered mode is kept; a key or a
   // fresh dynamic code signs the device back in).
   async function logoutConnection() {
+    pauseAllLoops();
     try {
       await fetch(apiPath('api/execution/auth/logout'), {method: 'POST', headers: authHeaders(), cache: 'no-store'});
     } catch { /* reload anyway so a stale session still lands on the gate */ }
@@ -1133,7 +1180,7 @@
 
   function noteAccessRequired() {
     state.awaitingAccess = true;
-    clearTimeout(state.pollTimer);
+    pauseAllLoops();
     // The visible gate owns the screen (login in progress): never reset the
     // user's mode or forget the key the code belongs to.
     const gate = $('accessGate');
@@ -1268,7 +1315,7 @@
       resetAccessFlow();
       hideAccessGate();
       setAccessNote('');
-      poll();
+      resumeAllLoops();
     } catch (error) {
       handleAccessError(error, {submittedKey: keyValue});
     } finally {
@@ -1288,7 +1335,7 @@
       resetAccessFlow();
       hideAccessGate();
       state.awaitingAccess = false;
-      poll();
+      resumeAllLoops();
     } catch (error) {
       const status = Number(error?.status) || 0;
       if (String(error?.code || '') === 'totp_required') {
@@ -1315,113 +1362,1446 @@
     }
   }
 
-  // ---------- fetching / polling ----------
-  async function fetchState() {
-    const params = new URLSearchParams();
-    if (!state.follow && state.conversation) params.set('conversation', state.conversation);
-    if (state.etag) params.set('etag', state.etag);
-    const query = params.toString();
-    const response = await fetch(apiPath('api/execution/state') + (query ? `?${query}` : ''), {
-      headers: authHeaders(),
-      cache: 'no-store'
-    });
-    let data = null;
-    try { data = await response.json(); } catch { /* handled below */ }
-    if (response.status === 401) {
-      const error = new Error(data?.error || '需要连接密钥');
-      error.status = 401;
-      throw error;
+  // ---------- session-scoped caches, auth gate and split polling (P0) ----------
+  // Three resources replace the single /state snapshot: overview (list +
+  // default main), trace (current conversation, etag per conversation) and
+  // live (interactions + queue + live pill + traceRevision). Entries are kept
+  // per conversation so switching between visited conversations renders from
+  // cache immediately and every response is cached by etag.
+  const OVERVIEW_VISIBLE_FOLLOW_MS = 1600;
+  const OVERVIEW_VISIBLE_ACTIVE_MS = 3000;
+  const OVERVIEW_VISIBLE_IDLE_MS = 6000;
+  const OVERVIEW_HIDDEN_MS = 20000;
+  const LIVE_VISIBLE_MS = 1000;
+  const LOOP_BACKOFF_MS = [2000, 5000, 15000];
+  const CONVERSATION_CACHE_MAX = 6;
+
+  const polling = {
+    paused: false,
+    overview: {timer: null, loading: false, queued: false, failures: 0},
+    live: {timer: null, loading: false, queued: false, failures: 0},
+    trace: {timer: null, loading: false, queued: false, failures: 0, controller: null, inflightId: '', counter: 0, active: 0}
+  };
+  let tokenPromise = null;
+  let restoredOpenKeys = null;
+  const uiSigs = {summary: '', crumb: '', subagentBar: '', askDock: '', composerQueue: ''};
+
+  function createUiState() {
+    return {
+      foldOverrides: new Map(),
+      seen: new Set(),
+      moreOpen: new Set(),
+      mdPreview: new Set(),
+      foldsOpen: new Set(),
+      foldReset: true,
+      answeredInteractions: new Set(),
+      answeredCalls: new Set(),
+      askDrafts: new Map(),
+      queueEditing: '',
+      queueDrafts: new Map(),
+      queueBusy: '',
+      queueError: '',
+      focusReturn: null,
+      scrollTop: 0,
+      visited: false
+    };
+  }
+
+  function entryById(id, {create = false} = {}) {
+    const key = String(id || '').trim();
+    if (!key) return null;
+    const map = state.caches.conversations;
+    let entry = map.get(key) || null;
+    if (!entry && create) {
+      entry = {
+        id: key,
+        trace: null,
+        traceEtag: '',
+        revision: '',
+        pending: false,
+        exists: undefined,
+        loading: false,
+        traceLoaded: false,
+        window: null,
+        olderLoading: false,
+        olderError: '',
+        autoOlderCursor: '',
+        _lastScrollTop: null,
+        details: new Map(),
+        detailPromises: new Map(),
+        fileChanges: new Map(),
+        evicted: false,
+        requestSeq: 0,
+        live: {
+          interactions: [],
+          queue: {turns: [], queueRevision: 0},
+          live: {state: 'idle'},
+          traceRevision: '',
+          exists: undefined,
+          pending: false,
+          loaded: false,
+          etag: ''
+        },
+        ui: createUiState()
+      };
+      map.set(key, entry);
+      trimConversationCache();
     }
-    if (response.status === 403) {
-      const error = new Error('控制口令已过期：请返回控制台后重新进入');
-      error.status = 403;
-      error.stale = true;
-      throw error;
+    if (entry) {
+      map.delete(key);
+      map.set(key, entry);
     }
-    if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+    return entry;
+  }
+
+  function trimConversationCache() {
+    const map = state.caches.conversations;
+    const protectedIds = new Set([state.activeUiId, state.conversation, state.pendingConversation].filter(Boolean));
+    while (map.size > CONVERSATION_CACHE_MAX) {
+      let victimKey = '';
+      for (const key of map.keys()) {
+        if (!protectedIds.has(key)) { victimKey = key; break; }
+      }
+      if (!victimKey) break;
+      const victim = map.get(victimKey);
+      if (victim) {
+        const traceLoop = polling.trace;
+        if (traceLoop.inflightId === victimKey && traceLoop.controller) {
+          try { traceLoop.controller.abort(); } catch { /* ignore */ }
+          traceLoop.loading = false;
+          traceLoop.active = 0;
+          traceLoop.inflightId = '';
+          traceLoop.queued = false;
+          traceLoop.controller = null;
+        }
+        victim.evicted = true;
+        victim.requestSeq += 1;
+      }
+      map.delete(victimKey);
+    }
+  }
+
+  function saveActiveUi() {
+    const id = state.activeUiId;
+    if (!id) return;
+    const entry = state.caches.conversations.get(id);
+    if (!entry) return;
+    entry.ui.foldOverrides = state.foldOverrides;
+    entry.ui.seen = state.seen;
+    entry.ui.moreOpen = state.moreOpen;
+    entry.ui.mdPreview = state.mdPreview;
+    entry.ui.answeredInteractions = state.answeredInteractions;
+    entry.ui.answeredCalls = state.answeredCalls;
+    entry.ui.askDrafts = state.askDrafts;
+    entry.ui.queueEditing = state.queueEditing;
+    entry.ui.queueDrafts = state.queueDrafts;
+    entry.ui.queueBusy = state.queueBusy;
+    entry.ui.queueError = state.queueError;
+    entry.ui.focusReturn = state.focusReturn;
+    entry.ui.foldReset = state.foldReset;
+    try {
+      entry.ui.scrollTop = scrollView().top();
+      entry.ui.foldsOpen = new Set([...document.querySelectorAll('#timeline details[data-fold][open]')].map((node) => node.dataset.fold));
+    } catch { /* DOM may be absent during teardown */ }
+  }
+
+  function activateEntryUi(id) {
+    if (!id) return null;
+    if (state.activeUiId === id) return state.caches.conversations.get(id) || entryById(id, {create: true});
+    saveActiveUi();
+    const entry = entryById(id, {create: true});
+    const ui = entry.ui;
+    state.foldOverrides = ui.foldOverrides;
+    state.seen = ui.seen;
+    state.moreOpen = ui.moreOpen;
+    state.mdPreview = ui.mdPreview;
+    state.answeredInteractions = ui.answeredInteractions;
+    state.answeredCalls = ui.answeredCalls;
+    state.askDrafts = ui.askDrafts;
+    state.queueEditing = ui.queueEditing;
+    state.queueDrafts = ui.queueDrafts;
+    state.queueBusy = ui.queueBusy;
+    state.queueError = ui.queueError;
+    state.focusReturn = ui.focusReturn;
+    state.foldReset = ui.foldReset !== false;
+    state.fileChanges = entry.fileChanges || new Map();
+    state.folds.clear();
+    restoredOpenKeys = new Set(ui.foldsOpen || []);
+    resetTimelineState();
+    uiSigs.summary = '';
+    uiSigs.crumb = '';
+    uiSigs.subagentBar = '';
+    uiSigs.askDock = '';
+    uiSigs.composerQueue = '';
+    state.activeUiId = id;
+    return entry;
+  }
+
+  function applyEnvelope(data) {
+    if (!data || typeof data !== 'object') return;
+    if (data.host) updateHostIdentity(data.host);
+    if (Number.isFinite(Number(data.now))) state.clockOffset = (Number(data.now) || Date.now()) - Date.now();
+    if (data.mode !== undefined) state.mode = data.mode;
+    if (data.settingsVersion !== undefined) {
+      state.serverSettingsVersion = Number(data.settingsVersion) || 0;
+      if (!state.settingsSynced || state.settingsVersion !== state.serverSettingsVersion) checkSettingsRevision();
+    }
+    if (data.ok !== false) {
+      const hadError = Boolean(state.error || state.tokenStale);
+      state.error = '';
+      state.tokenStale = false;
+      if (hadError) {
+        renderNotice(state.data);
+        updateLiveHeader();
+      }
+    }
+  }
+
+  function buildViewData() {
+    const overview = state.caches.overview?.data;
+    if (!overview) return null;
+    let activeId = '';
+    if (state.pendingConversation) activeId = state.pendingConversation;
+    else if (state.follow) activeId = overview.selected || state.conversation || '';
+    else activeId = state.conversation || '';
+    state.activeConversationId = activeId;
+    const entry = activeId ? state.caches.conversations.get(activeId) : null;
+    const trace = entry?.trace || null;
+    const liveBox = entry?.live || {interactions: [], queue: {turns: [], queueRevision: 0}, live: {state: 'idle'}, loaded: false};
+    if (trace && liveBox.loaded) trace.live = liveBox.live || {state: 'idle'};
+    return {
+      exists: overview.exists !== false,
+      selected: activeId || (entry ? entry.id : '') || null,
+      projects: overview.projects || [],
+      active: overview.active || [],
+      trace,
+      interactions: liveBox.interactions || [],
+      queue: liveBox.queue || {turns: [], queueRevision: 0},
+      mode: state.mode ?? null,
+      host: null,
+      settingsVersion: state.serverSettingsVersion,
+      pending: Boolean(entry?.pending),
+      revision: entry?.revision || ''
+    };
+  }
+
+  function refreshView({render: shouldRender = true} = {}) {
+    const data = buildViewData();
+    state.data = data;
+    if (shouldRender && data) render(data);
     return data;
   }
 
-  async function poll() {
-    clearTimeout(state.pollTimer);
-    // The access gate owns the screen while a login is being completed (e.g.
-    // the user switched to the authenticator app): never poll behind it or
-    // its 401 handling would reset the code step back to the key form.
-    if (state.awaitingAccess) return;
-    if (state.loading) { state.queued = true; return; }
-    state.loading = true;
+  function refreshLiveSurface() {
+    const data = buildViewData();
+    state.data = data;
+    if (!data) return;
+    const viewId = data.selected || '';
+    if (viewId && state.activeUiId !== viewId) activateEntryUi(viewId);
+    renderNotice(data);
+    renderSessions(data);
+    renderAskDock();
+    renderComposerQueue();
+    if (data.trace) {
+      renderSummary(data.trace);
+      renderCrumb(data);
+      renderSubagentBar(data.trace);
+      renderTimelineLive(data.trace);
+    }
+    updateCloseListButton();
+    updateLiveHeader();
+    updateTimers();
+    updateComposer();
+    scheduleJump();
+  }
+
+  function recordLoopError(error) {
+    state.error = String(error?.message || error || '读取失败');
+    state.tokenStale = Boolean(error?.stale);
+    renderNotice(state.data);
+    updateLiveHeader();
+  }
+
+  async function ensureToken({force = false} = {}) {
+    if (TOKEN && !force) return TOKEN;
+    if (!tokenPromise) {
+      tokenPromise = requestToken('').then((data) => {
+        state.awaitingAccess = false;
+        return data.token;
+      }).finally(() => { tokenPromise = null; });
+    }
+    return tokenPromise;
+  }
+
+  async function authRetry() {
     try {
-      const data = await fetchState();
-      if (data?.host) updateHostIdentity(data.host);
-      state.clockOffset = (Number(data.now) || Date.now()) - Date.now();
+      await ensureToken({force: true});
+      return true;
+    } catch (authError) {
       state.error = '';
       state.tokenStale = false;
-      state.awaitingAccess = false;
-      state.serverSettingsVersion = Number(data.settingsVersion) || 0;
-      if (!state.settingsSynced || state.settingsVersion !== state.serverSettingsVersion) checkSettingsRevision();
-      if (data.unchanged) {
-        if (data.etag) state.etag = data.etag;
-        renderNotice(state.data);
-        updateTimers();
-      } else {
-        state.etag = data.etag || '';
-        state.data = data;
-        render(data);
-      }
-    } catch (error) {
-      if (state.awaitingAccess) return; // an in-flight poll racing an open gate
-      const status = Number(error?.status) || 0;
-      if (status === 401 || status === 403) {
-        // The process token may have rotated (service restart) while the
-        // session cookie is still valid: exchange it for a new token first;
-        // only when that fails show the access gate and stop polling.
-        try {
-          await requestToken('');
-          state.error = '';
-          state.tokenStale = false;
-          state.queued = true;
-          return;
-        } catch (authError) {
-          const code = Number(authError?.status) || 0;
-          state.error = '';
-          state.tokenStale = false;
-          state.awaitingAccess = true;
-          renderNotice(state.data);
-          updateLiveHeader();
-          const gate = $('accessGate');
-          if (gate && !gate.hidden) return; // a gate already owns the screen
-          if (code === 401 || code === 403) showInitialAccessGate();
-          else if (code === 429) showInitialAccessGate('尝试过于频繁，请稍后再试', 'error');
-          else showInitialAccessGate(String(authError?.message || authError), 'error');
-          return;
-        }
-      }
-      state.error = String(error?.message || error);
-      state.tokenStale = Boolean(error?.stale);
-      if (!state.data) {
-        const skeleton = $('listSkeleton');
-        if (skeleton) skeleton.remove();
-        $('sessionList')?.removeAttribute('aria-busy');
-      }
+      state.awaitingAccess = true;
+      pauseAllLoops();
       renderNotice(state.data);
       updateLiveHeader();
-    } finally {
-      state.loading = false;
-      if (state.awaitingAccess) return;
-      if (state.queued) {
-        state.queued = false;
-        state.pollTimer = setTimeout(poll, 30);
+      const gate = $('accessGate');
+      if (gate && !gate.hidden) return false;
+      const code = Number(authError?.status) || 0;
+      if (code === 401 || code === 403) showInitialAccessGate();
+      else if (code === 429) showInitialAccessGate('尝试过于频繁，请稍后再试', 'error');
+      else showInitialAccessGate(String(authError?.message || authError), 'error');
+      return false;
+    }
+  }
+
+  function requestHeaders(extra = {}) {
+    return {...extra, [TOKEN_HEADER]: TOKEN};
+  }
+
+  async function apiFetch(pathname, options = {}) {
+    const {headers, ...rest} = options;
+    const run = () => fetch(apiPath(pathname), {...rest, headers: requestHeaders(headers), cache: 'no-store'});
+    let response = await run();
+    if (response.status === 401 || response.status === 403) {
+      if (await authRetry()) response = await run();
+    }
+    return response;
+  }
+
+  function pauseAllLoops() {
+    polling.paused = true;
+    stopStream({status: 'idle', resetFailures: true});
+    for (const kind of ['overview', 'live', 'trace']) {
+      const loop = polling[kind];
+      clearTimeout(loop.timer);
+      loop.timer = null;
+      loop.queued = false;
+    }
+    const traceLoop = polling.trace;
+    if (traceLoop.controller) {
+      try { traceLoop.controller.abort(); } catch { /* ignore */ }
+    }
+    traceLoop.loading = false;
+    traceLoop.active = 0;
+    traceLoop.inflightId = '';
+    traceLoop.controller = null;
+  }
+
+  function resumeAllLoops() {
+    if (state.awaitingAccess) return;
+    polling.paused = false;
+    syncStreamTarget({resetFailures: true});
+    loadOverview();
+    loadLive();
+    const id = state.conversation || state.activeConversationId;
+    if (id) loadTrace(id);
+  }
+
+  function overviewIntervalMs() {
+    if (document.hidden) return OVERVIEW_HIDDEN_MS;
+    if (state.follow) return OVERVIEW_VISIBLE_FOLLOW_MS;
+    const active = state.caches.overview?.data?.active || [];
+    return active.length ? OVERVIEW_VISIBLE_ACTIVE_MS : OVERVIEW_VISIBLE_IDLE_MS;
+  }
+
+  function backoffDelay(failures) {
+    if (!failures) return 0;
+    return LOOP_BACKOFF_MS[Math.min(failures - 1, LOOP_BACKOFF_MS.length - 1)];
+  }
+
+  function scheduleOverview() {
+    clearTimeout(polling.overview.timer);
+    polling.overview.timer = null;
+    if (polling.paused || state.awaitingAccess) return;
+    const delay = backoffDelay(polling.overview.failures) || overviewIntervalMs();
+    polling.overview.timer = setTimeout(() => { polling.overview.timer = null; loadOverview(); }, delay);
+  }
+
+  function scheduleLive() {
+    clearTimeout(polling.live.timer);
+    polling.live.timer = null;
+    if (polling.paused || state.awaitingAccess || document.hidden) return;
+    // SSE 负责实时推送时不再轮询 /live；进入 fallback（或本地关闭 SSE）后恢复 1s 轮询。
+    if (state.stream.enabled && state.stream.status !== 'fallback') return;
+    const delay = backoffDelay(polling.live.failures) || LIVE_VISIBLE_MS;
+    polling.live.timer = setTimeout(() => { polling.live.timer = null; loadLive(); }, delay);
+  }
+
+  function scheduleTraceRetry() {
+    clearTimeout(polling.trace.timer);
+    polling.trace.timer = null;
+    if (polling.paused || state.awaitingAccess) return;
+    const delay = backoffDelay(polling.trace.failures) || 2000;
+    polling.trace.timer = setTimeout(() => {
+      polling.trace.timer = null;
+      const id = state.conversation || state.activeConversationId;
+      if (id) loadTrace(id);
+    }, delay);
+  }
+
+  async function loadOverview() {
+    if (polling.paused || state.awaitingAccess) return;
+    const loop = polling.overview;
+    if (loop.loading) { loop.queued = true; return; }
+    clearTimeout(loop.timer);
+    loop.timer = null;
+    loop.loading = true;
+    try {
+      const params = new URLSearchParams();
+      const etag = state.caches.overview?.etag || '';
+      if (etag) params.set('etag', etag);
+      const response = await apiFetch(`api/execution/overview${params.toString() ? `?${params}` : ''}`, {headers: authHeaders()});
+      let data = null;
+      try { data = await response.json(); } catch { /* handled below */ }
+      if (!response.ok || !data || data.ok === false) {
+        const error = new Error(data?.error || `HTTP ${response.status}`);
+        error.status = response.status;
+        error.stale = response.status === 403;
+        throw error;
+      }
+      applyEnvelope(data);
+      loop.failures = 0;
+      if (data.unchanged) {
+        if (data.etag) state.caches.overview.etag = data.etag;
       } else {
-        state.pollTimer = setTimeout(poll, document.hidden ? HIDDEN_POLL_MS : POLL_MS);
+        state.caches.overview.etag = data.etag || '';
+        state.caches.overview.data = {
+          exists: data.exists,
+          selected: data.selected || null,
+          projects: data.projects || [],
+          active: data.active || []
+        };
+        state.caches.overview.at = Date.now();
+        handleOverviewChange(state.caches.overview.data, {unchanged: false});
+      }
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+      if (state.awaitingAccess) return;
+      loop.failures = (loop.failures || 0) + 1;
+      recordLoopError(error);
+    } finally {
+      loop.loading = false;
+      if (loop.queued) {
+        loop.queued = false;
+        if (!polling.paused && !state.awaitingAccess) setTimeout(() => loadOverview(), 0);
+      } else {
+        scheduleOverview();
       }
     }
   }
 
-  function pollSoon() {
-    if (state.awaitingAccess) return; // login gate is up: polling stays paused
-    if (state.loading) { state.queued = true; return; }
-    clearTimeout(state.pollTimer);
-    state.pollTimer = setTimeout(poll, 0);
+  function handleOverviewChange(overview, {unchanged = false} = {}) {
+    const defaultId = String(overview?.selected || '').trim();
+    const activeId = state.pendingConversation ? state.pendingConversation : (state.follow ? defaultId : state.conversation);
+    if (!unchanged && activeId) {
+      const displayed = state.data?.selected || '';
+      if (activeId !== displayed || !state.data) {
+        selectConversation(activeId, {source: state.follow ? 'follow' : 'history'});
+        return;
+      }
+    }
+    if (activeId) syncStreamTarget();
+    const data = refreshView({render: false});
+    if (data) render(data);
+  }
+
+  async function loadLive() {
+    if (polling.paused || state.awaitingAccess) return;
+    const loop = polling.live;
+    if (loop.loading) { loop.queued = true; return; }
+    clearTimeout(loop.timer);
+    loop.timer = null;
+    loop.loading = true;
+    const sendTargetId = String(state.pendingConversation || state.conversation
+      || (state.follow ? (state.caches.overview?.data?.selected || '') : '')
+      || state.activeConversationId || '').trim();
+    const entry = sendTargetId ? state.caches.conversations.get(sendTargetId) : null;
+    try {
+      const params = new URLSearchParams();
+      if (sendTargetId) params.set('conversation', sendTargetId);
+      if (entry?.live?.etag) params.set('etag', entry.live.etag);
+      const response = await apiFetch(`api/execution/live${params.toString() ? `?${params}` : ''}`, {headers: authHeaders()});
+      let data = null;
+      try { data = await response.json(); } catch { /* handled below */ }
+      if (!response.ok || !data || data.ok === false) {
+        const error = new Error(data?.error || `HTTP ${response.status}`);
+        error.status = response.status;
+        error.stale = response.status === 403;
+        throw error;
+      }
+      applyEnvelope(data);
+      loop.failures = 0;
+      const id = String(data.conversationId || sendTargetId || '').trim();
+      const liveEntry = id ? state.caches.conversations.get(id) || null : null;
+      if (data.unchanged) {
+        if (liveEntry) {
+          liveEntry.live.etag = data.etag || liveEntry.live.etag;
+          if (data.traceRevision && liveEntry.revision && data.traceRevision !== liveEntry.revision) {
+            const currentTarget = state.pendingConversation || state.conversation || state.activeConversationId;
+            if (id === currentTarget) loadTrace(id);
+          }
+        }
+      } else if (id) {
+        const target = entryById(id, {create: true});
+        target.live = {
+          interactions: Array.isArray(data.interactions) ? data.interactions : [],
+          queue: data.queue && typeof data.queue === 'object' ? data.queue : {turns: [], queueRevision: 0},
+          live: data.live || {state: 'idle'},
+          traceRevision: data.traceRevision || '',
+          exists: data.exists !== false,
+          pending: Boolean(data.pending),
+          loaded: true,
+          etag: data.etag || ''
+        };
+        if (target.trace) target.trace.live = target.live.live;
+        if (!target.trace) {
+          target.pending = Boolean(data.pending);
+          if (data.exists === false) target.exists = false;
+        }
+        const currentTarget = state.pendingConversation || state.conversation || state.activeConversationId;
+        const isCurrent = id === currentTarget || (state.follow && id === (state.caches.overview?.data?.selected || ''));
+        if (isCurrent) {
+          if (data.traceRevision && data.traceRevision !== target.revision) loadTrace(id);
+          refreshLiveSurface();
+        }
+      }
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+      if (state.awaitingAccess) return;
+      loop.failures = (loop.failures || 0) + 1;
+      recordLoopError(error);
+    } finally {
+      loop.loading = false;
+      if (loop.queued) {
+        loop.queued = false;
+        if (!polling.paused && !state.awaitingAccess) setTimeout(() => loadLive(), 0);
+      } else {
+        scheduleLive();
+      }
+    }
+  }
+
+  async function loadTrace(conversationId = state.conversation, {force = false} = {}) {
+    const id = String(conversationId || '').trim();
+    if (!id || !CONVERSATION_ID.test(id)) return;
+    if (polling.paused || state.awaitingAccess) return;
+    const loop = polling.trace;
+    if (loop.loading) {
+      if (loop.inflightId !== id) {
+        try { loop.controller?.abort(); } catch { /* ignore */ }
+        loop.loading = false;
+        loop.queued = false;
+      } else {
+        loop.queued = true;
+        return;
+      }
+    }
+    clearTimeout(loop.timer);
+    loop.timer = null;
+    const entry = entryById(id, {create: true});
+    if (!entry) return;
+    const requestId = ++loop.counter;
+    loop.active = requestId;
+    loop.loading = true;
+    loop.inflightId = id;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    loop.controller = controller;
+    entry.loading = true;
+    const seq = (entry.requestSeq || 0) + 1;
+    entry.requestSeq = seq;
+    try {
+      const params = new URLSearchParams();
+      params.set('conversation', id);
+      if (!force && entry.traceEtag) params.set('etag', entry.traceEtag);
+      const response = await apiFetch(`api/execution/trace?${params.toString()}`, {
+        headers: authHeaders(),
+        signal: controller?.signal
+      });
+      let data = null;
+      try { data = await response.json(); } catch { /* handled below */ }
+      if (!response.ok || !data || data.ok === false) {
+        const error = new Error(data?.error || `HTTP ${response.status}`);
+        error.status = response.status;
+        error.stale = response.status === 403;
+        throw error;
+      }
+      const current = state.caches.conversations.get(id);
+      if (!current || current.evicted || current.requestSeq !== seq) return;
+      loop.failures = 0;
+      handleTraceData(id, data);
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+      if (state.awaitingAccess) return;
+      if (loop.active === requestId) {
+        loop.failures = (loop.failures || 0) + 1;
+        recordLoopError(error);
+        scheduleTraceRetry();
+      }
+    } finally {
+      if (loop.active === requestId) {
+        loop.loading = false;
+        loop.inflightId = '';
+        loop.controller = null;
+        const current = state.caches.conversations.get(id);
+        if (current) current.loading = false;
+        if (loop.queued) {
+          loop.queued = false;
+          if (!polling.paused && !state.awaitingAccess) {
+            const target = state.conversation || state.activeConversationId;
+            const streamPending = state.stream.pendingTraceRevisionId === target
+              ? state.stream.pendingTraceRevision
+              : '';
+            const targetEntry = target ? state.caches.conversations.get(target) : null;
+            if (streamPending && targetEntry?.trace && targetEntry.revision === streamPending) {
+              state.stream.pendingTraceRevision = '';
+              state.stream.pendingTraceRevisionId = '';
+            } else if (target) {
+              setTimeout(() => loadTrace(target), 0);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  function handleTraceData(id, data) {
+    applyEnvelope(data);
+    const entry = state.caches.conversations.get(id);
+    if (!entry) return;
+    if (data.unchanged) {
+      entry.traceEtag = data.etag || entry.traceEtag;
+      if (data.revision) entry.revision = data.revision;
+      entry.pending = Boolean(data.pending);
+      if (data.exists !== undefined) entry.exists = data.exists !== false;
+      if (!entry.trace && !entry.pending && data.exists !== false) {
+        entry.traceEtag = '';
+        return;
+      }
+    } else {
+      entry.traceEtag = data.etag || '';
+      entry.revision = data.revision || '';
+      entry.pending = Boolean(data.pending);
+      entry.exists = data.exists !== false;
+      if (data.pending || !data.conversation) {
+        entry.trace = null;
+        entry.traceLoaded = false;
+        entry.window = null;
+        entry.fileChanges = new Map();
+      } else {
+        const incomingSteps = Array.isArray(data.steps) ? data.steps : [];
+        const incomingWindow = data.window && typeof data.window === 'object' ? data.window : null;
+        let steps = incomingSteps;
+        let windowInfo = incomingWindow;
+        const previousSteps = entry.trace && Array.isArray(entry.trace.steps) ? entry.trace.steps : null;
+        const previousWindow = entry.window;
+        if (previousSteps?.length && previousWindow && !(incomingWindow && incomingWindow.cursorMissed)) {
+          steps = mergeStepCollections(previousSteps, incomingSteps);
+          windowInfo = {
+            ...(incomingWindow || {}),
+            oldestCursor: previousWindow.hasMore ? previousWindow.oldestCursor : (previousWindow.oldestCursor || incomingWindow?.oldestCursor || null),
+            hasMore: Boolean(previousWindow.hasMore || incomingWindow?.hasMore),
+            loadedSteps: steps.length,
+            totalSteps: incomingWindow?.totalSteps ?? previousWindow.totalSteps ?? steps.length,
+            totalRounds: incomingWindow?.totalRounds ?? previousWindow.totalRounds ?? 0,
+            cursorMissed: Boolean(incomingWindow?.cursorMissed)
+          };
+        }
+        const trace = {
+          conversation: data.conversation,
+          navigation: data.navigation,
+          live: data.live || {state: 'idle'},
+          steps
+        };
+        entry.trace = trace;
+        entry.traceLoaded = true;
+        entry.window = windowInfo || {hasMore: false, oldestCursor: null, loadedSteps: steps.length, totalSteps: steps.length, totalRounds: 0};
+        entry.fileChanges = new Map();
+        // P1.5：以本次 /trace 响应里的 live 为准回写到 live 盒子，避免 SSE 推送过的新 live
+        // 被旧状态或旧轮询结果反向覆盖。
+        trace.live = data.live || {state: 'idle'};
+        if (entry.live) {
+          entry.live.live = trace.live;
+          entry.live.traceRevision = entry.revision;
+        }
+      }
+    }
+    if (state.stream.pendingTraceRevisionId === id && state.stream.pendingTraceRevision === entry.revision) {
+      state.stream.pendingTraceRevision = '';
+      state.stream.pendingTraceRevisionId = '';
+    }
+    const viewId = state.pendingConversation || (state.follow ? (state.caches.overview?.data?.selected || '') : state.conversation);
+    const isCurrent = id === viewId || id === state.activeConversationId || id === state.conversation;
+    if (!isCurrent) return;
+    if (state.activeUiId !== id) activateEntryUi(id);
+    const currentEntry = state.caches.conversations.get(id);
+    state.fileChanges = currentEntry?.fileChanges || new Map();
+    const dataView = refreshView({render: false});
+    if (dataView) render(dataView);
+  }
+
+  function refreshNow({overview = false, live = false, trace = false} = {}) {
+    if (state.awaitingAccess || polling.paused) return;
+    if (overview) loadOverview();
+    if (live) loadLive();
+    if (trace) {
+      const id = state.pendingConversation || state.conversation || state.activeConversationId;
+      if (id) loadTrace(id);
+    }
+  }
+
+  // ---------- P1.5 SSE 推送（fetch + ReadableStream + TOKEN 头） ----------
+  // 默认开启：每条流只跟随一个会话；断线按 1s→30s 退避重连，连续 3 次失败进入
+  // fallback 并启动 1s /live 轮询（后台仍继续按退避重连 SSE）。token 永远放在
+  // 请求头里，不使用 EventSource，也不把口令放进 URL。本地回滚开关：
+  // ?stream=0 或 localStorage['bridge-execution-stream'] = '0'。
+  const STREAM_RETRY_MS = [1000, 2000, 5000, 10000, 20000, 30000];
+  const STREAM_FIRST_FRAME_MS = 12000;
+  const STREAM_WATCHDOG_MS = 60000;
+  const STREAM_FAILURE_FALLBACK = 3;
+  const STREAM_BUFFER_LIMIT = 256 * 1024;
+  const STREAM_STORAGE_KEY = 'bridge-execution-stream';
+
+  function streamLocalDisabled() {
+    try {
+      const params = new URLSearchParams(location.search || '');
+      const query = params.get('stream');
+      if (query === '0') return true;
+      if (query === '1') return false;
+      const stored = localStorage.getItem(STREAM_STORAGE_KEY);
+      return stored === '0' || stored === 'off';
+    } catch { return false; }
+  }
+
+  function initStreamConfig() {
+    const supported = typeof fetch === 'function'
+      && typeof TextDecoder === 'function'
+      && typeof AbortController === 'function'
+      && typeof ReadableStream !== 'undefined';
+    const localDisabled = streamLocalDisabled();
+    const s = state.stream;
+    s.localDisabled = localDisabled;
+    s.enabled = supported && !localDisabled;
+    if (!s.enabled) s.status = 'idle';
+  }
+
+  function streamTargetId() {
+    return String(state.pendingConversation || state.conversation
+      || (state.follow ? (state.caches.overview?.data?.selected || '') : '')
+      || state.activeConversationId || '').trim();
+  }
+
+  function clearStreamTimers() {
+    const s = state.stream;
+    clearTimeout(s.retryTimer);
+    s.retryTimer = null;
+    clearTimeout(s.watchdogTimer);
+    s.watchdogTimer = null;
+    clearTimeout(s.firstFrameTimer);
+    s.firstFrameTimer = null;
+  }
+
+  function cancelStreamIo() {
+    const s = state.stream;
+    const controller = s.controller;
+    const reader = s.reader;
+    s.controller = null;
+    s.reader = null;
+    try { controller?.abort(); } catch { /* ignore */ }
+    try {
+      const pending = reader?.cancel?.();
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch { /* ignore */ }
+    s.decoder = null;
+    s.buffer = '';
+    s.lastSeq = -1;
+    s.helloSeen = false;
+  }
+
+  function stopStream({status = 'idle', resetFailures = true} = {}) {
+    const s = state.stream;
+    s.attempt += 1;
+    clearStreamTimers();
+    cancelStreamIo();
+    s.status = status;
+    s.fallbackActive = false;
+    s.conversationId = '';
+    s.pendingTraceRevision = '';
+    s.pendingTraceRevisionId = '';
+    s.authRetried = false;
+    if (resetFailures) {
+      s.failures = 0;
+      s.retryDelayMs = STREAM_RETRY_MS[0];
+    }
+  }
+
+  function detachStreamAttempt() {
+    state.stream.attempt += 1;
+    clearStreamTimers();
+    cancelStreamIo();
+  }
+
+  function syncStreamTarget({resetFailures = false} = {}) {
+    const s = state.stream;
+    if (!s.enabled || state.awaitingAccess || polling.paused || document.hidden) return;
+    const id = streamTargetId();
+    if (!id || !CONVERSATION_ID.test(id)) return;
+    startStreamFor(id, {resetFailures});
+  }
+
+  function startStreamFor(conversationId, {resetFailures = false} = {}) {
+    const s = state.stream;
+    if (!s.enabled || state.awaitingAccess || polling.paused || document.hidden) return;
+    if (!conversationId || !CONVERSATION_ID.test(conversationId)) return;
+    const sameTarget = s.conversationId === conversationId;
+    if (sameTarget) {
+      const active = s.status === 'open' || s.status === 'connecting' || s.status === 'retrying'
+        || (s.status === 'fallback' && (s.retryTimer || s.controller));
+      if (active && !resetFailures) return;
+      if (active && resetFailures) {
+        clearTimeout(s.retryTimer);
+        s.retryTimer = null;
+        s.failures = 0;
+        s.retryDelayMs = STREAM_RETRY_MS[0];
+        s.authRetried = false;
+        if (s.status === 'open' || s.status === 'connecting' || s.status === 'retrying' || s.controller) return;
+        connectStream(s.generation, conversationId);
+        return;
+      }
+    }
+    s.attempt += 1;
+    clearStreamTimers();
+    cancelStreamIo();
+    s.conversationId = conversationId;
+    s.generation += 1;
+    s.status = 'connecting';
+    s.failures = 0;
+    s.retryDelayMs = STREAM_RETRY_MS[0];
+    s.authRetried = false;
+    s.fallbackActive = false;
+    s.pendingTraceRevision = '';
+    s.pendingTraceRevisionId = '';
+    clearTimeout(polling.live.timer);
+    polling.live.timer = null;
+    polling.live.failures = 0;
+    polling.live.queued = false;
+    connectStream(s.generation, conversationId);
+  }
+
+  function streamHeaders() {
+    return {[TOKEN_HEADER]: TOKEN, accept: 'text/event-stream'};
+  }
+
+  function scheduleStreamWatchdog(attempt, generation) {
+    const s = state.stream;
+    clearTimeout(s.watchdogTimer);
+    s.watchdogTimer = setTimeout(() => {
+      s.watchdogTimer = null;
+      if (attempt !== s.attempt || generation !== s.generation) return;
+      failStream(attempt, generation, {reason: 'watchdog'});
+    }, STREAM_WATCHDOG_MS);
+  }
+
+  function scheduleStreamRetry(generation, conversationId, delay) {
+    const s = state.stream;
+    clearTimeout(s.retryTimer);
+    s.retryDelayMs = delay;
+    s.retryTimer = setTimeout(() => {
+      s.retryTimer = null;
+      if (generation !== s.generation || !s.enabled || state.awaitingAccess || polling.paused || document.hidden) return;
+      if (s.conversationId !== conversationId) return;
+      connectStream(generation, conversationId);
+    }, delay);
+  }
+
+  function startFallbackLivePolling() {
+    if (polling.paused || state.awaitingAccess || document.hidden) return;
+    if (!polling.live.loading && !polling.live.timer) loadLive();
+  }
+
+  function failStream(attempt, generation, {reason = '', retryAfterMs = 0} = {}) {
+    const s = state.stream;
+    if (attempt !== s.attempt || generation !== s.generation) return;
+    s.attempt += 1;
+    clearStreamTimers();
+    cancelStreamIo();
+    s.pendingTraceRevision = '';
+    s.pendingTraceRevisionId = '';
+    s.failures += 1;
+    const base = STREAM_RETRY_MS[Math.min(Math.max(0, s.failures - 1), STREAM_RETRY_MS.length - 1)];
+    const delay = retryAfterMs > 0 ? Math.max(1000, Math.min(60000, retryAfterMs)) : base;
+    if (s.failures >= STREAM_FAILURE_FALLBACK) {
+      s.fallbackActive = true;
+      s.status = 'fallback';
+      startFallbackLivePolling();
+    } else {
+      s.status = 'retrying';
+    }
+    scheduleStreamRetry(generation, s.conversationId, delay);
+  }
+
+  function showStreamAccessGate() {
+    state.awaitingAccess = true;
+    state.error = '';
+    state.tokenStale = false;
+    pauseAllLoops();
+    renderNotice(state.data);
+    updateLiveHeader();
+    const gate = $('accessGate');
+    if (gate && !gate.hidden) return;
+    showInitialAccessGate();
+  }
+
+  async function recoverStreamAuth(generation, conversationId) {
+    const s = state.stream;
+    if (generation !== s.generation) return;
+    detachStreamAttempt();
+    if (s.authRetried) {
+      showStreamAccessGate();
+      return;
+    }
+    s.authRetried = true;
+    const ok = await authRetry();
+    if (!ok) return;
+    if (generation !== s.generation || state.awaitingAccess || polling.paused || !s.enabled || document.hidden) return;
+    if (s.conversationId !== conversationId) return;
+    connectStream(generation, conversationId);
+  }
+
+  async function handleStreamTooMany(response, attempt, generation, conversationId) {
+    const s = state.stream;
+    if (attempt !== s.attempt || generation !== s.generation) return;
+    const retryAfter = Number(response.headers.get('retry-after')) || 0;
+    try {
+      const pending = response.body?.cancel?.();
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch { /* ignore */ }
+    detachStreamAttempt();
+    s.failures = Math.max(s.failures + 1, STREAM_FAILURE_FALLBACK);
+    s.fallbackActive = true;
+    s.status = 'fallback';
+    const delay = Math.max(1000, Math.min(60000, retryAfter > 0 ? retryAfter * 1000 : 10000));
+    s.retryDelayMs = delay;
+    startFallbackLivePolling();
+    scheduleStreamRetry(generation, conversationId, delay);
+  }
+
+  function streamTraceNeeded(conversationId, revision) {
+    if (!conversationId || !revision) return;
+    const s = state.stream;
+    if (!s.enabled) return;
+    const entry = entryById(conversationId, {create: true});
+    if (!entry) return;
+    if (entry.trace && entry.revision === revision) {
+      if (s.pendingTraceRevisionId === conversationId && s.pendingTraceRevision === revision) {
+        s.pendingTraceRevision = '';
+        s.pendingTraceRevisionId = '';
+      }
+      return;
+    }
+    s.pendingTraceRevisionId = conversationId;
+    s.pendingTraceRevision = revision;
+    if (polling.paused || state.awaitingAccess) return;
+    loadTrace(conversationId);
+  }
+
+  function applyStreamSnapshot(conversationId, msg) {
+    const entry = entryById(conversationId, {create: true});
+    if (!entry) return;
+    const previous = entry.live || {};
+    const liveBox = {
+      ...previous,
+      interactions: Array.isArray(msg.interactions) ? msg.interactions : [],
+      queue: msg.queue && typeof msg.queue === 'object' ? msg.queue : {turns: [], queueRevision: 0},
+      live: msg.live && typeof msg.live === 'object' ? msg.live : {state: 'idle'},
+      traceRevision: String(msg.traceRevision || ''),
+      exists: msg.exists !== false,
+      pending: Boolean(msg.pending),
+      loaded: true,
+      etag: previous.etag || ''
+    };
+    entry.live = liveBox;
+    if (entry.trace) entry.trace.live = liveBox.live;
+    entry.pending = Boolean(msg.pending);
+    if (msg.exists === false) entry.exists = false;
+    else if (msg.exists !== undefined) entry.exists = true;
+    const revision = liveBox.traceRevision;
+    if (revision) streamTraceNeeded(conversationId, revision);
+    const viewId = state.pendingConversation || (state.follow ? (state.caches.overview?.data?.selected || '') : state.conversation);
+    const isCurrent = conversationId === viewId || conversationId === state.activeConversationId || conversationId === state.conversation;
+    if (isCurrent) {
+      if (state.activeUiId !== conversationId) activateEntryUi(conversationId);
+      refreshLiveSurface();
+    }
+  }
+
+  function handleStreamEvent(conversationId, type, dataText, generation, attempt) {
+    const s = state.stream;
+    if (generation !== s.generation || attempt !== s.attempt) return 'ignore';
+    if (type !== 'hello' && !s.helloSeen) return 'continue';
+    let msg;
+    try { msg = JSON.parse(dataText); } catch { return 'continue'; }
+    if (!msg || typeof msg !== 'object') return 'continue';
+    if (type === 'hello') {
+      const wasFallback = s.fallbackActive || s.status === 'fallback';
+      clearTimeout(s.firstFrameTimer);
+      s.firstFrameTimer = null;
+      s.helloSeen = true;
+      s.lastSeq = Number.isFinite(Number(msg.seq)) ? Number(msg.seq) : 0;
+      s.status = 'open';
+      s.failures = 0;
+      s.retryDelayMs = STREAM_RETRY_MS[0];
+      s.authRetried = false;
+      s.fallbackActive = false;
+      clearTimeout(s.retryTimer);
+      s.retryTimer = null;
+      clearTimeout(polling.live.timer);
+      polling.live.timer = null;
+      polling.live.failures = 0;
+      polling.live.queued = false;
+      applyEnvelope(msg);
+      applyStreamSnapshot(conversationId, msg);
+      scheduleStreamWatchdog(attempt, generation);
+      if (wasFallback) refreshNow({overview: true, live: true, trace: true});
+      return 'continue';
+    }
+    const seq = Number(msg.seq);
+    if (Number.isFinite(seq)) {
+      if (seq <= s.lastSeq) return 'continue';
+      s.lastSeq = seq;
+    }
+    if (type === 'live') {
+      applyEnvelope(msg);
+      applyStreamSnapshot(conversationId, msg);
+      return 'continue';
+    }
+    if (type === 'trace-changed') {
+      if (msg.conversationId && msg.conversationId !== conversationId) return 'continue';
+      const revision = String(msg.traceRevision || '');
+      if (revision) streamTraceNeeded(conversationId, revision);
+      return 'continue';
+    }
+    if (type === 'settings-changed') {
+      if (msg.settingsVersion !== undefined) applyEnvelope({settingsVersion: msg.settingsVersion});
+      return 'continue';
+    }
+    if (type === 'ping') {
+      applyEnvelope(msg);
+      return 'continue';
+    }
+    if (type === 'error') {
+      const code = String(msg.code || '');
+      if (code === 'auth') {
+        recoverStreamAuth(generation, conversationId);
+        return 'stop';
+      }
+      failStream(attempt, generation, {reason: `error:${code || 'internal'}`});
+      return 'failed';
+    }
+    return 'continue';
+  }
+
+  async function readStreamLoop({reader, attempt, generation, conversationId, controller}) {
+    const s = state.stream;
+    let eventName = '';
+    let dataLines = [];
+    let stopped = false;
+    const resetWatchdog = () => {
+      if (attempt !== s.attempt || generation !== s.generation) return;
+      scheduleStreamWatchdog(attempt, generation);
+    };
+    const processLine = (line) => {
+      if (stopped) return;
+      if (line === '') {
+        if (!dataLines.length) {
+          eventName = '';
+          return;
+        }
+        const event = eventName || 'message';
+        const dataText = dataLines.join('\n');
+        eventName = '';
+        dataLines = [];
+        if (attempt !== s.attempt || generation !== s.generation) {
+          stopped = true;
+          return;
+        }
+        resetWatchdog();
+        const action = handleStreamEvent(conversationId, event, dataText, generation, attempt);
+        if (action === 'stop' || action === 'failed') stopped = true;
+        return;
+      }
+      if (line.startsWith(':')) return;
+      const colon = line.indexOf(':');
+      let field;
+      let value;
+      if (colon < 0) {
+        field = line;
+        value = '';
+      } else {
+        field = line.slice(0, colon);
+        value = line.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+      }
+      if (field === 'event') eventName = value.trim();
+      else if (field === 'data') dataLines.push(value);
+    };
+    while (!stopped) {
+      const {value, done} = await reader.read();
+      if (attempt !== s.attempt || generation !== s.generation || controller !== s.controller) return;
+      if (done) {
+        if (stopped) return;
+        failStream(attempt, generation, {reason: 'closed'});
+        return;
+      }
+      if (!value || !value.length) continue;
+      try {
+        s.buffer += s.decoder.decode(value, {stream: true});
+      } catch {
+        failStream(attempt, generation, {reason: 'decode'});
+        return;
+      }
+      if (s.buffer.length > STREAM_BUFFER_LIMIT) {
+        failStream(attempt, generation, {reason: 'buffer'});
+        return;
+      }
+      const buf = s.buffer;
+      let lineStart = 0;
+      let index = 0;
+      while (index < buf.length && !stopped) {
+        const ch = buf[index];
+        if (ch === '\n') {
+          processLine(buf.slice(lineStart, index));
+          index += 1;
+          lineStart = index;
+        } else if (ch === '\r') {
+          if (index + 1 >= buf.length) break;
+          processLine(buf.slice(lineStart, index));
+          index += (buf[index + 1] === '\n') ? 2 : 1;
+          lineStart = index;
+        } else {
+          index += 1;
+        }
+      }
+      if (lineStart > 0) s.buffer = buf.slice(lineStart);
+      if (stopped) return;
+    }
+  }
+
+  function connectStream(generation, conversationId) {
+    const s = state.stream;
+    if (!s.enabled || state.awaitingAccess || polling.paused || document.hidden) return;
+    if (generation !== s.generation || s.conversationId !== conversationId) return;
+    const attempt = ++s.attempt;
+    cancelStreamIo();
+    clearStreamTimers();
+    s.lastSeq = -1;
+    s.buffer = '';
+    s.decoder = new TextDecoder('utf-8');
+    s.helloSeen = false;
+    const keepFallback = s.status === 'fallback' || s.fallbackActive;
+    s.status = keepFallback ? 'fallback' : (s.failures > 0 || s.status === 'retrying' ? 'retrying' : 'connecting');
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    s.controller = controller;
+    s.firstFrameTimer = setTimeout(() => {
+      s.firstFrameTimer = null;
+      if (attempt !== s.attempt || generation !== s.generation) return;
+      failStream(attempt, generation, {reason: 'first-frame'});
+    }, STREAM_FIRST_FRAME_MS);
+    scheduleStreamWatchdog(attempt, generation);
+    (async () => {
+      try {
+        const url = apiPath(`api/execution/stream?conversation=${encodeURIComponent(conversationId)}`);
+        const response = await fetch(url, {
+          method: 'GET',
+          headers: streamHeaders(),
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal: controller?.signal
+        });
+        if (attempt !== s.attempt || generation !== s.generation || controller !== s.controller) {
+          try {
+            const pending = response.body?.cancel?.();
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+          } catch { /* ignore */ }
+          return;
+        }
+        if (response.status === 429) {
+          await handleStreamTooMany(response, attempt, generation, conversationId);
+          return;
+        }
+        if (response.status === 401 || response.status === 403) {
+          try {
+            const pending = response.body?.cancel?.();
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+          } catch { /* ignore */ }
+          await recoverStreamAuth(generation, conversationId);
+          return;
+        }
+        const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+        if (!response.ok || !contentType.includes('text/event-stream') || !response.body || typeof response.body.getReader !== 'function') {
+          try {
+            const pending = response.body?.cancel?.();
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+          } catch { /* ignore */ }
+          failStream(attempt, generation, {reason: `HTTP ${response.status}`});
+          return;
+        }
+        const reader = response.body.getReader();
+        s.reader = reader;
+        await readStreamLoop({reader, attempt, generation, conversationId, controller});
+      } catch (error) {
+        if (attempt !== s.attempt || generation !== s.generation) return;
+        if (error?.name === 'AbortError') return;
+        failStream(attempt, generation, {reason: String(error?.message || error || 'network')});
+      }
+    })();
+  }
+
+  function mergeStepCollections(existingSteps, incomingSteps) {
+    const keyOf = (step) => `${step.kind === 'user' ? 'u' : 'r'}\u0000${step.id}`;
+    const map = new Map();
+    for (const step of existingSteps || []) map.set(keyOf(step), step);
+    for (const step of incomingSteps || []) map.set(keyOf(step), step);
+    return [...map.values()].sort((a, b) => {
+      const atDiff = (Number(a.at) || 0) - (Number(b.at) || 0);
+      if (atDiff) return atDiff;
+      if (a.kind !== b.kind) return a.kind === 'user' ? -1 : 1;
+      return String(a.id || '').localeCompare(String(b.id || ''));
+    });
+  }
+
+  function renderTimelineHead() {
+    const head = $('timelineHead');
+    if (!head) return;
+    const id = state.activeUiId || state.activeConversationId || state.conversation;
+    const entry = id ? state.caches.conversations.get(id) : null;
+    const windowInfo = entry?.window;
+    const show = Boolean(entry?.trace && windowInfo && (windowInfo.hasMore || entry.olderLoading || entry.olderError));
+    if (!show) {
+      head.hidden = true;
+      head.textContent = '';
+      return;
+    }
+    head.hidden = false;
+    head.textContent = '';
+    if (entry.olderLoading) {
+      const row = el('div', 'cx-earlier cx-earlier-loading');
+      row.append(spinnerSpan(), el('span', '', '正在加载更早内容…'));
+      head.append(row);
+      return;
+    }
+    if (entry.olderError) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'cx-earlier cx-earlier-error';
+      button.textContent = `加载失败：${entry.olderError}（点击重试）`;
+      button.addEventListener('click', () => loadOlder({auto: false}));
+      head.append(button);
+      return;
+    }
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'cx-earlier';
+    button.textContent = '加载更早（约 24 轮）';
+    button.title = `已加载 ${countText(windowInfo.loadedSteps || 0)} / ${countText(windowInfo.totalSteps || 0)} 步`;
+    button.addEventListener('click', () => loadOlder({auto: false}));
+    head.append(button);
+  }
+
+  async function loadOlder({auto = false} = {}) {
+    const id = state.activeUiId || state.activeConversationId || state.conversation;
+    const entry = id ? state.caches.conversations.get(id) : null;
+    if (!entry || !entry.trace || !entry.window?.hasMore || entry.olderLoading) return false;
+    if (auto && entry.autoOlderCursor === (entry.window.oldestCursor || '')) return false;
+    if (auto) entry.autoOlderCursor = entry.window.oldestCursor || '';
+    entry.olderLoading = true;
+    entry.olderError = '';
+    renderTimelineHead();
+    try {
+      const params = new URLSearchParams();
+      params.set('conversation', id);
+      params.set('before', entry.window.oldestCursor || '');
+      params.set('minRounds', '24');
+      params.set('maxSteps', '240');
+      const response = await apiFetch(`api/execution/trace?${params.toString()}`, {headers: authHeaders()});
+      let data = null;
+      try { data = await response.json(); } catch { /* handled below */ }
+      if (!response.ok || !data || data.ok === false) {
+        const error = new Error(data?.error || `HTTP ${response.status}`);
+        error.status = response.status;
+        error.stale = response.status === 403;
+        throw error;
+      }
+      applyEnvelope(data);
+      if (data.pending || !Array.isArray(data.steps)) throw new Error('会话内容已变化');
+      const current = state.caches.conversations.get(id);
+      if (!current || current.evicted || current !== entry) return false;
+      const incoming = data.steps;
+      const view = scrollView();
+      const beforeTop = view.top();
+      const beforeFull = view.full();
+      const merged = data.window?.cursorMissed
+        ? incoming
+        : mergeStepCollections(entry.trace.steps || [], incoming);
+      entry.trace = {
+        ...entry.trace,
+        conversation: data.conversation || entry.trace.conversation,
+        navigation: data.navigation || entry.trace.navigation,
+        live: entry.live?.loaded ? entry.live.live : (data.live || entry.trace.live),
+        steps: merged
+      };
+      entry.window = {
+        ...(data.window || {}),
+        loadedSteps: merged.length,
+        totalSteps: data.window?.totalSteps ?? entry.window?.totalSteps ?? merged.length,
+        totalRounds: data.window?.totalRounds ?? entry.window?.totalRounds ?? 0
+      };
+      entry.olderLoading = false;
+      entry.olderError = '';
+      if (data.window?.cursorMissed) {
+        entry.autoOlderCursor = '';
+        entry.olderError = '会话内容已变化，已回到最新';
+        setTimeout(() => { if (entry.olderError) { entry.olderError = ''; renderTimelineHead(); } }, 3000);
+      }
+      if (state.activeUiId === id) {
+        state._forceTimeline = true;
+        const viewData = refreshView({render: false});
+        if (viewData) render(viewData);
+        const target = beforeTop + Math.max(0, scrollView().full() - beforeFull);
+        scrollView().setTop(target);
+        requestAnimationFrame(() => {
+          scrollView().setTop(beforeTop + Math.max(0, scrollView().full() - beforeFull));
+          updateJump();
+        });
+      } else {
+        renderTimelineHead();
+      }
+      return true;
+    } catch (error) {
+      if (error?.name === 'AbortError') return false;
+      entry.olderLoading = false;
+      entry.olderError = String(error?.message || error);
+      renderTimelineHead();
+      return false;
+    }
+  }
+
+  let olderScrollFrame = 0;
+  async function loadOlderForFocus(focus, conversationId, attempt = 0) {
+    if (state.activeUiId !== conversationId) return;
+    if (attempt >= 5) {
+      const card = findTaskCard(focus);
+      if (card) { scrollToTaskCard(card); markTaskCardLocated(card); } else scrollToLatest(false);
+      updateJump();
+      return;
+    }
+    const entry = state.caches.conversations.get(conversationId);
+    if (!entry || !entry.window?.hasMore) {
+      const card = findTaskCard(focus);
+      if (card) { scrollToTaskCard(card); markTaskCardLocated(card); } else scrollToLatest(false);
+      updateJump();
+      return;
+    }
+    const ok = await loadOlder({auto: false});
+    if (!ok || state.activeUiId !== conversationId) return;
+    const card = findTaskCard(focus);
+    if (card) {
+      requestAnimationFrame(() => {
+        scrollToTaskCard(card);
+        markTaskCardLocated(card);
+        updateJump();
+      });
+      return;
+    }
+    loadOlderForFocus(focus, conversationId, attempt + 1);
+  }
+
+  function scheduleOlderAutoCheck() {
+    if (olderScrollFrame) return;
+    olderScrollFrame = requestAnimationFrame(() => {
+      olderScrollFrame = 0;
+      if (state.pane !== 'detail') return;
+      const id = state.activeUiId || state.activeConversationId || state.conversation;
+      const entry = id ? state.caches.conversations.get(id) : null;
+      if (!entry || !entry.trace || !entry.window?.hasMore || entry.olderLoading || entry.olderError) return;
+      const view = scrollView();
+      const top = view.top();
+      const previous = entry._lastScrollTop === null || entry._lastScrollTop === undefined ? top : entry._lastScrollTop;
+      entry._lastScrollTop = top;
+      if (top > 220 || previous <= 220) return;
+      const cursor = entry.window.oldestCursor || '';
+      if (!cursor || entry.autoOlderCursor === cursor) return;
+      entry.autoOlderCursor = cursor;
+      loadOlder({auto: true});
+    });
+  }
+
+  function selectConversation(conversationId, {source = 'user', focus = null, fromHistory = false} = {}) {
+    const id = String(conversationId || '').trim();
+    if (!id || !CONVERSATION_ID.test(id)) return;
+    if (state.pendingConversation && state.pendingConversation !== id) state.pendingConversation = '';
+    const enteringDetail = state.pane !== 'detail';
+    const previous = state.conversation;
+    const displayed = state.data?.selected || '';
+    const keepListPane = source === 'follow' && state.pane === 'list';
+    if (source === 'follow' && id === displayed) return;
+    if (source === 'user' && id === displayed && !state.follow && !enteringDetail) return;
+    if (source !== 'follow') {
+      state.follow = false;
+      const follow = $('followToggle');
+      if (follow) follow.checked = false;
+    }
+    state.conversation = id;
+    if (!keepListPane) state.pane = 'detail';
+    const entry = entryById(id, {create: true});
+    if (!entry) return;
+    const traceLoop = polling.trace;
+    if (traceLoop.inflightId && traceLoop.inflightId !== id && traceLoop.controller) {
+      try { traceLoop.controller.abort(); } catch { /* ignore */ }
+      traceLoop.loading = false;
+      traceLoop.active = 0;
+      traceLoop.inflightId = '';
+      traceLoop.queued = false;
+      traceLoop.controller = null;
+    }
+    if (state.activeUiId !== id) activateEntryUi(id);
+    const hasCache = Boolean(entry.trace);
+    const revisiting = hasCache && entry.ui.visited === true;
+    if (focus && (focus.taskCallId || focus.subagentId)) {
+      state.focusReturn = {
+        conversationId: id,
+        taskCallId: String(focus.taskCallId || ''),
+        subagentId: String(focus.subagentId || '')
+      };
+      entry.ui.focusReturn = state.focusReturn;
+    } else if (source === 'user') {
+      state.focusReturn = null;
+      entry.ui.focusReturn = null;
+    }
+    state._restoreScroll = revisiting ? (Number(entry.ui.scrollTop) || 0) : null;
+    state.firstRender = !revisiting;
+    state.detailScroll = revisiting ? entry.ui.scrollTop : 0;
+    if (!hasCache && !keepListPane && (!state.pendingConversation || state.pendingConversation !== id)) {
+      renderDetailLoading('正在加载会话…');
+    }
+    applyPane();
+    if (!fromHistory && !keepListPane && isMobileView() && (enteringDetail || id !== previous)) pushPaneHistory();
+    else syncUrl();
+    if (state.caches.overview?.data) {
+      const data = refreshView({render: false});
+      if (data) {
+        if (hasCache) render(data);
+        else renderNotice(data);
+      }
+    }
+    if (isMobileView() && !hasCache && !keepListPane) {
+      try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
+    }
+    if (isCompactMode()) closeCompactSidebar();
+    if (!state.awaitingAccess && !polling.paused) {
+      syncStreamTarget();
+      loadTrace(id);
+      loadLive();
+    }
   }
 
   function isMobileView() {
@@ -1562,7 +2942,9 @@
   function rememberDetailScroll() {
     // Remember where the reader was in the detail page so "返回会话" restores it.
     if (state.pane === 'detail') {
-      try { state.detailScroll = window.scrollY || document.documentElement.scrollTop || 0; } catch { state.detailScroll = 0; }
+      try { state.detailScroll = scrollView().top(); } catch { state.detailScroll = 0; }
+      const entry = state.activeUiId ? state.caches.conversations.get(state.activeUiId) : null;
+      if (entry) entry.ui.scrollTop = state.detailScroll;
     }
   }
 
@@ -1590,52 +2972,13 @@
   function resumeDetail() {
     const conversationId = closeListTarget();
     if (!conversationId) return;
-    const fromList = state.pane === 'list';
-    state.conversation = conversationId;
-    state.pane = 'detail';
-    if (!state.data || state.data.selected !== conversationId) renderDetailLoading('正在加载会话…');
+    selectConversation(conversationId, {source: 'history'});
     applyPane();
-    if (isMobileView() && fromList) pushPaneHistory();
-    else syncUrl();
-    const top = Number(state.detailScroll) || 0;
-    requestAnimationFrame(() => {
-      try { window.scrollTo({top, behavior: 'auto'}); } catch { window.scrollTo(0, top); }
-      scheduleJump();
-    });
-    pollSoon();
   }
 
   function navigateTo(conversationId, focus = null) {
     if (!conversationId) return;
-    const current = state.data?.selected;
-    const enteringDetail = state.pane !== 'detail';
-    if (conversationId === current && !state.follow && !enteringDetail) return;
-    const previous = state.conversation;
-    const needsLoad = !state.data || current !== conversationId;
-    state.follow = false;
-    state.conversation = conversationId;
-    state.etag = '';
-    state.firstRender = true;
-    state.detailScroll = 0;
-    state.focusReturn = focus && (focus.taskCallId || focus.subagentId)
-      ? {
-          conversationId,
-          taskCallId: String(focus.taskCallId || ''),
-          subagentId: String(focus.subagentId || '')
-        }
-      : null;
-    state.pane = 'detail';
-    if (needsLoad) renderDetailLoading('正在加载会话…');
-    applyPane();
-    const follow = $('followToggle');
-    if (follow) follow.checked = false;
-    if (isMobileView() && (enteringDetail || conversationId !== previous)) pushPaneHistory();
-    else syncUrl();
-    pollSoon();
-    if (isMobileView()) {
-      try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
-    }
-    if (isCompactMode()) closeCompactSidebar();
+    selectConversation(conversationId, {source: 'user', focus});
   }
 
   function applyDetailFromHistory(conversationId) {
@@ -1644,25 +2987,8 @@
       try { id = new URLSearchParams(location.search).get('conversation') || ''; } catch { id = ''; }
     }
     if (!id || !CONVERSATION_ID.test(id)) { showListInternal(); return; }
-    const changed = !state.data || state.data.selected !== id;
-    state.follow = false;
-    const follow = $('followToggle');
-    if (follow) follow.checked = false;
-    state.conversation = id;
-    state.pane = 'detail';
-    if (changed) {
-      state.etag = '';
-      state.firstRender = true;
-      state.detailScroll = 0;
-      renderDetailLoading('正在加载会话…');
-    }
+    selectConversation(id, {source: 'history', fromHistory: true});
     applyPane();
-    syncUrl();
-    pollSoon();
-    if (changed) {
-      try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
-    }
-    if (isCompactMode()) closeCompactSidebar();
   }
 
   function handlePopState(event) {
@@ -1938,10 +3264,9 @@
 
   // ---------- control API: options / slash menu / composer / new session ----------
   async function apiJson(pathname, {method = 'GET', body} = {}) {
-    const response = await fetch(apiPath(pathname), {
+    const response = await apiFetch(pathname, {
       method,
       headers: authHeaders(),
-      cache: 'no-store',
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     let data = null;
@@ -3937,7 +5262,7 @@
       }
       const queued = /QUEUE/i.test(String(result.deliveredAs || ''));
       setComposerNote(queued ? '已加入消息队列；可在上方修改、删除或立即发送' : '已发送');
-      pollSoon();
+      refreshNow({overview: true, live: true, trace: true});
       requestAnimationFrame(() => { scrollToLatest(false); scheduleJump(); });
     } catch (error) {
       if (fromFullscreen) {
@@ -3968,7 +5293,7 @@
       });
       if (result.interrupted) setComposerNote('已请求停止当前回合');
       else setComposerNote(result.reason === 'not_running' ? '当前没有运行中的回合' : '未能停止当前回合', 'error');
-      pollSoon();
+      refreshNow({overview: true, live: true, trace: true});
     } catch (error) {
       setComposerNote(String(error?.message || error), 'error');
     } finally {
@@ -4302,7 +5627,7 @@
       closeNewSession();
       if (result.ready === false) openPendingConversation(result.conversationId);
       else navigateTo(result.conversationId);
-      pollSoon();
+      refreshNow({overview: true, live: true, trace: true});
       return true;
     } catch (error) {
       state.newSessionSending = false;
@@ -4324,18 +5649,35 @@
     const follow = $('followToggle');
     if (follow) follow.checked = false;
     state.conversation = conversationId;
-    state.etag = '';
-    state.firstRender = true;
-    state.detailScroll = 0;
-    state.focusReturn = null;
     state.pane = 'detail';
+    state.focusReturn = null;
     state.pendingConversation = conversationId;
     state.pendingStarted = Date.now();
+    const entry = entryById(conversationId, {create: true});
+    if (entry) {
+      entry.pending = true;
+      entry.exists = true;
+      entry.trace = null;
+      entry.traceEtag = '';
+      entry.revision = '';
+    }
+    if (state.activeUiId !== conversationId) activateEntryUi(conversationId);
+    state.firstRender = true;
+    state.detailScroll = 0;
+    state._restoreScroll = null;
     renderDetailLoading('正在创建新会话…');
     applyPane();
     if (isMobileView() && (fromList || conversationId !== previous)) pushPaneHistory();
     else syncUrl();
-    pollSoon();
+    if (state.caches.overview?.data) {
+      const data = refreshView({render: false});
+      if (data) render(data);
+    }
+    if (!state.awaitingAccess && !polling.paused) {
+      syncStreamTarget();
+      loadLive();
+      loadTrace(conversationId);
+    }
     try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
   }
 
@@ -4348,7 +5690,8 @@
     renderNotice(data);
     renderSessions(data);
     updateCloseListButton();
-    if (data.selected === state.pendingConversation) {
+    const resolved = data.selected === state.pendingConversation && data.pending === false && data.trace;
+    if (resolved) {
       state.pendingConversation = '';
       return false;
     }
@@ -4455,7 +5798,7 @@
       state.queueDrafts.delete(turnId);
       setComposerNote('排队消息已修改');
       if (fromFullscreen) closeFullscreenInput({sync: false});
-      pollSoon();
+      refreshNow({live: true});
       return true;
     } catch (error) {
       state.queueError = `修改排队消息失败：${error.message}`;
@@ -4466,7 +5809,7 @@
           note.textContent = state.queueError;
         }
       }
-      pollSoon();
+      refreshNow({live: true});
       return false;
     } finally {
       state.queueBusy = '';
@@ -4490,10 +5833,10 @@
         state.queueDrafts.delete(turn.turnId);
       }
       setComposerNote('已删除排队消息');
-      pollSoon();
+      refreshNow({live: true});
     } catch (error) {
       state.queueError = `删除排队消息失败：${error.message}`;
-      pollSoon();
+      refreshNow({live: true});
     } finally {
       state.queueBusy = '';
       renderComposerQueue();
@@ -4514,10 +5857,10 @@
         state.queueDrafts.delete(turn.turnId);
       }
       setComposerNote(/INTERRUPT|STEER/i.test(String(result.deliveredAs || '')) ? '已立即发送排队消息（当前回合已中断）' : '已立即发送排队消息');
-      pollSoon();
+      refreshNow({live: true, trace: true});
     } catch (error) {
       state.queueError = `立即发送失败：${error.message}`;
-      pollSoon();
+      refreshNow({live: true});
     } finally {
       state.queueBusy = '';
       renderComposerQueue();
@@ -4537,10 +5880,10 @@
     renderComposerQueue();
     try {
       await apiJson('api/execution/queue/reorder', {method: 'POST', body: {conversation, turnIds: ids}});
-      pollSoon();
+      refreshNow({live: true});
     } catch (error) {
       state.queueError = `调整顺序失败：${error.message}`;
-      pollSoon();
+      refreshNow({live: true});
     } finally {
       state.queueBusy = '';
       renderComposerQueue();
@@ -4552,6 +5895,24 @@
     if (!panel) return;
     const context = state.pendingConversation ? null : composerContext();
     const allTurns = context && !context.subagent ? queueTurns() : [];
+    const activeEntry = state.activeUiId ? state.caches.conversations.get(state.activeUiId) : null;
+    const liveLoaded = activeEntry ? activeEntry.live?.loaded === true : true;
+    if (!allTurns.length && !liveLoaded) {
+      panel.hidden = true;
+      return;
+    }
+    const queueSig = JSON.stringify({
+      c: context ? [context.id, context.subagent] : null,
+      q: allTurns.map((turn) => [turn.turnId, turn.text || '', turn.messageId || '', turn.state || '']),
+      collapsed: state.composerCollapsed,
+      editing: state.queueEditing,
+      drafts: [...state.queueDrafts.entries()],
+      busy: state.queueBusy,
+      error: state.queueError,
+      pending: Boolean(state.pendingConversation)
+    });
+    if (queueSig === uiSigs.composerQueue) return;
+    uiSigs.composerQueue = queueSig;
     const turns = !state.composerCollapsed ? allTurns : [];
     const unfoldLabel = document.querySelector('.cx-composer-unfold-label');
     if (unfoldLabel) unfoldLabel.textContent = allTurns.length ? `输入消息…（${allTurns.length} 条排队）` : '输入消息…';
@@ -4696,6 +6057,17 @@
     if (!dock) return;
     const context = state.pendingConversation ? null : composerContext();
     const interaction = context && !context.subagent ? activeAskInteraction() : null;
+    const askSig = JSON.stringify({
+      c: context ? [context.id, Boolean(context.subagent)] : null,
+      i: interaction || null,
+      answered: [...state.answeredInteractions],
+      answering: state.answering,
+      minimized: askDockMinimized,
+      pending: Boolean(state.pendingConversation),
+      hidden: dock.hidden
+    });
+    if (askSig === uiSigs.askDock) return;
+    uiSigs.askDock = askSig;
     const body = $('askDockBody');
     const foot = $('askDockFoot');
     const title = $('askDockTitle');
@@ -4851,7 +6223,7 @@
       if (interaction.toolCallId) state.answeredCalls.add(interaction.toolCallId);
       nodes.submit.textContent = '已提交';
       if (meta) meta.textContent = '已提交';
-      pollSoon();
+      refreshNow({live: true, trace: true});
     } catch (error) {
       draft.error = String(error?.message || error);
       nodes.errorNode.hidden = false;
@@ -4937,9 +6309,8 @@
     state.sessionListVersion += 1;
     renderSessions(state.data);
     try {
-      const response = await fetch(apiPath(`api/execution/sessions?project=${encodeURIComponent(projectKey)}&offset=${visible.length}&limit=${PROJECT_PAGE_SIZE}`), {
-        headers: authHeaders(),
-        cache: 'no-store'
+      const response = await apiFetch(`api/execution/sessions?project=${encodeURIComponent(projectKey)}&offset=${visible.length}&limit=${PROJECT_PAGE_SIZE}`, {
+        headers: authHeaders()
       });
       let result = null;
       try { result = await response.json(); } catch { /* handled below */ }
@@ -5689,6 +7060,12 @@ ${session.projectName}` : ''}`;
           body: {conversation: sessionId, confirm: true}
         });
         removeSessionFromLocalCache(sessionId);
+        const cachedDeleted = state.caches.conversations.get(sessionId);
+        if (cachedDeleted) {
+          cachedDeleted.evicted = true;
+          cachedDeleted.requestSeq += 1;
+          state.caches.conversations.delete(sessionId);
+        }
         const wasCurrent = state.data?.selected === sessionId
           || state.data?.trace?.conversation?.id === sessionId
           || state.conversation === sessionId;
@@ -5700,16 +7077,20 @@ ${session.projectName}` : ''}`;
           state.etag = '';
           state.selected = '';
           state.firstRender = true;
+          state.activeUiId = '';
           state.seen.clear();
           state.folds.clear();
           state.fileChanges = new Map();
           state.mdPreview.clear();
+          resetTimelineState();
+          const timeline = $('timeline');
+          if (timeline) timeline.textContent = '';
           closeFileViewer();
           syncUrl();
         }
         const warning = result?.agentHostWarning ? `（Grok Build 会话删除警告：${result.agentHostWarning}）` : '';
         setComposerNote(`会话已删除${warning}`);
-        pollSoon();
+        refreshNow({overview: true, live: true});
       }
     });
   }
@@ -6366,8 +7747,19 @@ ${session.projectName}` : ''}`;
     const badge = $('crumbMode');
     const switchMain = $('switchMain');
     const fixedTitle = $('fixedTitle');
-    crumb.textContent = '';
     const trace = data.trace;
+    const navForSig = trace?.navigation;
+    const crumbSig = JSON.stringify(trace ? {
+      title: trace.conversation?.title || '',
+      ws: trace.conversation?.workspace || '',
+      sub: Boolean(trace.conversation?.subagent),
+      mode: navForSig?.mode || '',
+      current: navForSig?.currentId || '',
+      parent: navForSig?.parent || null
+    } : 'none');
+    if (crumbSig === uiSigs.crumb) return;
+    uiSigs.crumb = crumbSig;
+    crumb.textContent = '';
     if (!trace) {
       if (badge) badge.hidden = true;
       if (switchMain) switchMain.hidden = true;
@@ -6409,6 +7801,9 @@ ${session.projectName}` : ''}`;
   function renderSummary(trace) {
     const box = $('summary');
     const conv = trace.conversation;
+    const summarySig = JSON.stringify({conv, live: trace.live || null});
+    if (summarySig === uiSigs.summary) return;
+    uiSigs.summary = summarySig;
     box.hidden = false;
     box.textContent = '';
     const titleNode = el('div', 'cx-summary-title', conv.title || '（无标题）');
@@ -6481,6 +7876,9 @@ ${session.projectName}` : ''}`;
   function renderSubagentBar(trace) {
     const bar = $('subagentBar');
     const nav = trace.navigation || {mode: trace.conversation.subagent ? 'subagent' : 'main', parent: null, subagents: []};
+    const barSig = JSON.stringify({mode: nav.mode, currentId: nav.currentId, parent: nav.parent || null, subagents: nav.subagents || []});
+    if (barSig === uiSigs.subagentBar) return;
+    uiSigs.subagentBar = barSig;
     const subs = nav.subagents || [];
     if (!subs.length) {
       bar.hidden = true;
@@ -6596,8 +7994,14 @@ ${session.projectName}` : ''}`;
       details.addEventListener('click', (event) => {
         if (event.defaultPrevented) return;
         if (!event.target?.closest?.('summary')) return;
+        const ownerUiId = state.activeUiId;
         queueMicrotask(() => {
-          state.foldOverrides.set(key, details.open);
+          if (!ownerUiId || state.activeUiId === ownerUiId) {
+            state.foldOverrides.set(key, details.open);
+          } else {
+            const owner = state.caches.conversations.get(ownerUiId);
+            if (owner) owner.ui.foldOverrides.set(key, details.open);
+          }
         });
       });
     }
@@ -6694,6 +8098,146 @@ ${session.projectName}` : ''}`;
 
   function callKey(round, call) {
     return `tool:${round.id}:${call.id || call.index}`;
+  }
+
+  // ---------- P1: on-demand call details and window merging ----------
+  function currentDetailEntry() {
+    const id = state.activeUiId || state.activeConversationId || state.conversation;
+    return id ? state.caches.conversations.get(id) || null : null;
+  }
+
+  function cachedDetailFor(entry, detailKey, detailHash) {
+    if (!entry?.details || !detailKey) return null;
+    const cached = entry.details.get(detailKey);
+    if (!cached) return null;
+    if (detailHash && cached.detailHash && cached.detailHash !== detailHash) {
+      entry.details.delete(detailKey);
+      return null;
+    }
+    return cached.data;
+  }
+
+  function parseDetailKey(detailKey) {
+    const raw = String(detailKey || '');
+    if (raw.startsWith('round:')) {
+      return {round: decodeURIComponent(raw.slice('round:'.length)), index: null};
+    }
+    if (raw.startsWith('call:')) {
+      const rest = raw.slice('call:'.length);
+      const sep = rest.lastIndexOf(':');
+      if (sep > 0) {
+        const index = Number(rest.slice(sep + 1));
+        return {round: decodeURIComponent(rest.slice(0, sep)), index: Number.isInteger(index) ? index : null};
+      }
+    }
+    return null;
+  }
+
+  function loadCallDetail(entry, detailKey, detailHash = '') {
+    if (!entry) return Promise.reject(new Error('没有可用的会话'));
+    const cached = cachedDetailFor(entry, detailKey, detailHash);
+    if (cached) return Promise.resolve(cached);
+    const promiseKey = detailHash ? `${detailKey}@${detailHash}` : detailKey;
+    if (entry.detailPromises?.has(promiseKey)) return entry.detailPromises.get(promiseKey);
+    const parsed = parseDetailKey(detailKey);
+    if (!parsed) return Promise.reject(new Error('详情标识无效'));
+    const params = new URLSearchParams();
+    params.set('conversation', entry.id);
+    params.set('round', parsed.round);
+    if (parsed.index !== null && Number.isInteger(parsed.index)) params.set('index', String(parsed.index));
+    const promise = (async () => {
+      const response = await apiFetch(`api/execution/call?${params.toString()}`, {headers: authHeaders()});
+      let data = null;
+      try { data = await response.json(); } catch { /* handled below */ }
+      if (!response.ok || !data || data.ok === false) {
+        const error = new Error(data?.error || `HTTP ${response.status}`);
+        error.status = response.status;
+        error.stale = response.status === 403;
+        throw error;
+      }
+      applyEnvelope(data);
+      if (!entry.evicted) {
+        entry.details.set(detailKey, {data, etag: data.etag || '', detailHash: data.detailHash || detailHash || ''});
+      }
+      return data;
+    })().finally(() => { entry.detailPromises?.delete(promiseKey); });
+    if (!entry.detailPromises) entry.detailPromises = new Map();
+    entry.detailPromises.set(promiseKey, promise);
+    return promise;
+  }
+
+  function mergeCallView(call, detail) {
+    if (!detail) return call;
+    return {
+      ...call,
+      args: detail.args ? {...call.args, ...detail.args, deferred: false} : call.args,
+      result: detail.result ? {...call.result, ...detail.result, deferred: false} : call.result,
+      fields: detail.fields || call.fields,
+      change: detail.change || call.change
+    };
+  }
+
+  function mergeRoundView(round, detail) {
+    if (!detail) return round;
+    return {
+      ...round,
+      thinking: detail.thinking ? {...round.thinking, ...detail.thinking, deferred: false} : round.thinking
+    };
+  }
+
+  async function requireCallDetail(call) {
+    const entry = currentDetailEntry();
+    if (!entry || !call?.detailKey) return call;
+    const detail = await loadCallDetail(entry, call.detailKey, call.detailHash || '');
+    return mergeCallView(call, detail);
+  }
+
+  function renderWithDetail(container, detailKey, detailHash, build) {
+    const entry = currentDetailEntry();
+    if (!entry || !detailKey) { build(container, null); return; }
+    const cached = cachedDetailFor(entry, detailKey, detailHash);
+    if (cached) { build(container, cached); return; }
+    container.textContent = '';
+    container.append(el('div', 'cx-detail-placeholder', '加载详情…'));
+    loadCallDetail(entry, detailKey, detailHash).then((data) => {
+      if (!container.isConnected) return;
+      container.textContent = '';
+      build(container, data);
+    }).catch((error) => {
+      if (!container.isConnected) return;
+      container.textContent = '';
+      const box = el('div', 'cx-detail-error');
+      box.append(el('span', 'cx-detail-error-text', `加载详情失败：${String(error?.message || error)}`));
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'cx-detail-retry';
+      retry.textContent = '重试';
+      retry.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        renderWithDetail(container, detailKey, detailHash, build);
+      });
+      box.append(retry);
+      container.append(box);
+    });
+  }
+
+  function renderWithRoundDetail(container, round, build) {
+    const detailKey = round.detailKey || `round:${encodeURIComponent(round.id)}`;
+    renderWithDetail(container, detailKey, round.detailHash || '', (target, detail) => {
+      build(target, mergeRoundView(round, detail));
+    });
+  }
+
+  async function openWithDetail(call, opener) {
+    try {
+      const view = await requireCallDetail(call);
+      opener(view);
+    } catch (error) {
+      const status = Number(error?.status) || 0;
+      if (status === 401 || status === 403) return;
+      setComposerNote(`加载详情失败：${String(error?.message || error)}`, 'error');
+    }
   }
 
   function actionBar(actions = []) {
@@ -6842,15 +8386,32 @@ ${session.projectName}` : ''}`;
     const bits = [];
     const ttft = round.llm?.ttftMs;
     if (ttft !== null && ttft !== undefined) bits.push(durationText(ttft));
-    bits.push(`${countText(round.thinking.length || thinking.length)} 字`);
+    bits.push(`${countText(round.thinking?.length || thinking.length || 0)} 字`);
     summary.append(el('span', 'cx-thought-meta', bits.join(' · ')));
     details.append(summary);
     const body = el('div', 'cx-thought-body');
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      appendPlainWithFileRefs(container, thinking);
-      if (round.thinking.truncated) container.append(el('div', 'cx-inline-note', `思考内容较长：显示前 ${countText(thinking.length)} / 共 ${countText(round.thinking.length)} 字符`));
+      const paint = (target, bodyText, truncated, totalLength) => {
+        target.textContent = '';
+        if (!bodyText) {
+          target.append(el('div', 'cx-empty-body', '（无思考内容）'));
+          return;
+        }
+        appendPlainWithFileRefs(target, bodyText);
+        if (truncated) {
+          target.append(el('div', 'cx-inline-note', `思考内容较长：显示前 ${countText(bodyText.length)} / 共 ${countText(totalLength || bodyText.length)} 字符`));
+        }
+      };
+      if (thinking) {
+        paint(container, thinking, Boolean(round.thinking?.truncated), Number(round.thinking?.length) || thinking.length);
+        return;
+      }
+      renderWithRoundDetail(container, round, (target, view) => {
+        const bodyText = view?.thinking?.text || '';
+        paint(target, bodyText, Boolean(view?.thinking?.truncated), Number(view?.thinking?.length) || bodyText.length);
+      });
     });
     return details;
   }
@@ -6878,7 +8439,8 @@ ${session.projectName}` : ''}`;
     if (llm?.error) wrap.append(el('div', 'cx-round-error', `模型调用错误：${llm.error}`));
 
     const thinking = round.thinking?.text || '';
-    if (thinking) wrap.append(renderThought(round, thinking, openKeys));
+    const hasThinking = Boolean(thinking) || Boolean(round.thinking?.deferred) || Number(round.thinking?.length) > 0;
+    if (hasThinking) wrap.append(renderThought(round, thinking, openKeys));
 
     const text = round.text?.text || '';
     if (text) {
@@ -6891,7 +8453,7 @@ ${session.projectName}` : ''}`;
     }
 
     for (const call of round.calls || []) wrap.append(renderToolCall(round, call, openKeys));
-    if (!thinking && !text && !(round.calls || []).length) wrap.append(el('div', 'cx-inline-note', '本轮没有思考、正文或工具调用。'));
+    if (!hasThinking && !text && !(round.calls || []).length) wrap.append(el('div', 'cx-inline-note', '本轮没有思考、正文或工具调用。'));
     return wrap;
   }
 
@@ -7506,9 +9068,8 @@ ${session.projectName}` : ''}`;
 
   async function fetchFilePreview(conversation, filePath) {
     const params = new URLSearchParams({conversation, path: filePath});
-    const response = await fetch(apiPath(`api/execution/file?${params.toString()}`), {
-      headers: authHeaders(),
-      cache: 'no-store'
+    const response = await apiFetch(`api/execution/file?${params.toString()}`, {
+      headers: authHeaders()
     });
     let data = null;
     try { data = await response.json(); } catch { /* handled below */ }
@@ -7576,15 +9137,8 @@ ${session.projectName}` : ''}`;
     const key = callKey(round, call);
     const args = fieldsOf(call);
     const path = args.path || '';
-    const contents = args.contents;
-    const afterText = contents.text;
-    const lines = splitLines(afterText);
-    const totalLines = Math.max(lines.length, Number(args.contentsLines) || 0);
-    const change = state.fileChanges.get(key) || null;
+    const change = call.change || null;
     const knownBefore = Boolean(change?.knownBefore);
-    const beforeText = knownBefore ? (change.before || '') : '';
-    const rows = computeLineDiffRows(beforeText, afterText);
-    const counts = diffStats(rows);
     const markdown = isMarkdownPath(path);
     const pending = callIsPending(call);
     const error = callIsError(call);
@@ -7595,11 +9149,14 @@ ${session.projectName}` : ''}`;
     else if (error) details.dataset.state = 'error';
     const stats = [];
     if (knownBefore) {
-      if (counts.added) stats.push({cls: 'add', text: `+${countText(counts.added)}`});
-      if (counts.removed) stats.push({cls: 'del', text: `-${countText(counts.removed)}`});
-      if (!counts.added && !counts.removed) stats.push({cls: 'muted', text: '无变更'});
+      const added = Number(change?.added) || 0;
+      const removed = Number(change?.removed) || 0;
+      if (added) stats.push({cls: 'add', text: `+${countText(added)}`});
+      if (removed) stats.push({cls: 'del', text: `-${countText(removed)}`});
+      if (!added && !removed) stats.push({cls: 'muted', text: '无变更'});
     } else {
-      stats.push({cls: 'add', text: `+${countText(totalLines)}`});
+      const added = Number(change?.added) || Math.max(0, Number(args.contentsLines) || 0);
+      stats.push({cls: 'add', text: `+${countText(added)}`});
     }
     const meta = pending ? '写入中…' : (error ? '写入失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : ''));
     const actions = [];
@@ -7618,15 +9175,25 @@ ${session.projectName}` : ''}`;
       actions.push({
         label: '全屏',
         title: '全屏查看（代码高亮 / 前后变更）',
-        onClick: () => openFileViewer({
-          path,
-          meta: `${countText(totalLines)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
-          markdown,
-          sourceText: afterText,
-          sourceNote: contents.truncated ? `文件内容较长：显示前 ${countText(afterText.length)} / 共 ${countText(contents.length)} 字符（共 ${countText(totalLines)} 行）` : '',
-          lineStart: 1,
-          defaultMode: knownBefore ? 'diff' : (markdown ? 'preview' : 'source'),
-          diff: viewerDiff(beforeText, afterText, path, knownBefore ? '' : '未找到变更前内容，按新增内容展示')
+        onClick: () => openWithDetail(call, (view) => {
+          const fullFields = fieldsOf(view);
+          const after = fullFields.contents || {text: '', truncated: false, length: 0};
+          const afterText = after.text || '';
+          const lines = splitLines(afterText);
+          const totalLines = Math.max(lines.length, Number(fullFields.contentsLines) || 0);
+          const changeView = view.change || null;
+          const known = Boolean(changeView?.knownBefore);
+          const beforeText = known ? (changeView.before || '') : '';
+          openFileViewer({
+            path,
+            meta: `${countText(totalLines)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+            markdown,
+            sourceText: afterText,
+            sourceNote: after.truncated ? `文件内容较长：显示前 ${countText(afterText.length)} / 共 ${countText(after.length)} 字符（共 ${countText(totalLines)} 行）` : '',
+            lineStart: 1,
+            defaultMode: known ? 'diff' : (markdown ? 'preview' : 'source'),
+            diff: viewerDiff(beforeText, afterText, path, known ? '' : '未找到变更前内容，按新增内容展示')
+          });
         })
       });
     }
@@ -7641,27 +9208,40 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (!lines.length) {
-        container.append(el('div', 'cx-empty-body', pending ? '等待写入…' : '（空文件）'));
-      } else if (markdown && state.mdPreview.has(key)) {
-        const preview = el('div', 'cx-md cx-md-doc-preview');
-        preview.append(renderMarkdown(afterText));
-        container.append(preview);
-      } else if (!rows.some((row) => row.type !== 'same')) {
-        container.append(el('div', 'cx-empty-body', '（内容无变化）'));
-      } else {
-        const diff = el('div', 'cx-diff');
-        const more = appendDiffRows(diff, rows, {onlyChanges: true, cap: LINE_CAP});
-        container.append(diff);
-        if (more) appendNote(container, `仅预览前 ${countText(LINE_CAP)} 行变更，共 ${countText(more)} 行变更`);
-      }
-      if (contents.truncated) appendNote(container, `文件内容较长：仅显示前 ${countText(afterText.length)} / 共 ${countText(contents.length)} 字符（共 ${countText(totalLines)} 行）`);
-      if (error && call.result?.text) {
-        container.append(el('div', 'cx-section-label', '错误'));
-        const err = el('pre', 'cx-error-text');
-        err.textContent = call.result.text;
-        container.append(err);
-      }
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const fullFields = fieldsOf(view);
+        const contents = fullFields.contents || {text: '', truncated: false, length: 0};
+        const afterText = contents.text || '';
+        const lines = splitLines(afterText);
+        const totalLines = Math.max(lines.length, Number(fullFields.contentsLines) || 0);
+        const changeView = view.change || null;
+        const known = Boolean(changeView?.knownBefore);
+        const beforeText = known ? (changeView.before || '') : '';
+        const rows = computeLineDiffRows(beforeText, afterText);
+        if (!lines.length) {
+          target.append(el('div', 'cx-empty-body', pending ? '等待写入…' : '（空文件）'));
+        } else if (markdown && state.mdPreview.has(key)) {
+          const preview = el('div', 'cx-md cx-md-doc-preview');
+          preview.append(renderMarkdown(afterText));
+          target.append(preview);
+        } else if (!rows.some((row) => row.type !== 'same')) {
+          target.append(el('div', 'cx-empty-body', '（内容无变化）'));
+        } else {
+          const diff = el('div', 'cx-diff');
+          const more = appendDiffRows(diff, rows, {onlyChanges: true, cap: LINE_CAP});
+          target.append(diff);
+          if (more) appendNote(target, `仅预览前 ${countText(LINE_CAP)} 行变更，共 ${countText(more)} 行变更`);
+        }
+        if (contents.truncated) appendNote(target, `文件内容较长：仅显示前 ${countText(afterText.length)} / 共 ${countText(contents.length)} 字符（共 ${countText(totalLines)} 行）`);
+        if (error && view.result?.text) {
+          target.append(el('div', 'cx-section-label', '错误'));
+          const err = el('pre', 'cx-error-text');
+          err.textContent = view.result.text;
+          target.append(err);
+        }
+      });
     });
     return details;
   }
@@ -7670,12 +9250,8 @@ ${session.projectName}` : ''}`;
     const key = callKey(round, call);
     const args = fieldsOf(call);
     const path = args.path || '';
-    const change = state.fileChanges.get(key) || null;
-    const fullKnown = Boolean(change && change.before !== null && change.after !== null);
-    const beforeText = fullKnown ? change.before : args.oldString.text;
-    const afterText = fullKnown ? change.after : args.newString.text;
-    const rows = computeLineDiffRows(beforeText, afterText);
-    const counts = diffStats(rows);
+    const change = call.change || null;
+    const fullKnown = Boolean(change?.fullKnown);
     const markdown = isMarkdownPath(path);
     const pending = callIsPending(call);
     const error = callIsError(call);
@@ -7685,8 +9261,10 @@ ${session.projectName}` : ''}`;
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
     const stats = [];
-    if (counts.added) stats.push({cls: 'add', text: `+${countText(counts.added)}`});
-    if (counts.removed) stats.push({cls: 'del', text: `-${countText(counts.removed)}`});
+    const added = Number(change?.added) || 0;
+    const removed = Number(change?.removed) || 0;
+    if (added) stats.push({cls: 'add', text: `+${countText(added)}`});
+    if (removed) stats.push({cls: 'del', text: `-${countText(removed)}`});
     stats.push({cls: 'muted', text: args.replaceAll ? '全部替换' : '替换'});
     const meta = pending ? '替换中…' : (error ? '替换失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : ''));
     const actions = [];
@@ -7705,15 +9283,22 @@ ${session.projectName}` : ''}`;
       actions.push({
         label: '全屏',
         title: '全屏查看（代码高亮 / 前后变更）',
-        onClick: () => openFileViewer({
-          path,
-          meta: `${args.replaceAll ? '全部替换' : '替换'}${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
-          markdown,
-          sourceText: afterText,
-          sourceNote: fullKnown ? '' : '未读取到完整文件，源码视图仅显示替换后的新片段',
-          lineStart: 1,
-          defaultMode: 'diff',
-          diff: viewerDiff(beforeText, afterText, path, fullKnown ? '基于已读取的完整文件内容' : '按替换片段展示前后变更')
+        onClick: () => openWithDetail(call, (view) => {
+          const fullFields = fieldsOf(view);
+          const changeView = view.change || null;
+          const known = Boolean(changeView?.fullKnown);
+          const beforeText = known ? (changeView.before || '') : (fullFields.oldString?.text || '');
+          const afterText = known ? (changeView.after || '') : (fullFields.newString?.text || '');
+          openFileViewer({
+            path,
+            meta: `${fullFields.replaceAll ? '全部替换' : '替换'}${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+            markdown,
+            sourceText: afterText,
+            sourceNote: known ? '' : '未读取到完整文件，源码视图仅显示替换后的新片段',
+            lineStart: 1,
+            defaultMode: 'diff',
+            diff: viewerDiff(beforeText, afterText, path, known ? '基于已读取的完整文件内容' : '按替换片段展示前后变更')
+          });
         })
       });
     }
@@ -7728,37 +9313,49 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (markdown && state.mdPreview.has(key)) {
-        const preview = el('div', 'cx-md cx-md-doc-preview');
-        preview.append(renderMarkdown(afterText));
-        container.append(preview);
-        if (!fullKnown) appendNote(container, '未读取到完整文件，仅预览替换后的新片段');
-      } else if (!rows.some((row) => row.type !== 'same')) {
-        container.append(el('div', 'cx-empty-body', '（替换前后完全一致）'));
-      } else {
-        const box = el('div', 'cx-diff');
-        const more = appendDiffRows(box, rows, {onlyChanges: true, cap: LINE_CAP});
-        container.append(box);
-        if (more) appendNote(container, `仅预览前 ${countText(LINE_CAP)} 行变更，共 ${countText(more)} 行变更`);
-        const notes = [];
-        const firstChange = rows.find((row) => row.type !== 'same');
-        if (firstChange) {
-          const line = firstChange.type === 'del' ? firstChange.oldNum : firstChange.newNum;
-          if (line && line > 1) notes.push(`第 ${line} 行起变更`);
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const fullFields = fieldsOf(view);
+        const changeView = view.change || null;
+        const known = Boolean(changeView?.fullKnown);
+        const beforeText = known ? (changeView.before || '') : (fullFields.oldString?.text || '');
+        const afterText = known ? (changeView.after || '') : (fullFields.newString?.text || '');
+        const rows = computeLineDiffRows(beforeText, afterText);
+        if (markdown && state.mdPreview.has(key)) {
+          const preview = el('div', 'cx-md cx-md-doc-preview');
+          preview.append(renderMarkdown(afterText));
+          target.append(preview);
+          if (!known) appendNote(target, '未读取到完整文件，仅预览替换后的新片段');
+        } else if (!rows.some((row) => row.type !== 'same')) {
+          target.append(el('div', 'cx-empty-body', '（替换前后完全一致）'));
+        } else {
+          const box = el('div', 'cx-diff');
+          const more = appendDiffRows(box, rows, {onlyChanges: true, cap: LINE_CAP});
+          target.append(box);
+          if (more) appendNote(target, `仅预览前 ${countText(LINE_CAP)} 行变更，共 ${countText(more)} 行变更`);
+          const notes = [];
+          const firstChange = rows.find((row) => row.type !== 'same');
+          if (firstChange) {
+            const line = firstChange.type === 'del' ? firstChange.oldNum : firstChange.newNum;
+            if (line && line > 1) notes.push(`第 ${line} 行起变更`);
+          }
+          if (fullFields.replaceAll) notes.push('replace_all：全部匹配位置替换');
+          if (!known) notes.push('未读取到完整文件，按替换片段展示');
+          if (notes.length) appendNote(target, notes.join(' · '));
         }
-        if (args.replaceAll) notes.push('replace_all：全部匹配位置替换');
-        if (!fullKnown) notes.push('未读取到完整文件，按替换片段展示');
-        if (notes.length) appendNote(container, notes.join(' · '));
-      }
-      if (args.oldString.truncated || args.newString.truncated) {
-        appendNote(container, `替换文本较长：旧 ${countText(args.oldString.text.length)}/${countText(args.oldString.length)} 字符，新 ${countText(args.newString.text.length)}/${countText(args.newString.length)} 字符`);
-      }
-      if (error && call.result?.text) {
-        container.append(el('div', 'cx-section-label', '错误'));
-        const err = el('pre', 'cx-error-text');
-        err.textContent = call.result.text;
-        container.append(err);
-      }
+        const oldField = fullFields.oldString || {text: '', truncated: false, length: 0};
+        const newField = fullFields.newString || {text: '', truncated: false, length: 0};
+        if (oldField.truncated || newField.truncated) {
+          appendNote(target, `替换文本较长：旧 ${countText((oldField.text || '').length)}/${countText(oldField.length)} 字符，新 ${countText((newField.text || '').length)}/${countText(newField.length)} 字符`);
+        }
+        if (error && view.result?.text) {
+          target.append(el('div', 'cx-section-label', '错误'));
+          const err = el('pre', 'cx-error-text');
+          err.textContent = view.result.text;
+          target.append(err);
+        }
+      });
     });
     return details;
   }
@@ -7784,10 +9381,14 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      const resultText = call.result?.text || '';
-      if (pending && !resultText) container.append(el('div', 'cx-empty-body', '等待删除结果…'));
-      else appendPre(container, resultText || '（空）');
-      if (call.result?.truncated) appendNote(container, `结果较长：显示前 ${countText(resultText.length)} / 共 ${countText(call.result.length)} 字符`);
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const resultText = view.result?.text || '';
+        if (pending && !resultText) target.append(el('div', 'cx-empty-body', '等待删除结果…'));
+        else appendPre(target, resultText || '（空）');
+        if (view.result?.truncated) appendNote(target, `结果较长：显示前 ${countText(resultText.length)} / 共 ${countText(view.result.length)} 字符`);
+      });
     });
     return details;
   }
@@ -7796,8 +9397,8 @@ ${session.projectName}` : ''}`;
     const key = callKey(round, call);
     const args = fieldsOf(call);
     const path = args.path || '';
-    const text = call.result?.text || '';
-    const lines = splitLines(text);
+    const preview = call.preview || {};
+    const lineCount = Number.isFinite(Number(preview.resultLines)) ? Number(preview.resultLines) : 0;
     const markdown = isMarkdownPath(path);
     const pending = callIsPending(call);
     const error = callIsError(call);
@@ -7815,15 +9416,15 @@ ${session.projectName}` : ''}`;
     else {
       if (offset || limit) {
         const start = offset || 1;
-        hints.push(limit ? `${countText(start)}–${countText(start + Math.max(lines.length, 1) - 1)} 行` : `第 ${countText(start)} 行起 · ${countText(lines.length)} 行`);
+        hints.push(limit ? `${countText(start)}–${countText(start + Math.max(lineCount, 1) - 1)} 行` : `第 ${countText(start)} 行起 · ${countText(lineCount)} 行`);
       } else {
-        hints.push(`${countText(lines.length)} 行`);
+        hints.push(`${countText(lineCount)} 行`);
       }
       if (call.durationMs !== null && call.durationMs !== undefined) hints.push(durationText(call.durationMs));
     }
     const actions = [];
     if (!pending && !error) {
-      if (markdown && lines.length) {
+      if (markdown && lineCount) {
         actions.push({
           label: state.mdPreview.has(key) ? '源码' : '预览',
           title: '切换 Markdown 预览 / 源码',
@@ -7837,14 +9438,18 @@ ${session.projectName}` : ''}`;
       actions.push({
         label: '全屏',
         title: markdown ? '全屏查看（Markdown 预览 / 源码）' : '全屏查看（代码语法高亮）',
-        onClick: () => openFileViewer({
-          path,
-          meta: `${countText(lines.length)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
-          markdown,
-          sourceText: text,
-          sourceNote: call.result?.truncated ? `内容较长：显示前 ${countText(text.length)} / 共 ${countText(call.result.length)} 字符` : '',
-          lineStart: startLine,
-          defaultMode: markdown ? 'preview' : 'source'
+        onClick: () => openWithDetail(call, (view) => {
+          const resultText = view.result?.text || '';
+          const lines = splitLines(resultText);
+          openFileViewer({
+            path,
+            meta: `${countText(lines.length)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+            markdown,
+            sourceText: resultText,
+            sourceNote: view.result?.truncated ? `内容较长：显示前 ${countText(resultText.length)} / 共 ${countText(view.result.length)} 字符` : '',
+            lineStart: startLine,
+            defaultMode: markdown ? 'preview' : 'source'
+          });
         })
       });
     }
@@ -7857,35 +9462,41 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (error && text) {
-        const err = el('pre', 'cx-error-text');
-        err.textContent = text;
-        container.append(err);
-        return;
-      }
-      if (!lines.length) {
-        container.append(el('div', 'cx-empty-body', pending ? '等待读取结果…' : '（空文件）'));
-        return;
-      }
-      if (markdown && state.mdPreview.has(key)) {
-        const preview = el('div', 'cx-md cx-md-doc-preview');
-        preview.append(renderMarkdown(text));
-        container.append(preview);
-        if (offset || limit) appendNote(container, `预览仅包含本次读取范围（第 ${countText(startLine)} 行起）`);
-        if (call.result?.truncated) appendNote(container, `内容较长：显示前 ${countText(text.length)} / 共 ${countText(call.result.length)} 字符`);
-        return;
-      }
-      const box = el('div', 'cx-code-body');
-      const shown = Math.min(lines.length, LINE_CAP);
-      for (let i = 0; i < shown; i += 1) {
-        const row = el('div', 'cx-code-line');
-        row.append(el('span', 'cx-code-num', String(startLine + i)));
-        row.append(el('span', 'cx-code-text', lines[i]));
-        box.append(row);
-      }
-      container.append(box);
-      if (lines.length > LINE_CAP) appendNote(container, `仅预览前 ${countText(LINE_CAP)} 行，共 ${countText(lines.length)} 行`);
-      if (call.result?.truncated) appendNote(container, `内容较长：显示前 ${countText(text.length)} / 共 ${countText(call.result.length)} 字符`);
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const text = view.result?.text || '';
+        const lines = splitLines(text);
+        if (error && text) {
+          const err = el('pre', 'cx-error-text');
+          err.textContent = text;
+          target.append(err);
+          return;
+        }
+        if (!lines.length) {
+          target.append(el('div', 'cx-empty-body', pending ? '等待读取结果…' : '（空文件）'));
+          return;
+        }
+        if (markdown && state.mdPreview.has(key)) {
+          const previewBox = el('div', 'cx-md cx-md-doc-preview');
+          previewBox.append(renderMarkdown(text));
+          target.append(previewBox);
+          if (offset || limit) appendNote(target, `预览仅包含本次读取范围（第 ${countText(startLine)} 行起）`);
+          if (view.result?.truncated) appendNote(target, `内容较长：显示前 ${countText(text.length)} / 共 ${countText(view.result.length)} 字符`);
+          return;
+        }
+        const box = el('div', 'cx-code-body');
+        const shown = Math.min(lines.length, LINE_CAP);
+        for (let i = 0; i < shown; i += 1) {
+          const row = el('div', 'cx-code-line');
+          row.append(el('span', 'cx-code-num', String(startLine + i)));
+          row.append(el('span', 'cx-code-text', lines[i]));
+          box.append(row);
+        }
+        target.append(box);
+        if (lines.length > LINE_CAP) appendNote(target, `仅预览前 ${countText(LINE_CAP)} 行，共 ${countText(lines.length)} 行`);
+        if (view.result?.truncated) appendNote(target, `内容较长：显示前 ${countText(text.length)} / 共 ${countText(view.result.length)} 字符`);
+      });
     });
     return details;
   }
@@ -7893,10 +9504,11 @@ ${session.projectName}` : ''}`;
   function renderShellCall(round, call, openKeys) {
     const key = callKey(round, call);
     const args = fieldsOf(call);
-    const commandField = args.command;
-    const command = commandField.text;
+    const preview = call.preview || {};
     const description = String(args.description ?? '').trim();
-    const resultText = call.result?.text || '';
+    const commandHead = preview.commandHead || firstNonEmptyLine(args.command?.text || '');
+    const hasCommand = Boolean(commandHead || Number(args.command?.length) > 0);
+    const hasResult = Number(call.result?.length) > 0 || callIsPending(call);
     const pending = callIsPending(call);
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
@@ -7906,31 +9518,37 @@ ${session.projectName}` : ''}`;
     else if (error) details.dataset.state = 'error';
     const status = toolStatusMeta(call);
     const actions = [];
-    if (command || resultText) {
+    if (hasCommand || hasResult) {
       actions.push({
         label: '全屏',
         title: '全屏查看终端（命令与输出高亮）',
-        onClick: () => openFileViewer({
-          title: description || firstNonEmptyLine(command) || '终端命令',
-          badge: 'TERM',
-          meta: status.text,
-          defaultMode: 'terminal',
-          terminal: {
-            command,
-            output: resultText,
-            error,
-            note: [
-              commandField.truncated ? `命令较长：显示前 ${countText(command.length)} / 共 ${countText(commandField.length)} 字符` : '',
-              call.result?.truncated ? `输出较长：显示前 ${countText(resultText.length)} / 共 ${countText(call.result.length)} 字符` : ''
-            ].filter(Boolean).join(' · ')
-          }
+        onClick: () => openWithDetail(call, (view) => {
+          const fullFields = fieldsOf(view);
+          const commandField = fullFields.command || {text: '', truncated: false, length: 0};
+          const command = commandField.text || '';
+          const resultText = view.result?.text || '';
+          openFileViewer({
+            title: description || firstNonEmptyLine(command) || '终端命令',
+            badge: 'TERM',
+            meta: status.text,
+            defaultMode: 'terminal',
+            terminal: {
+              command,
+              output: resultText,
+              error,
+              note: [
+                commandField.truncated ? `命令较长：显示前 ${countText(command.length)} / 共 ${countText(commandField.length)} 字符` : '',
+                view.result?.truncated ? `输出较长：显示前 ${countText(resultText.length)} / 共 ${countText(view.result.length)} 字符` : ''
+              ].filter(Boolean).join(' · ')
+            }
+          });
         })
       });
     }
     details.append(cardSummary({
       icon: 'terminal',
-      title: description || firstNonEmptyLine(command) || '命令',
-      sub: description ? firstNonEmptyLine(command) : '',
+      title: description || commandHead || '命令',
+      sub: description ? commandHead : '',
       meta: status.text,
       metaState: status.state,
       actions
@@ -7939,31 +9557,38 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (command) {
-        const cmd = el('div', 'cx-shell-cmd');
-        cmd.append(el('span', 'cx-shell-prompt', '$'));
-        const cmdText = el('span', 'cx-shell-command');
-        appendTerminalTokens(cmdText, command, 'command');
-        cmd.append(cmdText);
-        container.append(cmd);
-      }
-      if (pending && !resultText) {
-        container.append(el('div', 'cx-empty-body', '等待命令输出…'));
-      } else if (error) {
-        if (resultText) appendTerminalOutput(container, resultText, {className: 'cx-error-text', error: true});
-        else {
-          const err = el('pre', 'cx-error-text');
-          err.textContent = '（无输出）';
-          container.append(err);
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const fullFields = fieldsOf(view);
+        const commandField = fullFields.command || {text: '', truncated: false, length: 0};
+        const command = commandField.text || '';
+        const resultText = view.result?.text || '';
+        if (command) {
+          const cmd = el('div', 'cx-shell-cmd');
+          cmd.append(el('span', 'cx-shell-prompt', '$'));
+          const cmdText = el('span', 'cx-shell-command');
+          appendTerminalTokens(cmdText, command, 'command');
+          cmd.append(cmdText);
+          target.append(cmd);
         }
-      } else if (!resultText) {
-        const empty = el('div', 'cx-empty-body', '（无输出）');
-        container.append(empty);
-      } else {
-        appendTerminalOutput(container, resultText);
-      }
-      if (commandField.truncated) appendNote(container, `命令较长：显示前 ${countText(command.length)} / 共 ${countText(commandField.length)} 字符`);
-      if (call.result?.truncated) appendNote(container, `输出较长：显示前 ${countText(resultText.length)} / 共 ${countText(call.result.length)} 字符`);
+        if (pending && !resultText) {
+          target.append(el('div', 'cx-empty-body', '等待命令输出…'));
+        } else if (error) {
+          if (resultText) appendTerminalOutput(target, resultText, {className: 'cx-error-text', error: true});
+          else {
+            const err = el('pre', 'cx-error-text');
+            err.textContent = '（无输出）';
+            target.append(err);
+          }
+        } else if (!resultText) {
+          target.append(el('div', 'cx-empty-body', '（无输出）'));
+        } else {
+          appendTerminalOutput(target, resultText);
+        }
+        if (commandField.truncated) appendNote(target, `命令较长：显示前 ${countText(command.length)} / 共 ${countText(commandField.length)} 字符`);
+        if (view.result?.truncated) appendNote(target, `输出较长：显示前 ${countText(resultText.length)} / 共 ${countText(view.result.length)} 字符`);
+      });
     });
     return details;
   }
@@ -7971,6 +9596,7 @@ ${session.projectName}` : ''}`;
   function renderSearchCall(round, call, openKeys) {
     const key = callKey(round, call);
     const args = fieldsOf(call);
+    const preview = call.preview || {};
     const pending = callIsPending(call);
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
@@ -7985,17 +9611,17 @@ ${session.projectName}` : ''}`;
       title = `Glob ${String(args.globPattern || args.pattern || '')}`.trim();
       sub = shortPathText(args.targetDirectory || args.path || '');
     } else if (call.name === 'WebSearch') {
-      title = `搜索 ${String(args.searchTerm || args.query || '')}`.trim();
+      title = `搜索 ${String(args.searchTerm || args.query || preview.queryHead || '')}`.trim();
     } else if (call.name === 'WebFetch') {
       icon = 'globe';
       title = '抓取网页';
       sub = String(args.url || '');
     }
-    const lines = splitLines(call.result?.text || '');
+    const lineCount = Number.isFinite(Number(preview.resultLines)) ? Number(preview.resultLines) : 0;
     const status = toolStatusMeta(call);
     const meta = pending ? status.text
       : error ? status.text
-        : `${countText(lines.length)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`;
+        : `${countText(lineCount)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`;
     const details = makeFold('cx-card cx-search', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
@@ -8003,42 +9629,52 @@ ${session.projectName}` : ''}`;
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
     details.append(body);
-    state.folds.set(key, (container) => appendArgsResult(container, call));
+    state.folds.set(key, (container) => {
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        appendArgsResult(target, mergeCallView(call, detail));
+      });
+    });
     return details;
   }
 
-  function taskDetailBuilder(call, promptField) {
+  function taskDetailBuilder(call) {
     const pending = callIsPending(call);
     const error = callIsError(call);
     return (container) => {
-      container.append(el('div', 'cx-section-label', '提示词（prompt）'));
-      appendPre(container, promptField.text || '（无）', {wrap: true});
-      if (promptField.truncated) appendNote(container, `提示词较长：显示前 ${countText(promptField.text.length)} / 共 ${countText(promptField.length)} 字符`);
-      const resultText = call.result?.text || '';
-      container.append(el('div', 'cx-section-label', error ? '结果（错误）' : '结果'));
-      if (pending && !resultText) container.append(el('div', 'cx-empty-body', '等待子代理完成…'));
-      else if (error) {
-        const err = el('pre', 'cx-error-text');
-        err.textContent = resultText || '（空）';
-        container.append(err);
-      } else appendPre(container, resultText || '（空）', {taskResult: true});
-      if (call.result?.truncated) appendNote(container, `结果较长：显示前 ${countText(resultText.length)} / 共 ${countText(call.result.length)} 字符`);
+      renderWithDetail(container, call.detailKey || '', call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const fields = fieldsOf(view);
+        const promptField = fields.prompt || {text: '', truncated: false, length: 0};
+        target.append(el('div', 'cx-section-label', '提示词（prompt）'));
+        appendPre(target, promptField.text || '（无）', {wrap: true});
+        if (promptField.truncated) appendNote(target, `提示词较长：显示前 ${countText(promptField.text.length)} / 共 ${countText(promptField.length)} 字符`);
+        const resultText = view.result?.text || '';
+        target.append(el('div', 'cx-section-label', error ? '结果（错误）' : '结果'));
+        if (pending && !resultText) target.append(el('div', 'cx-empty-body', '等待子代理完成…'));
+        else if (error) {
+          const err = el('pre', 'cx-error-text');
+          err.textContent = resultText || '（空）';
+          target.append(err);
+        } else appendPre(target, resultText || '（空）', {taskResult: true});
+        if (view.result?.truncated) appendNote(target, `结果较长：显示前 ${countText(resultText.length)} / 共 ${countText(view.result.length)} 字符`);
+      });
     };
   }
 
   function renderTaskCall(round, call, openKeys) {
     const key = callKey(round, call);
     const args = fieldsOf(call);
+    const preview = call.preview || {};
     const description = String(args.description || '').trim() || '子代理任务';
-    const promptField = args.prompt;
-    const prompt = promptField.text;
     const sub = call.subagent || null;
     const pending = callIsPending(call);
     const error = callIsError(call);
-    const cancelled = !sub && /cancelled/i.test(call.result?.text || '');
+    const cancelled = !sub && Boolean(preview.resultCancelled);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const builder = taskDetailBuilder(call, promptField);
+    const builder = taskDetailBuilder(call);
 
     if (sub) {
       const card = el('div', 'cx-task');
@@ -8094,15 +9730,14 @@ ${session.projectName}` : ''}`;
   function renderAskCall(round, call, openKeys) {
     const key = callKey(round, call);
     const args = fieldsOf(call);
+    const preview = call.preview || {};
     let questions = [];
-    try { const parsed = JSON.parse(args.questionsRaw || '[]'); if (Array.isArray(parsed)) questions = parsed; } catch { questions = []; }
-    if (!questions.length) {
-      const fallback = parseArgs(call);
-      if (Array.isArray(fallback.questions)) questions = fallback.questions;
+    if (args.questionsRaw) {
+      try { const parsed = JSON.parse(args.questionsRaw || '[]'); if (Array.isArray(parsed)) questions = parsed; } catch { questions = []; }
     }
     const questionText = (question) => String(question?.prompt || question?.question || question?.title || question?.id || '');
     const formTitle = String(args.title || '').trim();
-    const firstQuestion = formTitle || questionText(questions[0]) || '提问';
+    const firstQuestion = formTitle || questionText(questions[0]) || preview.firstQuestion || '提问';
     const pending = callIsPending(call);
     const error = callIsError(call);
     const interaction = pendingInteractionForCall(call);
@@ -8130,9 +9765,10 @@ ${session.projectName}` : ''}`;
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
     details.append(body);
-    state.folds.set(key, (container) => {
-      if (!questions.length) appendPre(container, prettyArgs(call.args?.text || ''));
-      for (const question of questions) {
+    const paintBody = (target, view, questionList) => {
+      target.textContent = '';
+      if (!questionList.length) appendPre(target, prettyArgs(view.args?.text || ''));
+      for (const question of questionList) {
         const wrap = el('div', 'cx-ask-q');
         wrap.append(el('div', 'cx-ask-question', questionText(question)));
         const options = Array.isArray(question?.options) ? question.options : [];
@@ -8141,29 +9777,28 @@ ${session.projectName}` : ''}`;
           for (const option of options) row.append(el('span', 'cx-ask-option', String(option?.label || option?.id || option || '')));
           wrap.append(row);
         }
-        container.append(wrap);
+        target.append(wrap);
       }
-      const resultText = call.result?.text || '';
-      container.append(el('div', 'cx-section-label', '回答'));
+      const resultText = view.result?.text || '';
+      target.append(el('div', 'cx-section-label', '回答'));
       if (pending && !resultText) {
         const hint = call.id && state.answeredCalls.has(call.id)
           ? '回答已提交，等待会话继续…'
           : interaction ? '请在输入框上方的提问面板中作答' : '等待用户回答…';
-        container.append(el('div', 'cx-empty-body', hint));
+        target.append(el('div', 'cx-empty-body', hint));
         return;
       }
       if (!resultText) {
-        container.append(el('div', 'cx-empty-body', '（空）'));
+        target.append(el('div', 'cx-empty-body', '（空）'));
         return;
       }
-      // Map `question_id: option_id` answers back to their prompt and label.
       const answerLines = resultText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
       const mapped = answerLines.map((line) => {
         const at = line.indexOf(':');
         if (at <= 0) return null;
         const id = line.slice(0, at).trim();
         const value = line.slice(at + 1).trim();
-        const question = questions.find((item) => String(item?.id || '') === id);
+        const question = questionList.find((item) => String(item?.id || '') === id);
         if (!question) return null;
         const options = Array.isArray(question.options) ? question.options : [];
         const labelFor = (candidate) => {
@@ -8181,10 +9816,23 @@ ${session.projectName}` : ''}`;
           row.append(el('span', 'cx-ask-answer-a', item.answer));
           box.append(row);
         }
-        container.append(box);
+        target.append(box);
       } else {
-        appendPre(container, resultText, {wrap: true});
+        appendPre(target, resultText, {wrap: true});
       }
+    };
+    state.folds.set(key, (container) => {
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        const view = mergeCallView(call, detail);
+        const fullFields = fieldsOf(view);
+        let fullQuestions = [];
+        try { const parsed = JSON.parse(fullFields.questionsRaw || '[]'); if (Array.isArray(parsed)) fullQuestions = parsed; } catch { fullQuestions = []; }
+        if (!fullQuestions.length) {
+          const fallback = parseArgs(view);
+          if (Array.isArray(fallback.questions)) fullQuestions = fallback.questions;
+        }
+        paintBody(target, view, fullQuestions);
+      });
     });
     return details;
   }
@@ -8209,7 +9857,12 @@ ${session.projectName}` : ''}`;
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
     details.append(body);
-    state.folds.set(key, (container) => appendArgsResult(container, call));
+    state.folds.set(key, (container) => {
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        appendArgsResult(target, mergeCallView(call, detail));
+      });
+    });
     return details;
   }
 
@@ -8278,27 +9931,16 @@ ${session.projectName}` : ''}`;
 
   function renderTodoCall(round, call, openKeys) {
     const key = callKey(round, call);
-    const args = fieldsOf(call);
-    let todos = [];
-    try {
-      const parsed = JSON.parse(args.todosRaw || '[]');
-      if (Array.isArray(parsed)) todos = parsed;
-    } catch { todos = []; }
-    if (!todos.length) {
-      const fallback = parseArgs(call);
-      if (Array.isArray(fallback.todos)) todos = fallback.todos;
-    }
+    const preview = call.preview || {};
+    const counts = preview.todos || {total: 0, completed: 0, active: 0, waiting: 0};
     const pending = callIsPending(call);
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const completed = todos.filter((item) => item?.status === 'completed').length;
-    const active = todos.filter((item) => item?.status === 'in_progress').length;
-    const waiting = todos.filter((item) => item?.status && item.status !== 'completed' && item.status !== 'in_progress').length;
-    const metaBits = [`${countText(todos.length)} 项`];
-    if (completed) metaBits.push(`${countText(completed)} 完成`);
-    if (active) metaBits.push(`${countText(active)} 进行中`);
-    if (waiting) metaBits.push(`${countText(waiting)} 待办`);
+    const metaBits = [`${countText(Number(counts.total) || 0)} 项`];
+    if (counts.completed) metaBits.push(`${countText(counts.completed)} 完成`);
+    if (counts.active) metaBits.push(`${countText(counts.active)} 进行中`);
+    if (counts.waiting) metaBits.push(`${countText(counts.waiting)} 待办`);
     const details = makeFold('cx-card cx-todo', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
@@ -8313,32 +9955,47 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (error && call.result?.text) {
-        const err = el('pre', 'cx-error-text');
-        err.textContent = call.result.text;
-        container.append(err);
-        return;
-      }
-      if (!todos.length) {
-        container.append(el('div', 'cx-empty-body', pending ? '等待待办更新…' : '（空待办）'));
-        return;
-      }
-      const list = el('ul', 'cx-todo-list');
-      for (const item of todos) {
-        const statusValue = String(item?.status || 'pending');
-        const row = el('li', 'cx-todo-item');
-        row.dataset.status = statusValue;
-        const mark = el('span', 'cx-todo-mark', statusValue === 'completed' ? '✓' : statusValue === 'in_progress' ? '◐' : '○');
-        row.append(mark, el('span', 'cx-todo-text', String(item?.content || item?.title || '')));
-        list.append(row);
-      }
-      const progress = el('div', 'cx-todo-progress');
-      const fill = el('span', 'cx-todo-progress-fill');
-      fill.style.width = `${todos.length ? Math.round((completed / todos.length) * 100) : 0}%`;
-      progress.append(fill);
-      container.append(progress);
-      container.append(list);
-      if (args.merge) appendNote(container, 'merge：合并更新现有清单');
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const fullFields = fieldsOf(view);
+        let todos = [];
+        try {
+          const parsed = JSON.parse(fullFields.todosRaw || '[]');
+          if (Array.isArray(parsed)) todos = parsed;
+        } catch { todos = []; }
+        if (!todos.length) {
+          const fallback = parseArgs(view);
+          if (Array.isArray(fallback.todos)) todos = fallback.todos;
+        }
+        if (error && view.result?.text) {
+          const err = el('pre', 'cx-error-text');
+          err.textContent = view.result.text;
+          target.append(err);
+          return;
+        }
+        if (!todos.length) {
+          target.append(el('div', 'cx-empty-body', pending ? '等待待办更新…' : '（空待办）'));
+          return;
+        }
+        const completed = todos.filter((item) => item?.status === 'completed').length;
+        const list = el('ul', 'cx-todo-list');
+        for (const item of todos) {
+          const statusValue = String(item?.status || 'pending');
+          const row = el('li', 'cx-todo-item');
+          row.dataset.status = statusValue;
+          const mark = el('span', 'cx-todo-mark', statusValue === 'completed' ? '✓' : statusValue === 'in_progress' ? '◐' : '○');
+          row.append(mark, el('span', 'cx-todo-text', String(item?.content || item?.title || '')));
+          list.append(row);
+        }
+        const progress = el('div', 'cx-todo-progress');
+        const fill = el('span', 'cx-todo-progress-fill');
+        fill.style.width = `${todos.length ? Math.round((completed / todos.length) * 100) : 0}%`;
+        progress.append(fill);
+        target.append(progress);
+        target.append(list);
+        if (fullFields.merge) appendNote(target, 'merge：合并更新现有清单');
+      });
     });
     return details;
   }
@@ -8350,7 +10007,6 @@ ${session.projectName}` : ''}`;
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const summary = args.finalSummary;
     const status = toolStatusMeta(call);
     const details = makeFold('cx-card cx-step', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
@@ -8366,24 +10022,31 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (error && call.result?.text && !summary.text) {
-        const err = el('pre', 'cx-error-text');
-        err.textContent = call.result.text;
-        container.append(err);
-        return;
-      }
-      if (args.completedSubtitle) {
-        container.append(el('div', 'cx-section-label', '已完成'));
-        container.append(el('div', 'cx-plain-text', args.completedSubtitle));
-      }
-      if (summary.text) {
-        container.append(el('div', 'cx-section-label', '总结'));
-        const md = el('div', 'cx-md cx-plain-md');
-        md.append(renderMarkdown(summary.text));
-        container.append(md);
-        if (summary.truncated) appendNote(container, `总结较长：显示前 ${countText(summary.text.length)} / 共 ${countText(summary.length)} 字符`);
-      }
-      if (!args.currentStep && !args.completedSubtitle && !summary.text) appendArgsResult(container, call);
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const fullFields = fieldsOf(view);
+        const summary = fullFields.finalSummary || {text: '', truncated: false, length: 0};
+        const resultText = view.result?.text || '';
+        if (error && resultText && !summary.text) {
+          const err = el('pre', 'cx-error-text');
+          err.textContent = resultText;
+          target.append(err);
+          return;
+        }
+        if (fullFields.completedSubtitle) {
+          target.append(el('div', 'cx-section-label', '已完成'));
+          target.append(el('div', 'cx-plain-text', fullFields.completedSubtitle));
+        }
+        if (summary.text) {
+          target.append(el('div', 'cx-section-label', '总结'));
+          const md = el('div', 'cx-md cx-plain-md');
+          md.append(renderMarkdown(summary.text));
+          target.append(md);
+          if (summary.truncated) appendNote(target, `总结较长：显示前 ${countText(summary.text.length)} / 共 ${countText(summary.length)} 字符`);
+        }
+        if (!fullFields.currentStep && !fullFields.completedSubtitle && !summary.text) appendArgsResult(target, view);
+      });
     });
     return details;
   }
@@ -8391,13 +10054,12 @@ ${session.projectName}` : ''}`;
   function renderDatetimeCall(round, call, openKeys) {
     const key = callKey(round, call);
     const args = fieldsOf(call);
+    const preview = call.preview || {};
     const pending = callIsPending(call);
     const error = callIsError(call);
     const firstTime = !state.seen.has(key);
     state.seen.add(key);
-    const resultText = call.result?.text || '';
-    const stamp = /is:\s*(.+)$/m.exec(resultText)?.[1]?.trim() || '';
-    const shortStamp = stamp ? stamp.replace('T', ' ').split('.')[0].slice(0, 19) : '';
+    const shortStamp = preview.datetimeStamp || '';
     const status = toolStatusMeta(call);
     const details = makeFold('cx-card cx-datetime', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
@@ -8413,27 +10075,32 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (error) {
-        const err = el('pre', 'cx-error-text');
-        err.textContent = resultText || '（空）';
-        container.append(err);
-        return;
-      }
-      if (!resultText) {
-        container.append(el('div', 'cx-empty-body', pending ? '等待时间结果…' : '（空）'));
-        return;
-      }
-      const pre = el('pre', 'cx-pre is-wrap');
-      pre.textContent = resultText;
-      container.append(pre);
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const resultText = view.result?.text || '';
+        if (error) {
+          const err = el('pre', 'cx-error-text');
+          err.textContent = resultText || '（空）';
+          target.append(err);
+          return;
+        }
+        if (!resultText) {
+          target.append(el('div', 'cx-empty-body', pending ? '等待时间结果…' : '（空）'));
+          return;
+        }
+        const pre = el('pre', 'cx-pre is-wrap');
+        pre.textContent = resultText;
+        target.append(pre);
+      });
     });
     return details;
   }
 
   function renderComputerCall(round, call, openKeys) {
     const key = callKey(round, call);
-    const args = parseArgs(call);
-    const scope = args?.target && typeof args.target === 'object' ? String(args.target.scope || '') : '';
+    const preview = call.preview || {};
+    const scope = preview.targetScope || '';
     const tool = String(call.name || '').split('-').pop();
     const pending = callIsPending(call);
     const error = callIsError(call);
@@ -8453,13 +10120,19 @@ ${session.projectName}` : ''}`;
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
     details.append(body);
-    state.folds.set(key, (container) => appendArgsResult(container, call));
+    state.folds.set(key, (container) => {
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        appendArgsResult(target, mergeCallView(call, detail));
+      });
+    });
     return details;
   }
 
   function renderMcpCall(round, call, openKeys) {
     const key = callKey(round, call);
     const fields = fieldsOf(call);
+    const preview = call.preview || {};
     const name = String(call.name || '');
     const tool = name.split('-').pop();
     const pending = callIsPending(call);
@@ -8473,10 +10146,10 @@ ${session.projectName}` : ''}`;
       describe_table: '表结构',
       list_columns: '字段列表'
     };
-    const sqlText = fields.sql.text || fields.query || '';
+    const sqlHead = preview.sqlHead || fields.sql?.text || fields.query || '';
     let sub = '';
     if (tool === 'execute_query') {
-      sub = sqlText;
+      sub = sqlHead;
     } else {
       const project = /^project-\d+-([^-]+)/.exec(name)?.[1] || '';
       sub = project && !/^_+$/.test(project) ? project : '';
@@ -8496,16 +10169,22 @@ ${session.projectName}` : ''}`;
     body.dataset.body = '';
     details.append(body);
     state.folds.set(key, (container) => {
-      if (sqlText) {
-        container.append(el('div', 'cx-section-label', 'SQL'));
-        const sqlPre = el('pre', 'cx-pre is-wrap');
-        sqlPre.textContent = sqlText;
-        container.append(sqlPre);
-      }
-      container.append(el('div', 'cx-section-label', error ? '结果（错误）' : '结果'));
-      appendResultBlock(container, call, {emptyText: '等待查询结果…'});
-      if (call.result?.truncated) appendNote(container, `结果较长：显示前 ${countText((call.result.text || '').length)} / 共 ${countText(call.result.length)} 字符`);
-      if (fields.sql.truncated) appendNote(container, 'SQL 较长：仅显示前 4,000 字符');
+      renderWithDetail(container, call.detailKey || callKey(round, call), call.detailHash || '', (target, detail) => {
+        target.textContent = '';
+        const view = mergeCallView(call, detail);
+        const fullFields = fieldsOf(view);
+        const sqlText = fullFields.sql?.text || fullFields.query || '';
+        if (sqlText) {
+          target.append(el('div', 'cx-section-label', 'SQL'));
+          const sqlPre = el('pre', 'cx-pre is-wrap');
+          sqlPre.textContent = sqlText;
+          target.append(sqlPre);
+        }
+        target.append(el('div', 'cx-section-label', error ? '结果（错误）' : '结果'));
+        appendResultBlock(target, view, {emptyText: '等待查询结果…'});
+        if (view.result?.truncated) appendNote(target, `结果较长：显示前 ${countText((view.result.text || '').length)} / 共 ${countText(view.result.length)} 字符`);
+        if (fullFields.sql?.truncated) appendNote(target, 'SQL 较长：仅显示前 4,000 字符');
+      });
     });
     return details;
   }
@@ -8541,7 +10220,14 @@ ${session.projectName}` : ''}`;
 
   function scrollView() {
     const node = $('scroll');
-    if (node && node.scrollHeight > node.clientHeight + 8) {
+    let innerScroll = false;
+    if (node) {
+      try {
+        const overflow = getComputedStyle(node).overflowY;
+        innerScroll = overflow === 'auto' || overflow === 'scroll';
+      } catch { innerScroll = false; }
+    }
+    if (node && innerScroll) {
       return {
         top: () => node.scrollTop,
         height: () => node.clientHeight,
@@ -8788,21 +10474,124 @@ ${session.projectName}` : ''}`;
     return card;
   }
 
+  let timelineNodes = new Map();
+  let timelineLiveNode = null;
+  let timelineConversationId = '';
+
+  function resetTimelineState() {
+    timelineNodes = new Map();
+    timelineLiveNode = null;
+    timelineConversationId = '';
+    state.folds.clear();
+    state._renderedTrace = null;
+    state._renderedConversationId = '';
+  }
+
+  function dropNodeFoldKeys(node) {
+    if (!node) return;
+    for (const details of node.querySelectorAll('details[data-fold]')) state.folds.delete(details.dataset.fold);
+  }
+
+  function stepNodeKey(step) {
+    return `${step.kind === 'user' ? 'u' : 'r'}:${step.id}`;
+  }
+
+  function syncLiveNode(trace) {
+    const timeline = $('timeline');
+    if (!timeline) return;
+    const live = trace?.live && trace.live.state !== 'idle' ? trace.live : null;
+    if (!live) {
+      if (timelineLiveNode?.node?.isConnected) timelineLiveNode.node.remove();
+      timelineLiveNode = null;
+      return;
+    }
+    const sig = JSON.stringify(live);
+    if (timelineLiveNode && timelineLiveNode.sig === sig && timelineLiveNode.node?.isConnected) return;
+    const node = renderLive(live);
+    node.dataset.stepKey = 'l:live';
+    if (timelineLiveNode?.node?.isConnected) timelineLiveNode.node.replaceWith(node);
+    else timeline.append(node);
+    timelineLiveNode = {node, sig};
+  }
+
+  function renderTimelineLive(trace) {
+    const timeline = $('timeline');
+    if (!timeline) return;
+    const viewId = state.activeUiId || state.activeConversationId || '';
+    if (timelineConversationId !== viewId) return;
+    syncLiveNode(trace);
+  }
+
   function renderTimeline(trace) {
     const timeline = $('timeline');
-    const openKeys = state.foldReset ? new Set() : new Set([...timeline.querySelectorAll('details[data-fold][open]')].map((node) => node.dataset.fold));
-    state.foldReset = false;
-    state.folds.clear();
-    state.fileChanges = buildFileChanges(trace);
-    const fragment = document.createDocumentFragment();
-    for (const step of trace.steps || []) {
-      if (step.kind === 'user') fragment.append(renderUserStep(step));
-      else fragment.append(renderRoundStep(step, openKeys));
+    if (!timeline) return;
+    const viewId = state.activeUiId || state.activeConversationId || '';
+    const conversationChanged = timelineConversationId !== viewId;
+    let openKeys;
+    if (state.foldReset) {
+      openKeys = new Set();
+    } else if (conversationChanged) {
+      openKeys = new Set(restoredOpenKeys || []);
+    } else {
+      openKeys = new Set([...timeline.querySelectorAll('article details[data-fold][open]')].map((node) => node.dataset.fold));
     }
-    if (trace.live && trace.live.state !== 'idle') fragment.append(renderLive(trace.live));
-    timeline.textContent = '';
-    timeline.append(fragment);
-    for (const details of timeline.querySelectorAll('details[data-fold][open]')) hydrate(details);
+    restoredOpenKeys = null;
+    if (conversationChanged) {
+      timelineNodes = new Map();
+      timelineLiveNode = null;
+      timelineConversationId = viewId;
+      timeline.textContent = '';
+      state.folds.clear();
+    }
+    state.foldReset = false;
+    const steps = Array.isArray(trace.steps) ? trace.steps : [];
+    const ordered = [];
+    const nextNodes = new Map();
+    const activeKeys = new Set();
+    for (const step of steps) {
+      const key = stepNodeKey(step);
+      activeKeys.add(key);
+      let sig;
+      try { sig = JSON.stringify(step); } catch { sig = `${step.id}:${step.updatedAt || step.at || ''}`; }
+      const record = timelineNodes.get(key);
+      if (record && record.sig === sig && record.node?.isConnected) {
+        nextNodes.set(key, record);
+        ordered.push(record.node);
+        continue;
+      }
+      const oldNode = record?.node || null;
+      let stepOpenKeys = openKeys;
+      if (oldNode && !conversationChanged) {
+        const oldOpen = [...oldNode.querySelectorAll('details[data-fold][open]')].map((node) => node.dataset.fold);
+        if (oldOpen.length) stepOpenKeys = new Set([...openKeys, ...oldOpen]);
+        dropNodeFoldKeys(oldNode);
+      }
+      const node = step.kind === 'user' ? renderUserStep(step) : renderRoundStep(step, stepOpenKeys);
+      node.dataset.stepKey = key;
+      nextNodes.set(key, {node, sig});
+      ordered.push(node);
+    }
+    for (const [key, record] of timelineNodes) {
+      if (activeKeys.has(key)) continue;
+      dropNodeFoldKeys(record.node);
+      if (record.node?.parentNode === timeline) record.node.remove();
+    }
+    const stepSet = new Set(ordered);
+    const liveChild = timelineLiveNode?.node?.isConnected ? timelineLiveNode.node : null;
+    for (const child of [...timeline.children]) {
+      if (!stepSet.has(child) && child !== liveChild) child.remove();
+    }
+    let anchor = liveChild;
+    for (let i = ordered.length - 1; i >= 0; i -= 1) {
+      const node = ordered[i];
+      if (node.parentNode !== timeline || node.nextSibling !== anchor) timeline.insertBefore(node, anchor);
+      anchor = node;
+    }
+    timelineNodes = nextNodes;
+    syncLiveNode(trace);
+    for (const node of ordered) {
+      for (const details of node.querySelectorAll('details[data-fold][open]')) hydrate(details);
+    }
   }
 
   // Loading skeleton for the detail pane while a conversation switch is in
@@ -8812,7 +10601,12 @@ ${session.projectName}` : ''}`;
     if (!timeline) return;
     state.detailLoading = true;
     closeFileViewer();
-    state.folds.clear();
+    resetTimelineState();
+    uiSigs.summary = '';
+    uiSigs.crumb = '';
+    uiSigs.subagentBar = '';
+    uiSigs.askDock = '';
+    uiSigs.composerQueue = '';
     const summary = $('summary');
     if (summary) { summary.hidden = true; summary.textContent = ''; }
     const bar = $('subagentBar');
@@ -8852,6 +10646,8 @@ ${session.projectName}` : ''}`;
       const button = $(id);
       if (button) button.hidden = true;
     }
+    const timelineHead = $('timelineHead');
+    if (timelineHead) { timelineHead.hidden = true; timelineHead.textContent = ''; }
     updateLiveHeader();
   }
 
@@ -8870,39 +10666,34 @@ ${session.projectName}` : ''}`;
     $('subagentBar').textContent = '';
     const timeline = $('timeline');
     timeline.textContent = '';
-    state.folds.clear();
+    resetTimelineState();
+    uiSigs.summary = '';
+    uiSigs.crumb = '';
+    uiSigs.subagentBar = '';
+    uiSigs.askDock = '';
+    uiSigs.composerQueue = '';
     for (const id of ['jumpTop', 'jumpLatest']) {
       const button = $(id);
       if (button) button.hidden = true;
     }
+    const timelineHead = $('timelineHead');
+    if (timelineHead) { timelineHead.hidden = true; timelineHead.textContent = ''; }
   }
 
   function render(data) {
     state.detailLoading = false;
     if (renderPendingState(data)) return;
     renderNotice(data);
+    const viewId = data.selected || '';
+    if (viewId && state.activeUiId !== viewId) activateEntryUi(viewId);
+    const conversationChanged = viewId !== (state._renderedConversationId || '');
+    if (conversationChanged) closeFileViewer();
     renderSessions(data);
     updateCloseListButton();
+    const activeEntry = viewId ? state.caches.conversations.get(viewId) : null;
     const activeInteractionIds = new Set((Array.isArray(data.interactions) ? data.interactions : []).map((item) => item.interactionId));
     for (const id of state.answeredInteractions) {
       if (!activeInteractionIds.has(id)) state.answeredInteractions.delete(id);
-    }
-    const selected = data.selected || '';
-    const conversationChanged = selected !== state.selected;
-    if (conversationChanged) {
-      // A different conversation re-applies default folds and user clamps.
-      state.selected = selected;
-      state.seen.clear();
-      state.folds.clear();
-      state.foldOverrides.clear();
-      state.foldReset = true;
-      state.mdPreview.clear();
-      state.fileChanges = new Map();
-      state.queueEditing = '';
-      state.queueDrafts.clear();
-      state.queueBusy = '';
-      state.queueError = '';
-      closeFileViewer();
     }
     renderCrumb(data);
     const trace = data.trace;
@@ -8926,10 +10717,12 @@ ${session.projectName}` : ''}`;
     renderSummary(trace);
     renderSubagentBar(trace);
     const hiddenDetail = isMobileView() && state.pane === 'list';
-    const focus = state.focusReturn && selected === state.focusReturn.conversationId && !hiddenDetail
+    const focus = state.focusReturn && viewId === state.focusReturn.conversationId && !hiddenDetail
       ? state.focusReturn
       : null;
-    const nearBottom = !hiddenDetail && !focus && (state.firstRender || isNearBottom(160));
+    const restoring = state._restoreScroll;
+    state._restoreScroll = null;
+    const nearBottom = !hiddenDetail && !focus && restoring === null && (state.firstRender || isNearBottom(160));
     const view = scrollView();
     const prevTop = view.top();
     // Typing in an AskQuestion freeform box must survive transcript re-renders
@@ -8947,10 +10740,19 @@ ${session.projectName}` : ''}`;
         };
       }
     }
+    state.fileChanges = activeEntry?.fileChanges || new Map();
     renderAskDock();
     renderComposerQueue();
-    renderTimeline(trace);
-    if (conversationChanged) {
+    const traceChanged = trace !== state._renderedTrace || viewId !== state._renderedConversationId || state._forceTimeline;
+    state._forceTimeline = false;
+    if (traceChanged) {
+      renderTimeline(trace);
+      state._renderedTrace = trace;
+      state._renderedConversationId = viewId;
+    } else {
+      syncLiveNode(trace);
+    }
+    if (conversationChanged && restoring === null) {
       const timelineNode = $('timeline');
       timelineNode.classList.remove('cx-trace-enter');
       void timelineNode.offsetWidth;
@@ -8970,14 +10772,26 @@ ${session.projectName}` : ''}`;
     }
     if (focus) {
       state.focusReturn = null;
+      if (activeEntry) activeEntry.ui.focusReturn = null;
       const card = findTaskCard(focus);
+      if (!card && activeEntry?.window?.hasMore && !activeEntry.olderLoading) {
+        loadOlderForFocus(focus, viewId, 0);
+      } else {
+        requestAnimationFrame(() => {
+          if (card) {
+            scrollToTaskCard(card);
+            markTaskCardLocated(card);
+          } else {
+            scrollToLatest(false);
+          }
+          updateJump();
+        });
+      }
+    } else if (restoring !== null) {
+      const targetTop = Number(restoring) || 0;
+      try { scrollView().setTop(targetTop); } catch { /* ignore */ }
       requestAnimationFrame(() => {
-        if (card) {
-          scrollToTaskCard(card);
-          markTaskCardLocated(card);
-        } else {
-          scrollToLatest(false);
-        }
+        try { scrollView().setTop(targetTop); } catch { /* ignore */ }
         updateJump();
       });
     } else if (nearBottom) {
@@ -8986,10 +10800,15 @@ ${session.projectName}` : ''}`;
       view.setTop(prevTop);
     }
     state.firstRender = false;
+    if (activeEntry) {
+      activeEntry.ui.visited = true;
+      activeEntry.ui.foldReset = state.foldReset;
+    }
     updateLiveHeader();
     updateTimers();
     updateComposer();
     scheduleJump();
+    renderTimelineHead();
   }
 
   function updateTimers() {
@@ -9145,19 +10964,45 @@ ${session.projectName}` : ''}`;
     follow.checked = state.follow;
     follow.addEventListener('change', () => {
       state.follow = follow.checked;
+      const displayed = state.data?.selected || state.conversation || '';
       if (state.follow) {
-        state.conversation = '';
-        state.firstRender = true;
+        const defaultId = state.caches.overview?.data?.selected || displayed;
+        state.conversation = defaultId || '';
+        state.etag = '';
+        syncUrl();
+        updateCloseListButton();
+        if (defaultId && defaultId !== displayed) {
+          state.firstRender = true;
+          selectConversation(defaultId, {source: 'follow'});
+        } else {
+          refreshNow({overview: true, live: true});
+        }
       } else {
-        state.conversation = state.data?.selected || state.conversation || '';
+        state.conversation = displayed;
+        state.etag = '';
+        syncUrl();
+        updateCloseListButton();
+        refreshNow({overview: true, live: true, trace: true});
       }
-      state.etag = '';
-      syncUrl();
-      updateCloseListButton();
-      pollSoon();
     });
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') pollSoon();
+      if (state.awaitingAccess) return;
+      if (document.visibilityState === 'visible') {
+        if (polling.paused) {
+          resumeAllLoops();
+          return;
+        }
+        if (state.stream.enabled) {
+          state.stream.failures = 0;
+          syncStreamTarget({resetFailures: true});
+        }
+        refreshNow({overview: true, live: true, trace: true});
+      } else {
+        clearTimeout(polling.live.timer);
+        polling.live.timer = null;
+        if (state.stream.enabled) stopStream({status: 'idle', resetFailures: true});
+        if (!polling.overview.loading) scheduleOverview();
+      }
     });
     addEventListener('pagehide', () => {
       for (const [key, value] of settingsPending) {
@@ -9171,10 +11016,33 @@ ${session.projectName}` : ''}`;
           }).catch(() => {});
         } catch { /* best effort */ }
       }
+      if (!state.awaitingAccess) pauseAllLoops();
+    });
+    addEventListener('pageshow', (event) => {
+      if (event.persisted && !state.awaitingAccess) resumeAllLoops();
+    });
+    addEventListener('online', () => {
+      if (!state.awaitingAccess && !polling.paused) {
+        if (state.stream.enabled) {
+          state.stream.failures = 0;
+          syncStreamTarget({resetFailures: true});
+        }
+        refreshNow({overview: true, live: true, trace: true});
+      }
+    });
+    addEventListener('offline', () => {
+      if (state.awaitingAccess) return;
+      if (state.stream.enabled) {
+        clearTimeout(polling.live.timer);
+        polling.live.timer = null;
+        stopStream({status: 'idle', resetFailures: true});
+      }
     });
     const scroll = $('scroll');
     scroll.addEventListener('scroll', scheduleJump, {passive: true});
+    scroll.addEventListener('scroll', scheduleOlderAutoCheck, {passive: true});
     window.addEventListener('scroll', scheduleJump, {passive: true});
+    window.addEventListener('scroll', scheduleOlderAutoCheck, {passive: true});
     $('jumpLatest').addEventListener('click', () => {
       scrollToLatest(true);
       scheduleJump();
@@ -9612,7 +11480,7 @@ ${session.projectName}` : ''}`;
       composerOffsetObserver.observe($('composer'));
     }
 
-    setInterval(updateTimers, 250);
+    setInterval(() => { if (!document.hidden) updateTimers(); }, 250);
     addEventListener('popstate', handlePopState);
     addEventListener('resize', () => {
       updateCompactMode();
@@ -9639,6 +11507,7 @@ ${session.projectName}` : ''}`;
   initLocationState();
   initDisplaySettings();
   applyTheme();
+  initStreamConfig();
   wire();
   renderNotice(null);
   startSession();

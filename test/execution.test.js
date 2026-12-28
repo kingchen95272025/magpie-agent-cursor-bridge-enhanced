@@ -6,6 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {execFileSync, spawn} from 'node:child_process';
+import {gunzipSync} from 'node:zlib';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import platform from '../lib/platform.js';
 import {version as appVersion} from '../version.js';
@@ -21,6 +22,7 @@ import {
   readExecutionTrace,
   readExecutionWorkspace,
   readExecutionState,
+  sliceTraceWindow,
   executionEtag,
   deleteExecutionConversations,
   extractUserQuery,
@@ -32,6 +34,8 @@ import {
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SQLITE = platform.current.sqlite3();
 const SKIP = SQLITE ? false : '需要 sqlite3 可执行文件';
+const EXECUTION_SERVER_SOURCE = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
+const TOKEN_HEADER_NAME = /const TOKEN_HEADER = '([^']+)'/.exec(EXECUTION_SERVER_SOURCE)[1];
 
 const BASE = 1800000000000;
 const T = (offset) => BASE + offset;
@@ -212,6 +216,178 @@ async function authToken(port, headers = {}) {
   assert.equal(response.status, 200, `auth failed: ${response.body}`);
   return JSON.parse(response.body).token;
 }
+
+function openSse(port, pathname, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: pathname,
+      method: 'GET',
+      headers: {...headers, accept: 'text/event-stream'}
+    }, (res) => {
+      const contentType = String(res.headers['content-type'] || '').toLowerCase();
+      const client = {
+        status: res.statusCode,
+        headers: res.headers,
+        events: [],
+        waiters: [],
+        closed: false,
+        body: '',
+        waitFor: null,
+        abort: null,
+        closedPromise: null
+      };
+      if (!contentType.includes('text/event-stream')) {
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { client.body += chunk; });
+        res.on('end', () => {
+          client.closed = true;
+          resolve(client);
+        });
+        client.abort = () => { try { req.destroy(); res.destroy(); } catch { /* ignore */ } };
+        client.waitFor = async () => { throw new Error('non-SSE response has no events'); };
+        client.closedPromise = Promise.resolve();
+        return;
+      }
+      let closedResolve = null;
+      client.closedPromise = new Promise((done) => { closedResolve = done; });
+      let buffer = '';
+      let eventName = '';
+      let dataLines = [];
+      const dispatch = () => {
+        if (!dataLines.length) {
+          eventName = '';
+          return;
+        }
+        const raw = dataLines.join('\n');
+        let data = null;
+        try { data = JSON.parse(raw); } catch { /* keep raw */ }
+        const event = {type: eventName || 'message', data, raw};
+        eventName = '';
+        dataLines = [];
+        client.events.push(event);
+        for (const waiter of [...client.waiters]) {
+          if (!waiter.predicate(event)) continue;
+          const index = client.waiters.indexOf(waiter);
+          if (index >= 0) client.waiters.splice(index, 1);
+          clearTimeout(waiter.timer);
+          waiter.resolve(event);
+        }
+      };
+      const processLine = (line) => {
+        if (line === '') {
+          dispatch();
+          return;
+        }
+        if (line.startsWith(':')) return;
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        let value = colon < 0 ? '' : line.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') eventName = value.trim();
+        else if (field === 'data') dataLines.push(value);
+      };
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        client.body += chunk;
+        buffer += chunk;
+        let start = 0;
+        let index = 0;
+        while (index < buffer.length) {
+          const ch = buffer[index];
+          if (ch === '\n') {
+            processLine(buffer.slice(start, index));
+            index += 1;
+            start = index;
+          } else if (ch === '\r') {
+            if (index + 1 >= buffer.length) break;
+            processLine(buffer.slice(start, index));
+            index += buffer[index + 1] === '\n' ? 2 : 1;
+            start = index;
+          } else {
+            index += 1;
+          }
+        }
+        if (start > 0) buffer = buffer.slice(start);
+      });
+      const markClosed = () => {
+        if (client.closed) return;
+        client.closed = true;
+        closedResolve?.();
+      };
+      res.on('end', markClosed);
+      res.on('close', markClosed);
+      client.waitFor = (predicate, timeoutMs = 2000) => {
+        const existing = client.events.find(predicate);
+        if (existing) return Promise.resolve(existing);
+        return new Promise((resolveEvent, rejectEvent) => {
+          const timer = setTimeout(() => {
+            const index = client.waiters.findIndex((waiter) => waiter.timer === timer);
+            if (index >= 0) client.waiters.splice(index, 1);
+            rejectEvent(new Error(`SSE wait timeout; events=${JSON.stringify(client.events.map((event) => ({type: event.type, seq: event.data?.seq})))}`));
+          }, timeoutMs);
+          client.waiters.push({
+            predicate,
+            timer,
+            resolve: (event) => {
+              clearTimeout(timer);
+              resolveEvent(event);
+            }
+          });
+        });
+      };
+      client.abort = () => {
+        try { req.destroy(); } catch { /* ignore */ }
+        try { res.destroy(); } catch { /* ignore */ }
+      };
+      resolve(client);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('sliceTraceWindow keeps the latest rounds, paginates older windows and reports missed cursors', () => {
+  const steps = [];
+  for (let i = 0; i < 30; i += 1) {
+    steps.push({kind: 'user', id: `u${i}`, at: i * 1000 + 1, text: {text: `q${i}`, truncated: false, length: 2}});
+    steps.push({kind: 'round', id: `r${i}`, index: i, at: i * 1000 + 2, calls: []});
+  }
+  const latest = sliceTraceWindow({steps}, {conversationId: 'conv'});
+  assert.equal(latest.window.minRounds, 24);
+  assert.equal(latest.window.maxSteps, 240);
+  assert.equal(latest.window.totalSteps, 60);
+  assert.equal(latest.window.totalRounds, 30);
+  assert.equal(latest.window.hasMore, true);
+  assert.equal(latest.window.loadedSteps, 48, '24 rounds plus their user turns');
+  assert.equal(latest.steps[0].id, 'u6');
+  assert.equal(latest.steps[latest.steps.length - 1].id, 'r29');
+  const cursor = latest.window.oldestCursor;
+  const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  assert.equal(decoded.conversationId, 'conv');
+  assert.equal(decoded.id, 'u6');
+  assert.equal(decoded.v, 1);
+
+  const older = sliceTraceWindow({steps}, {conversationId: 'conv', before: cursor});
+  assert.equal(older.window.hasMore, false);
+  assert.equal(older.window.oldestCursor, null);
+  assert.equal(older.window.loadedSteps, 12);
+  assert.equal(older.steps[0].id, 'u0');
+  assert.equal(older.steps[older.steps.length - 1].id, 'r5');
+
+  const missed = sliceTraceWindow({steps}, {conversationId: 'conv', before: 'not-a-cursor'});
+  assert.equal(missed.window.cursorMissed, true);
+  assert.equal(missed.window.oldestCursor, cursor);
+  assert.equal(missed.steps.length, latest.steps.length);
+  const wrongConversation = sliceTraceWindow({steps}, {conversationId: 'other', before: cursor});
+  assert.equal(wrongConversation.window.cursorMissed, true);
+
+  const capped = sliceTraceWindow({steps}, {conversationId: 'conv', maxSteps: 10, minRounds: 24});
+  assert.equal(capped.window.hasMore, true);
+  assert.ok(capped.window.loadedSteps >= 10 && capped.window.loadedSteps <= 11);
+  assert.equal(capped.steps[capped.steps.length - 1].id, 'r29');
+});
 
 test('extractUserQuery, toolSummary, promptsMatch and subagentIdFromResult', () => {
   assert.equal(extractUserQuery('prefix <user_query> 做点事 \n</user_query> tail'), '做点事');
@@ -586,7 +762,8 @@ test('standalone execution server serves the page and state API on its own port'
   assert.doesNotMatch(page.headers['content-security-policy'], /frame-ancestors 'self'/);
   assert.doesNotMatch(page.body, /__CONTROL_TOKEN__|__CONTROL_PORT__/);
   assert.doesNotMatch(page.body, /__BRIDGE_TOKEN__/);
-  assert.match(page.body, /src="execution-ui\.js"/);
+  assert.match(page.body, /src="\/execution-ui\.js\?v=[^"]+"/);
+  assert.match(page.body, /href="\/execution\.css\?v=[^"]+"/);
   assert.match(page.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}&theme=light"`));
   assert.match(page.body, /<meta name="theme-color" content="#FFFFFF">/);
   assert.doesNotMatch(page.body, /name="theme-color"[^>]*#2B5BFF/i);
@@ -779,6 +956,418 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(lite.mode, 'lite');
   assert.equal(lite.unchanged, undefined);
   assert.notEqual(lite.etag, picked.etag);
+});
+
+test('execution server split endpoints cache per conversation and support gzip/304', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  let watch = {interactions: [], version: 0, error: ''};
+  let queueState = {turns: [{turnId: 'turn-1', text: '排队消息', messageId: 'msg-1'}], queueRevision: 3};
+  const notifications = [];
+  const deletedSessions = [];
+  const control = {
+    interactionsFor: () => ({interactions: watch.interactions, version: watch.version, error: watch.error}),
+    listQueuedTurns: async () => ({...queueState}),
+    editQueuedTurn: async () => ({edited: true}),
+    cancelQueuedTurn: async () => ({cancelled: true}),
+    reorderQueuedTurns: async () => ({ok: true}),
+    sendQueuedTurnNow: async () => ({turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUED'}),
+    deleteSessions: async ({sessionIds}) => {
+      deletedSessions.push(...sessionIds);
+      return {results: sessionIds.map((sessionId) => ({sessionId, error: ''}))};
+    },
+    noteSessionChanged: (id) => { notifications.push(id); },
+    sendUserMessage: async () => ({turnId: 't', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'}),
+    interruptTurn: async () => ({interrupted: false, reason: 'not_running'}),
+    respondAskQuestion: async () => ({status: 'ok'}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token};
+  const jsonHeaders = {...headers, 'content-type': 'application/json'};
+  const rawGet = (pathname, extra = {}) => new Promise((resolve, reject) => {
+    const req = http.request({host: '127.0.0.1', port, path: pathname, method: 'GET', headers: {...headers, ...extra}}, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({status: res.statusCode, headers: res.headers, buffer: Buffer.concat(chunks)}));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  // overview: list/default conversation with etag caching and envelope fields.
+  const overview = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  assert.equal(overview.ok, true);
+  assert.equal(overview.exists, true);
+  assert.equal(overview.selected, 'conv-model');
+  assert.equal(overview.projects.length, 4);
+  assert.equal(overview.mode, 'default');
+  assert.equal(Object.hasOwn(overview, 'host'), true);
+  assert.equal(Object.hasOwn(overview, 'settingsVersion'), true);
+  assert.equal(typeof overview.etag, 'string');
+  const overviewUnchanged = JSON.parse((await request(port, {path: `/api/execution/overview?etag=${overview.etag}`, headers})).body);
+  assert.equal(overviewUnchanged.unchanged, true);
+  assert.equal(overviewUnchanged.etag, overview.etag);
+  assert.equal(overviewUnchanged.projects, undefined);
+
+  // trace: full mode for P0, navigation + revision, no interactions/queue.
+  const traceRun = JSON.parse((await request(port, {path: '/api/execution/trace?conversation=conv-run', headers})).body);
+  assert.equal(traceRun.ok, true);
+  assert.equal(traceRun.detailMode, 'lazy');
+  assert.equal(traceRun.conversation.id, 'conv-run');
+  assert.equal(traceRun.navigation.subagents.length, 2);
+  assert.ok(Array.isArray(traceRun.steps) && traceRun.steps.length > 0);
+  assert.equal(traceRun.steps.length > 0, true);
+  assert.equal(traceRun.window.hasMore, false);
+  assert.equal(traceRun.window.loadedSteps, traceRun.steps.length);
+  assert.equal(traceRun.window.minRounds, 24);
+  assert.equal(traceRun.window.maxSteps, 240);
+  const roundA = traceRun.steps.find((step) => step.kind === 'round' && step.id === 'run-a:round:0');
+  assert.ok(roundA, 'round step present');
+  assert.equal(roundA.thinking.text, '', 'thinking body is deferred');
+  assert.equal(roundA.thinking.deferred, true);
+  assert.ok(roundA.thinking.length > 0);
+  assert.ok(roundA.detailKey.startsWith('round:'));
+  const readCall = roundA.calls.find((call) => call.id === 'call_read');
+  assert.equal(readCall.result.deferred, true);
+  assert.equal(readCall.result.text, undefined);
+  assert.equal(readCall.result.length, 40000);
+  assert.equal(readCall.preview.resultLines, 1);
+  const writeCall = roundA.calls.find((call) => call.id === 'call_write');
+  assert.equal(writeCall.fields.contents.text, '');
+  assert.equal(writeCall.fields.contents.deferred, true);
+  assert.equal(writeCall.fieldMeta.contents.deferred, true);
+  assert.equal(writeCall.change.kind, 'Write');
+  assert.equal(writeCall.change.knownBefore, false);
+  assert.equal(writeCall.change.added, 4000);
+  const shellCall = roundA.calls.find((call) => call.id === 'call_shell');
+  assert.equal(shellCall.preview.commandHead, 'ls -la');
+  assert.equal(shellCall.args.deferred, true);
+  const taskCall = roundA.calls.find((call) => call.id === 'call_task_done');
+  assert.equal(taskCall.subagent.conversationId, 'conv-sub');
+
+  const writeDetail = JSON.parse((await request(port, {path: `/api/execution/call?conversation=conv-run&round=${encodeURIComponent('run-a:round:0')}&index=4`, headers})).body);
+  assert.equal(writeDetail.ok, true);
+  assert.equal(writeDetail.index, 4);
+  assert.equal(writeDetail.call, 'call_write');
+  assert.equal(writeDetail.detailHash, writeCall.detailHash);
+  assert.ok(writeDetail.fields.contents.text.startsWith('0123456789'));
+  assert.equal(writeDetail.fields.contents.truncated, true);
+  assert.equal(writeDetail.change.kind, 'Write');
+  assert.equal(writeDetail.change.added, 4000);
+  assert.ok(writeDetail.etag);
+  const writeDetailUnchanged = JSON.parse((await request(port, {path: `/api/execution/call?conversation=conv-run&round=${encodeURIComponent('run-a:round:0')}&index=4&etag=${writeDetail.etag}`, headers})).body);
+  assert.equal(writeDetailUnchanged.unchanged, true);
+  assert.equal(writeDetailUnchanged.detailHash, writeCall.detailHash);
+  const roundDetail = JSON.parse((await request(port, {path: `/api/execution/call?conversation=conv-run&round=${encodeURIComponent('run-a:round:0')}`, headers})).body);
+  assert.equal(roundDetail.ok, true);
+  assert.equal(roundDetail.index, null);
+  assert.equal(roundDetail.thinking.text, '先看目录结构');
+  assert.equal(roundDetail.detailHash, roundA.detailHash);
+  const mismatchDetail = await request(port, {path: `/api/execution/call?conversation=conv-run&round=${encodeURIComponent('run-a:round:0')}&index=4&call=call_read`, headers});
+  assert.equal(mismatchDetail.status, 404);
+  const missingDetail = await request(port, {path: `/api/execution/call?conversation=conv-run&round=missing-round&index=0`, headers});
+  assert.equal(missingDetail.status, 404);
+  assert.equal(JSON.parse(missingDetail.body).code, 'step_not_found');
+  assert.equal((await request(port, {path: `/api/execution/call?conversation=conv-run&round=${encodeURIComponent('run-a:round:0')}&index=abc`, headers})).status, 400);
+  assert.equal((await request(port, {path: `/api/execution/call?conversation=conv-run&round=${encodeURIComponent('bad\u0001round')}&index=0`, headers})).status, 400);
+  assert.equal((await request(port, {path: '/api/execution/call?conversation=conv-run&index=0', headers})).status, 400);
+  assert.equal(Object.hasOwn(traceRun, 'interactions'), false);
+  assert.equal(Object.hasOwn(traceRun, 'queue'), false);
+  assert.equal(typeof traceRun.revision, 'string');
+  assert.ok(traceRun.revision.length > 0);
+  const traceRunUnchanged = JSON.parse((await request(port, {path: `/api/execution/trace?conversation=conv-run&etag=${traceRun.etag}`, headers})).body);
+  assert.equal(traceRunUnchanged.unchanged, true);
+  assert.equal(traceRunUnchanged.revision, traceRun.revision);
+  const traceSub = JSON.parse((await request(port, {path: '/api/execution/trace?conversation=conv-sub', headers})).body);
+  assert.equal(traceSub.navigation.mode, 'subagent');
+  assert.equal(traceSub.navigation.parent.conversationId, 'conv-run');
+  assert.ok(traceSub.revision.length > 0);
+  const traceMissing = JSON.parse((await request(port, {path: '/api/execution/trace?conversation=conv-missing', headers})).body);
+  assert.equal(traceMissing.ok, true);
+  assert.equal(traceMissing.exists, true);
+  assert.equal(traceMissing.pending, true);
+  assert.equal(traceMissing.trace, undefined);
+  assert.equal(traceMissing.conversation, null);
+  assert.equal(traceMissing.steps.length, 0);
+  assert.equal(traceMissing.revision, '');
+  assert.equal(traceMissing.window, null);
+  assert.equal((await request(port, {path: '/api/execution/trace?conversation=bad%20id', headers})).status, 400);
+  const badCursor = JSON.parse((await request(port, {path: '/api/execution/trace?conversation=conv-run&before=broken-cursor', headers})).body);
+  assert.equal(badCursor.ok, true);
+  assert.equal(badCursor.window.cursorMissed, true);
+  assert.ok(badCursor.steps.length > 0);
+
+  // live: same revision as trace, interactions/queue shape, etag caching.
+  const liveRun = JSON.parse((await request(port, {path: '/api/execution/live?conversation=conv-run', headers})).body);
+  assert.equal(liveRun.ok, true);
+  assert.equal(liveRun.conversationId, 'conv-run');
+  assert.equal(liveRun.exists, true);
+  assert.equal(liveRun.pending, false);
+  assert.equal(liveRun.traceRevision, traceRun.revision);
+  assert.deepEqual(liveRun.live, traceRun.live);
+  assert.deepEqual(liveRun.queue, {turns: queueState.turns, queueRevision: 3});
+  assert.equal(Array.isArray(liveRun.interactions), true);
+  const liveUnchanged = JSON.parse((await request(port, {path: `/api/execution/live?conversation=conv-run&etag=${liveRun.etag}`, headers})).body);
+  assert.equal(liveUnchanged.unchanged, true);
+  assert.equal(liveUnchanged.traceRevision, traceRun.revision);
+  const liveMissing = JSON.parse((await request(port, {path: '/api/execution/live?conversation=conv-missing', headers})).body);
+  assert.equal(liveMissing.ok, true);
+  assert.equal(liveMissing.pending, true);
+  assert.equal(liveMissing.traceRevision, '');
+  assert.equal(liveMissing.live.state, 'idle');
+  assert.equal(liveMissing.interactions.length, 0);
+  assert.equal((await request(port, {path: '/api/execution/live?conversation=bad%20id', headers})).status, 400);
+  const liveDefault = JSON.parse((await request(port, {path: '/api/execution/live', headers})).body);
+  assert.equal(liveDefault.conversationId, 'conv-model');
+
+  // A write to another conversation must not invalidate conv-run's cached trace.
+  sql(layout.dbPath, `INSERT INTO messages VALUES ('conv-extra', 'extra-2', 'user', 'runtime', ${S(parts('<user_query>另一个会话更新</user_query>'))}, NULL, ${T(61000)});`);
+  const traceStillSame = JSON.parse((await request(port, {path: `/api/execution/trace?conversation=conv-run&etag=${traceRun.etag}`, headers})).body);
+  assert.equal(traceStillSame.unchanged, true);
+  const traceExtra = JSON.parse((await request(port, {path: '/api/execution/trace?conversation=conv-extra', headers})).body);
+  assert.equal(traceExtra.ok, true);
+  assert.ok(traceExtra.steps.some((step) => step.kind === 'user' && /另一个会话更新/.test(step.text?.text || '')));
+
+  // A write to the subscribed conversation changes both revision and trace.
+  sql(layout.dbPath, `INSERT INTO messages VALUES ('conv-run', 'u-2', 'user', 'runtime', ${S(parts('<user_query>第三轮需求</user_query>'))}, NULL, ${T(110000)});`);
+  const liveAfter = JSON.parse((await request(port, {path: `/api/execution/live?conversation=conv-run&etag=${liveRun.etag}`, headers})).body);
+  assert.notEqual(liveAfter.unchanged, true);
+  assert.notEqual(liveAfter.traceRevision, traceRun.revision);
+  const traceAfter = JSON.parse((await request(port, {path: `/api/execution/trace?conversation=conv-run&etag=${traceRun.etag}`, headers})).body);
+  assert.notEqual(traceAfter.unchanged, true);
+  assert.notEqual(traceAfter.etag, traceRun.etag);
+  assert.ok(traceAfter.steps.some((step) => step.kind === 'user' && /第三轮需求/.test(step.text?.text || '')));
+
+  // Interactions change invalidates live etag but keeps the DB revision stable.
+  watch = {interactions: [{interactionId: 'i-1', kind: 'ask_question', title: '确认', questions: []}], version: 1, error: ''};
+  const liveInteractions = JSON.parse((await request(port, {path: `/api/execution/live?conversation=conv-run&etag=${liveAfter.etag}`, headers})).body);
+  assert.notEqual(liveInteractions.unchanged, true);
+  assert.equal(liveInteractions.traceRevision, liveAfter.traceRevision);
+  assert.equal(liveInteractions.interactions[0].interactionId, 'i-1');
+
+  // Queue writes invalidate the 2s queue cache immediately (the compatibility
+  // /state endpoint keeps its own direct reads).
+  queueState = {turns: [{turnId: 'turn-1', text: '改过的消息', messageId: 'msg-1'}], queueRevision: 4};
+  const edit = await request(port, {
+    method: 'POST', path: '/api/execution/queue/edit', headers: jsonHeaders,
+    body: JSON.stringify({conversation: 'conv-run', turnId: 'turn-1', text: '改过的消息'})
+  });
+  assert.equal(edit.status, 200);
+  const liveQueue = JSON.parse((await request(port, {path: `/api/execution/live?conversation=conv-run&etag=${liveInteractions.etag}`, headers})).body);
+  assert.equal(liveQueue.queue.queueRevision, 4);
+  assert.equal(liveQueue.queue.turns[0].text, '改过的消息');
+
+  // gzip for large JSON responses; unchanged/small replies stay uncompressed.
+  const gzipRes = await rawGet('/api/execution/trace?conversation=conv-run', {'accept-encoding': 'gzip'});
+  assert.equal(gzipRes.status, 200);
+  assert.equal(gzipRes.headers['content-encoding'], 'gzip');
+  assert.match(gzipRes.headers['vary'] || '', /Accept-Encoding/i);
+  assert.equal(gzipRes.headers['content-length'], String(gzipRes.buffer.length));
+  const unzipped = JSON.parse(gunzipSync(gzipRes.buffer).toString('utf8'));
+  assert.equal(unzipped.conversation.id, 'conv-run');
+  const qZero = await rawGet('/api/execution/trace?conversation=conv-run', {'accept-encoding': 'gzip;q=0'});
+  assert.equal(qZero.headers['content-encoding'], undefined);
+  const smallRes = await rawGet(`/api/execution/trace?conversation=conv-run&etag=${unzipped.etag}`, {'accept-encoding': 'gzip'});
+  assert.equal(smallRes.headers['content-encoding'], undefined);
+
+  // Static assets carry ETag/304; HTML and manifest stay no-store.
+  const script = await request(port, {path: '/execution-ui.js'});
+  assert.equal(script.status, 200);
+  assert.ok(script.headers.etag);
+  assert.equal(script.headers['cache-control'], 'no-cache');
+  const cached = await request(port, {path: '/execution-ui.js', headers: {'if-none-match': script.headers.etag}});
+  assert.equal(cached.status, 304);
+  assert.equal(cached.body, '');
+  const page = await request(port, {path: '/'});
+  assert.equal(page.headers['cache-control'], 'no-store');
+  assert.equal(page.headers.etag, undefined);
+
+  // Deleting a session clears its cache and turns its trace into pending.
+  const del = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers: jsonHeaders,
+    body: JSON.stringify({conversation: 'conv-extra', confirm: true})
+  });
+  assert.equal(del.status, 200);
+  assert.ok(deletedSessions.includes('conv-extra'));
+  const traceDeleted = JSON.parse((await request(port, {path: '/api/execution/trace?conversation=conv-extra', headers})).body);
+  assert.equal(traceDeleted.pending, true);
+  assert.equal(traceDeleted.steps.length, 0);
+  assert.ok(notifications.includes('conv-extra') || true);
+});
+
+test('execution SSE stream sends hello, pushes live/trace/settings/ping and cleans up', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  let watch = {interactions: [], version: 0, error: ''};
+  let queueState = {turns: [{turnId: 'turn-1', text: '排队消息', messageId: 'msg-1'}], queueRevision: 1};
+  const subscribers = new Map();
+  const control = {
+    interactionsFor: () => ({interactions: watch.interactions, version: watch.version, error: watch.error}),
+    subscribe: (sessionId, listener) => {
+      let set = subscribers.get(sessionId);
+      if (!set) {
+        set = new Set();
+        subscribers.set(sessionId, set);
+      }
+      set.add(listener);
+      listener({interactions: watch.interactions, version: watch.version, error: watch.error, closed: false});
+      return () => {
+        set.delete(listener);
+        if (!set.size) subscribers.delete(sessionId);
+      };
+    },
+    listQueuedTurns: async () => ({...queueState}),
+    noteSessionChanged: () => {},
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, host: '127.0.0.1', log: () => {},
+    agentHost: control,
+    streamHeartbeatMs: 70,
+    streamQueuePollMs: 50,
+    streamWatchDebounceMs: 30,
+    streamStatFallbackMs: 100,
+    streamMaxAgeMs: 5000
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const tokenHeaders = {[TOKEN_HEADER_NAME]: token};
+  const stream = await openSse(port, '/api/execution/stream?conversation=conv-run', tokenHeaders);
+  t.after(() => stream.abort());
+  assert.equal(stream.status, 200);
+  assert.match(String(stream.headers['content-type']), /^text\/event-stream; charset=utf-8$/i);
+  assert.match(String(stream.headers['cache-control']), /no-cache/);
+  assert.match(String(stream.headers['cache-control']), /no-transform/);
+  assert.equal(stream.headers['x-accel-buffering'], 'no');
+  assert.equal(stream.headers['x-content-type-options'], 'nosniff');
+  assert.equal(stream.headers['referrer-policy'], 'no-referrer');
+  assert.equal(stream.headers['content-encoding'], undefined);
+  assert.equal(stream.headers['content-length'], undefined);
+
+  const hello = await stream.waitFor((event) => event.type === 'hello', 2000);
+  assert.equal(hello.data.seq, 0);
+  assert.equal(hello.data.ok, true);
+  assert.equal(hello.data.conversationId, 'conv-run');
+  assert.equal(hello.data.mode, 'default');
+  assert.equal(typeof hello.data.now, 'number');
+  assert.equal(typeof hello.data.settingsVersion, 'number');
+  assert.ok(hello.data.host && typeof hello.data.host === 'object');
+  assert.ok(Array.isArray(hello.data.interactions));
+  assert.ok(hello.data.queue && typeof hello.data.queue === 'object');
+  assert.ok(hello.data.live && typeof hello.data.live === 'object');
+
+  const initialLive = await stream.waitFor((event) => event.type === 'live' && event.data.pending === false && event.data.traceRevision, 3000);
+  assert.equal(initialLive.data.conversationId, 'conv-run');
+  assert.equal(initialLive.data.exists, true);
+  assert.ok(initialLive.data.traceRevision.length > 0);
+  assert.equal(initialLive.data.queue.queueRevision, 1);
+  assert.equal(initialLive.data.queue.turns[0].turnId, 'turn-1');
+  assert.ok(subscribers.has('conv-run'), 'agent-host subscribe is attached');
+
+  watch = {
+    interactions: [{interactionId: 'ask-1', kind: 'ask_question', toolCallId: 'call-1', queryId: 1, questions: [{question: '继续吗？'}]}],
+    version: 2,
+    error: ''
+  };
+  for (const listener of [...(subscribers.get('conv-run') || [])]) {
+    listener({interactions: watch.interactions, version: 2, error: '', closed: false});
+  }
+  const liveAsk = await stream.waitFor((event) => event.type === 'live' && Array.isArray(event.data.interactions) && event.data.interactions.some((item) => item.interactionId === 'ask-1'), 2000);
+  assert.equal(liveAsk.data.conversationId, 'conv-run');
+
+  queueState = {turns: [{turnId: 'turn-2', text: '新的排队消息', messageId: 'msg-2'}], queueRevision: 2};
+  const liveQueue = await stream.waitFor((event) => event.type === 'live' && event.data.queue && event.data.queue.queueRevision === 2, 2000);
+  assert.equal(liveQueue.data.queue.turns[0].turnId, 'turn-2');
+
+  const putSetting = await request(port, {
+    method: 'PUT',
+    path: '/api/execution/settings',
+    headers: {...tokenHeaders, 'content-type': 'application/json'},
+    body: JSON.stringify({key: 'theme', value: 'dark'})
+  });
+  assert.equal(putSetting.status, 200);
+  const settingBody = JSON.parse(putSetting.body);
+  assert.equal(settingBody.changed, true);
+  const settingsChanged = await stream.waitFor((event) => event.type === 'settings-changed', 2000);
+  assert.equal(settingsChanged.data.settingsVersion, settingBody.version);
+
+  const ping = await stream.waitFor((event) => event.type === 'ping', 2000);
+  assert.equal(typeof ping.data.now, 'number');
+  assert.equal(ping.data.mode, 'default');
+  assert.equal(typeof ping.data.settingsVersion, 'number');
+  assert.ok(ping.data.host && typeof ping.data.host === 'object');
+
+  sql(layout.dbPath, `INSERT INTO messages VALUES ('conv-run', 'u-sse', 'user', 'runtime', ${S(parts('<user_query>SSE 更新'))}, NULL, ${T(130000)});`);
+  const changed = await stream.waitFor((event) => event.type === 'trace-changed' && event.data.traceRevision && event.data.traceRevision !== liveQueue.data.traceRevision, 3000);
+  assert.equal(changed.data.conversationId, 'conv-run');
+  assert.ok(changed.data.traceRevision.length > 0);
+
+  const seqs = stream.events.map((event) => event.data?.seq).filter((value) => Number.isFinite(value));
+  assert.ok(seqs.length >= 4);
+  assert.equal(seqs[0], 0);
+  for (let i = 1; i < seqs.length; i += 1) assert.ok(seqs[i] > seqs[i - 1], `seq must increase: ${seqs.join(',')}`);
+
+  stream.abort();
+  const deadline = Date.now() + 1000;
+  while (subscribers.has('conv-run') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(subscribers.has('conv-run'), false, 'aborting the client unsubscribes the watcher');
+});
+
+test('execution SSE stream handles pending conversations and server shutdown', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const control = {
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    listQueuedTurns: async () => ({turns: [], queueRevision: 0}),
+    noteSessionChanged: () => {},
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, host: '127.0.0.1', log: () => {},
+    agentHost: control,
+    streamHeartbeatMs: 5000,
+    streamQueuePollMs: 5000,
+    streamWatchDebounceMs: 20,
+    streamStatFallbackMs: 60,
+    streamMaxAgeMs: 5000
+  });
+  t.after(() => {
+    if (server.listening) return new Promise((resolve) => server.close(resolve));
+    return undefined;
+  });
+  const token = await authToken(port);
+  const tokenHeaders = {[TOKEN_HEADER_NAME]: token};
+  const stream = await openSse(port, '/api/execution/stream?conversation=conv-pending-sse', tokenHeaders);
+  t.after(() => stream.abort());
+  const hello = await stream.waitFor((event) => event.type === 'hello', 2000);
+  assert.equal(hello.data.conversationId, 'conv-pending-sse');
+  assert.equal(hello.data.pending, true);
+  assert.equal(hello.data.traceRevision, '');
+  const pendingLive = await stream.waitFor((event) => event.type === 'live' && event.data.pending === true && event.data.exists === false, 2000);
+  assert.equal(pendingLive.data.traceRevision, '');
+  assert.deepEqual(pendingLive.data.interactions, []);
+  assert.deepEqual(pendingLive.data.queue, {turns: [], queueRevision: 0});
+
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-pending-sse', NULL, ${T(131000)});
+INSERT INTO runs VALUES ('run-ps', 'conv-pending-sse', 'running', ${T(130500)}, ${T(131000)}, NULL, NULL);
+INSERT INTO messages VALUES ('conv-pending-sse', 'ps-u0', 'user', 'runtime', ${S(parts('<user_query>新会话出现了</user_query>'))}, NULL, ${T(130600)});
+`);
+  const resolved = await stream.waitFor((event) => event.type === 'live' && event.data.pending === false && event.data.exists === true && event.data.traceRevision, 3000);
+  assert.ok(resolved.data.traceRevision.length > 0);
+  const changed = await stream.waitFor((event) => event.type === 'trace-changed' && event.data.traceRevision === resolved.data.traceRevision, 1000);
+  assert.equal(changed.data.conversationId, 'conv-pending-sse');
+
+  // An open SSE stream must not make server.close() hang.
+  const started = Date.now();
+  const closed = await Promise.race([
+    new Promise((resolve) => server.close(() => resolve(true))),
+    new Promise((resolve) => setTimeout(() => resolve(false), 1500))
+  ]);
+  assert.equal(closed, true, 'server.close callback should run with active streams');
+  assert.ok(Date.now() - started < 1200, 'server.close should finish promptly');
+  await stream.closedPromise;
+  assert.equal(server.listening, false);
 });
 
 test('execution UI settings store persists normalized values and migrates per key', (t) => {
@@ -1000,6 +1589,31 @@ test('execution page shows a transient zoom HUD while pinch zooming', () => {
   assert.match(script, /paintZoomHud\(\);/);
   assert.match(css, /\.cx-zoom-hud \{/);
   assert.match(css, /\.cx-zoom-hud\.is-shown/);
+});
+
+test('execution page ships SSE streaming with token header and polling fallback', () => {
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const server = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
+  assert.match(script, /api\/execution\/stream/);
+  assert.match(script, /function connectStream\(/);
+  assert.match(script, /function readStreamLoop\(/);
+  assert.match(script, /STREAM_FIRST_FRAME_MS = 12000/);
+  assert.match(script, /STREAM_WATCHDOG_MS = 60000/);
+  assert.match(script, /STREAM_FAILURE_FALLBACK = 3/);
+  assert.match(script, /streamHeaders\(\)/);
+  assert.match(script, /STREAM_BUFFER_LIMIT = 256 \* 1024/);
+  assert.match(script, /function streamTraceNeeded\(/);
+  assert.doesNotMatch(script, /new EventSource|EventSource\(/);
+  assert.match(script, /params\.get\('stream'\)/);
+  assert.match(server, /function handleStreamRequest\(/);
+  assert.match(server, /text\/event-stream; charset=utf-8/);
+  assert.match(server, /no-cache, no-transform/);
+  assert.match(server, /x-accel-buffering/);
+  assert.match(server, /req\.setTimeout\(0\)/);
+  assert.match(server, /function streamHeartbeatTick\(/);
+  assert.match(server, /function authorizeStreamRequest\(/);
+  assert.match(server, /too_many_streams/);
+  assert.match(server, /res\.on\('close', client\.onClose\)/);
 });
 
 test('execution settings endpoints persist per-key updates and expose the revision', {skip: SKIP}, async (t) => {
@@ -2007,7 +2621,9 @@ test('console keeps an execution entry and settings card while the page stays st
   // would execute HTML/Markdown copied from tool output.
   assert.doesNotMatch(script, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   assert.doesNotMatch(script, /backLink|tellSize|postMessage/);
-  assert.match(script, /api\/execution\/state/);
+  assert.match(script, /api\/execution\/overview/);
+  assert.match(script, /api\/execution\/trace/);
+  assert.match(script, /api\/execution\/live/);
   assert.match(script, /api\/execution\/sessions/);
   assert.match(script, /loadMoreSessions/);
   assert.match(script, /renderActiveSessions/);

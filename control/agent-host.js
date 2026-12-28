@@ -31,7 +31,84 @@ const COMMAND_DESCRIPTION_LIMIT = 140;
 const SKILL_DESCRIPTION_LIMIT = 240;
 const WATCH_IDLE_MS = 60 * 1000;
 const WATCH_RETRY_MS = 2500;
+const WATCH_BACKOFF_MS = [2500, 5000, 10000, 30000, 60000];
+const WATCH_LOG_COOLDOWN_MS = 5 * 60 * 1000;
+const RPC_IDLE_MS = 15 * 1000;
 const MODEL_CACHE_MS = 30 * 1000;
+
+// Shared http2 sessions for unary RPCs, keyed by Unix socket / named pipe path.
+// One request must never close the shared client (other calls may be in
+// flight); sessions are closed on error/close/goaway, after an idle period or
+// from control.close(). Non-idempotent methods are never retried automatically.
+const rpcPool = new Map();
+const watchLogAt = new Map();
+
+function rpcSessionFor(socketPath) {
+  let session = rpcPool.get(socketPath);
+  if (session && !session.client.closed && !session.client.destroyed) return session;
+  if (session) dropRpcSession(socketPath, session);
+  const client = http2.connect('http://localhost', {path: socketPath});
+  session = {socketPath, client, inflight: 0, idleTimer: null, pending: new Set()};
+  rpcPool.set(socketPath, session);
+  const drop = () => dropRpcSession(socketPath, session);
+  client.on('error', drop);
+  client.on('close', drop);
+  client.on('goaway', drop);
+  return session;
+}
+
+function dropRpcSession(socketPath, session) {
+  const current = rpcPool.get(socketPath);
+  if (current !== session) return;
+  rpcPool.delete(socketPath);
+  clearTimeout(session.idleTimer);
+  session.idleTimer = null;
+  const error = Object.assign(new Error('Agent Host 连接已断开'), {code: 'ECONNRESET'});
+  for (const fail of [...session.pending]) {
+    try { fail(error); } catch { /* listener guard */ }
+  }
+  session.pending.clear();
+  try { session.client.close(); } catch { /* already closed */ }
+}
+
+function releaseRpcSession(session) {
+  session.inflight = Math.max(0, session.inflight - 1);
+  if (session.inflight > 0) return;
+  clearTimeout(session.idleTimer);
+  session.idleTimer = setTimeout(() => {
+    const current = rpcPool.get(session.socketPath);
+    if (current === session && session.inflight === 0) dropRpcSession(session.socketPath, session);
+  }, RPC_IDLE_MS);
+  session.idleTimer.unref?.();
+  try { session.client.unref?.(); } catch { /* older runtime */ }
+}
+
+function closeRpcSessions() {
+  for (const session of [...rpcPool.values()]) dropRpcSession(session.socketPath, session);
+  rpcPool.clear();
+}
+
+function watchRetryDelay(failures) {
+  const index = Math.min(Math.max(Number(failures) - 1, 0), WATCH_BACKOFF_MS.length - 1);
+  return WATCH_BACKOFF_MS[index];
+}
+
+function logWatchFailure(sessionId, errorText, logger = null) {
+  const key = `${sessionId}\u0000${errorText}`;
+  const stamp = Date.now();
+  const previous = watchLogAt.get(key);
+  if (previous && stamp - previous < WATCH_LOG_COOLDOWN_MS) return;
+  if (watchLogAt.size > 200) {
+    for (const [entryKey, at] of watchLogAt) {
+      if (watchLogAt.size <= 100) break;
+      if (stamp - at >= WATCH_LOG_COOLDOWN_MS) watchLogAt.delete(entryKey);
+    }
+  }
+  watchLogAt.set(key, stamp);
+  try {
+    if (typeof logger === 'function') logger(`agent host interactions watch failed: ${errorText}`);
+  } catch { /* logging must never break the watcher */ }
+}
 
 export const AGENT_MODES = [
   {id: 'agent', label: 'Agent', hint: '默认执行：读写文件、运行命令'},
@@ -220,21 +297,31 @@ function rpcFailure(method, data, status, text) {
 
 export function rpcCall(socketPath, method, body = {}, {timeoutMs = 15000} = {}) {
   return new Promise((resolve, reject) => {
-    const client = http2.connect('http://localhost', {path: socketPath});
+    const session = rpcSessionFor(socketPath);
+    const client = session.client;
+    session.inflight += 1;
+    clearTimeout(session.idleTimer);
+    session.idleTimer = null;
+    try { client.ref?.(); } catch { /* older runtime */ }
     let settled = false;
     let timer = null;
-    const finish = (callback, value) => {
+    let request = null;
+    const fail = (error) => finish(reject, error, {closeRequest: true});
+    const finish = (callback, value, {closeRequest = false} = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { client.close(); } catch { /* already closed */ }
+      session.pending.delete(fail);
+      if (closeRequest) {
+        try { request?.close(); } catch { /* ignore */ }
+      }
+      releaseRpcSession(session);
       callback(value);
     };
+    session.pending.add(fail);
     timer = setTimeout(() => {
-      finish(reject, Object.assign(new Error(`Agent Host ${method} 调用超时`), {code: 'ETIMEDOUT'}));
+      finish(reject, Object.assign(new Error(`Agent Host ${method} 调用超时`), {code: 'ETIMEDOUT'}), {closeRequest: true});
     }, timeoutMs);
-    client.on('error', (error) => finish(reject, error));
-    let request;
     try {
       request = client.request({
         ':method': 'POST',
@@ -247,7 +334,7 @@ export function rpcCall(socketPath, method, body = {}, {timeoutMs = 15000} = {})
       finish(reject, error);
       return;
     }
-    request.on('error', (error) => finish(reject, error));
+    request.on('error', fail);
     let status = 0;
     request.on('response', (headers) => { status = Number(headers[':status']) || 0; });
     const chunks = [];
@@ -850,6 +937,14 @@ export function createAgentHostControl({
     const sock = requireSocket();
     const ids = [...new Set((Array.isArray(sessionIds) ? sessionIds : []).map((item) => textOf(item).trim()).filter(Boolean))];
     if (!ids.length) return {results: []};
+    for (const id of ids) {
+      const entry = watchers.get(id);
+      if (entry) {
+        closeWatcher(entry);
+        notifyWatcherClosed(id, entry);
+        watchers.delete(id);
+      }
+    }
     const response = await rpcCall(sock, 'DeleteSessions', {sessionIds: ids}, {timeoutMs: 15000});
     const listed = Array.isArray(response?.results) ? response.results : [];
     const byId = new Map(listed.map((item) => [textOf(item?.sessionId), textOf(item?.error)]));
@@ -897,7 +992,90 @@ export function createAgentHostControl({
   function closeWatcher(entry) {
     if (!entry) return;
     entry.closed = true;
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer = null;
+    clearTimeout(entry.notifyTimer);
+    entry.notifyTimer = null;
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
     try { entry.close?.(); } catch { /* ignore */ }
+  }
+
+  function watcherSnapshot(entry, override = {}) {
+    return {
+      interactions: entry?.interactions || [],
+      version: entry?.version || 0,
+      error: entry?.error || '',
+      closed: Boolean(entry?.closed),
+      ...override
+    };
+  }
+
+  function notifyWatcher(sessionId, entry) {
+    if (!entry || !entry.subscribers || !entry.subscribers.size) return;
+    clearTimeout(entry.notifyTimer);
+    entry.notifyTimer = setTimeout(() => {
+      entry.notifyTimer = null;
+      const current = watchers.get(sessionId);
+      if (!current || current !== entry) return;
+      const snapshot = watcherSnapshot(current);
+      const key = JSON.stringify(snapshot);
+      if (key === current.lastNotifyKey) return;
+      current.lastNotifyKey = key;
+      for (const listener of [...current.subscribers]) {
+        try { listener(snapshot); } catch { /* listener errors must not break the watcher */ }
+      }
+    }, 60);
+    entry.notifyTimer?.unref?.();
+  }
+
+  function notifyWatcherClosed(sessionId, entry) {
+    if (!entry?.subscribers?.size) return;
+    entry.version = (entry.version || 0) + 1;
+    const snapshot = watcherSnapshot(entry, {closed: true});
+    for (const listener of [...entry.subscribers]) {
+      try { listener(snapshot); } catch { /* listener errors must not break the watcher */ }
+    }
+  }
+
+  function scheduleWatchRetry(sessionId, entry) {
+    if (!entry || !entry.closed) return;
+    if (!entry.subscribers || !entry.subscribers.size) {
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer = null;
+      return;
+    }
+    clearTimeout(entry.retryTimer);
+    const delay = Math.max(0, (entry.retryAt || 0) - Date.now());
+    entry.retryTimer = setTimeout(() => {
+      entry.retryTimer = null;
+      const id = textOf(sessionId).trim();
+      const current = watchers.get(id);
+      if (!current || current !== entry || !current.closed || !current.subscribers?.size) return;
+      if (!socket()) {
+        current.retryAt = Date.now() + WATCH_RETRY_MS;
+        scheduleWatchRetry(id, current);
+        return;
+      }
+      try { watch(id); } catch { /* the next retry handles it */ }
+    }, delay + 20);
+    entry.retryTimer?.unref?.();
+  }
+
+  function scheduleIdleCleanup(sessionId, entry) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = null;
+      const current = watchers.get(sessionId);
+      if (!current || current !== entry || current.subscribers?.size) return;
+      if (Date.now() - (current.at || 0) < WATCH_IDLE_MS) {
+        scheduleIdleCleanup(sessionId, current);
+        return;
+      }
+      closeWatcher(current);
+      watchers.delete(sessionId);
+    }, WATCH_IDLE_MS);
+    entry.idleTimer?.unref?.();
   }
 
   function watch(sessionId) {
@@ -909,18 +1087,25 @@ export function createAgentHostControl({
       entry.at = stamp;
       return entry;
     }
-    if (entry && entry.socket === sock && entry.closed && stamp < entry.retryAt) {
+    if (entry && entry.socket === sock && entry.closed && stamp < (entry.retryAt || 0)) {
       entry.at = stamp;
       return entry;
     }
     if (entry) closeWatcher(entry);
+    const sameSocket = Boolean(entry && entry.socket === sock);
     const created = {
       socket: sock,
-      interactions: [],
-      version: entry?.socket === sock ? (entry.version || 0) + 1 : 0,
-      error: '',
+      interactions: sameSocket ? (entry.interactions || []) : [],
+      version: sameSocket ? (entry.version || 0) + 1 : 0,
+      error: sameSocket ? (entry.error || '') : '',
       at: stamp,
       retryAt: 0,
+      failures: sameSocket ? (entry.failures || 0) : 0,
+      retryTimer: null,
+      notifyTimer: null,
+      idleTimer: null,
+      lastNotifyKey: '',
+      subscribers: new Set(entry?.subscribers || []),
       closed: false,
       close: null
     };
@@ -934,27 +1119,114 @@ export function createAgentHostControl({
           created.version += 1;
           created.error = '';
           created.retryAt = 0;
+          created.failures = 0;
           created.at = Date.now();
+          clearTimeout(created.retryTimer);
+          created.retryTimer = null;
+          notifyWatcher(sessionId, created);
         },
         onError: (error) => {
           created.error = errorMessage(error);
           created.closed = true;
-          created.retryAt = Date.now() + WATCH_RETRY_MS;
+          created.failures = (created.failures || 0) + 1;
+          created.retryAt = Date.now() + watchRetryDelay(created.failures);
           created.version += 1;
-          log(`agent host interactions watch failed: ${created.error}`);
+          logWatchFailure(sessionId, created.error, log);
+          notifyWatcher(sessionId, created);
+          scheduleWatchRetry(sessionId, created);
         },
         onEnd: () => {
           created.closed = true;
-          created.retryAt = Date.now() + WATCH_RETRY_MS;
+          created.retryAt = Date.now() + (created.failures ? watchRetryDelay(created.failures) : WATCH_RETRY_MS);
+          notifyWatcher(sessionId, created);
+          scheduleWatchRetry(sessionId, created);
         }
       });
       created.close = stream.close;
     } catch (error) {
       created.error = errorMessage(error);
       created.closed = true;
-      created.retryAt = Date.now() + WATCH_RETRY_MS;
+      created.failures = (created.failures || 0) + 1;
+      created.retryAt = Date.now() + watchRetryDelay(created.failures);
+      logWatchFailure(sessionId, created.error, log);
+      notifyWatcher(sessionId, created);
+      scheduleWatchRetry(sessionId, created);
     }
     return created;
+  }
+
+  function noteSessionChanged(sessionId) {
+    const target = textOf(sessionId).trim();
+    const ids = target ? [target] : [...watchers.keys()];
+    for (const id of ids) {
+      const entry = watchers.get(id);
+      if (!entry) continue;
+      entry.retryAt = 0;
+      entry.failures = 0;
+      if (entry.closed && entry.subscribers?.size) {
+        if (socket()) {
+          try { watch(id); } catch { /* retry timer below handles it */ }
+        } else {
+          entry.retryAt = Date.now() + WATCH_RETRY_MS;
+          scheduleWatchRetry(id, entry);
+        }
+      }
+    }
+  }
+
+  function subscribe(sessionId, listener) {
+    const id = textOf(sessionId).trim();
+    if (!id || typeof listener !== 'function') return () => {};
+    let entry = watchers.get(id);
+    if (!entry) {
+      entry = watch(id);
+      if (!entry) {
+        entry = {
+          socket: socket(),
+          interactions: [],
+          version: 0,
+          error: '未检测到 Cursor Agent Host（请先打开 Grok Build / Cursor）',
+          at: Date.now(),
+          retryAt: Date.now() + WATCH_RETRY_MS,
+          failures: 0,
+          retryTimer: null,
+          notifyTimer: null,
+          idleTimer: null,
+          lastNotifyKey: '',
+          subscribers: new Set(),
+          closed: true,
+          close: null
+        };
+        watchers.set(id, entry);
+        scheduleWatchRetry(id, entry);
+      }
+    }
+    if (!entry.subscribers) entry.subscribers = new Set();
+    entry.subscribers.add(listener);
+    entry.at = Date.now();
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+    try { listener(watcherSnapshot(entry)); } catch { /* listener errors must not break the watcher */ }
+    if (entry.closed && socket() && Date.now() >= (entry.retryAt || 0)) {
+      try { watch(id); } catch { /* retry timer will handle it */ }
+    } else if (entry.closed) {
+      scheduleWatchRetry(id, entry);
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const current = watchers.get(id);
+      if (!current?.subscribers) return;
+      current.subscribers.delete(listener);
+      if (!current.subscribers.size) {
+        clearTimeout(current.retryTimer);
+        current.retryTimer = null;
+        clearTimeout(current.notifyTimer);
+        current.notifyTimer = null;
+        scheduleIdleCleanup(id, current);
+      }
+    };
   }
 
   function interactionsFor(sessionId) {
@@ -964,7 +1236,9 @@ export function createAgentHostControl({
     if (!sock) return {interactions: [], version: 0, error: ''};
     const stamp = Date.now();
     for (const [key, entry] of watchers) {
-      if (key !== id && stamp - (entry.at || 0) > WATCH_IDLE_MS) {
+      if (key === id) continue;
+      if (entry.subscribers && entry.subscribers.size) continue;
+      if (stamp - (entry.at || 0) > WATCH_IDLE_MS) {
         closeWatcher(entry);
         watchers.delete(key);
       }
@@ -975,8 +1249,12 @@ export function createAgentHostControl({
   }
 
   function close() {
-    for (const entry of watchers.values()) closeWatcher(entry);
+    for (const [id, entry] of watchers) {
+      closeWatcher(entry);
+      notifyWatcherClosed(id, entry);
+    }
     watchers.clear();
+    closeRpcSessions();
   }
 
   return {
@@ -995,6 +1273,8 @@ export function createAgentHostControl({
     interruptTurn,
     respondAskQuestion,
     interactionsFor,
+    subscribe,
+    noteSessionChanged,
     close
   };
 }

@@ -74,6 +74,127 @@ async function startServer(t, {settings, ...options} = {}) {
   return {...layout, ...started};
 }
 
+function openSse(port, pathname, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: pathname,
+      method: 'GET',
+      headers: {...headers, accept: 'text/event-stream'}
+    }, (res) => {
+      const contentType = String(res.headers['content-type'] || '').toLowerCase();
+      const client = {status: res.statusCode, headers: res.headers, events: [], waiters: [], closed: false, body: '', closedPromise: null};
+      if (!contentType.includes('text/event-stream')) {
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => { client.body += chunk; });
+        res.on('end', () => {
+          client.closed = true;
+          resolve(client);
+        });
+        client.abort = () => { try { req.destroy(); res.destroy(); } catch { /* ignore */ } };
+        client.waitFor = async () => { throw new Error('non-SSE response has no events'); };
+        client.closedPromise = Promise.resolve();
+        return;
+      }
+      let closedResolve = null;
+      client.closedPromise = new Promise((done) => { closedResolve = done; });
+      let buffer = '';
+      let eventName = '';
+      let dataLines = [];
+      const dispatch = () => {
+        if (!dataLines.length) {
+          eventName = '';
+          return;
+        }
+        const raw = dataLines.join('\n');
+        let data = null;
+        try { data = JSON.parse(raw); } catch { /* keep raw */ }
+        const event = {type: eventName || 'message', data, raw};
+        eventName = '';
+        dataLines = [];
+        client.events.push(event);
+        for (const waiter of [...client.waiters]) {
+          if (!waiter.predicate(event)) continue;
+          const index = client.waiters.indexOf(waiter);
+          if (index >= 0) client.waiters.splice(index, 1);
+          clearTimeout(waiter.timer);
+          waiter.resolve(event);
+        }
+      };
+      const processLine = (line) => {
+        if (line === '') {
+          dispatch();
+          return;
+        }
+        if (line.startsWith(':')) return;
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        let value = colon < 0 ? '' : line.slice(colon + 1);
+        if (value.startsWith(' ')) value = value.slice(1);
+        if (field === 'event') eventName = value.trim();
+        else if (field === 'data') dataLines.push(value);
+      };
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        client.body += chunk;
+        buffer += chunk;
+        let start = 0;
+        let index = 0;
+        while (index < buffer.length) {
+          const ch = buffer[index];
+          if (ch === '\n') {
+            processLine(buffer.slice(start, index));
+            index += 1;
+            start = index;
+          } else if (ch === '\r') {
+            if (index + 1 >= buffer.length) break;
+            processLine(buffer.slice(start, index));
+            index += buffer[index + 1] === '\n' ? 2 : 1;
+            start = index;
+          } else {
+            index += 1;
+          }
+        }
+        if (start > 0) buffer = buffer.slice(start);
+      });
+      const markClosed = () => {
+        if (client.closed) return;
+        client.closed = true;
+        closedResolve?.();
+      };
+      res.on('end', markClosed);
+      res.on('close', markClosed);
+      client.waitFor = (predicate, timeoutMs = 2000) => {
+        const existing = client.events.find(predicate);
+        if (existing) return Promise.resolve(existing);
+        return new Promise((resolveEvent, rejectEvent) => {
+          const timer = setTimeout(() => {
+            const index = client.waiters.findIndex((waiter) => waiter.timer === timer);
+            if (index >= 0) client.waiters.splice(index, 1);
+            rejectEvent(new Error('SSE wait timeout'));
+          }, timeoutMs);
+          client.waiters.push({
+            predicate,
+            timer,
+            resolve: (event) => {
+              clearTimeout(timer);
+              resolveEvent(event);
+            }
+          });
+        });
+      };
+      client.abort = () => {
+        try { req.destroy(); } catch { /* ignore */ }
+        try { res.destroy(); } catch { /* ignore */ }
+      };
+      resolve(client);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 // Read the header names from the server source instead of repeating the
 // literal constants here (keeps the test aligned with the implementation).
 const serverSource = fs.readFileSync(new URL('../control/execution-server.js', import.meta.url), 'utf8');
@@ -335,4 +456,78 @@ test('logout marks the cookie Secure on the remote https host', async (t) => {
   });
   assert.equal(out.status, 200);
   assert.match(String(out.headers['set-cookie']), /Max-Age=0; Secure$/);
+});
+
+test('SSE stream enforces auth, per-client limits and heartbeat revocation', async (t) => {
+  const {port, root} = await startServer(t, {
+    settings: keyedSettings(),
+    streamHeartbeatMs: 60,
+    streamMaxPerClient: 2,
+    streamMaxGlobal: 10,
+    streamMaxAgeMs: 5000
+  });
+  const login = await request(port, {method: 'POST', path: '/api/execution/auth', headers: {[KEY_HEADER_NAME]: KEY_A}});
+  const {token} = JSON.parse(login.body);
+  const cookie = String(login.headers['set-cookie']).split(';')[0];
+  const headers = {[TOKEN_HEADER_NAME]: token, cookie};
+
+  const badConversation = await openSse(port, '/api/execution/stream?conversation=bad%20id', headers);
+  assert.equal(badConversation.status, 400);
+  assert.equal(JSON.parse(badConversation.body).code, 'invalid_request');
+  const missingConversation = await openSse(port, '/api/execution/stream', headers);
+  assert.equal(missingConversation.status, 400);
+  const noCookie = await openSse(port, '/api/execution/stream?conversation=conv-run', {[TOKEN_HEADER_NAME]: token});
+  assert.equal(noCookie.status, 401);
+  const noToken = await openSse(port, '/api/execution/stream?conversation=conv-run', {cookie});
+  assert.equal(noToken.status, 403);
+
+  const first = await openSse(port, '/api/execution/stream?conversation=conv-run', headers);
+  const second = await openSse(port, '/api/execution/stream?conversation=conv-run', headers);
+  t.after(() => {
+    first.abort();
+    second.abort();
+  });
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  await first.waitFor((event) => event.type === 'hello', 2000);
+  await second.waitFor((event) => event.type === 'hello', 2000);
+
+  const over = await openSse(port, '/api/execution/stream?conversation=conv-run', headers);
+  assert.equal(over.status, 429);
+  assert.equal(JSON.parse(over.body).code, 'too_many_streams');
+  assert.equal(String(over.headers['retry-after']), '10');
+  // Limit replies must not feed the failed-auth throttle.
+  for (let i = 0; i < 12; i += 1) {
+    const extra = await openSse(port, '/api/execution/stream?conversation=conv-run', headers);
+    assert.equal(extra.status, 429);
+  }
+  const settingsOk = await request(port, {path: '/api/execution/settings', headers: {[TOKEN_HEADER_NAME]: token, cookie}});
+  assert.equal(settingsOk.status, 200, '429 stream limit must not lock out a valid session');
+
+  // Disabling the key takes effect on the next shared heartbeat without another request.
+  writeBridgeSettings(root, keyedSettings({
+    executionAccessKeys: [{id: 'ek_a', name: '手机', key: KEY_A, enabled: false, createdAt: 1}]
+  }));
+  const authError = await first.waitFor((event) => event.type === 'error' && event.data.code === 'auth', 2000);
+  assert.equal(authError.data.code, 'auth');
+  await Promise.race([first.closedPromise, new Promise((_, reject) => setTimeout(() => reject(new Error('stream did not close after auth revocation')), 1500))]);
+  await Promise.race([second.closedPromise, new Promise((_, reject) => setTimeout(() => reject(new Error('second stream did not close')), 1500))]);
+});
+
+test('SSE stream ends at its absolute lifetime with an auth error', async (t) => {
+  const {port} = await startServer(t, {
+    settings: keyedSettings(),
+    streamHeartbeatMs: 5000,
+    streamMaxAgeMs: 120
+  });
+  const login = await request(port, {method: 'POST', path: '/api/execution/auth', headers: {[KEY_HEADER_NAME]: KEY_A}});
+  const {token} = JSON.parse(login.body);
+  const cookie = String(login.headers['set-cookie']).split(';')[0];
+  const stream = await openSse(port, '/api/execution/stream?conversation=conv-run', {[TOKEN_HEADER_NAME]: token, cookie});
+  t.after(() => stream.abort());
+  assert.equal(stream.status, 200);
+  await stream.waitFor((event) => event.type === 'hello', 2000);
+  const expired = await stream.waitFor((event) => event.type === 'error' && event.data.code === 'auth', 2000);
+  assert.equal(expired.data.code, 'auth');
+  await Promise.race([stream.closedPromise, new Promise((_, reject) => setTimeout(() => reject(new Error('stream did not close at lifetime')), 1500))]);
 });

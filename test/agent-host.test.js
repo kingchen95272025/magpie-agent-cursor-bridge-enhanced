@@ -377,6 +377,120 @@ test('agent host interactions watcher parses pending AskQuestion snapshots', {sk
   });
 });
 
+test('agent host watcher failures are reported without crashing and logs are deduplicated', {skip: SKIP}, async (t) => {
+  const logs = [];
+  const daemon = startFakeDaemon(t, {
+    WatchSessionInteractions: ({stream}) => {
+      stream.respond({':status': 500, 'content-type': 'application/json'});
+      stream.end(JSON.stringify({code: 'internal', message: 'boom'}));
+    }
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({
+    home: daemon.dir,
+    environment: {},
+    socketPath: daemon.socket,
+    log: (line) => logs.push(line)
+  });
+  t.after(() => control.close());
+  control.interactionsFor('sess-fail');
+  const failed = await waitFor(() => {
+    const view = control.interactionsFor('sess-fail');
+    return view.error ? view : null;
+  });
+  assert.ok(failed, 'watcher failure should surface an error');
+  assert.match(failed.error, /WatchSessionInteractions|Agent Host/i);
+  const failedLogs = logs.filter((line) => /interactions watch failed/.test(line));
+  assert.equal(failedLogs.length, 1);
+  // Repeated calls inside the backoff window must neither throw nor re-log.
+  for (let i = 0; i < 5; i += 1) control.interactionsFor('sess-fail');
+  assert.equal(logs.filter((line) => /interactions watch failed/.test(line)).length, 1);
+});
+
+test('agent host subscribe fans out snapshots, isolates listener errors and closes on delete', {skip: SKIP}, async (t) => {
+  let watchStream = null;
+  const askInteraction = {
+    interactionId: 'turn-1:7',
+    turnId: 'turn-1',
+    interactionQuery: {
+      id: 7,
+      askQuestionInteractionQuery: {
+        toolCallId: 'call_ask',
+        args: {
+          title: '偏好',
+          questions: [{id: 'q1', prompt: '选一个', allowMultiple: false, options: [{id: 'a', label: '甲'}]}]
+        }
+      }
+    }
+  };
+  const daemon = startFakeDaemon(t, {
+    WatchSessionInteractions: ({stream}) => {
+      watchStream = stream;
+      stream.respond({':status': 200, 'content-type': 'application/connect+json'});
+      stream.write(frame({snapshot: {interactions: []}}));
+    },
+    DeleteSessions: ({stream, body}) => respondJson(stream, {
+      results: (body?.sessionIds || []).map((sessionId) => ({sessionId, error: ''}))
+    })
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home: daemon.dir, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+
+  const eventsA = [];
+  const eventsB = [];
+  const unsubscribeA = control.subscribe('sess-sub', (snapshot) => eventsA.push(snapshot));
+  const unsubscribeB = control.subscribe('sess-sub', (snapshot) => eventsB.push(snapshot));
+  assert.equal(eventsA.length, 1, 'subscribe calls back immediately with the current snapshot');
+  assert.equal(eventsB.length, 1);
+  assert.equal(eventsA[0].closed, false);
+  assert.deepEqual(eventsA[0].interactions, []);
+  assert.ok(await waitFor(() => Boolean(watchStream)));
+
+  watchStream.write(frame({snapshot: {interactions: [askInteraction]}}));
+  const seenA = await waitFor(() => eventsA.find((snapshot) => snapshot.interactions.length === 1));
+  const seenB = await waitFor(() => eventsB.find((snapshot) => snapshot.interactions.length === 1));
+  assert.ok(seenA, 'first subscriber receives the update');
+  assert.ok(seenB, 'second subscriber receives the update');
+  assert.equal(seenA.interactions[0].interactionId, 'turn-1:7');
+
+  // A throwing listener must not break delivery to the other subscribers.
+  const unsubscribeBad = control.subscribe('sess-sub', () => { throw new Error('listener boom'); });
+  watchStream.write(frame({snapshot: {interactions: []}}));
+  assert.ok(await waitFor(() => eventsA.some((snapshot) => snapshot.interactions.length === 0)), 'other listeners still receive snapshots');
+
+  unsubscribeA();
+  unsubscribeA();
+  unsubscribeB();
+  unsubscribeBad();
+  const before = eventsA.length;
+  watchStream.write(frame({snapshot: {interactions: [askInteraction]}}));
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  assert.equal(eventsA.length, before, 'unsubscribed listeners stop receiving snapshots');
+
+  const eventsC = [];
+  const unsubscribeC = control.subscribe('sess-sub', (snapshot) => eventsC.push(snapshot));
+  const deleted = await control.deleteSessions({sessionIds: ['sess-sub']});
+  assert.deepEqual(deleted.results, [{sessionId: 'sess-sub', error: ''}]);
+  const closed = await waitFor(() => eventsC.find((snapshot) => snapshot.closed === true));
+  assert.ok(closed, 'deleteSessions notifies subscribers that the watcher closed');
+  unsubscribeC();
+
+  // Without a daemon socket, subscribe keeps the entry and reports an error instead of throwing.
+  const missing = createAgentHostControl({
+    home: daemon.dir,
+    environment: {},
+    socketPath: path.join(daemon.dir, 'missing-daemon.sock')
+  });
+  const missingEvents = [];
+  const unsubscribeMissing = missing.subscribe('sess-missing', (snapshot) => missingEvents.push(snapshot));
+  assert.equal(missingEvents.length, 1);
+  assert.equal(missingEvents[0].closed, true);
+  assert.match(missingEvents[0].error, /Agent Host/i);
+  unsubscribeMissing();
+  missing.close();
+});
+
 test('windows agent host pipe names follow Cursor daemon derivation', () => {
   assert.equal(
     agentHostWindowsPipe('C:\\Users\\admin\\.grok\\agent-host-daemon', {userName: 'admin'}),

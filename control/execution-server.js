@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import {gzipSync} from 'node:zlib';
 import {randomBytes, timingSafeEqual, createHash, createHmac} from 'node:crypto';
 import {isIP} from 'node:net';
 import {execFile} from 'node:child_process';
@@ -10,7 +11,25 @@ import {fileURLToPath} from 'node:url';
 import platform, {localNetworkUrls} from '../lib/platform.js';
 import {read as readBridgeSettings, readForEnforcement, hostIdentity, EXECUTION_AUTH_MODES} from '../lib/bridge-settings.js';
 import {readExecutionTotpStore, totpFingerprintFor, verifyExecutionTotp} from '../lib/execution-totp.js';
-import {readExecutionState, readExecutionProjectSessions, readExecutionTrace, readExecutionWorkspace, executionEtag, deleteExecutionConversations} from './execution.js';
+import {
+  readExecutionState,
+  readExecutionOverview,
+  readExecutionProjectSessions,
+  readExecutionTrace,
+  readExecutionWorkspace,
+  readExecutionLiveState,
+  readConversationFingerprints,
+  readGlobalConversationsSignature,
+  readModelConfigsSignature,
+  fingerprintRevision,
+  conversationExists,
+  lightenTrace,
+  sliceTraceWindow,
+  traceCallDetail,
+  validStepId,
+  executionEtag,
+  deleteExecutionConversations
+} from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createAgentHostControl, AGENT_MODES} from './agent-host.js';
 import {version} from '../version.js';
@@ -420,13 +439,25 @@ export function listWorkspaceEntries(workspace, query = '', {limit = WORKSPACE_L
 }
 
 function sendJson(res, status, body) {
-  res.writeHead(status, {
+  const headers = {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer'
-  });
-  res.end(JSON.stringify(body));
+  };
+  const text = JSON.stringify(body);
+  if (text.length > 1024 && acceptsGzip(res._acceptEncoding)) {
+    const zipped = gzipSync(Buffer.from(text, 'utf8'), {level: 4});
+    res.writeHead(status, {
+      ...headers,
+      'content-encoding': 'gzip',
+      'content-length': zipped.length,
+      'vary': 'Accept-Encoding'
+    });
+    return res.end(zipped);
+  }
+  res.writeHead(status, headers);
+  res.end(text);
 }
 
 function sendText(res, status, body, type = 'text/plain; charset=utf-8') {
@@ -509,12 +540,12 @@ function resolveModelParameters(model, raw) {
 
 // Cheap change detector: when the page repeats its etag and bridge.db (plus
 // WAL/SHM) has not been touched, the whole trace does not need to be re-read.
-// A short TTL bounds any filesystem timestamp coarseness on Windows.
+// ino/ctimeMs cover same-size/same-mtime atomic replacements (restores).
 function executionFileSignature(files) {
   const part = (file) => {
     try {
       const info = fs.statSync(file);
-      return `${info.size}:${info.mtimeMs}`;
+      return `${info.size}:${Math.floor(info.mtimeMs)}:${info.ino || 0}:${Math.floor(info.ctimeMs || 0)}`;
     } catch {
       return '0';
     }
@@ -522,7 +553,50 @@ function executionFileSignature(files) {
   return `${part(files.database)}|${part(files.databaseWal)}|${part(files.databaseShm)}`;
 }
 
-export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST, home, log = () => {}, now = Date.now, agentHost = null, newSessionWaitMs = 3000, authFailureDelayMs = 100} = {}) {
+function acceptsGzip(header) {
+  const value = String(header || '').toLowerCase();
+  if (!value.includes('gzip')) return false;
+  for (const part of value.split(',')) {
+    const [coding, ...params] = part.trim().split(';');
+    if (coding.trim() !== 'gzip') continue;
+    const q = params.map((item) => item.trim()).find((item) => item.startsWith('q='));
+    if (q) {
+      const weight = Number(q.slice(2));
+      if (Number.isFinite(weight) && weight <= 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function etagMatches(header, etag) {
+  const raw = String(header || '').trim();
+  if (!raw) return false;
+  if (raw === '*') return true;
+  const normalize = (value) => String(value || '').trim().replace(/^W\//, '');
+  const wanted = normalize(etag);
+  return raw.split(',').some((item) => normalize(item) === wanted);
+}
+
+export function createExecutionServer({
+  port = DEFAULT_PORT,
+  host = DEFAULT_HOST,
+  home,
+  log = () => {},
+  now = Date.now,
+  agentHost = null,
+  newSessionWaitMs = 3000,
+  authFailureDelayMs = 100,
+  streamHeartbeatMs = 25000,
+  streamQueuePollMs = 2000,
+  streamWatchDebounceMs = 250,
+  streamStatFallbackMs = 2500,
+  streamMaxAgeMs = 12 * 60 * 60 * 1000,
+  streamMaxPerClient = 6,
+  streamMaxGlobal = 64,
+  streamBacklogLimitBytes = 256 * 1024,
+  streamBacklogMaxMs = 10000
+} = {}) {
   const homeDir = home || process.env.CURSOR_BRIDGE_HOME || os.homedir();
   const root = platform.current.paths(homeDir).config;
   const database = path.join(root, 'data', 'bridge.db');
@@ -533,6 +607,1180 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
   const token = randomBytes(32).toString('hex');
   let ownPort = port;
   let memo = null;
+
+  // ---------- split endpoint caches (overview / trace / live) ----------
+  const OVERVIEW_MEMO_TTL = 60 * 1000;
+  const TRACE_CACHE_TTL = 30 * 1000;
+  const TRACE_CACHE_UNSTABLE_TTL = 2500;
+  const QUEUE_CACHE_TTL = 2000;
+  const TRACE_CACHE_MAX_ENTRIES = 6;
+  const TRACE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+  let overviewMemo = null;
+  const traceCache = new Map();
+  const traceMeta = new Map();
+  const fingerprintJobs = new Map();
+  const traceBuildJobs = new Map();
+  const queueCache = new Map();
+  const queueJobs = new Map();
+  let modelConfigCache = {signature: '', at: 0};
+  let modelConfigJob = null;
+
+  const missingSchemaError = (error) => /no such table|no such column/i.test(String(error?.message || error));
+  const shortHash = (value) => createHash('sha1').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex').slice(0, 24);
+  const readMode = () => readJson(statusFile)?.mode || null;
+
+  async function overviewSnapshot({force = false} = {}) {
+    const stamp = now();
+    const mode = readMode();
+    const signature = executionFileSignature(files);
+    if (!force && overviewMemo && overviewMemo.signature === signature && overviewMemo.mode === mode
+      && stamp - overviewMemo.at < OVERVIEW_MEMO_TTL) {
+      return overviewMemo;
+    }
+    const loaded = await readExecutionOverview(database, {limit: 5});
+    const data = {
+      exists: loaded.exists,
+      selected: loaded.selected || null,
+      projects: loaded.projects,
+      active: loaded.active,
+      allProjects: loaded.allProjects || []
+    };
+    const etag = shortHash({
+      exists: data.exists,
+      selected: data.selected,
+      projects: data.projects,
+      active: data.active,
+      mode
+    });
+    overviewMemo = {signature, mode, etag, at: stamp, data};
+    return overviewMemo;
+  }
+
+  async function modelConfigsSig() {
+    const stamp = now();
+    if (modelConfigCache.at && stamp - modelConfigCache.at < 30000) return modelConfigCache.signature;
+    if (!modelConfigJob) {
+      modelConfigJob = readModelConfigsSignature(database)
+        .then((signature) => {
+          modelConfigCache = {signature: signature || '', at: now()};
+          return modelConfigCache.signature;
+        })
+        .catch(() => '')
+        .finally(() => { modelConfigJob = null; });
+    }
+    return modelConfigJob;
+  }
+
+  function relatedIdsFromTrace(conversationId, trace) {
+    const ids = new Set([conversationId]);
+    const nav = trace?.navigation;
+    if (nav?.parent?.conversationId) ids.add(String(nav.parent.conversationId));
+    for (const sub of nav?.subagents || []) {
+      if (sub?.conversationId) ids.add(String(sub.conversationId));
+    }
+    return [...ids].sort();
+  }
+
+  function traceIsUnstable(trace) {
+    if (!trace) return false;
+    if (trace.conversation?.subagent && !trace.navigation?.parent?.conversationId) return true;
+    for (const step of trace.steps || []) {
+      if (step.kind !== 'round') continue;
+      for (const call of step.calls || []) {
+        if (call.name === 'Task' && !call.subagent) return true;
+      }
+    }
+    return false;
+  }
+
+  async function ensureRevision(conversationId, {force = false} = {}) {
+    if (!CONVERSATION_ID.test(conversationId)) return null;
+    const stamp = now();
+    const mode = readMode();
+    const fsig = executionFileSignature(files);
+    const existing = traceMeta.get(conversationId);
+    const ttl = existing?.unstable ? TRACE_CACHE_UNSTABLE_TTL : TRACE_CACHE_TTL;
+    if (!force && existing && existing.mode === mode && existing.checkedSig === fsig
+      && stamp - existing.checkedAt < ttl) {
+      return existing;
+    }
+    if (!force && fingerprintJobs.has(conversationId)) return fingerprintJobs.get(conversationId);
+    const job = (async () => {
+      try {
+        if (!fs.existsSync(database)) {
+          const next = {
+            revision: '', fingerprint: '', relatedIds: [conversationId], exists: false, pending: false,
+            mode, checkedSig: fsig, checkedAt: stamp, unstable: false, globalSig: ''
+          };
+          traceMeta.set(conversationId, next);
+          return next;
+        }
+        const relatedIds = existing?.relatedIds?.length ? existing.relatedIds : [conversationId];
+        const configSig = await modelConfigsSig();
+        const rows = await readConversationFingerprints(database, relatedIds);
+        const unstable = Boolean(existing?.unstable);
+        const globalSig = unstable ? await readGlobalConversationsSignature(database) : '';
+        const own = rows.find((row) => String(row.id || '') === conversationId);
+        const exists = Boolean(own && own.conv_at !== null && own.conv_at !== undefined);
+        const revision = exists ? fingerprintRevision(rows, `${configSig}|${globalSig}`) : '';
+        const next = {
+          revision,
+          fingerprint: JSON.stringify(rows),
+          relatedIds,
+          exists,
+          pending: exists ? false : true,
+          mode,
+          checkedSig: fsig,
+          checkedAt: stamp,
+          unstable,
+          globalSig
+        };
+        traceMeta.set(conversationId, next);
+        return next;
+      } catch (error) {
+        if (missingSchemaError(error)) {
+          const next = {
+            revision: '', fingerprint: '', relatedIds: [conversationId], exists: fs.existsSync(database),
+            pending: false, mode, checkedSig: fsig, checkedAt: stamp, unstable: false, globalSig: '',
+            error: String(error?.message || error)
+          };
+          traceMeta.set(conversationId, next);
+          return next;
+        }
+        if (existing) return {...existing, degradedError: String(error?.message || error)};
+        return {
+          revision: '', fingerprint: '', relatedIds: [conversationId], exists: true, pending: false,
+          mode, checkedSig: '', checkedAt: 0, unstable: false, globalSig: '',
+          degradedError: String(error?.message || error)
+        };
+      }
+    })();
+    fingerprintJobs.set(conversationId, job);
+    try {
+      return await job;
+    } finally {
+      if (fingerprintJobs.get(conversationId) === job) fingerprintJobs.delete(conversationId);
+    }
+  }
+
+  function evictTraceCache() {
+    let total = 0;
+    for (const entry of traceCache.values()) total += entry.bytes || 0;
+    while (traceCache.size > TRACE_CACHE_MAX_ENTRIES || total > TRACE_CACHE_MAX_BYTES) {
+      const firstKey = traceCache.keys().next().value;
+      if (firstKey === undefined) break;
+      const entry = traceCache.get(firstKey);
+      traceCache.delete(firstKey);
+      total -= entry?.bytes || 0;
+    }
+  }
+
+  async function ensureTraceEntry(conversationId, {force = false} = {}) {
+    if (!CONVERSATION_ID.test(conversationId)) return null;
+    const meta = await ensureRevision(conversationId, {force});
+    const mode = meta.mode;
+    const stamp = now();
+    const existing = traceCache.get(conversationId);
+    const ttl = meta.unstable ? TRACE_CACHE_UNSTABLE_TTL : TRACE_CACHE_TTL;
+    if (!force && existing && existing.revision === meta.revision && existing.mode === mode
+      && meta.exists !== false && stamp - existing.at < ttl) {
+      traceCache.delete(conversationId);
+      traceCache.set(conversationId, existing);
+      return {entry: existing, exists: true, pending: false, revision: existing.revision, mode};
+    }
+    if (!force && traceBuildJobs.has(conversationId)) return traceBuildJobs.get(conversationId);
+    const job = (async () => {
+      const buildStamp = now();
+      const buildMode = readMode();
+      const fsig = executionFileSignature(files);
+      if (!fs.existsSync(database)) {
+        traceMeta.set(conversationId, {
+          revision: '', fingerprint: '', relatedIds: [conversationId], exists: false, pending: false,
+          mode: buildMode, checkedSig: fsig, checkedAt: buildStamp, unstable: false, globalSig: ''
+        });
+        return {entry: null, exists: false, pending: false, revision: '', mode: buildMode};
+      }
+      let trace = null;
+      try {
+        trace = await readExecutionTrace(database, {conversationId});
+      } catch (error) {
+        if (!missingSchemaError(error)) throw error;
+        trace = null;
+      }
+      if (!trace) {
+        let exists = fs.existsSync(database);
+        let pending = false;
+        if (exists) {
+          try { pending = !(await conversationExists(database, conversationId)); } catch { pending = false; }
+        }
+        traceMeta.set(conversationId, {
+          revision: '', fingerprint: '', relatedIds: [conversationId], exists, pending,
+          mode: buildMode, checkedSig: fsig, checkedAt: buildStamp, unstable: false, globalSig: ''
+        });
+        return {entry: null, exists, pending, revision: '', mode: buildMode};
+      }
+      const relatedIds = relatedIdsFromTrace(conversationId, trace);
+      let rows = [];
+      try { rows = await readConversationFingerprints(database, relatedIds); } catch { rows = []; }
+      const configSig = await modelConfigsSig();
+      const unstable = traceIsUnstable(trace);
+      const globalSig = unstable ? await readGlobalConversationsSignature(database) : '';
+      const revision = fingerprintRevision(rows, `${configSig}|${globalSig}`);
+      const lightResult = lightenTrace(trace);
+      const lightTrace = lightResult.trace;
+      const serialized = JSON.stringify(trace);
+      const lightSerialized = JSON.stringify(lightTrace);
+      const entry = {
+        id: conversationId,
+        trace,
+        light: lightTrace,
+        fileChanges: lightResult.fileChanges,
+        live: trace.live || {state: 'idle'},
+        revision,
+        mode: buildMode,
+        at: buildStamp,
+        bytes: Buffer.byteLength(serialized) + Buffer.byteLength(lightSerialized)
+      };
+      traceCache.delete(conversationId);
+      traceCache.set(conversationId, entry);
+      evictTraceCache();
+      traceMeta.set(conversationId, {
+        revision,
+        fingerprint: JSON.stringify(rows),
+        relatedIds,
+        exists: true,
+        pending: false,
+        mode: buildMode,
+        checkedSig: fsig,
+        checkedAt: buildStamp,
+        unstable,
+        globalSig
+      });
+      try { control.noteSessionChanged?.(conversationId); } catch { /* optional */ }
+      return {entry, exists: true, pending: false, revision, mode: buildMode};
+    })();
+    traceBuildJobs.set(conversationId, job);
+    try {
+      return await job;
+    } finally {
+      if (traceBuildJobs.get(conversationId) === job) traceBuildJobs.delete(conversationId);
+    }
+  }
+
+  async function queueForLive(conversationId, {force = false} = {}) {
+    if (!conversationId || typeof control.listQueuedTurns !== 'function') return {turns: [], queueRevision: 0};
+    const cached = queueCache.get(conversationId);
+    const stamp = now();
+    if (!force && cached && stamp - cached.at < QUEUE_CACHE_TTL) return cached.value;
+    if (queueJobs.has(conversationId)) return queueJobs.get(conversationId);
+    const job = (async () => {
+      try {
+        const result = await control.listQueuedTurns({sessionId: conversationId});
+        const value = {
+          turns: Array.isArray(result?.turns) ? result.turns : [],
+          queueRevision: Number(result?.queueRevision) || 0
+        };
+        queueCache.set(conversationId, {value, at: now()});
+        return value;
+      } catch (error) {
+        const base = cached?.value ? {...cached.value} : {turns: [], queueRevision: 0};
+        base.error = String(error?.message || error);
+        queueCache.set(conversationId, {value: base, at: now()});
+        return base;
+      }
+    })();
+    queueJobs.set(conversationId, job);
+    try {
+      return await job;
+    } finally {
+      if (queueJobs.get(conversationId) === job) queueJobs.delete(conversationId);
+    }
+  }
+
+  function invalidateConversationCaches(ids = []) {
+    const list = (Array.isArray(ids) ? ids : [ids]).map((id) => String(id || '').trim()).filter(Boolean);
+    if (!list.length) {
+      traceCache.clear();
+      traceMeta.clear();
+      queueCache.clear();
+      overviewMemo = null;
+      memo = null;
+      return;
+    }
+    const targets = new Set(list);
+    for (const [key, meta] of [...traceMeta]) {
+      if (targets.has(key) || (meta.relatedIds || []).some((rid) => targets.has(rid))) {
+        targets.add(key);
+        traceMeta.delete(key);
+      }
+    }
+    for (const key of [...traceCache.keys()]) {
+      if (targets.has(key)) traceCache.delete(key);
+    }
+    for (const key of [...queueCache.keys()]) {
+      if (targets.has(key)) queueCache.delete(key);
+    }
+    overviewMemo = null;
+    memo = null;
+    for (const id of targets) {
+      if (streamHub.byConversation.has(id)) {
+        refreshStreamConversation(id, {forceRevision: true, forceQueue: true}).catch(() => {});
+      }
+    }
+  }
+
+  function invalidateQueueCache(conversationId) {
+    const id = String(conversationId || '').trim();
+    if (!id) return;
+    queueCache.delete(id);
+    kickStreamQueue(id);
+  }
+
+  function noteSessionTouched(conversationId) {
+    try { control.noteSessionChanged?.(conversationId); } catch { /* optional */ }
+  }
+
+  // ---------- P1.5 SSE stream hub ----------
+  const streamHeartbeatInterval = Math.max(20, Number(streamHeartbeatMs) || 25000);
+  const streamQueueInterval = Math.max(20, Number(streamQueuePollMs) || 2000);
+  const streamWatchDebounce = Math.max(0, Number(streamWatchDebounceMs) || 250);
+  const streamStatInterval = Math.max(40, Number(streamStatFallbackMs) || 2500);
+  const streamLifeMs = Math.max(10, Number(streamMaxAgeMs) || 12 * 60 * 60 * 1000);
+  const streamPerClientLimit = Math.max(1, Number(streamMaxPerClient) || 6);
+  const streamGlobalLimit = Math.max(1, Number(streamMaxGlobal) || 64);
+  const streamBacklogBytes = Math.max(1024, Number(streamBacklogLimitBytes) || 256 * 1024);
+  const streamBacklogMs = Math.max(50, Number(streamBacklogMaxMs) || 10000);
+  const STREAM_QUEUE_BACKOFF_MS = [2000, 5000, 15000, 30000];
+  const streamDbFiles = new Set([
+    path.basename(database), `${path.basename(database)}-wal`,
+    `${path.basename(database)}-shm`, `${path.basename(database)}-journal`
+  ]);
+  const streamHub = {
+    clients: new Set(),
+    byConversation: new Map(),
+    snapshots: new Map(),
+    subscriptions: new Map(),
+    liveJobs: new Map(),
+    livePending: new Set(),
+    dirtyTimer: null,
+    dirtyFirstAt: 0,
+    dirtyQueued: false,
+    dirtyRunning: false,
+    dbWatcher: null,
+    watcherErrorAt: 0,
+    statSig: '',
+    timers: {heartbeat: null, queue: null, stat: null},
+    queueKick: new Set(),
+    queueKickTimer: null,
+    queueBackoff: new Map(),
+    clientCounter: 0
+  };
+  const unrefTimer = (timer) => {
+    try { timer?.unref?.(); } catch { /* ignore */ }
+    return timer;
+  };
+  const streamLogThrottle = new Map();
+  const logStreamIssue = (key, message) => {
+    const stamp = now();
+    const last = streamLogThrottle.get(key) || 0;
+    if (stamp - last < 5 * 60 * 1000) return;
+    streamLogThrottle.set(key, stamp);
+    log(message);
+  };
+
+  function streamEnvelopeKey(env) {
+    return JSON.stringify({
+      exists: Boolean(env.exists),
+      pending: Boolean(env.pending),
+      traceRevision: env.traceRevision || '',
+      live: env.live || null,
+      interactions: Array.isArray(env.interactions) ? env.interactions : [],
+      queue: env.queue || null,
+      interactionError: env.interactionError || ''
+    });
+  }
+
+  function streamSnapshotNow(conversationId, auth = null) {
+    const meta = traceMeta.get(conversationId) || null;
+    const exists = meta ? meta.exists !== false : true;
+    // 尚未有指纹缓存的会话无法同步判定是否已落库：先按 pending 发送 hello，
+    // 异步 init 会立刻用真实指纹/状态推 live 纠正；pending 新会话因此天然满足契约。
+    const pending = meta ? Boolean(meta.pending) : true;
+    const traceRevision = meta?.exists ? (meta?.revision || '') : '';
+    const mode = readMode();
+    const entry = traceCache.get(conversationId);
+    let live = {state: 'idle'};
+    if (entry && entry.revision === traceRevision && entry.mode === mode) {
+      live = entry.live || {state: 'idle'};
+    }
+    let interactions = [];
+    let interactionError = '';
+    if (exists && !pending && typeof control.interactionsFor === 'function') {
+      try {
+        const watch = control.interactionsFor(conversationId);
+        interactions = Array.isArray(watch?.interactions) ? watch.interactions : [];
+        interactionError = watch?.error ? String(watch.error) : '';
+      } catch (error) {
+        interactionError = String(error?.message || error);
+      }
+    }
+    const cachedQueue = queueCache.get(conversationId)?.value;
+    const queue = exists && !pending && cachedQueue
+      ? cachedQueue
+      : {turns: [], queueRevision: 0};
+    const enforcement = auth ? null : readForEnforcement(root);
+    const settings = auth ? auth.settings : (enforcement?.ok ? enforcement.settings : {});
+    return {
+      conversationId,
+      exists,
+      pending,
+      traceRevision,
+      live,
+      interactions,
+      queue,
+      ...(interactionError ? {interactionError} : {}),
+      mode: auth?.mode || mode,
+      settingsVersion: auth?.settingsVersion ?? settingsStore.snapshot().version,
+      host: auth?.host || hostIdentity(settings || {})
+    };
+  }
+
+  async function readStreamConversation(conversationId, {forceRevision = false, forceQueue = false} = {}) {
+    const meta = await ensureRevision(conversationId, {force: forceRevision});
+    const mode = readMode();
+    const traceRevision = meta?.exists ? (meta?.revision || '') : '';
+    const exists = meta?.exists !== false;
+    const pending = Boolean(meta?.pending);
+    let live = {state: 'idle'};
+    let interactions = [];
+    let interactionError = '';
+    const entry = traceCache.get(conversationId);
+    if (entry && entry.revision === traceRevision && entry.mode === mode) {
+      live = entry.live || {state: 'idle'};
+      traceCache.delete(conversationId);
+      traceCache.set(conversationId, entry);
+    } else if (exists && !pending) {
+      try { live = await readExecutionLiveState(database, conversationId); } catch { live = {state: 'idle'}; }
+    }
+    if (exists && !pending && typeof control.interactionsFor === 'function') {
+      try {
+        const watch = control.interactionsFor(conversationId);
+        interactions = Array.isArray(watch?.interactions) ? watch.interactions : [];
+        interactionError = watch?.error ? String(watch.error) : '';
+      } catch (error) {
+        interactionError = String(error?.message || error);
+      }
+    }
+    let queue = {turns: [], queueRevision: 0};
+    if (exists && !pending) queue = await queueForLive(conversationId, {force: forceQueue});
+    const enforcement = readForEnforcement(root);
+    const settings = enforcement.ok ? enforcement.settings : {};
+    return {
+      conversationId,
+      exists,
+      pending,
+      traceRevision,
+      live,
+      interactions,
+      queue,
+      ...(interactionError ? {interactionError} : {}),
+      mode: meta?.mode || mode,
+      settingsVersion: settingsStore.snapshot().version,
+      host: hostIdentity(settings || {})
+    };
+  }
+
+  function queueStreamPending(client, type, payload) {
+    const pending = client.pending;
+    if (type === 'trace-changed' && pending.has('live')) {
+      const live = pending.get('live');
+      if (live && typeof live === 'object') pending.set('live', {...live, traceRevision: payload.traceRevision});
+    }
+    if (type === 'live' && pending.has('trace-changed')) {
+      const changed = pending.get('trace-changed');
+      if (changed && changed.traceRevision && payload.traceRevision !== changed.traceRevision) {
+        pending.set('trace-changed', {conversationId: payload.conversationId, traceRevision: payload.traceRevision});
+      }
+    }
+    pending.delete(type);
+    pending.set(type, payload);
+    let pendingBytes = 0;
+    for (const item of pending.values()) {
+      try { pendingBytes += Buffer.byteLength(JSON.stringify(item)); } catch { /* ignore */ }
+    }
+    const total = pendingBytes + Number(client.res.writableLength || 0);
+    if (total > streamBacklogBytes) {
+      try { client.res.destroy(); } catch { /* ignore */ }
+      cleanupStreamClient(client, 'backlog-limit');
+    }
+  }
+
+  function sendStreamEvent(client, type, payload, {seqOverride} = {}) {
+    if (!client || client.closed) return false;
+    const res = client.res;
+    if (!res || res.writableEnded || res.destroyed) return false;
+    const seq = seqOverride === undefined ? client.seq : seqOverride;
+    if (seqOverride === undefined) client.seq += 1;
+    let frame;
+    try { frame = `event: ${type}\ndata: ${JSON.stringify({seq, ...payload})}\n\n`; } catch { return false; }
+    if (client.backpressured) {
+      queueStreamPending(client, type, payload);
+      return false;
+    }
+    try {
+      const ok = res.write(frame);
+      if (ok === false) {
+        client.backpressured = true;
+        client.backlogSince = now();
+        if (!client.drainAttached) {
+          client.drainAttached = true;
+          res.once('drain', () => {
+            client.drainAttached = false;
+            client.backpressured = false;
+            if (client.backlogTimer) { clearTimeout(client.backlogTimer); client.backlogTimer = null; }
+            flushStreamPending(client);
+          });
+        }
+        if (client.backlogTimer) clearTimeout(client.backlogTimer);
+        client.backlogTimer = unrefTimer(setTimeout(() => {
+          client.backlogTimer = null;
+          if (client.closed || !client.backpressured) return;
+          try { res.destroy(); } catch { /* ignore */ }
+          cleanupStreamClient(client, 'backlog-timeout');
+        }, streamBacklogMs));
+        if (Number(res.writableLength || 0) > streamBacklogBytes) {
+          try { res.destroy(); } catch { /* ignore */ }
+          cleanupStreamClient(client, 'backlog-limit');
+        }
+      }
+      return true;
+    } catch {
+      cleanupStreamClient(client, 'write-error');
+      return false;
+    }
+  }
+
+  function flushStreamPending(client) {
+    if (client.closed) return;
+    if (!client.pending.size) return;
+    const pending = client.pending;
+    client.pending = new Map();
+    const order = ['trace-changed', 'live', 'settings-changed', 'ping', 'error'];
+    for (const type of order) {
+      if (!pending.has(type)) continue;
+      const payload = pending.get(type);
+      pending.delete(type);
+      if (type === 'error') {
+        sendStreamEvent(client, type, payload);
+        try { client.res.end(); } catch { /* ignore */ }
+        cleanupStreamClient(client, 'error-event');
+        return;
+      }
+      sendStreamEvent(client, type, payload);
+      if (client.closed) return;
+      if (client.backpressured) {
+        for (const [restType, restPayload] of pending) queueStreamPending(client, restType, restPayload);
+        return;
+      }
+    }
+    for (const [type, payload] of pending) {
+      sendStreamEvent(client, type, payload);
+      if (client.closed || client.backpressured) break;
+    }
+  }
+
+  function endStreamWithError(client, code, message) {
+    if (!client || client.closed) return;
+    const seq = client.seq;
+    client.seq += 1;
+    try {
+      if (client.res && !client.res.writableEnded && !client.res.destroyed) {
+        client.res.write(`event: error\ndata: ${JSON.stringify({seq, code, message})}\n\n`);
+      }
+    } catch { /* ignore */ }
+    try { client.res?.end(); } catch { /* ignore */ }
+    cleanupStreamClient(client, code);
+  }
+
+  function pushStreamConversation(conversationId, data, {forceLive = false} = {}) {
+    const clients = streamHub.byConversation.get(conversationId);
+    if (!clients || !clients.size) return;
+    const envelope = {
+      exists: Boolean(data.exists),
+      pending: Boolean(data.pending),
+      traceRevision: data.traceRevision || '',
+      live: data.live || {state: 'idle'},
+      interactions: Array.isArray(data.interactions) ? data.interactions : [],
+      queue: data.queue || {turns: [], queueRevision: 0},
+      ...(data.interactionError ? {interactionError: data.interactionError} : {})
+    };
+    const liveKey = streamEnvelopeKey(envelope);
+    streamHub.snapshots.set(conversationId, envelope);
+    for (const client of [...clients]) {
+      if (client.closed) continue;
+      if (envelope.traceRevision !== client.lastTraceRevision) {
+        client.lastTraceRevision = envelope.traceRevision;
+        sendStreamEvent(client, 'trace-changed', {
+          conversationId,
+          traceRevision: envelope.traceRevision
+        });
+        if (client.closed) continue;
+      }
+      if (forceLive || liveKey !== client.lastLiveKey) {
+        client.lastLiveKey = liveKey;
+        sendStreamEvent(client, 'live', {conversationId, ...envelope});
+      }
+    }
+  }
+
+  function refreshStreamConversation(conversationId, options = {}) {
+    if (!streamHub.byConversation.get(conversationId)?.size) return Promise.resolve();
+    const running = streamHub.liveJobs.get(conversationId);
+    if (running) {
+      streamHub.livePending.add(conversationId);
+      return running;
+    }
+    let job = null;
+    job = (async () => {
+      try {
+        let opts = {...options};
+        for (;;) {
+          if (!streamHub.byConversation.get(conversationId)?.size) break;
+          const data = await readStreamConversation(conversationId, opts);
+          if (!streamHub.byConversation.get(conversationId)?.size) break;
+          pushStreamConversation(conversationId, data, {forceLive: Boolean(opts.forceLive)});
+          if (!streamHub.livePending.has(conversationId)) break;
+          streamHub.livePending.delete(conversationId);
+          opts = {forceRevision: true, forceQueue: true, forceLive: false};
+        }
+      } catch (error) {
+        logStreamIssue(`refresh:${conversationId}`, `execution stream refresh failed (${conversationId}): ${error?.message || error}`);
+      } finally {
+        streamHub.livePending.delete(conversationId);
+        if (streamHub.liveJobs.get(conversationId) === job) streamHub.liveJobs.delete(conversationId);
+      }
+    })();
+    streamHub.liveJobs.set(conversationId, job);
+    return job;
+  }
+
+  function scheduleStreamDirty() {
+    if (!streamHub.clients.size) return;
+    const stamp = now();
+    if (!streamHub.dirtyFirstAt) streamHub.dirtyFirstAt = stamp;
+    if (streamHub.dirtyTimer) {
+      if (stamp - streamHub.dirtyFirstAt >= 1000) return;
+      clearTimeout(streamHub.dirtyTimer);
+    }
+    streamHub.dirtyTimer = unrefTimer(setTimeout(() => {
+      streamHub.dirtyTimer = null;
+      streamHub.dirtyFirstAt = 0;
+      processStreamDirty();
+    }, streamWatchDebounce));
+  }
+
+  function noteStreamDirty() {
+    if (!streamHub.clients.size) return;
+    if (streamHub.dirtyRunning) {
+      streamHub.dirtyQueued = true;
+      return;
+    }
+    scheduleStreamDirty();
+  }
+
+  async function processStreamDirty() {
+    if (!streamHub.clients.size) return;
+    if (streamHub.dirtyRunning) {
+      streamHub.dirtyQueued = true;
+      return;
+    }
+    streamHub.dirtyRunning = true;
+    try {
+      streamHub.statSig = executionFileSignature(files);
+      const ids = [...streamHub.byConversation.keys()];
+      let cursor = 0;
+      const workers = Array.from({length: Math.min(2, ids.length)}, async () => {
+        while (cursor < ids.length) {
+          const id = ids[cursor];
+          cursor += 1;
+          if (!streamHub.byConversation.get(id)?.size) continue;
+          await refreshStreamConversation(id, {forceRevision: true, forceQueue: false});
+        }
+      });
+      await Promise.all(workers);
+    } catch (error) {
+      logStreamIssue('dirty', `execution stream dirty pass failed: ${error?.message || error}`);
+    } finally {
+      streamHub.dirtyRunning = false;
+      if (streamHub.dirtyQueued) {
+        streamHub.dirtyQueued = false;
+        if (streamHub.clients.size) scheduleStreamDirty();
+      }
+    }
+  }
+
+  function ensureStreamDbWatcher() {
+    if (streamHub.dbWatcher) return;
+    const dir = path.dirname(database);
+    try {
+      const watcher = fs.watch(dir, {persistent: false}, (eventType, filename) => {
+        const name = filename == null ? '' : String(filename);
+        if (name && !streamDbFiles.has(name)) return;
+        noteStreamDirty();
+      });
+      watcher.on('error', (error) => {
+        try { watcher.close(); } catch { /* ignore */ }
+        if (streamHub.dbWatcher === watcher) streamHub.dbWatcher = null;
+        logStreamIssue('watch', `execution stream db watch unavailable, using stat polling: ${error?.message || error}`);
+      });
+      streamHub.dbWatcher = watcher;
+      streamHub.statSig = executionFileSignature(files);
+    } catch (error) {
+      streamHub.dbWatcher = null;
+      logStreamIssue('watch', `execution stream db watch unavailable, using stat polling: ${error?.message || error}`);
+    }
+  }
+
+  function ensureStreamSubscription(conversationId) {
+    if (typeof control.subscribe !== 'function') return;
+    if (streamHub.subscriptions.has(conversationId)) return;
+    try {
+      let subscribing = true;
+      const unsubscribe = control.subscribe(conversationId, () => {
+        // subscribe() 会同步回调一次当前快照；紧接着的 initializeStreamClient
+        // 已完成首帧刷新，这里忽略这次同步回调，避免抢占 forceLive 初始化。
+        if (subscribing) return;
+        if (!streamHub.byConversation.get(conversationId)?.size) return;
+        refreshStreamConversation(conversationId, {forceRevision: false, forceQueue: false});
+      });
+      subscribing = false;
+      streamHub.subscriptions.set(conversationId, {unsubscribe: typeof unsubscribe === 'function' ? unsubscribe : null});
+    } catch (error) {
+      streamHub.subscriptions.set(conversationId, {unsubscribe: null});
+      logStreamIssue(`subscribe:${conversationId}`, `execution stream subscribe failed (${conversationId}): ${error?.message || error}`);
+    }
+  }
+
+  function releaseStreamConversation(conversationId) {
+    const sub = streamHub.subscriptions.get(conversationId);
+    if (sub) {
+      try { sub.unsubscribe?.(); } catch { /* ignore */ }
+      streamHub.subscriptions.delete(conversationId);
+    }
+    streamHub.snapshots.delete(conversationId);
+    streamHub.livePending.delete(conversationId);
+    streamHub.queueKick.delete(conversationId);
+    streamHub.queueBackoff.delete(conversationId);
+  }
+
+  async function refreshStreamQueue(conversationId) {
+    if (!streamHub.byConversation.get(conversationId)?.size) return;
+    const current = streamHub.snapshots.get(conversationId);
+    if (!current || !current.exists || current.pending) return;
+    const stamp = now();
+    const backoff = streamHub.queueBackoff.get(conversationId);
+    if (backoff && stamp < backoff.nextAt) return;
+    let queue = null;
+    try {
+      queue = await queueForLive(conversationId, {force: true});
+    } catch (error) {
+      queue = {turns: current.queue?.turns || [], queueRevision: current.queue?.queueRevision || 0, error: String(error?.message || error)};
+    }
+    const nextQueue = {
+      turns: Array.isArray(queue?.turns) ? queue.turns : [],
+      queueRevision: Number(queue?.queueRevision) || 0,
+      ...(queue?.error ? {error: String(queue.error)} : {})
+    };
+    if (queue?.error) {
+      const failures = (backoff?.failures || 0) + 1;
+      streamHub.queueBackoff.set(conversationId, {
+        failures,
+        nextAt: now() + STREAM_QUEUE_BACKOFF_MS[Math.min(failures - 1, STREAM_QUEUE_BACKOFF_MS.length - 1)],
+        lastError: nextQueue.error
+      });
+    } else {
+      streamHub.queueBackoff.delete(conversationId);
+    }
+    let interactions = current.interactions || [];
+    let interactionError = current.interactionError || '';
+    if (!streamHub.subscriptions.has(conversationId) && typeof control.interactionsFor === 'function') {
+      try {
+        const watch = control.interactionsFor(conversationId);
+        interactions = Array.isArray(watch?.interactions) ? watch.interactions : [];
+        interactionError = watch?.error ? String(watch.error) : '';
+      } catch (error) {
+        interactionError = String(error?.message || error);
+      }
+    }
+    const next = {...current, interactions, queue: nextQueue};
+    if (interactionError) next.interactionError = interactionError;
+    else delete next.interactionError;
+    const keyBefore = streamEnvelopeKey(current);
+    const keyAfter = streamEnvelopeKey(next);
+    if (keyAfter !== keyBefore) pushStreamConversation(conversationId, next, {forceLive: true});
+  }
+
+  async function streamQueueTick() {
+    if (!streamHub.clients.size) return;
+    const stamp = now();
+    const ids = [...streamHub.byConversation.keys()];
+    let cursor = 0;
+    const workers = Array.from({length: Math.min(2, ids.length)}, async () => {
+      while (cursor < ids.length) {
+        const id = ids[cursor];
+        cursor += 1;
+        if (!streamHub.byConversation.get(id)?.size) continue;
+        const backoff = streamHub.queueBackoff.get(id);
+        if (backoff && stamp < backoff.nextAt) continue;
+        try { await refreshStreamQueue(id); } catch (error) {
+          logStreamIssue(`queue:${id}`, `execution stream queue refresh failed (${id}): ${error?.message || error}`);
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  function kickStreamQueue(conversationId) {
+    if (!conversationId || !streamHub.clients.size) return;
+    if (!streamHub.byConversation.get(conversationId)?.size) return;
+    streamHub.queueBackoff.delete(conversationId);
+    streamHub.queueKick.add(conversationId);
+    if (streamHub.queueKickTimer) return;
+    streamHub.queueKickTimer = unrefTimer(setTimeout(() => {
+      streamHub.queueKickTimer = null;
+      const ids = [...streamHub.queueKick];
+      streamHub.queueKick.clear();
+      for (const id of ids) {
+        refreshStreamQueue(id).catch((error) => {
+          logStreamIssue(`queue:${id}`, `execution stream queue kick failed (${id}): ${error?.message || error}`);
+        });
+      }
+    }, 0));
+  }
+
+  function streamStatTick() {
+    if (!streamHub.clients.size) return;
+    try {
+      const sig = executionFileSignature(files);
+      if (sig !== streamHub.statSig) {
+        streamHub.statSig = sig;
+        noteStreamDirty();
+      }
+    } catch { /* ignore */ }
+  }
+
+  // Shared authorization for the SSE handshake and the heartbeat re-check.
+  // Keeping one implementation guarantees a stream can never keep a weaker
+  // policy than a normal /api/* request.
+  function authorizeStreamRequest(req, pre = {}) {
+    const enforcement = pre.enforcement || readForEnforcement(root);
+    if (!enforcement.ok) return {ok: false, status: 503, reason: 'unavailable'};
+    const settings = enforcement.settings || {};
+    const armed = Boolean(settings.executionAccessRequired === true
+      && (settings.executionAccessKeys || []).some((entry) => entry.enabled === true));
+    const access = executionAllowedHosts(ownPort, {
+      bindHost: host,
+      remoteUrl: settings.executionRemoteUrl || '',
+      armed
+    });
+    const hostHeader = parseHostHeader(req.headers.host);
+    if (!hostAllowed(ownPort, access, hostHeader)) return {ok: false, status: 421, reason: 'host'};
+    const origin = req.headers.origin;
+    if (origin !== undefined && !originAllowed(ownPort, access, origin)) return {ok: false, status: 403, reason: 'origin'};
+    if (!tokenMatches(req.headers[TOKEN_HEADER])) return {ok: false, status: 403, reason: 'token'};
+    const required = settings.executionAccessRequired === true;
+    let localTotp = null;
+    const readTotp = pre.totpStore || (() => {
+      if (!localTotp) localTotp = readExecutionTotpStore(root);
+      return localTotp;
+    });
+    const keyEntry = required ? findEnabledKey(settings, req.headers[ACCESS_KEY_HEADER]) : null;
+    const cookieEntry = required && !keyEntry ? findSessionKey(settings, parseCookies(req.headers.cookie), readTotp) : null;
+    const authModeOf = (entry) => (entry && EXECUTION_AUTH_MODES.includes(entry.authMode) ? entry.authMode : 'key');
+    const authorized = !required || Boolean(cookieEntry || (keyEntry && authModeOf(keyEntry) === 'key'));
+    if (!authorized) return {ok: false, status: 401, reason: 'access'};
+    const clientId = authClientId(req, hostHeader, access);
+    const isRemoteHost = Boolean(access.remote && hostHeader && hostHeader.hostname === access.remote.hostname);
+    const bucketSource = isRemoteHost && !clientId.startsWith('cf:') ? 'remote-unidentified' : clientId;
+    const principal = required ? (cookieEntry?.id || keyEntry?.id || 'unknown') : 'open';
+    return {
+      ok: true,
+      required,
+      settings,
+      access,
+      hostHeader,
+      clientId,
+      bucketSource,
+      principal,
+      bucketKey: `${principal}|${bucketSource}`,
+      mode: readMode(),
+      settingsVersion: settingsStore.snapshot().version,
+      host: hostIdentity(settings)
+    };
+  }
+
+  async function streamHeartbeatTick() {
+    if (!streamHub.clients.size) return;
+    const stamp = now();
+    const enforcement = readForEnforcement(root);
+    let sharedTotp = null;
+    const totpStore = () => {
+      if (!sharedTotp) sharedTotp = readExecutionTotpStore(root);
+      return sharedTotp;
+    };
+    for (const client of [...streamHub.clients]) {
+      if (client.closed) continue;
+      if (stamp - client.createdAt >= streamLifeMs) {
+        endStreamWithError(client, 'auth', '连接已到期，请重新连接');
+        continue;
+      }
+      try {
+        const auth = authorizeStreamRequest(client.req, {enforcement, totpStore});
+        if (!auth.ok) {
+          endStreamWithError(client, 'auth', '认证已失效，请重新连接');
+          continue;
+        }
+        if (auth.settingsVersion !== client.lastSettingsVersion) {
+          client.lastSettingsVersion = auth.settingsVersion;
+          sendStreamEvent(client, 'settings-changed', {settingsVersion: auth.settingsVersion});
+          if (client.closed) continue;
+        }
+        sendStreamEvent(client, 'ping', {
+          now: stamp,
+          mode: auth.mode,
+          settingsVersion: auth.settingsVersion,
+          host: auth.host
+        });
+      } catch (error) {
+        logStreamIssue('heartbeat', `execution stream heartbeat failed: ${error?.message || error}`);
+        endStreamWithError(client, 'internal', '实时连接校验失败');
+      }
+    }
+  }
+
+  function ensureStreamTimers() {
+    if (!streamHub.timers.heartbeat) {
+      streamHub.timers.heartbeat = unrefTimer(setInterval(() => {
+        streamHeartbeatTick().catch((error) => logStreamIssue('heartbeat', `execution stream heartbeat failed: ${error?.message || error}`));
+      }, streamHeartbeatInterval));
+    }
+    if (!streamHub.timers.queue) {
+      streamHub.timers.queue = unrefTimer(setInterval(() => {
+        streamQueueTick().catch((error) => logStreamIssue('queue', `execution stream queue tick failed: ${error?.message || error}`));
+      }, streamQueueInterval));
+    }
+    if (!streamHub.timers.stat) {
+      streamHub.timers.stat = unrefTimer(setInterval(streamStatTick, streamStatInterval));
+    }
+    ensureStreamDbWatcher();
+  }
+
+  function stopStreamTimers() {
+    for (const key of ['heartbeat', 'queue', 'stat']) {
+      if (streamHub.timers[key]) {
+        clearInterval(streamHub.timers[key]);
+        streamHub.timers[key] = null;
+      }
+    }
+    if (streamHub.dirtyTimer) {
+      clearTimeout(streamHub.dirtyTimer);
+      streamHub.dirtyTimer = null;
+    }
+    if (streamHub.queueKickTimer) {
+      clearTimeout(streamHub.queueKickTimer);
+      streamHub.queueKickTimer = null;
+    }
+    streamHub.dirtyFirstAt = 0;
+    streamHub.dirtyQueued = false;
+    if (streamHub.dbWatcher) {
+      try { streamHub.dbWatcher.close(); } catch { /* ignore */ }
+      streamHub.dbWatcher = null;
+    }
+    streamHub.statSig = '';
+  }
+
+  function cleanupStreamClient(client, reason = '') {
+    if (!client || client.closed) return;
+    client.closed = true;
+    client.closedReason = reason;
+    if (client.lifeTimer) { clearTimeout(client.lifeTimer); client.lifeTimer = null; }
+    if (client.backlogTimer) { clearTimeout(client.backlogTimer); client.backlogTimer = null; }
+    if (client.drainTimer) { clearTimeout(client.drainTimer); client.drainTimer = null; }
+    try {
+      client.res?.removeListener('close', client.onClose);
+      client.res?.removeListener('error', client.onClose);
+      client.req?.removeListener('error', client.onClose);
+      client.req?.removeListener('aborted', client.onClose);
+    } catch { /* ignore */ }
+    streamHub.clients.delete(client);
+    const set = streamHub.byConversation.get(client.conversationId);
+    if (set) {
+      set.delete(client);
+      if (!set.size) {
+        streamHub.byConversation.delete(client.conversationId);
+        releaseStreamConversation(client.conversationId);
+      }
+    }
+    if (!streamHub.clients.size) stopStreamTimers();
+  }
+
+  function createStreamClient({req, res, conversationId, auth, snapshot}) {
+    const stamp = now();
+    streamHub.clientCounter += 1;
+    const client = {
+      id: streamHub.clientCounter,
+      req,
+      res,
+      conversationId,
+      principal: auth.principal,
+      required: auth.required,
+      bucketKey: auth.bucketKey,
+      createdAt: stamp,
+      closed: false,
+      seq: 0,
+      lastTraceRevision: snapshot.traceRevision || '',
+      lastLiveKey: streamEnvelopeKey(snapshot),
+      lastSettingsVersion: snapshot.settingsVersion,
+      backpressured: false,
+      drainAttached: false,
+      backlogSince: 0,
+      backlogTimer: null,
+      drainTimer: null,
+      lifeTimer: null,
+      pending: new Map(),
+      onClose: null
+    };
+    client.onClose = () => cleanupStreamClient(client, 'client-close');
+    res.on('close', client.onClose);
+    res.on('error', client.onClose);
+    req.on('error', client.onClose);
+    req.on('aborted', client.onClose);
+    streamHub.clients.add(client);
+    let set = streamHub.byConversation.get(conversationId);
+    if (!set) {
+      set = new Set();
+      streamHub.byConversation.set(conversationId, set);
+    }
+    set.add(client);
+    streamHub.snapshots.set(conversationId, {
+      exists: Boolean(snapshot.exists),
+      pending: Boolean(snapshot.pending),
+      traceRevision: snapshot.traceRevision || '',
+      live: snapshot.live || {state: 'idle'},
+      interactions: snapshot.interactions || [],
+      queue: snapshot.queue || {turns: [], queueRevision: 0},
+      ...(snapshot.interactionError ? {interactionError: snapshot.interactionError} : {})
+    });
+    client.lifeTimer = unrefTimer(setTimeout(() => {
+      client.lifeTimer = null;
+      if (client.closed) return;
+      endStreamWithError(client, 'auth', '连接已到期，请重新连接');
+    }, streamLifeMs));
+    return client;
+  }
+
+  function initializeStreamClient(client) {
+    if (client.closed) return Promise.resolve();
+    ensureStreamTimers();
+    ensureStreamSubscription(client.conversationId);
+    return refreshStreamConversation(client.conversationId, {
+      forceRevision: true,
+      forceQueue: true,
+      forceLive: true
+    });
+  }
+
+  function broadcastStreamSettings() {
+    if (!streamHub.clients.size) return;
+    const version = settingsStore.snapshot().version;
+    for (const client of [...streamHub.clients]) {
+      if (client.closed) continue;
+      client.lastSettingsVersion = version;
+      sendStreamEvent(client, 'settings-changed', {settingsVersion: version});
+    }
+  }
+
+  function closeAllStreams(reason = 'shutdown') {
+    for (const client of [...streamHub.clients]) {
+      if (!client.closed) {
+        try { client.res?.end(); } catch { /* ignore */ }
+        cleanupStreamClient(client, reason);
+      }
+    }
+    for (const [conversationId, sub] of [...streamHub.subscriptions]) {
+      try { sub.unsubscribe?.(); } catch { /* ignore */ }
+      streamHub.subscriptions.delete(conversationId);
+    }
+    streamHub.snapshots.clear();
+    streamHub.livePending.clear();
+    stopStreamTimers();
+  }
+
+  // Registration/timers are per stream hub, but the route itself keeps the
+  // traditional JSON error shape for bad requests and quota rejections.
+  function handleStreamRequest(req, res, url) {
+    const conversationId = String(url.searchParams.get('conversation') || '').trim();
+    if (!CONVERSATION_ID.test(conversationId)) {
+      return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+    }
+    const auth = authorizeStreamRequest(req);
+    if (!auth.ok) {
+      return sendJson(res, auth.status || 401, {ok: false, code: 'auth', error: '认证已失效，请重新登录'});
+    }
+    let principalCount = 0;
+    let bucketCount = 0;
+    for (const client of streamHub.clients) {
+      if (auth.required && client.principal === auth.principal) principalCount += 1;
+      if (client.bucketKey === auth.bucketKey) bucketCount += 1;
+    }
+    if (streamHub.clients.size >= streamGlobalLimit
+      || bucketCount >= streamPerClientLimit
+      || (auth.required && principalCount >= streamPerClientLimit)) {
+      res.setHeader('retry-after', '10');
+      return sendJson(res, 429, {ok: false, code: 'too_many_streams', error: '实时连接数已达上限'});
+    }
+    try { req.setTimeout(0); } catch { /* ignore */ }
+    try { req.socket?.setTimeout?.(0); } catch { /* ignore */ }
+    const snapshot = streamSnapshotNow(conversationId, auth);
+    const client = createStreamClient({req, res, conversationId, auth, snapshot});
+    try {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        'connection': 'keep-alive',
+        'x-accel-buffering': 'no',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer'
+      });
+      res.flushHeaders?.();
+    } catch (error) {
+      cleanupStreamClient(client, 'headers-error');
+      throw error;
+    }
+    const stamp = now();
+    sendStreamEvent(client, 'hello', {
+      ok: true,
+      conversationId,
+      exists: Boolean(snapshot.exists),
+      pending: Boolean(snapshot.pending),
+      traceRevision: snapshot.traceRevision || '',
+      live: snapshot.live || {state: 'idle'},
+      interactions: snapshot.interactions || [],
+      queue: snapshot.queue || {turns: [], queueRevision: 0},
+      ...(snapshot.interactionError ? {interactionError: snapshot.interactionError} : {}),
+      mode: snapshot.mode,
+      settingsVersion: snapshot.settingsVersion,
+      host: snapshot.host,
+      now: stamp
+    }, {seqOverride: 0});
+    client.seq = 1;
+    if (!client.closed) {
+      initializeStreamClient(client).catch((error) => {
+        logStreamIssue(`init:${conversationId}`, `execution stream init failed (${conversationId}): ${error?.message || error}`);
+      });
+    }
+    return undefined;
+  }
 
   const tokenMatches = (given) => {
     const got = Buffer.from(String(given || ''));
@@ -567,11 +1815,23 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     return XIAOMI_UA.test(String(req?.headers?.['user-agent'] || ''));
   };
 
+  const assetStamp = (file) => {
+    try {
+      const info = fs.statSync(path.join(here, file));
+      return `${version}-${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}`;
+    } catch {
+      return version;
+    }
+  };
+
   const pageHtml = (theme = 'light', xiaomi = false) => {
     const colors = PWA_THEME[theme] || PWA_THEME.light;
     const shell = xiaomi ? '&shell=xiaomi' : '';
     let html = fs.readFileSync(path.join(here, 'execution.html'), 'utf8')
-      .replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?v=${encodeURIComponent(version)}&theme=${theme}${shell}"`);
+      .replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?v=${encodeURIComponent(version)}&theme=${theme}${shell}"`)
+      // 版本+文件指纹查询串避免浏览器/Cloudflare 对 JS/CSS 的 4 小时强缓存挡住更新
+      .replace('href="execution.css"', `href="/execution.css?v=${encodeURIComponent(assetStamp('execution.css'))}"`)
+      .replace('src="execution-ui.js"', `src="/execution-ui.js?v=${encodeURIComponent(assetStamp('execution-ui.js'))}"`);
     if (xiaomi && theme !== 'dark') {
       // 小米外壳会把浅色 theme-color 压暗成灰色：浅色不声明主题色，交给外壳默认白色兜底。
       return html
@@ -716,6 +1976,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${urlHost(host)}:${ownPort}`);
+      res._acceptEncoding = String(req.headers['accept-encoding'] || '');
       // Fail-closed read for access control: a corrupt file never falls back
       // to "not required"; it turns every /api/* into a 503 until fixed.
       const enforcement = readForEnforcement(root);
@@ -761,7 +2022,30 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         if (asset.file === 'pwa/manifest.webmanifest') {
           return sendText(res, 200, themedManifest(requestedTheme(req, url), req, url), asset.type);
         }
-        return sendText(res, 200, fs.readFileSync(path.join(here, asset.file)), asset.type);
+        const assetPath = path.join(here, asset.file);
+        let info = null;
+        try { info = fs.statSync(assetPath); } catch { info = null; }
+        if (info) {
+          const etag = `W/"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`;
+          if (etagMatches(req.headers['if-none-match'], etag)) {
+            res.writeHead(304, {
+              'etag': etag,
+              'cache-control': 'no-cache',
+              'x-content-type-options': 'nosniff',
+              'referrer-policy': 'no-referrer'
+            });
+            return res.end();
+          }
+          res.writeHead(200, {
+            'content-type': asset.type,
+            'cache-control': 'no-cache',
+            'etag': etag,
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'no-referrer'
+          });
+          return res.end(fs.readFileSync(assetPath));
+        }
+        return sendText(res, 404, 'not found');
       }
 
       if (url.pathname.startsWith('/api/')) {
@@ -910,6 +2194,212 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         }
       }
 
+      if (req.method === 'GET' && url.pathname === '/api/execution/stream') {
+        return handleStreamRequest(req, res, url);
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/overview') {
+        const etagParam = String(url.searchParams.get('etag') || '').trim();
+        const stamp = now();
+        const settingsVersion = settingsStore.snapshot().version;
+        const host = hostIdentity(enforcement.settings);
+        try {
+          const snapshot = await overviewSnapshot();
+          const mode = snapshot.mode;
+          const etag = snapshot.etag;
+          if (etagParam && etagParam === etag) {
+            return sendJson(res, 200, {ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion, host});
+          }
+          const data = snapshot.data;
+          return sendJson(res, 200, {
+            ok: true, etag, now: stamp, mode, settingsVersion, host,
+            exists: data.exists,
+            selected: data.selected,
+            projects: data.projects,
+            active: data.active
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取执行概览失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/trace') {
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+        }
+        const etagParam = String(url.searchParams.get('etag') || '').trim();
+        const before = String(url.searchParams.get('before') || '').trim();
+        const rawMinRounds = Number(url.searchParams.get('minRounds'));
+        const rawMaxSteps = Number(url.searchParams.get('maxSteps'));
+        const minRounds = Number.isFinite(rawMinRounds) && rawMinRounds > 0 ? Math.min(100, Math.max(1, Math.floor(rawMinRounds))) : 24;
+        const maxSteps = Number.isFinite(rawMaxSteps) && rawMaxSteps > 0 ? Math.min(1000, Math.max(10, Math.floor(rawMaxSteps))) : 240;
+        const stamp = now();
+        const mode = readMode();
+        const settingsVersion = settingsStore.snapshot().version;
+        const host = hostIdentity(enforcement.settings);
+        try {
+          const result = await ensureTraceEntry(conversation);
+          const entry = result?.entry || null;
+          if (!entry) {
+            const exists = Boolean(result?.exists);
+            const pending = Boolean(result?.pending);
+            const etag = shortHash({conversationId: conversation, exists, pending, mode});
+            if (etagParam && etagParam === etag) {
+              return sendJson(res, 200, {
+                ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion, host,
+                conversationId: conversation, revision: '', detailMode: 'lazy', exists, pending
+              });
+            }
+            return sendJson(res, 200, {
+              ok: true, etag, now: stamp, mode, settingsVersion, host, exists, pending,
+              conversationId: conversation, revision: '', detailMode: 'lazy',
+              conversation: null, navigation: null, live: {state: 'idle'}, steps: [], window: null
+            });
+          }
+          const light = entry.light;
+          const revision = entry.revision;
+          const sliced = sliceTraceWindow(light, {conversationId: conversation, before, minRounds, maxSteps});
+          const responseCore = {
+            conversationId: conversation,
+            revision,
+            mode,
+            conversation: light.conversation || null,
+            navigation: light.navigation || null,
+            live: light.live || {state: 'idle'},
+            steps: sliced.steps,
+            window: sliced.window
+          };
+          const etag = shortHash(responseCore);
+          if (etagParam && etagParam === etag) {
+            return sendJson(res, 200, {
+              ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion, host,
+              conversationId: conversation, revision, detailMode: 'lazy', exists: true, pending: false
+            });
+          }
+          return sendJson(res, 200, {
+            ok: true, etag, now: stamp, mode, settingsVersion, host,
+            exists: true, pending: false, detailMode: 'lazy',
+            ...responseCore
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取会话轨迹失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/call') {
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+        }
+        const roundId = String(url.searchParams.get('round') || '').trim();
+        if (!validStepId(roundId)) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '步骤 ID 无效'});
+        }
+        const rawIndex = url.searchParams.get('index');
+        let index = null;
+        if (rawIndex !== null && String(rawIndex).trim() !== '') {
+          const parsed = Number(rawIndex);
+          if (!Number.isInteger(parsed) || parsed < 0) {
+            return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '调用序号无效'});
+          }
+          index = parsed;
+        }
+        const callParam = String(url.searchParams.get('call') || '').trim();
+        if (callParam && !validStepId(callParam)) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '调用 ID 无效'});
+        }
+        const etagParam = String(url.searchParams.get('etag') || '').trim();
+        const stamp = now();
+        const mode = readMode();
+        const settingsVersion = settingsStore.snapshot().version;
+        const host = hostIdentity(enforcement.settings);
+        try {
+          const result = await ensureTraceEntry(conversation);
+          const entry = result?.entry || null;
+          if (!entry) {
+            return sendJson(res, 404, {ok: false, code: 'step_not_found', error: '步骤不存在或已更新'});
+          }
+          const detail = traceCallDetail(entry.trace, entry.fileChanges, {roundId, index, callId: callParam});
+          if (!detail) {
+            return sendJson(res, 404, {ok: false, code: 'step_not_found', error: '步骤不存在或已更新'});
+          }
+          const etag = shortHash({conversationId: conversation, mode, ...detail});
+          if (etagParam && etagParam === etag) {
+            return sendJson(res, 200, {
+              ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion, host,
+              conversationId: conversation, round: detail.round, index: detail.index,
+              call: detail.call, detailHash: detail.detailHash
+            });
+          }
+          return sendJson(res, 200, {
+            ok: true, etag, now: stamp, mode, settingsVersion, host,
+            conversationId: conversation,
+            ...detail
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取步骤详情失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/live') {
+        let conversation = String(url.searchParams.get('conversation') || '').trim();
+        const etagParam = String(url.searchParams.get('etag') || '').trim();
+        const stamp = now();
+        const mode = readMode();
+        const settingsVersion = settingsStore.snapshot().version;
+        const host = hostIdentity(enforcement.settings);
+        try {
+          if (!conversation) {
+            try {
+              const snapshot = await overviewSnapshot();
+              conversation = String(snapshot.data.selected || '').trim();
+            } catch { conversation = ''; }
+          }
+          if (conversation && !CONVERSATION_ID.test(conversation)) {
+            return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+          }
+          let revision = '';
+          let exists = false;
+          let pending = false;
+          let live = {state: 'idle'};
+          if (conversation) {
+            const meta = await ensureRevision(conversation);
+            revision = meta?.revision || '';
+            exists = meta?.exists !== false;
+            pending = Boolean(meta?.pending);
+            const entry = traceCache.get(conversation);
+            if (entry && entry.revision === revision && entry.mode === mode) {
+              live = entry.live || {state: 'idle'};
+              traceCache.delete(conversation);
+              traceCache.set(conversation, entry);
+            } else if (exists && !pending) {
+              try { live = await readExecutionLiveState(database, conversation); } catch { live = {state: 'idle'}; }
+            }
+          }
+          const interactions = conversation && exists && !pending && typeof control.interactionsFor === 'function'
+            ? (control.interactionsFor(conversation)?.interactions || [])
+            : [];
+          const queue = conversation && exists && !pending
+            ? await queueForLive(conversation)
+            : {turns: [], queueRevision: 0};
+          const etag = shortHash({conversation: conversation || null, exists, pending, revision, live, interactions, queue, mode});
+          if (etagParam && etagParam === etag) {
+            return sendJson(res, 200, {
+              ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion, host,
+              conversationId: conversation || null, traceRevision: revision
+            });
+          }
+          return sendJson(res, 200, {
+            ok: true, etag, now: stamp, mode, settingsVersion, host,
+            conversationId: conversation || null, exists, pending,
+            traceRevision: revision, live, interactions, queue
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取实时状态失败：${error.message}`});
+        }
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/execution/state') {
         const conversation = String(url.searchParams.get('conversation') || '').trim();
         const etagParam = String(url.searchParams.get('etag') || '').trim();
@@ -980,6 +2470,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         if (!key || !Object.hasOwn(body, 'value')) return sendJson(res, 400, {ok: false, error: '设置项或取值无效'});
         try {
           const result = settingsStore.set(key, body.value);
+          if (result?.changed) broadcastStreamSettings();
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendJson(res, Number(error?.statusCode) || 500, {ok: false, error: String(error?.message || error)});
@@ -995,6 +2486,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         }
         try {
           const result = settingsStore.migrate(values);
+          if (result?.changed) broadcastStreamSettings();
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendJson(res, Number(error?.statusCode) || 500, {ok: false, error: String(error?.message || error)});
@@ -1079,12 +2571,13 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           const deadline = now() + waitMs;
           for (;;) {
             try {
-              const trace = await readExecutionTrace(database, {conversationId: sessionId});
-              if (trace) { ready = true; break; }
+              if (await conversationExists(database, sessionId)) { ready = true; break; }
             } catch { /* keep waiting for the engine write */ }
             if (now() >= deadline) break;
             await sleep(80);
           }
+          traceMeta.delete(sessionId);
+          queueCache.delete(sessionId);
           return sendJson(res, 200, {
             ok: true, conversationId: sessionId, turnId: sent.turnId, deliveredAs: sent.deliveredAs, ready, mode
           });
@@ -1108,7 +2601,8 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           let workspace = String(body.workspace || '').trim();
           let tracedModel = '';
           try {
-            const trace = await readExecutionTrace(database, {conversationId: conversation});
+            const cachedEntry = traceCache.get(conversation);
+            const trace = cachedEntry?.trace || (await readExecutionTrace(database, {conversationId: conversation}));
             workspace = workspace || trace?.conversation?.workspace || '';
             const rounds = (trace?.steps || []).filter((step) => step.kind === 'round' && step.llm?.model);
             tracedModel = rounds.length ? rounds[rounds.length - 1].llm.model : (trace?.conversation?.models?.at(-1) || '');
@@ -1140,6 +2634,8 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
           const sent = await control.sendUserMessage({
             sessionId: conversation, text, mode, modelId, parameters, skills, commands, workspace
           });
+          invalidateQueueCache(conversation);
+          noteSessionTouched(conversation);
           return sendJson(res, 200, {ok: true, ...sent});
         } catch (error) {
           return sendJson(res, 502, {ok: false, error: `发送消息失败：${error.message}`});
@@ -1158,9 +2654,12 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         if (text.length > 100000) return sendJson(res, 400, {ok: false, error: '消息过长（最多 10 万字符）'});
         try {
           const result = await control.editQueuedTurn({sessionId: conversation, turnId, text});
+          invalidateQueueCache(conversation);
+          noteSessionTouched(conversation);
           if (!result.edited) return sendJson(res, 409, {ok: false, code: 'not_queued', error: '排队消息已开始执行或不存在'});
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
+          invalidateQueueCache(conversation);
           return sendJson(res, 502, {ok: false, error: `修改排队消息失败：${error.message}`});
         }
       }
@@ -1174,9 +2673,12 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         if (!TURN_ID.test(turnId)) return sendJson(res, 400, {ok: false, error: '排队消息 ID 无效'});
         try {
           const result = await control.cancelQueuedTurn({sessionId: conversation, turnId});
+          invalidateQueueCache(conversation);
+          noteSessionTouched(conversation);
           if (!result.cancelled) return sendJson(res, 409, {ok: false, code: 'not_queued', error: '排队消息已开始执行或不存在'});
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
+          invalidateQueueCache(conversation);
           return sendJson(res, 502, {ok: false, error: `删除排队消息失败：${error.message}`});
         }
       }
@@ -1190,8 +2692,11 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         if (!TURN_ID.test(turnId)) return sendJson(res, 400, {ok: false, error: '排队消息 ID 无效'});
         try {
           const result = await control.sendQueuedTurnNow({sessionId: conversation, turnId});
+          invalidateQueueCache(conversation);
+          noteSessionTouched(conversation);
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
+          invalidateQueueCache(conversation);
           if (error?.code === 'QUEUED_TURN_NOT_FOUND') return sendJson(res, 409, {ok: false, code: 'not_queued', error: error.message});
           return sendJson(res, 502, {ok: false, error: `立即发送排队消息失败：${error.message}`});
         }
@@ -1208,8 +2713,11 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         }
         try {
           await control.reorderQueuedTurns({sessionId: conversation, turnIds});
+          invalidateQueueCache(conversation);
+          noteSessionTouched(conversation);
           return sendJson(res, 200, {ok: true});
         } catch (error) {
+          invalidateQueueCache(conversation);
           return sendJson(res, 502, {ok: false, error: `调整排队顺序失败：${error.message}`});
         }
       }
@@ -1221,6 +2729,8 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         try {
           const result = await control.interruptTurn({sessionId: conversation, turnId: String(body.turnId || '')});
+          invalidateQueueCache(conversation);
+          noteSessionTouched(conversation);
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendJson(res, 502, {ok: false, error: `停止会话失败：${error.message}`});
@@ -1240,6 +2750,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         if (!answers.length) return sendJson(res, 400, {ok: false, error: '缺少回答内容'});
         try {
           const result = await control.respondAskQuestion({sessionId: conversation, interactionId, queryId, answers});
+          noteSessionTouched(conversation);
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendJson(res, 502, {ok: false, error: `提交回答失败：${error.message}`});
@@ -1280,6 +2791,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
             }
           }
           memo = null;
+          invalidateConversationCaches(ids);
           return sendJson(res, 200, {ok: true, deleted: deleted?.deleted || ids, agentHostWarning});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `删除会话失败：${error.message}`});
@@ -1293,8 +2805,17 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
         const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
         const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : undefined;
         try {
-          const result = await readExecutionProjectSessions(database, {project, offset, limit});
-          return sendJson(res, 200, {ok: true, ...result});
+          const snapshot = await overviewSnapshot();
+          const all = snapshot.data.allProjects || [];
+          const found = all.find((entry) => entry.key === String(project || ''));
+          const cap = Number.isFinite(Number(limit)) && Number(limit) >= 1 ? Math.min(100, Math.floor(Number(limit))) : 5;
+          if (!found) return sendJson(res, 200, {ok: true, project: null, sessions: [], offset, limit: cap, hasMore: false});
+          const sessions = found.sessions.slice(offset, offset + cap);
+          const {sessions: _all, ...summary} = found;
+          return sendJson(res, 200, {
+            ok: true, project: summary, sessions, offset, limit: cap,
+            hasMore: offset + sessions.length < found.total
+          });
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取执行会话失败：${error.message}`});
         }
@@ -1308,7 +2829,14 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     }
   });
 
+  const originalClose = server.close.bind(server);
+  server.close = (callback) => {
+    try { closeAllStreams('shutdown'); } catch { /* ignore */ }
+    return originalClose(callback);
+  };
+
   server.on('close', () => {
+    try { closeAllStreams('server-close'); } catch { /* ignore */ }
     try { control.close?.(); } catch { /* best effort */ }
   });
 
