@@ -14456,6 +14456,26 @@ ${session.projectName}` : ''}`;
       scheduleJump();
       setTimeout(scheduleJump, 380);
     });
+    // Double-click / double-tap the session title scrolls the conversation
+    // back to the top (same target as the ↑ jump button).
+    for (const titleId of ['fixedTitle', 'crumb']) {
+      const titleNode = $(titleId);
+      if (!titleNode) continue;
+      let lastTitleClick = 0;
+      titleNode.addEventListener('click', (event) => {
+        if (state.pane !== 'detail') return;
+        if (event.target?.closest?.('button, a')) return;
+        const stamp = Date.now();
+        if (stamp - lastTitleClick < 380) {
+          lastTitleClick = 0;
+          scrollToTop(true);
+          scheduleJump();
+          setTimeout(scheduleJump, 380);
+        } else {
+          lastTitleClick = stamp;
+        }
+      });
+    }
     $('closeList').addEventListener('click', () => {
       if (compactSidebarOpen()) {
         closeCompactSidebar();

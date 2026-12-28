@@ -3365,4 +3365,7 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(css, /\.cx-top-right #displaySettingsOpen svg,\s*\.cx-top-right #workspaceOpen svg,\s*\.cx-ws-open svg \{ width: 22px; height: 22px; \}/);
   assert.match(js, /button\.append\(svgIcon\('gear'\)\)/);
   assert.match(js, /name === 'gear'/);
+  // 双击会话标题回到顶部
+  assert.match(js, /lastTitleClick < 380/);
+  assert.match(css, /#fixedTitle, \.cx-crumb-current \{ cursor: pointer;/);
 });
