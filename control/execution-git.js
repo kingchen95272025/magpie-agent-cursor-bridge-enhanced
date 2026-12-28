@@ -550,18 +550,25 @@ export function createGitService({
     }
     const cached = repoCache.get(workspaceReal);
     if (cached && now() - cached.at < GIT_REPO_CACHE_MS) return cached.repo;
-    const top = await gitExec(workspaceReal, ['rev-parse', '--show-toplevel'], {timeout: 5000});
-    if (top.code !== 0) throw gitError('工作区不在 git 仓库内', 409, 'not_a_repo');
-    let repoRoot;
-    try {
-      repoRoot = fs.realpathSync(String(top.stdout || '').trim());
-    } catch {
+    // Resolve the repository root by walking up from the canonical workspace
+    // path using `git rev-parse --show-prefix` (relative to the toplevel).
+    // Comparing two independently normalized paths broke on Windows where
+    // fs.realpathSync and git can disagree on 8.3 short names / drive case.
+    const prefixRes = await gitExec(workspaceReal, ['rev-parse', '--show-prefix'], {timeout: 5000});
+    if (prefixRes.code !== 0) throw gitError('工作区不在 git 仓库内', 409, 'not_a_repo');
+    const prefix = String(prefixRes.stdout || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (prefix.startsWith('/') || path.isAbsolute(prefix) || prefix.split('/').includes('..')) {
       throw gitError('工作区不在 git 仓库内', 409, 'not_a_repo');
     }
-    const rel = path.relative(repoRoot, workspaceReal).split(path.sep).join('/');
-    if (rel.startsWith('..') || path.isAbsolute(rel) || rel.split('/').includes('..')) {
-      throw gitError('工作区不在 git 仓库内', 409, 'not_a_repo');
+    let repoRoot = workspaceReal;
+    if (prefix) {
+      const prefixParts = prefix.split('/');
+      for (let i = 0; i < prefixParts.length; i += 1) repoRoot = path.dirname(repoRoot);
+      const resolved = path.resolve(repoRoot, ...prefixParts);
+      const samePath = plat === 'win32' ? resolved.toLowerCase() === workspaceReal.toLowerCase() : resolved === workspaceReal;
+      if (!samePath) throw gitError('工作区不在 git 仓库内', 409, 'not_a_repo');
     }
+    const rel = prefix;
     const gitDirRes = await gitExec(repoRoot, ['rev-parse', '--absolute-git-dir'], {timeout: 5000});
     let gitDir = path.join(repoRoot, '.git');
     if (gitDirRes.code === 0 && String(gitDirRes.stdout || '').trim()) {
