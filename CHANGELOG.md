@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.53（引擎 0.2.72 不变：小米浏览器浅色主题省略 theme-color 走默认白色兜底，shell=xiaomi 标记）
+
+- **现象**：0.3.52 重装后小米浏览器仍显示灰色状态栏（`fullscreen` 未被外壳采用），白色 `theme-color` 继续被外壳压暗成 `#999999`。
+- **修复**：
+  - **浅色默认白色兜底（`control/execution-server.js` / `control/execution-ui.js`）**：小米浏览器（UA 匹配或 manifest 链接带 `shell=xiaomi`）在浅色主题下不再输出 `<meta name="theme-color">`、`<meta name="android-navigation-bar-color">` 与 manifest `theme_color`，交给外壳默认（白色）状态栏兜底；暗黑主题继续下发 `theme_color #191C24` / `background_color #101217`（外壳压暗后约等于页面暗色画布）。前端 `paintTheme` 改用 `applyThemeMeta(name, content)`（`null` 删除、缺失则创建），并在 manifest 链接同步 `theme` 与 `shell=xiaomi`。
+  - **`shell=xiaomi` 兜底识别**：小米 UA 下发的页面 HTML 中 manifest 链接带 `&shell=xiaomi`，前端 UA 命中时也会自动补该参数；`isXiaomiBrowser(req, url)` 对 UA 与 query 均识别，避免外壳以非浏览器 UA 拉取 manifest 时漏判。
+  - **manifest 请求日志**：`themedManifest` 输出一行 `manifest: display=... theme=... xiaomi=... ua=...` 便于确认外壳实际请求。
+- **验证**：`test/execution.test.js` 29/29（小米 UA/`shell=xiaomi` 浅色 manifest 无 `theme_color` + fullscreen、暗色 `#191C24`、小米页面无 theme-color meta 且链接带 `shell=xiaomi`、Chrome UA 保持 standalone/`#FFFFFF`）；全量 `node --test test/*.test.js` 659 项 630 通过、29 平台跳过、0 失败。
+- **已知边界**：小米浏览器是否采用无 `theme-color` 的默认白色状态栏由外壳决定；已安装网页应用需卸载重装后重新拉取 manifest（或直接重新打开由页面刷新 manifest 链接）。
+- 版本号升至 0.3.53（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.52（引擎 0.2.72 不变：小米浏览器网页应用改为沉浸全屏，规避外壳状态栏压暗与白底导航条）
 
 - **现象**：0.3.51 重新安装网页应用后，小米浏览器里浅色主题的状态栏仍为灰色 `#999999`（外壳始终使用白色状态栏图标，并把浅色 `theme_color` 压暗约 40%）；`viewport-fit=cover` 未生效（外壳不支持内容延伸到状态栏），底部导航条也不读取 `theme_color` 恒为白色。

@@ -67,6 +67,9 @@
   const THEME_BAR_COLORS = { light: '#FFFFFF', dark: '#191C24' };
   // 底部系统导航条（android-navigation-bar-color，支持的壳生效）：浅色白、暗黑跟随页面画布。
   const THEME_NAV_COLORS = { light: '#FFFFFF', dark: '#101217' };
+  // 小米浏览器外壳会把浅色 theme-color 压暗成灰色（#FFFFFF→#999999）、且不读底部导航条色：
+  // 浅色时不声明 theme-color 走外壳默认白色兜底，并在 manifest 链接带 shell=xiaomi。
+  const XIAOMI_SHELL = /XiaoMi\/MiuiBrowser|MiuiBrowser|MIBrowser/i.test(String(navigator.userAgent || ''));
 
   function explicitTheme() {
     const value = new URLSearchParams(location.search).get('theme');
@@ -97,15 +100,33 @@
     }
   }
 
+  function applyThemeMeta(name, content) {
+    let meta = document.querySelector(`meta[name="${name}"]`);
+    if (content === null) {
+      if (meta) meta.remove();
+      return;
+    }
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', name);
+      document.head.append(meta);
+    }
+    meta.setAttribute('content', content);
+  }
+
   function paintTheme(dark) {
     const root = document.documentElement;
     root.dataset.theme = dark ? 'dark' : 'light';
     root.style.colorScheme = dark ? 'dark' : 'light only';
     const theme = dark ? 'dark' : 'light';
-    const barMeta = document.querySelector('meta[name="theme-color"]');
-    if (barMeta) barMeta.setAttribute('content', dark ? THEME_BAR_COLORS.dark : THEME_BAR_COLORS.light);
-    const navMeta = document.querySelector('meta[name="android-navigation-bar-color"]');
-    if (navMeta) navMeta.setAttribute('content', dark ? THEME_NAV_COLORS.dark : THEME_NAV_COLORS.light);
+    if (XIAOMI_SHELL && !dark) {
+      // 小米外壳会把浅色 theme-color 压暗成灰色：浅色不声明主题色，走默认白色兜底。
+      applyThemeMeta('theme-color', null);
+      applyThemeMeta('android-navigation-bar-color', null);
+    } else {
+      applyThemeMeta('theme-color', dark ? THEME_BAR_COLORS.dark : THEME_BAR_COLORS.light);
+      applyThemeMeta('android-navigation-bar-color', dark ? THEME_NAV_COLORS.dark : THEME_NAV_COLORS.light);
+    }
     // Keep the manifest URL in step with the in-page theme so a browser that
     // re-reads the manifest (theme_color drives status/navigation bars) fetches
     // the dark or light variant instead of the install-time default.
@@ -113,8 +134,10 @@
     if (manifestLink) {
       try {
         const manifestUrl = new URL(manifestLink.getAttribute('href') || '/manifest.webmanifest', location.href);
-        if (manifestUrl.searchParams.get('theme') !== theme) {
-          manifestUrl.searchParams.set('theme', theme);
+        const before = manifestUrl.search;
+        manifestUrl.searchParams.set('theme', theme);
+        if (XIAOMI_SHELL) manifestUrl.searchParams.set('shell', 'xiaomi');
+        if (manifestUrl.search !== before) {
           manifestLink.setAttribute('href', `${manifestUrl.pathname}${manifestUrl.search}${manifestUrl.hash}`);
         }
       } catch { /* manifest link is optional */ }

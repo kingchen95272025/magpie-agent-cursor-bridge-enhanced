@@ -553,29 +553,47 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
     return 'light';
   }
 
-  const pageHtml = (theme = 'light') => {
+  // Xiaomi's browser PWA shell ignores light theme_color (it dims it ~40% and
+  // keeps white status icons, leaving a grey bar) and never colors the bottom
+  // navigation bar. For that shell: omit the light theme_color so the shell's
+  // default white bar is used; keep dark theme_color (dimmed ≈ page canvas);
+  // request fullscreen so any version honoring it can hide both system bars.
+  // Other browsers keep standalone + dynamic theme_color. The `shell=xiaomi`
+  // query marker keeps the behavior even when the shell fetches the manifest
+  // without its browser UA.
+  const XIAOMI_UA = /XiaoMi\/MiuiBrowser|MiuiBrowser|MIBrowser/i;
+  const isXiaomiBrowser = (req, url = null) => {
+    if (url && String(url.searchParams.get('shell') || '').toLowerCase() === 'xiaomi') return true;
+    return XIAOMI_UA.test(String(req?.headers?.['user-agent'] || ''));
+  };
+
+  const pageHtml = (theme = 'light', xiaomi = false) => {
     const colors = PWA_THEME[theme] || PWA_THEME.light;
-    return fs.readFileSync(path.join(here, 'execution.html'), 'utf8')
-      .replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?v=${encodeURIComponent(version)}&theme=${theme}"`)
+    const shell = xiaomi ? '&shell=xiaomi' : '';
+    let html = fs.readFileSync(path.join(here, 'execution.html'), 'utf8')
+      .replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?v=${encodeURIComponent(version)}&theme=${theme}${shell}"`);
+    if (xiaomi && theme !== 'dark') {
+      // 小米外壳会把浅色 theme-color 压暗成灰色：浅色不声明主题色，交给外壳默认白色兜底。
+      return html
+        .replace(/<meta name="theme-color" content="#FFFFFF">\r?\n?/, '')
+        .replace(/<meta name="android-navigation-bar-color" content="#FFFFFF">\r?\n?/, '');
+    }
+    return html
       .replace('<meta name="theme-color" content="#FFFFFF">', `<meta name="theme-color" content="${colors.themeColor}">`)
       .replace('<meta name="android-navigation-bar-color" content="#FFFFFF">', `<meta name="android-navigation-bar-color" content="${colors.navColor}">`);
   };
 
-  // Xiaomi's browser PWA shell ignores light theme_color (it dims it ~40% and
-  // keeps white status icons, leaving a grey bar) and never colors the bottom
-  // navigation bar. Serving that shell a fullscreen manifest hides both system
-  // bars so the page paints its own light/dark theme edge to edge; other
-  // browsers keep standalone with dynamic theme_color.
-  const isXiaomiBrowser = (req) => /XiaoMi\/MiuiBrowser|MiuiBrowser|MIBrowser/i.test(String(req.headers['user-agent'] || ''));
-
-  const themedManifest = (theme = 'light', req = null) => {
+  const themedManifest = (theme = 'light', req = null, url = null) => {
     const colors = PWA_THEME[theme] || PWA_THEME.light;
     const base = JSON.parse(fs.readFileSync(path.join(here, 'pwa/manifest.webmanifest'), 'utf8'));
     const manifest = {...base, theme_color: colors.themeColor, background_color: colors.backgroundColor};
-    if (req && isXiaomiBrowser(req)) {
+    const xiaomi = Boolean(req || url) && isXiaomiBrowser(req, url);
+    if (xiaomi) {
       manifest.display = 'fullscreen';
       manifest.display_override = ['fullscreen'];
+      if (theme !== 'dark') delete manifest.theme_color;
     }
+    if (log && req) log(`manifest: display=${manifest.display} theme=${theme} xiaomi=${xiaomi} ua=${String(req.headers['user-agent'] || '').slice(0, 120)}`);
     return `${JSON.stringify(manifest, null, 2)}\n`;
   };
 
@@ -726,7 +744,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
       }
 
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html' || url.pathname === '/execution.html' || url.pathname === '/execution')) {
-        const html = pageHtml(requestedTheme(req, url));
+        const html = pageHtml(requestedTheme(req, url), isXiaomiBrowser(req, url));
         res.writeHead(200, {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
@@ -741,7 +759,7 @@ export function createExecutionServer({port = DEFAULT_PORT, host = DEFAULT_HOST,
       const asset = ASSETS.get(url.pathname);
       if (req.method === 'GET' && asset) {
         if (asset.file === 'pwa/manifest.webmanifest') {
-          return sendText(res, 200, themedManifest(requestedTheme(req, url), req), asset.type);
+          return sendText(res, 200, themedManifest(requestedTheme(req, url), req, url), asset.type);
         }
         return sendText(res, 200, fs.readFileSync(path.join(here, asset.file)), asset.type);
       }

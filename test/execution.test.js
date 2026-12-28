@@ -643,15 +643,36 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(JSON.parse(darkQueryManifest.body).theme_color, '#191C24');
   assert.equal(JSON.parse(darkQueryManifest.body).background_color, '#101217');
   // Xiaomi's browser shell dims light theme colors and never colors the bottom
-  // bar, so it gets a fullscreen manifest; other browsers stay standalone.
+  // bar: it gets a fullscreen manifest and omits theme_color in light mode
+  // (shell default white fallback); dark keeps the dark theme_color.
+  const xiaomiUa = 'Mozilla/5.0 (Linux; Android 15; 23127PN0CC) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/109.0.0.0 Mobile Safari/537.36 XiaoMi/MiuiBrowser/18.3.391120';
   const xiaomiManifest = await request(port, {
     path: `/manifest.webmanifest?v=${appVersion}&theme=light`,
-    headers: {'user-agent': 'Mozilla/5.0 (Linux; Android 15; 23127PN0CC) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/109.0.0.0 Mobile Safari/537.36 XiaoMi/MiuiBrowser/18.3.391120'}
+    headers: {'user-agent': xiaomiUa}
   });
   const xiaomiApp = JSON.parse(xiaomiManifest.body);
   assert.equal(xiaomiApp.display, 'fullscreen');
   assert.deepEqual(xiaomiApp.display_override, ['fullscreen']);
-  assert.equal(xiaomiApp.theme_color, '#FFFFFF');
+  assert.equal(Object.hasOwn(xiaomiApp, 'theme_color'), false, 'Xiaomi light manifest omits theme_color for the default white fallback');
+  assert.equal(xiaomiApp.background_color, '#F1F4F9');
+  const xiaomiDarkManifest = await request(port, {
+    path: `/manifest.webmanifest?v=${appVersion}&theme=dark`,
+    headers: {'user-agent': xiaomiUa}
+  });
+  const xiaomiDarkApp = JSON.parse(xiaomiDarkManifest.body);
+  assert.equal(xiaomiDarkApp.display, 'fullscreen');
+  assert.equal(xiaomiDarkApp.theme_color, '#191C24');
+  const shellManifest = await request(port, {path: `/manifest.webmanifest?v=${appVersion}&theme=light&shell=xiaomi`});
+  const shellApp = JSON.parse(shellManifest.body);
+  assert.equal(shellApp.display, 'fullscreen', 'shell=xiaomi marker works without the Xiaomi UA');
+  assert.equal(Object.hasOwn(shellApp, 'theme_color'), false);
+  const xiaomiPage = await request(port, {path: '/', headers: {'user-agent': xiaomiUa}});
+  assert.doesNotMatch(xiaomiPage.body, /name="theme-color"/);
+  assert.doesNotMatch(xiaomiPage.body, /name="android-navigation-bar-color"/);
+  assert.match(xiaomiPage.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}&theme=light&shell=xiaomi"`));
+  const xiaomiDarkPage = await request(port, {path: '/?theme=dark', headers: {'user-agent': xiaomiUa}});
+  assert.match(xiaomiDarkPage.body, /<meta name="theme-color" content="#191C24">/);
+  assert.match(xiaomiDarkPage.body, /&theme=dark&shell=xiaomi"/);
   const chromeManifest = await request(port, {
     path: `/manifest.webmanifest?v=${appVersion}&theme=dark`,
     headers: {'user-agent': 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'}
@@ -1952,10 +1973,12 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /THEME_STORAGE/);
   assert.match(script, /THEME_BAR_COLORS = \{ light: '#FFFFFF', dark: '#191C24' \}/);
   assert.match(script, /THEME_NAV_COLORS = \{ light: '#FFFFFF', dark: '#101217' \}/);
-  assert.match(script, /querySelector\('meta\[name="theme-color"\]'\)/);
-  assert.match(script, /querySelector\('meta\[name="android-navigation-bar-color"\]'\)/);
+  assert.match(script, /XIAOMI_SHELL = \/XiaoMi/);
+  assert.match(script, /function applyThemeMeta\(name, content\)/);
+  assert.match(script, /applyThemeMeta\('theme-color', null\)/);
   assert.match(script, /querySelector\('link\[rel="manifest"\]'\)/);
   assert.match(script, /manifestUrl\.searchParams\.set\('theme', theme\)/);
+  assert.match(script, /manifestUrl\.searchParams\.set\('shell', 'xiaomi'\)/);
   assert.match(script, /function currentTheme/);
   assert.match(script, /function toggleTheme/);
   assert.match(script, /querySelectorAll\('\.cx-theme-toggle'\)/);
