@@ -4922,7 +4922,8 @@
     const activeAll = data.active || [];
     const active = isSessionFiltering() ? activeAll.filter((s) => sessionMatchesView(s, {project: {name: s.projectName || '', path: ''}})) : activeAll;
     const activeSection = $('activeList')?.closest('.cx-active');
-    if (activeSection) activeSection.hidden = state.sessionStatusFilter === 'completed' || (isSessionFiltering() && !active.length);
+    // 无活跃会话（或处于「已完成」筛选）时整栏隐藏，有活跃会话时动态显示
+    if (activeSection) activeSection.hidden = !active.length || state.sessionStatusFilter === 'completed';
     $('activeCount').textContent = active.length ? String(active.length) : '';
     const list = $('activeList');
     const key = JSON.stringify({
@@ -4934,10 +4935,7 @@
     if (key === state.activeKey) return;
     state.activeKey = key;
     list.textContent = '';
-    if (!active.length) {
-      list.append(el('p', 'cx-active-empty', '暂无正在工作的会话'));
-      return;
-    }
+    if (!active.length) return;
     const nowMs = Date.now() + state.clockOffset;
     for (const session of active) {
       const item = document.createElement('button');

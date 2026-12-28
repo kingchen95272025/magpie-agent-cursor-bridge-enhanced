@@ -212,7 +212,6 @@ body.cx-sidebar-resizing, body.cx-sidebar-resizing * { cursor: col-resize !impor
 .cx-active-top .cx-dot { margin-top: 0; }
 .cx-active-name { font-size: 12.5px; font-weight: 600; line-height: 1.42; color: var(--cx-fg); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .cx-active-meta { font-size: 11px; color: var(--cx-muted); padding-left: 13px; }
-.cx-active-empty { margin: 0; padding: 4px 4px 2px; font-size: 11px; color: var(--muted-2); }
 
 /* 项目 → 会话树 */
 .cx-project { border-radius: 12px; position: relative; }
@@ -1395,7 +1394,7 @@ body.cx-fullscreen-open { overflow: hidden; }
 .cx-brand-sub { font-size: 11px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cx-side-head-actions { width: 100%; justify-content: flex-start; gap: 6px; }
 
-.cx-side-search-wrap { flex-shrink: 0; padding: 0 14px 10px; }
+.cx-side-search-wrap { flex-shrink: 0; padding: 2px 14px 10px; }
 .cx-side-search-wrap .cx-side-search-input { height: 38px; background: var(--card-2); border: 1px solid transparent; }
 .cx-side-filter { padding: 0 14px 8px; }
 .cx-side-section-row { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 6px 16px 4px; }
@@ -1497,7 +1496,7 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-collapse-all { order: 6; }
   .cx-follow { order: 7; }
   .cx-side-display-toggle { order: 8; }
-  .cx-side-search-wrap { padding: 2px 14px 10px; }
+  .cx-side-search-wrap { padding: 10px 14px 10px; }
   .cx-side-search-wrap .cx-side-search-input { height: 44px; font-size: 16px; background: var(--cx-card); border: 1px solid var(--line); box-shadow: var(--sh-card); border-radius: 14px; }
   .cx-new-session-wrap { padding: 0 14px 10px; }
   .cx-new-session-btn { height: 46px; font-size: 15px; }

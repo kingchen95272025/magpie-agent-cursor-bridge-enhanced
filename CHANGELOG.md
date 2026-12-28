@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.55（引擎 0.2.72 不变：左侧栏活跃会话栏无会话时整栏隐藏 + 会话搜索栏上下外边距对齐）
+
+- **现象**：① 远程控制页左侧会话管理栏在无活跃会话时仍显示「活跃会话 / 暂无正在工作的会话」，占用纵向空间；② 会话搜索栏上外边距偏小（移动端紧贴玻璃头部下沿 2px），与下外边距（10px）不一致。
+- **修复**：
+  - **活跃会话栏动态显隐（`control/execution-ui.js`）**：`renderActiveSessions` 改为 `activeSection.hidden = !active.length || state.sessionStatusFilter === 'completed'`（无活跃会话或筛选「已完成」时整栏隐藏，有活跃会话时动态显示，计数与卡片照常）；删除空态文案「暂无正在工作的会话」及列表清空逻辑。
+  - **初始防闪烁（`control/execution.html`）**：`<section class="cx-active" aria-label="活跃会话" hidden>` 默认隐藏，首帧渲染后由脚本按数据显隐。
+  - **清理样式（`control/execution.css`）**：移除不再使用的 `.cx-active-empty` 样式。
+  - **搜索栏上下外边距一致（`control/execution.css`）**：桌面 `.cx-side-search-wrap` 上内边距 `0 → 2px`（与头部 10px 相加为 12px，匹配下边距 10px + 新建会话区 2px）；移动端 `.cx-side-search-wrap` 改为 `padding: 10px 14px 10px`（上外边距与下外边距同为 10px）。
+- **验证**：`test/execution.test.js` 29/29（页面 `.cx-active` 初始 `hidden`、`activeSection.hidden = !active.length || ...` 断言、空态文案与 `.cx-active-empty` 不再出现、搜索栏上下内边距断言）；全量 `node --test test/*.test.js` 659 项 630 通过、29 平台跳过、0 失败。
+- 版本号升至 0.3.55（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.54（引擎 0.2.72 不变：跳转按钮默认会话右下角，位置仅本机保存不再跨设备同步）
 
 - **现象**：远程控制页 ↑/↓ 跳转按钮组显示在侧栏右侧中部，而不是默认的会话右下角——其它设备拖动过的位置经服务端设置同步到了当前设备，且位置会跨设备互相覆盖。

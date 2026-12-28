@@ -1901,6 +1901,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="jumpLatest"/);
   assert.match(page, /id="activeList"/);
   assert.match(page, /id="activeCount"/);
+  assert.match(page, /<section class="cx-active" aria-label="活跃会话" hidden>/);
   assert.match(page, /id="sidebarToggle"/);
   assert.doesNotMatch(page, /id="backToList"/);
   assert.match(page, /id="crumbMode"/);
@@ -1929,6 +1930,10 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /api\/execution\/sessions/);
   assert.match(script, /loadMoreSessions/);
   assert.match(script, /renderActiveSessions/);
+  // 活跃会话栏：无活跃会话（或已完成筛选）整栏隐藏，有活跃会话动态显示
+  assert.match(script, /activeSection\.hidden = !active\.length \|\| state\.sessionStatusFilter === 'completed'/);
+  assert.doesNotMatch(script, /暂无正在工作的会话/);
+  assert.doesNotMatch(script, /cx-active-empty/);
   assert.match(script, /const PROJECT_PAGE_SIZE = 5;/);
   assert.match(script, /function initLocationState/);
   assert.match(script, /badge\.textContent = subagent \? '子代理' : '主代理'/);
@@ -2204,6 +2209,9 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-composer \{ position: fixed;/);
   assert.match(css, /\.cx-jump \{\n  display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px;/);
   assert.match(css, /\.cx-jump-stack \{ position: fixed; right: 20px; bottom: var\(--cx-jump-bottom, 22px\);/);
+  // 会话搜索栏上外边距与下外边距一致（桌面 2px+头部 10px=12px；移动端 10px）
+  assert.match(css, /\.cx-side-search-wrap \{ flex-shrink: 0; padding: 2px 14px 10px; \}/);
+  assert.match(css, /\.cx-side-search-wrap \{ padding: 10px 14px 10px; \}/);
   assert.match(css, /\.cx-composer-fold \{/);
   assert.match(css, /\.cx-queue-panel \{/);
   assert.match(css, /\.cx-queue-item \{/);
