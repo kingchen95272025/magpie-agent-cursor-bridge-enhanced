@@ -43,6 +43,7 @@ import {
   isInlineTextCandidate,
   createUploadStore
 } from './execution-uploads.js';
+import {createGitService} from './execution-git.js';
 import {version} from '../version.js';
 
 // Standalone HTTP service for the 执行过程（实时） page.
@@ -449,6 +450,87 @@ export function listWorkspaceEntries(workspace, query = '', {limit = WORKSPACE_L
   };
 }
 
+const WORKSPACE_TREE_LIMIT = 1000;
+
+// Directory argument for the file tree: same lexical rules as the git path
+// validation (no absolute paths, no `..`, no `.git` segments) but directories
+// are allowed and the empty string means the workspace root.
+export function normalizeTreeDir(value) {
+  let raw = String(value ?? '').trim();
+  if (!raw) return '';
+  raw = raw.replace(/\\/g, '/');
+  if (raw.length > 1024) throw filePreviewError(400, '目录路径过长');
+  if (raw.includes('\0') || /[\u0000-\u001f\u007f]/.test(raw)) throw filePreviewError(400, '目录路径无效');
+  if (raw.startsWith('/') || /^[A-Za-z]:/.test(raw)) throw filePreviewError(403, '路径越界');
+  if (raw.startsWith('-') || raw.startsWith(':')) throw filePreviewError(400, '目录路径无效');
+  const out = [];
+  for (const segment of raw.split('/')) {
+    if (!segment || segment === '.') continue;
+    if (segment === '..') throw filePreviewError(403, '路径越界');
+    if (segment === '.git') throw filePreviewError(403, '不允许访问 .git 目录');
+    out.push(segment);
+  }
+  return out.join('/');
+}
+
+// One directory level for the 文件 panel: async readdir, dirs first, symlinks
+// are reported but never followed, `.git` (dir or worktree pointer file) is
+// skipped, and the listing is capped so huge directories stay responsive.
+export async function readWorkspaceTree(workspace, dir = '', {limit = WORKSPACE_TREE_LIMIT} = {}) {
+  const rawWorkspace = String(workspace || '').trim();
+  if (!rawWorkspace) throw filePreviewError(404, '未找到会话工作区');
+  let workspaceReal;
+  try {
+    workspaceReal = fs.realpathSync(rawWorkspace);
+    if (!fs.statSync(workspaceReal).isDirectory()) throw new Error('not a directory');
+  } catch {
+    throw filePreviewError(404, '工作区目录不存在');
+  }
+  const cleanDir = normalizeTreeDir(dir);
+  const candidate = cleanDir ? path.join(workspaceReal, ...cleanDir.split('/')) : workspaceReal;
+  let targetReal;
+  try {
+    targetReal = fs.realpathSync(candidate);
+  } catch {
+    throw filePreviewError(404, '目录不存在');
+  }
+  if (!(targetReal === workspaceReal || targetReal.startsWith(workspaceReal + path.sep))) {
+    throw filePreviewError(403, '仅支持查看当前工作区内的目录');
+  }
+  let stat;
+  try { stat = fs.statSync(targetReal); } catch { throw filePreviewError(404, '目录不存在'); }
+  if (!stat.isDirectory()) throw filePreviewError(400, '不是目录');
+  let dirents;
+  try {
+    dirents = await fs.promises.readdir(targetReal, {withFileTypes: true});
+  } catch (error) {
+    throw filePreviewError(500, `读取目录失败：${error?.message || error}`);
+  }
+  const max = Math.max(1, Math.min(WORKSPACE_TREE_LIMIT, Number(limit) || WORKSPACE_TREE_LIMIT));
+  const entries = [];
+  let truncated = false;
+  for (const dirent of dirents) {
+    if (dirent.name === '.git') continue;
+    if (entries.length >= max) { truncated = true; break; }
+    const rel = cleanDir ? `${cleanDir}/${dirent.name}` : dirent.name;
+    if (dirent.isSymbolicLink()) {
+      entries.push({name: dirent.name, path: rel, type: 'symlink'});
+    } else if (dirent.isDirectory()) {
+      entries.push({name: dirent.name, path: rel, type: 'dir'});
+    } else if (dirent.isFile()) {
+      let size = null;
+      try { size = (await fs.promises.stat(path.join(targetReal, dirent.name))).size; } catch { /* keep null */ }
+      entries.push({name: dirent.name, path: rel, type: 'file', size});
+    }
+  }
+  entries.sort((a, b) => {
+    const aDir = a.type === 'dir' ? 0 : 1;
+    const bDir = b.type === 'dir' ? 0 : 1;
+    return (aDir - bDir) || a.name.localeCompare(b.name);
+  });
+  return {workspace: workspaceReal, dir: cleanDir, entries, truncated};
+}
+
 function sendJson(res, status, body) {
   const headers = {
     'content-type': 'application/json; charset=utf-8',
@@ -599,6 +681,9 @@ export function createExecutionServer({
   agentHostKeepalive = false,
   newSessionWaitMs = 3000,
   authFailureDelayMs = 100,
+  gitRunner = null,
+  ghRunner = null,
+  workspaceRateLimits = null,
   streamHeartbeatMs = 25000,
   streamQueuePollMs = 2000,
   streamWatchDebounceMs = 250,
@@ -646,6 +731,11 @@ export function createExecutionServer({
     try { uploads.cleanup(); } catch (error) { log(`upload cleanup failed: ${error?.message || error}`); }
   }, 60 * 60 * 1000);
   try { uploadCleanupTimer.unref?.(); } catch { /* older runtime */ }
+
+  // Workspace panel (git status/diff/mutations + file tree + PR checks) shares
+  // the existing auth/origin/token guards; command execution lives in
+  // control/execution-git.js so it can be unit-tested with injected runners.
+  const git = createGitService({gitRunner, ghRunner, now, log});
 
   function normalizeAttachmentIds(raw) {
     if (raw === undefined || raw === null) return {ids: []};
@@ -2139,6 +2229,95 @@ export function createExecutionServer({
 
   const clearAuthFailures = (client) => authBuckets.delete(client);
 
+  // ---------- workspace panel helpers (git routes + file tree) ----------
+  // The existing auth flow only throttles failed logins; the new workspace
+  // routes add a simple per-client sliding window (writes 60/min, reads 180/min)
+  // so a phone stuck in a retry loop cannot spawn unbounded git processes.
+  const WORKSPACE_WRITE_RATE_LIMIT = Math.max(1, Number(workspaceRateLimits?.write) || 60);
+  const WORKSPACE_READ_RATE_LIMIT = Math.max(1, Number(workspaceRateLimits?.read) || 180);
+  const WORKSPACE_RATE_WINDOW_MS = 60 * 1000;
+  const workspaceRateBuckets = new Map();
+
+  function rateLimitAllow(kind, client) {
+    const limit = kind === 'write' ? WORKSPACE_WRITE_RATE_LIMIT : WORKSPACE_READ_RATE_LIMIT;
+    const key = `${kind}:${client || 'unknown'}`;
+    const stamp = now();
+    const list = (workspaceRateBuckets.get(key) || []).filter((at) => stamp - at < WORKSPACE_RATE_WINDOW_MS);
+    if (list.length >= limit) {
+      workspaceRateBuckets.set(key, list);
+      return {ok: false, retryAfter: Math.max(1, Math.ceil((WORKSPACE_RATE_WINDOW_MS - (stamp - list[0])) / 1000))};
+    }
+    list.push(stamp);
+    workspaceRateBuckets.set(key, list);
+    if (workspaceRateBuckets.size > 2000) {
+      for (const [bucketKey, stamps] of workspaceRateBuckets) {
+        if (workspaceRateBuckets.size <= 1000) break;
+        if (!stamps.length || stamp - stamps[stamps.length - 1] >= WORKSPACE_RATE_WINDOW_MS) workspaceRateBuckets.delete(bucketKey);
+      }
+    }
+    return {ok: true};
+  }
+
+  function enforceWorkspaceRate(res, kind, req, hostHeader, access) {
+    const verdict = rateLimitAllow(kind, authClientId(req, hostHeader, access));
+    if (verdict.ok) return true;
+    res.setHeader('retry-after', String(verdict.retryAfter));
+    sendJson(res, 429, {ok: false, code: 'rate_limited', error: '请求过于频繁，请稍后再试'});
+    return false;
+  }
+
+  function workspaceRouteError(message, statusCode, code) {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    error.code = code;
+    return error;
+  }
+
+  async function resolveGitWorkspace(conversation) {
+    const id = String(conversation || '').trim();
+    if (!CONVERSATION_ID.test(id)) throw workspaceRouteError('会话 ID 无效', 400, 'invalid_request');
+    let workspace = '';
+    try { workspace = await readExecutionWorkspace(database, id); } catch { workspace = ''; }
+    if (!workspace) throw workspaceRouteError('未找到会话工作区', 404, 'workspace_not_found');
+    try {
+      const real = fs.realpathSync(workspace);
+      if (!fs.statSync(real).isDirectory()) throw new Error('not a directory');
+      return real;
+    } catch {
+      throw workspaceRouteError('工作区目录不存在', 404, 'workspace_not_found');
+    }
+  }
+
+  async function sendGitRouteError(res, error, workspace = '') {
+    const statusCode = Number(error?.statusCode) || 500;
+    const payload = {ok: false, error: String(error?.message || error)};
+    if (typeof error?.code === 'string' && error.code) payload.code = error.code;
+    if (workspace && statusCode >= 409) {
+      try { payload.status = await git.status(workspace); } catch { /* best effort */ }
+    }
+    return sendJson(res, statusCode, payload);
+  }
+
+  async function readWorkspaceJsonBody(req) {
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (contentType !== 'application/json') throw workspaceRouteError('请求格式无效：需要 application/json', 415, 'unsupported_media_type');
+    return readJsonBody(req);
+  }
+
+  async function workspaceTreePayload(workspace, dir) {
+    const tree = await readWorkspaceTree(workspace, dir);
+    if (tree.entries.length) {
+      try {
+        const ignored = await git.ignored(workspace, tree.entries.map((entry) => entry.path));
+        const ignoredSet = new Set(ignored);
+        for (const entry of tree.entries) entry.ignored = ignoredSet.has(entry.path);
+      } catch {
+        for (const entry of tree.entries) entry.ignored = false;
+      }
+    }
+    return tree;
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${urlHost(host)}:${ownPort}`);
@@ -2781,6 +2960,126 @@ export function createExecutionServer({
         } catch (error) {
           const status = Number(error?.statusCode) || 500;
           return sendJson(res, status, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      // ---------- workspace panel: file tree + git routes (all behind /api auth guard) ----------
+      if (req.method === 'GET' && url.pathname === '/api/execution/workspace/tree') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const dir = url.searchParams.get('dir') || '';
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const tree = await workspaceTreePayload(workspace, dir);
+          return sendJson(res, 200, {ok: true, ...tree});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/status') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const snapshot = await git.status(workspace);
+          return sendJson(res, 200, {ok: true, ...snapshot});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/diff') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const filePath = String(url.searchParams.get('path') || '');
+        const scope = String(url.searchParams.get('scope') || 'unstaged');
+        const commit = String(url.searchParams.get('commit') || '');
+        const origPath = String(url.searchParams.get('origPath') || '');
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.diff(workspace, {path: filePath, scope, commit, origPath});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/log') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.log(workspace, {limit: url.searchParams.get('limit'), skip: url.searchParams.get('skip')});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/commit') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const sha = String(url.searchParams.get('sha') || '');
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.commitDetail(workspace, {sha});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/branches') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.branches(workspace);
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/pr') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const fresh = url.searchParams.get('fresh') === '1';
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.pr(workspace, {fresh});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      const gitWriteMatch = /^\/api\/execution\/git\/(stage|unstage|discard|commit|push|pull|sync|checkout|fetch)$/.exec(url.pathname);
+      if (req.method === 'POST' && gitWriteMatch) {
+        const action = gitWriteMatch[1];
+        if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendGitRouteError(res, error); }
+        const conversation = String(body.conversation || '').trim();
+        let workspace = '';
+        try {
+          workspace = await resolveGitWorkspace(conversation);
+          let result;
+          if (action === 'stage') result = await git.stage(workspace, {paths: body.paths, all: body.all === true});
+          else if (action === 'unstage') result = await git.unstage(workspace, {paths: body.paths, all: body.all === true});
+          else if (action === 'discard') result = await git.discard(workspace, {paths: body.paths});
+          else if (action === 'commit') result = await git.commit(workspace, {message: body.message});
+          else if (action === 'push') result = await git.push(workspace);
+          else if (action === 'pull') result = await git.pull(workspace);
+          else if (action === 'sync') result = await git.sync(workspace);
+          else if (action === 'checkout') result = await git.checkout(workspace, {branch: body.branch});
+          else result = await git.fetch(workspace);
+          log(`workspace git ${action} ok conversation=${conversation}${body.branch ? ` branch=${String(body.branch).slice(0, 80)}` : ''}${Array.isArray(body.paths) ? ` paths=${body.paths.length}` : ''}`);
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          log(`workspace git ${action} failed conversation=${conversation} code=${error?.code || ''}`);
+          return sendGitRouteError(res, error, workspace);
         }
       }
 

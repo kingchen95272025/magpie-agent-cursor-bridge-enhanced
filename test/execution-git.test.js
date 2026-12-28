@@ -1,0 +1,693 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {
+  createGitService,
+  createProcessRunner,
+  parsePorcelainV2Status,
+  parseNumstatZ,
+  parseNameStatusZ,
+  normalizeStatusCheckRollup,
+  normalizeDisplayPath,
+  gitEnv,
+  ghEnv
+} from '../control/execution-git.js';
+
+let hasGit = true;
+try { execFileSync('git', ['--version'], {stdio: 'ignore'}); } catch { hasGit = false; }
+const SKIP = hasGit ? false : '需要 git 可执行文件';
+const IS_WIN = process.platform === 'win32';
+const NULL_DEVICE = IS_WIN ? 'NUL' : '/dev/null';
+const BASE_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: NULL_DEVICE,
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_TERMINAL_PROMPT: '0',
+  GIT_AUTHOR_NAME: 'T',
+  GIT_AUTHOR_EMAIL: 't@t.io',
+  GIT_COMMITTER_NAME: 'T',
+  GIT_COMMITTER_EMAIL: 't@t.io'
+};
+
+function gitIn(cwd, args, {allowFailure = false} = {}) {
+  try {
+    return execFileSync('git', ['-C', cwd, ...args], {encoding: 'utf8', env: BASE_ENV, stdio: ['ignore', 'pipe', 'pipe']}).trim();
+  } catch (error) {
+    if (allowFailure) return '';
+    throw new Error(`git ${args.join(' ')} failed: ${error.stderr || error.message}`);
+  }
+}
+
+function tempDir(t, prefix = 'exec-git-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  return dir;
+}
+
+function initRepo(dir) {
+  fs.mkdirSync(dir, {recursive: true});
+  gitIn(dir, ['init', '-q', '-b', 'main']);
+  gitIn(dir, ['config', 'user.email', 't@t.io']);
+  gitIn(dir, ['config', 'user.name', 'T']);
+  gitIn(dir, ['config', 'commit.gpgsign', 'false']);
+  gitIn(dir, ['config', 'core.autocrlf', 'false']);
+  return dir;
+}
+
+function commitAll(dir, message = 'commit') {
+  gitIn(dir, ['add', '-A']);
+  gitIn(dir, ['commit', '-q', '--no-verify', '-m', message]);
+}
+
+function writeFile(file, content) {
+  fs.mkdirSync(path.dirname(file), {recursive: true});
+  fs.writeFileSync(file, content);
+}
+
+async function expectCode(promise, code, statusCode) {
+  await assert.rejects(promise, (error) => {
+    assert.equal(error.code, code, `expected code ${code}, got ${error.code}: ${error.message}`);
+    if (statusCode !== undefined) assert.equal(error.statusCode, statusCode);
+    return true;
+  });
+}
+
+function makeRepo(t) {
+  const root = tempDir(t);
+  const repo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(repo, 'base.txt'), 'base\n');
+  commitAll(repo, 'base');
+  return {root, repo};
+}
+
+function makeSvc(extra = {}) {
+  return createGitService({log: () => {}, statusCacheMs: 0, ...extra});
+}
+
+test('status reports clean, untracked, modified and staged files', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  let status = await svc.status(repo);
+  assert.equal(status.repo.branch, 'main');
+  assert.equal(status.repo.detached, false);
+  assert.equal(status.repo.unborn, false);
+  assert.equal(status.repo.state, 'unpublished');
+  assert.equal(status.totals.unstaged, 0);
+  assert.equal(status.totals.staged, 0);
+
+  writeFile(path.join(repo, 'new.txt'), 'one\ntwo\n');
+  writeFile(path.join(repo, 'base.txt'), 'base\nchanged\n');
+  status = await svc.status(repo);
+  const untracked = status.files.unstaged.find((item) => item.path === 'new.txt');
+  assert.ok(untracked);
+  assert.equal(untracked.status, 'U');
+  assert.equal(untracked.untracked, true);
+  assert.equal(untracked.additions, 2);
+  assert.equal(untracked.deletions, 0);
+  const modified = status.files.unstaged.find((item) => item.path === 'base.txt');
+  assert.ok(modified);
+  assert.equal(modified.status, 'M');
+  assert.equal(modified.untracked, false);
+  assert.equal(modified.additions, 1);
+  assert.equal(modified.deletions, 0);
+  assert.equal(status.totals.unstaged, 2);
+
+  gitIn(repo, ['add', 'new.txt']);
+  status = await svc.status(repo);
+  assert.equal(status.files.staged.length, 1);
+  assert.equal(status.files.staged[0].path, 'new.txt');
+  assert.equal(status.files.staged[0].status, 'A');
+  assert.equal(status.files.unstaged.some((item) => item.path === 'new.txt'), false);
+});
+
+test('status handles an unborn repository and the first commit', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const repo = initRepo(path.join(root, 'empty'));
+  writeFile(path.join(repo, 'first.txt'), 'hello\n');
+  const svc = makeSvc();
+  let status = await svc.status(repo);
+  assert.equal(status.repo.unborn, true);
+  assert.equal(status.repo.state, 'unborn');
+  assert.equal(status.repo.head, '');
+  assert.equal((await svc.log(repo)).commits.length, 0);
+  const staged = await svc.stage(repo, {all: true});
+  assert.equal(staged.status.files.staged[0].status, 'A');
+  const unstaged = await svc.unstage(repo, {all: true});
+  assert.equal(unstaged.status.files.staged.length, 0);
+  await svc.stage(repo, {paths: ['first.txt']});
+  const committed = await svc.commit(repo, {message: 'first'});
+  assert.equal(committed.status.repo.unborn, false);
+  assert.equal(committed.commit.subject, 'first');
+  assert.ok(/^[0-9a-f]{7,}$/.test(committed.commit.sha));
+});
+
+test('staged rename exposes origPath and diff returns before/after', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  gitIn(repo, ['mv', 'base.txt', 'renamed.txt']);
+  const svc = makeSvc();
+  const status = await svc.status(repo);
+  const staged = status.files.staged.find((item) => item.path === 'renamed.txt');
+  assert.ok(staged);
+  assert.equal(staged.status, 'R');
+  assert.equal(staged.origPath, 'base.txt');
+  const diff = await svc.diff(repo, {path: 'renamed.txt', scope: 'staged', origPath: 'base.txt'});
+  assert.equal(diff.origPath, 'base.txt');
+  assert.equal(diff.before, 'base\n');
+  assert.equal(diff.after, 'base\n');
+  await expectCode(svc.diff(repo, {path: 'renamed.txt', scope: 'staged', origPath: 'wrong.txt'}), 'invalid_request', 400);
+  const unstaged = await svc.unstage(repo, {paths: ['renamed.txt'], origPath: 'base.txt'});
+  assert.equal(unstaged.status.files.staged.length, 0);
+});
+
+test('diff: unstaged, staged, untracked and commit scopes', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  writeFile(path.join(repo, 'base.txt'), 'base\nwork\n');
+  let diff = await svc.diff(repo, {path: 'base.txt', scope: 'unstaged'});
+  assert.equal(diff.before, 'base\n');
+  assert.equal(diff.after, 'base\nwork\n');
+  assert.equal(diff.binary, false);
+
+  await svc.stage(repo, {paths: ['base.txt']});
+  diff = await svc.diff(repo, {path: 'base.txt', scope: 'staged'});
+  assert.equal(diff.before, 'base\n');
+  assert.equal(diff.after, 'base\nwork\n');
+
+  writeFile(path.join(repo, 'fresh.txt'), 'x\ny\n');
+  diff = await svc.diff(repo, {path: 'fresh.txt', scope: 'untracked'});
+  assert.equal(diff.before, '');
+  assert.equal(diff.after, 'x\ny\n');
+
+  await svc.commit(repo, {message: 'update'});
+  const head = gitIn(repo, ['rev-parse', 'HEAD']);
+  diff = await svc.diff(repo, {path: 'base.txt', scope: 'commit', commit: head});
+  assert.equal(diff.before, 'base\n');
+  assert.equal(diff.after, 'base\nwork\n');
+  await expectCode(svc.diff(repo, {path: 'base.txt', scope: 'bogus'}), 'invalid_request', 400);
+});
+
+test('diff: binary files and bounded truncation of large blobs', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  fs.writeFileSync(path.join(repo, 'data.bin'), Buffer.from([0x00, 0x01, 0x02, 0x41, 0x42]));
+  let diff = await svc.diff(repo, {path: 'data.bin', scope: 'untracked'});
+  assert.equal(diff.binary, true);
+  assert.equal(diff.before, '');
+  assert.equal(diff.after, '');
+
+  const big = 'a'.repeat(3 * 1024 * 1024);
+  writeFile(path.join(repo, 'big.txt'), big);
+  await svc.stage(repo, {paths: ['big.txt']});
+  diff = await svc.diff(repo, {path: 'big.txt', scope: 'staged'});
+  assert.equal(diff.truncated, true);
+  assert.equal(diff.after.length, 128 * 1024);
+  assert.equal(diff.note.includes('128 KiB'), true);
+  await svc.unstage(repo, {paths: ['big.txt']});
+});
+
+test('stage/unstage accept bracketed filenames like Next.js [id] routes', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  writeFile(path.join(repo, 'app', '[id]', 'page.tsx'), 'export default 1;\n');
+  let status = await svc.status(repo);
+  assert.ok(status.files.unstaged.some((item) => item.path === 'app/[id]/page.tsx'));
+  const diff = await svc.diff(repo, {path: 'app/[id]/page.tsx', scope: 'untracked'});
+  assert.equal(diff.after, 'export default 1;\n');
+  const staged = await svc.stage(repo, {paths: ['app/[id]/page.tsx']});
+  assert.equal(staged.status.files.staged[0].path, 'app/[id]/page.tsx');
+  const unstaged = await svc.unstage(repo, {paths: ['app/[id]/page.tsx']});
+  assert.equal(unstaged.status.files.staged.length, 0);
+});
+
+test('discard: restores tracked changes, deletes untracked files, enforces whitelist', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  writeFile(path.join(repo, 'base.txt'), 'changed\n');
+  writeFile(path.join(repo, 'extra.txt'), 'extra\n');
+  writeFile(path.join(repo, 'staged.txt'), 'staged\n');
+  await svc.stage(repo, {paths: ['staged.txt']});
+  writeFile(path.join(repo, 'multi.txt'), 'v1\n');
+  await svc.stage(repo, {paths: ['multi.txt']});
+  writeFile(path.join(repo, 'multi.txt'), 'v2\n');
+
+  await expectCode(svc.discard(repo, {paths: ['.git/config']}), 'path_outside_workspace', 403);
+  await expectCode(svc.discard(repo, {paths: ['staged.txt']}), 'path_not_in_status', 409);
+  await expectCode(svc.discard(repo, {paths: ['missing.txt']}), 'path_not_in_status', 409);
+  await expectCode(svc.discard(repo, {paths: ['../outside.txt']}), 'path_outside_workspace', 403);
+
+  let result = await svc.discard(repo, {paths: ['base.txt', 'extra.txt', 'multi.txt']});
+  assert.equal(fs.readFileSync(path.join(repo, 'base.txt'), 'utf8'), 'base\n');
+  assert.equal(fs.existsSync(path.join(repo, 'extra.txt')), false);
+  assert.equal(fs.readFileSync(path.join(repo, 'multi.txt'), 'utf8'), 'v1\n');
+  const multiStaged = result.status.files.staged.find((item) => item.path === 'multi.txt');
+  assert.ok(multiStaged);
+  assert.equal(result.status.files.unstaged.some((item) => item.path === 'multi.txt'), false);
+
+  // A tracked file deleted in the worktree can be restored from the index.
+  fs.rmSync(path.join(repo, 'base.txt'));
+  result = await svc.discard(repo, {paths: ['base.txt']});
+  assert.equal(fs.readFileSync(path.join(repo, 'base.txt'), 'utf8'), 'base\n');
+
+  if (!IS_WIN) {
+    fs.symlinkSync('/etc/hosts', path.join(repo, 'outside-link'));
+    await expectCode(svc.discard(repo, {paths: ['outside-link']}), 'path_not_in_status', 409);
+    fs.rmSync(path.join(repo, 'outside-link'));
+  }
+});
+
+test('commit validates message, staged scope and supports subdirectory workspaces', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const repo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(repo, 'sub', 'a.txt'), 'a\n');
+  writeFile(path.join(repo, 'other.txt'), 'other\n');
+  commitAll(repo, 'base');
+  writeFile(path.join(repo, 'sub', 'a.txt'), 'a2\n');
+  writeFile(path.join(repo, 'other.txt'), 'other2\n');
+  gitIn(repo, ['add', 'other.txt']);
+  const svc = makeSvc();
+  const workspace = path.join(repo, 'sub');
+
+  await expectCode(svc.commit(workspace, {message: '   '}), 'invalid_request', 400);
+  await expectCode(svc.commit(workspace, {message: 'bad\0msg'}), 'invalid_request', 400);
+
+  // Stage only the workspace file: commit must be rejected because an outside
+  // file is staged in the same index.
+  await svc.stage(workspace, {paths: ['a.txt']});
+  await expectCode(svc.commit(workspace, {message: 'both'}), 'staged_outside_workspace', 409);
+
+  // Unstage the outside file through raw git, then the scoped commit works.
+  gitIn(repo, ['restore', '--staged', 'other.txt']);
+  const committed = await svc.commit(workspace, {message: 'sub only'});
+  assert.equal(committed.status.repo.state !== 'unborn', true);
+  const names = gitIn(repo, ['show', '--name-only', '--format=', 'HEAD']).split('\n').filter(Boolean);
+  assert.deepEqual(names, ['sub/a.txt']);
+  await expectCode(svc.commit(workspace, {message: 'again'}), 'nothing_staged', 409);
+
+  // status in a subdirectory only lists files inside that directory
+  writeFile(path.join(repo, 'other.txt'), 'other3\n');
+  writeFile(path.join(repo, 'sub', 'a.txt'), 'a3\n');
+  const status = await svc.status(workspace);
+  assert.equal(status.files.unstaged.length, 1);
+  assert.equal(status.files.unstaged[0].path, 'a.txt');
+  // stage all is scoped to the subdirectory
+  const staged = await svc.stage(workspace, {all: true});
+  assert.equal(staged.status.files.staged.length, 1);
+  assert.equal(staged.status.files.staged[0].path, 'a.txt');
+  assert.equal(gitIn(repo, ['diff', '--cached', '--name-only']), 'sub/a.txt');
+});
+
+test('merge conflicts are surfaced and block stage-all, commit and discard', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const repo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(repo, 'conflict.txt'), 'base\n');
+  commitAll(repo, 'base');
+  gitIn(repo, ['checkout', '-q', '-b', 'side']);
+  writeFile(path.join(repo, 'conflict.txt'), 'side\n');
+  commitAll(repo, 'side');
+  gitIn(repo, ['checkout', '-q', 'main']);
+  writeFile(path.join(repo, 'conflict.txt'), 'main\n');
+  commitAll(repo, 'main');
+  gitIn(repo, ['merge', 'side'], {allowFailure: true});
+
+  const svc = makeSvc();
+  const status = await svc.status(repo);
+  assert.equal(status.operation.kind, 'merge');
+  assert.equal(status.operation.conflicts, 1);
+  assert.equal(status.files.conflicted[0].path, 'conflict.txt');
+  await expectCode(svc.stage(repo, {all: true}), 'conflicts_unresolved', 409);
+  await expectCode(svc.stage(repo, {paths: ['conflict.txt']}), 'conflicts_unresolved', 409);
+  await expectCode(svc.unstage(repo, {all: true}), 'conflicts_unresolved', 409);
+  await expectCode(svc.unstage(repo, {paths: ['conflict.txt']}), 'conflicts_unresolved', 409);
+  await expectCode(svc.commit(repo, {message: 'x'}), 'conflicts_unresolved', 409);
+  await expectCode(svc.discard(repo, {paths: ['conflict.txt']}), 'conflicts_unresolved', 409);
+});
+
+test('push publishes branches, fetch/pull fast-forward and divergence is rejected', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const repo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(repo, 'base.txt'), 'base\n');
+  commitAll(repo, 'base');
+  const remote = path.join(root, 'remote.git');
+  gitIn(root, ['init', '--bare', '-q', '-b', 'main', remote]);
+  gitIn(repo, ['remote', 'add', 'origin', remote]);
+  const svc = makeSvc();
+
+  let status = await svc.status(repo);
+  assert.equal(status.repo.unpublished, true);
+  assert.equal(status.repo.state, 'unpublished');
+  await svc.push(repo);
+  status = await svc.status(repo);
+  assert.equal(status.repo.upstream, 'origin/main');
+  assert.equal(status.repo.state, 'uptodate');
+
+  // A second clone pushes a new commit; fetch then pull fast-forwards.
+  const other = path.join(root, 'other');
+  gitIn(root, ['clone', '-q', remote, other]);
+  gitIn(other, ['config', 'user.email', 't@t.io']);
+  gitIn(other, ['config', 'user.name', 'T']);
+  writeFile(path.join(other, 'other.txt'), 'from other\n');
+  commitAll(other, 'other');
+  gitIn(other, ['push', '-q']);
+  await svc.fetch(repo);
+  status = await svc.status(repo);
+  assert.equal(status.repo.state, 'behind');
+  assert.equal(status.repo.behind, 1);
+  status = (await svc.pull(repo)).status;
+  assert.equal(status.repo.state, 'uptodate');
+  assert.equal(fs.existsSync(path.join(repo, 'other.txt')), true);
+
+  // Local commit + remote commit => diverged; pull/sync refuse.
+  writeFile(path.join(repo, 'local.txt'), 'local\n');
+  gitIn(repo, ['add', 'local.txt']);
+  gitIn(repo, ['commit', '-q', '--no-verify', '-m', 'local']);
+  writeFile(path.join(other, 'remote2.txt'), 'remote2\n');
+  commitAll(other, 'remote2');
+  gitIn(other, ['push', '-q']);
+  await svc.fetch(repo);
+  status = await svc.status(repo);
+  assert.equal(status.repo.state, 'diverged');
+  assert.equal(status.repo.ahead, 1);
+  assert.equal(status.repo.behind, 1);
+  await expectCode(svc.pull(repo), 'non_fast_forward', 409);
+  await expectCode(svc.sync(repo), 'diverged', 409);
+});
+
+test('push without a remote fails cleanly; detached HEAD has no branch', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  writeFile(path.join(repo, 'base.txt'), 'changed\n');
+  commitAll(repo, 'change');
+  await expectCode(svc.push(repo), 'no_remote', 409);
+  gitIn(repo, ['checkout', '-q', '--detach', 'HEAD']);
+  const status = await svc.status(repo);
+  assert.equal(status.repo.detached, true);
+  assert.equal(status.repo.state, 'detached');
+  await expectCode(svc.push(repo), 'no_branch', 409);
+  await expectCode(svc.pull(repo), 'no_branch', 409);
+});
+
+test('branches list and checkout respect other worktrees', {skip: SKIP}, async (t) => {
+  const {root, repo} = makeRepo(t);
+  gitIn(repo, ['branch', 'feature']);
+  gitIn(repo, ['branch', 'taken']);
+  const worktree = path.join(root, 'wt');
+  gitIn(repo, ['worktree', 'add', '-q', worktree, 'taken']);
+  const svc = makeSvc();
+  const listed = await svc.branches(repo);
+  assert.equal(listed.current, 'main');
+  const taken = listed.branches.find((item) => item.name === 'taken');
+  assert.ok(taken.occupiedBy);
+  assert.equal(taken.occupiedBy, fs.realpathSync(worktree));
+  const feature = listed.branches.find((item) => item.name === 'feature');
+  assert.equal(feature.occupiedBy, '');
+  await expectCode(svc.checkout(repo, {branch: 'taken'}), 'branch_in_use', 409);
+  await expectCode(svc.checkout(repo, {branch: '-bad'}), 'invalid_request', 400);
+  await expectCode(svc.checkout(repo, {branch: 'nope'}), 'branch_not_found', 404);
+  const switched = await svc.checkout(repo, {branch: 'feature'});
+  assert.equal(switched.status.repo.branch, 'feature');
+});
+
+test('log pagination and commit detail for root, normal and merge commits', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const repo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(repo, 'a.txt'), 'a\n');
+  commitAll(repo, 'root commit');
+  const rootSha = gitIn(repo, ['rev-parse', 'HEAD']);
+  writeFile(path.join(repo, 'b.txt'), 'b\nb\n');
+  commitAll(repo, 'second commit');
+  gitIn(repo, ['checkout', '-q', '-b', 'side']);
+  writeFile(path.join(repo, 'side.txt'), 'side\n');
+  commitAll(repo, 'side commit');
+  gitIn(repo, ['checkout', '-q', 'main']);
+  writeFile(path.join(repo, 'main.txt'), 'main\n');
+  commitAll(repo, 'main commit');
+  gitIn(repo, ['merge', '--no-ff', '-q', '-m', 'merge side', 'side']);
+  const mergeSha = gitIn(repo, ['rev-parse', 'HEAD']);
+
+  const svc = makeSvc();
+  const page1 = await svc.log(repo, {limit: 2});
+  assert.equal(page1.commits.length, 2);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.commits[0].isHead, true);
+  const page3 = await svc.log(repo, {limit: 2, skip: 4});
+  assert.equal(page3.commits.length, 1);
+  assert.equal(page3.commits[0].subject, 'root commit');
+  assert.equal(page3.hasMore, false);
+
+  const rootDetail = await svc.commitDetail(repo, {sha: rootSha});
+  assert.deepEqual(rootDetail.commit.parents, []);
+  assert.deepEqual(rootDetail.files.map((item) => item.path), ['a.txt']);
+  assert.equal(rootDetail.files[0].status, 'A');
+
+  const mergeDetail = await svc.commitDetail(repo, {sha: mergeSha});
+  assert.equal(mergeDetail.commit.parents.length, 2);
+  assert.deepEqual(mergeDetail.files.map((item) => item.path), ['side.txt']);
+  assert.equal(mergeDetail.files[0].status, 'A');
+  await expectCode(svc.commitDetail(repo, {sha: 'deadbeef'}), 'commit_not_found', 404);
+});
+
+test('ignored resolves gitignore entries relative to the repository root', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const repo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(repo, '.gitignore'), '/sub/secret.log\n');
+  writeFile(path.join(repo, 'sub', 'secret.log'), 'x\n');
+  writeFile(path.join(repo, 'sub', 'normal.txt'), 'y\n');
+  commitAll(repo, 'base');
+  const svc = makeSvc();
+  const ignored = await svc.ignored(path.join(repo, 'sub'), ['secret.log', 'normal.txt']);
+  assert.deepEqual(ignored, ['secret.log']);
+  const ignoredRoot = await svc.ignored(repo, ['sub/secret.log', 'sub/normal.txt']);
+  assert.deepEqual(ignoredRoot, ['sub/secret.log']);
+});
+
+test('path validation rejects traversal, magic prefixes, control chars and directories', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  await expectCode(svc.stage(repo, {paths: ['../outside.txt']}), 'path_outside_workspace', 403);
+  await expectCode(svc.stage(repo, {paths: ['/etc/passwd']}), 'path_outside_workspace', 403);
+  await expectCode(svc.stage(repo, {paths: ['C:\\Windows\\system.ini']}), 'path_outside_workspace', 403);
+  await expectCode(svc.stage(repo, {paths: ['..\\outside.txt']}), 'path_outside_workspace', 403);
+  await expectCode(svc.stage(repo, {paths: ['-rf']}), 'invalid_request', 400);
+  await expectCode(svc.stage(repo, {paths: [':(top)base.txt']}), 'invalid_request', 400);
+  await expectCode(svc.stage(repo, {paths: ['.git/config']}), 'path_outside_workspace', 403);
+  await expectCode(svc.stage(repo, {paths: ['bad\0name']}), 'invalid_request', 400);
+  await expectCode(svc.stage(repo, {paths: ['bad\u0007name']}), 'invalid_request', 400);
+  await expectCode(svc.stage(repo, {paths: ['not-here.txt']}), 'path_not_in_status', 409);
+  await expectCode(svc.stage(repo, {paths: []}), 'invalid_request', 400);
+  assert.equal(normalizeDisplayPath('./a//b.txt'), 'a/b.txt');
+});
+
+test('non-UTF-8 file names are flagged and cannot be staged', {skip: SKIP || IS_WIN || process.platform === 'darwin'}, async (t) => {
+  const {repo} = makeRepo(t);
+  const weirdName = Buffer.concat([Buffer.from('bad-'), Buffer.from([0xff, 0xfe]), Buffer.from('.txt')]);
+  fs.writeFileSync(Buffer.concat([Buffer.from(`${repo}${path.sep}`), weirdName]), 'x\n');
+  const svc = makeSvc();
+  const status = await svc.status(repo);
+  const entry = status.files.unstaged.find((item) => item.unsupported);
+  assert.ok(entry, 'expected an unsupported file entry');
+  await expectCode(svc.stage(repo, {paths: [entry.path]}), 'unsupported_path', 409);
+});
+
+test('remote operations lock out concurrent writes', {skip: SKIP}, async (t) => {
+  const {root, repo} = makeRepo(t);
+  const remote = path.join(root, 'remote.git');
+  gitIn(root, ['init', '--bare', '-q', '-b', 'main', remote]);
+  gitIn(repo, ['remote', 'add', 'origin', remote]);
+  writeFile(path.join(repo, 'dirty.txt'), 'dirty\n');
+  let releasePush = () => {};
+  let markPushStarted = () => {};
+  const pushStarted = new Promise((resolve) => { markPushStarted = resolve; });
+  const baseRunner = createProcessRunner();
+  const slowRunner = async (binary, args, options) => {
+    if (args.includes('push')) {
+      markPushStarted();
+      await new Promise((resolve) => { releasePush = resolve; });
+    }
+    return baseRunner(binary, args, options);
+  };
+  const svc = makeSvc({gitRunner: slowRunner});
+  const pushPromise = svc.push(repo);
+  await pushStarted;
+  await expectCode(svc.stage(repo, {paths: ['dirty.txt']}), 'remote_operation_in_progress', 409);
+  releasePush();
+  const pushed = await pushPromise;
+  assert.equal(pushed.status.repo.upstream, 'origin/main');
+  // A queued write after a failed write still works (queue not poisoned).
+  await expectCode(svc.stage(repo, {paths: ['missing.txt']}), 'path_not_in_status', 409);
+  const staged = await svc.stage(repo, {paths: ['dirty.txt']});
+  assert.equal(staged.status.files.staged.length, 1);
+});
+
+test('pull with no upstream fails; sync rejects diverged', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  await expectCode(svc.pull(repo), 'no_upstream', 409);
+  await expectCode(svc.sync(repo), 'no_upstream', 409);
+});
+
+test('gh PR view: availability fallbacks, no PR, checks normalization and caching', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  let calls = 0;
+  let reply = {code: 0, stdout: '{}', stderr: ''};
+  const ghRunner = async () => {
+    calls += 1;
+    return reply;
+  };
+  let clock = 1000;
+  const svc = makeSvc({ghRunner, now: () => clock});
+
+  reply = {code: null, stdout: '', stderr: '', failure: 'not_found'};
+  let result = await svc.pr(repo, {fresh: true});
+  assert.equal(result.available, false);
+  assert.equal(result.reason, 'gh_missing');
+
+  const svc2 = makeSvc({ghRunner});
+  reply = {code: 1, stdout: '', stderr: 'no pull requests found for branch "main"', failure: ''};
+  result = await svc2.pr(repo);
+  assert.equal(result.available, true);
+  assert.equal(result.pr, null);
+
+  const svc3 = makeSvc({ghRunner});
+  reply = {code: 4, stdout: '', stderr: 'To get started with GitHub CLI, please run: gh auth login', failure: ''};
+  result = await svc3.pr(repo);
+  assert.equal(result.available, false);
+  assert.equal(result.reason, 'gh_unauthenticated');
+
+  const svc4 = makeSvc({ghRunner});
+  reply = {code: 1, stdout: '', stderr: 'none of the git remotes configured for this repository point to a known GitHub host', failure: ''};
+  result = await svc4.pr(repo);
+  assert.equal(result.available, false);
+  assert.equal(result.reason, 'no_github_remote');
+
+  const svc5 = makeSvc({ghRunner, now: () => clock});
+  reply = {
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify({
+      number: 63,
+      title: 'Workspace panel',
+      state: 'OPEN',
+      url: 'https://github.com/example/repo/pull/63',
+      headRefName: 'main',
+      baseRefName: 'main',
+      isDraft: false,
+      mergeable: 'MERGEABLE',
+      reviewDecision: '',
+      updatedAt: '2026-12-29T00:00:00Z',
+      statusCheckRollup: [
+        {__typename: 'CheckRun', name: 'test', workflowName: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS', detailsUrl: 'https://github.com/x/1'},
+        {__typename: 'CheckRun', name: 'lint', workflowName: 'ci', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://github.com/x/2'},
+        {__typename: 'CheckRun', name: 'slow', workflowName: 'ci', status: 'IN_PROGRESS', conclusion: '', detailsUrl: 'https://github.com/x/3'},
+        {__typename: 'StatusContext', context: 'deploy', state: 'PENDING', targetUrl: 'https://example.com/deploy'},
+        {__typename: 'CheckRun', name: 'skipped', workflowName: 'ci', status: 'COMPLETED', conclusion: 'SKIPPED', detailsUrl: 'https://github.com/x/4'}
+      ]
+    })
+  };
+  calls = 0;
+  result = await svc5.pr(repo, {fresh: true});
+  assert.equal(result.available, true);
+  assert.equal(result.pr.number, 63);
+  assert.equal(result.pr.checks.state, 'failing');
+  assert.equal(result.pr.checks.failing.length, 1);
+  assert.equal(result.pr.checks.pending.length, 2);
+  assert.equal(result.pr.checks.passed.length, 1);
+  assert.equal(result.pr.checks.neutral.length, 1);
+  assert.equal(result.pr.checks.pending.find((item) => item.name === 'deploy').url, 'https://example.com/deploy');
+  assert.equal(calls, 1);
+  clock += 5000;
+  await svc5.pr(repo, {fresh: true});
+  assert.equal(calls, 1, 'fresh within 10s reuses the cache');
+  clock += 6000;
+  await svc5.pr(repo, {fresh: true});
+  assert.equal(calls, 2, 'fresh after 10s refreshes');
+  clock += 1000;
+  await svc5.pr(repo);
+  assert.equal(calls, 2, 'normal calls reuse the cached PR');
+});
+
+test('normalizeStatusCheckRollup maps both shapes and unknown conclusions', () => {
+  const checks = normalizeStatusCheckRollup([
+    {name: 'a', status: 'COMPLETED', conclusion: 'TIMED_OUT', detailsUrl: 'https://x/1'},
+    {context: 'b', state: 'FAILURE', targetUrl: 'http://insecure/2'},
+    {name: 'c', status: 'COMPLETED', conclusion: 'STALE', detailsUrl: 'http://insecure/3'},
+    {name: 'd', status: 'QUEUED', conclusion: null},
+    {name: 'e', status: 'COMPLETED', conclusion: 'WEIRD_NEW_STATE'}
+  ]);
+  assert.equal(checks.state, 'failing');
+  assert.deepEqual(checks.failing.map((item) => item.name), ['a', 'b']);
+  assert.equal(checks.failing[1].url, '');
+  assert.deepEqual(checks.neutral.map((item) => item.name), ['c', 'e']);
+  assert.deepEqual(checks.pending.map((item) => item.name), ['d']);
+  assert.equal(checks.passed.length, 0);
+});
+
+test('parsers handle porcelain details, numstat rename/binary and name-status shapes', () => {
+  const porcelain = parsePorcelainV2Status(Buffer.from(
+    '# branch.oid (initial)\0# branch.head main\0? newdir/\0? file.txt\0'
+  ));
+  assert.equal(porcelain.branch.unborn, true);
+  assert.equal(porcelain.branch.head, 'main');
+  assert.equal(porcelain.untracked[0].path, 'newdir');
+  assert.equal(porcelain.untracked[0].untrackedDir, true);
+
+  const detached = parsePorcelainV2Status(
+    '# branch.oid 1234567\0# branch.head (detached)\0# branch.ab +2 -1\0'
+  );
+  assert.equal(detached.branch.detached, true);
+  assert.equal(detached.branch.ahead, 2);
+  assert.equal(detached.branch.behind, 1);
+
+  const invalidName = parsePorcelainV2Status(Buffer.concat([
+    Buffer.from('? bad-'), Buffer.from([0xff, 0xfe]), Buffer.from('.txt\0')
+  ]));
+  assert.equal(invalidName.untracked.length, 1);
+  assert.equal(invalidName.untracked[0].unsupported, true);
+
+  const ordinary = parsePorcelainV2Status(
+    '1 M. N... 100644 100644 100644 abc def staged.txt\0'
+    + '1 .M N... 100644 100644 100644 abc def unstaged.txt\0'
+    + '2 R. N... 100644 100644 100644 abc def R100 new name.txt\0old name.txt\0'
+    + 'u UU N... 100644 100644 100644 100644 a b c conflict.txt\0'
+  );
+  assert.equal(ordinary.staged.find((item) => item.path === 'staged.txt').status, 'M');
+  assert.equal(ordinary.unstaged.find((item) => item.path === 'unstaged.txt').status, 'M');
+  const renamed = ordinary.staged.find((item) => item.path === 'new name.txt');
+  assert.equal(renamed.origPath, 'old name.txt');
+  assert.equal(renamed.status, 'R');
+  assert.equal(ordinary.conflicted[0].path, 'conflict.txt');
+  assert.equal(ordinary.conflicted[0].status, 'U');
+
+  const numstat = parseNumstatZ('1\t2\tplain.txt\x00-\t-\timage.png\x003\t4\t\x00old.txt\x00new.txt\x00');
+  assert.deepEqual(numstat.get('plain.txt'), {additions: 1, deletions: 2, binary: false});
+  assert.deepEqual(numstat.get('image.png'), {additions: 0, deletions: 0, binary: true});
+  assert.deepEqual(numstat.get('new.txt'), {additions: 3, deletions: 4, binary: false});
+
+  const nameStatus = parseNameStatusZ('M\0a.txt\0R100\0old.txt\0new.txt\0A\0added.txt\0');
+  assert.deepEqual(nameStatus.get('a.txt'), {status: 'M', origPath: ''});
+  assert.deepEqual(nameStatus.get('new.txt'), {status: 'R', origPath: 'old.txt'});
+  assert.deepEqual(nameStatus.get('added.txt'), {status: 'A', origPath: ''});
+});
+
+test('git and gh environments are whitelisted per platform', () => {
+  const posix = {...gitEnv({PATH: '/bin', HOME: '/home/u', SECRET: 'nope', HTTP_PROXY: 'http://proxy', TMPDIR: '/tmp'}, 'linux')};
+  assert.equal(posix.PATH, '/bin');
+  assert.equal(posix.HOME, '/home/u');
+  assert.equal(posix.HTTP_PROXY, 'http://proxy');
+  assert.equal(posix.SECRET, undefined);
+  assert.equal(posix.GIT_TERMINAL_PROMPT, '0');
+  assert.equal(posix.LC_ALL, 'C');
+
+  const win = gitEnv({PATH: 'C:\\Windows', SystemRoot: 'C:\\Windows', APPDATA: 'C:\\Users\\a\\AppData\\Roaming', SECRET: 'nope'}, 'win32');
+  assert.equal(win.SystemRoot, 'C:\\Windows');
+  assert.equal(win.APPDATA, 'C:\\Users\\a\\AppData\\Roaming');
+  assert.equal(win.SECRET, undefined);
+
+  const gh = ghEnv({PATH: '/bin', GH_TOKEN: 'tok', GITHUB_TOKEN: 'tok2', SECRET: 'nope'}, 'linux');
+  assert.equal(gh.GH_TOKEN, 'tok');
+  assert.equal(gh.GITHUB_TOKEN, 'tok2');
+  assert.equal(gh.GH_PROMPT_DISABLED, '1');
+  assert.equal(gh.SECRET, undefined);
+});

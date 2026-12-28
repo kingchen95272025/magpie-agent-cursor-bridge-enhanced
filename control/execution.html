@@ -78,6 +78,7 @@
         <div class="cx-top-right">
           <span class="cx-host-tag cx-top-host" id="topHostTag" hidden></span>
           <span class="cx-live" id="liveStatus"><span class="cx-dot" id="liveDot" data-state="idle"></span><span id="liveText">读取中…</span></span>
+          <button id="workspaceOpen" class="cx-ws-open" type="button" aria-label="工作区" title="工作区" hidden></button>
           <button id="displaySettingsOpen" class="cx-display-toggle" type="button" aria-label="设置" title="设置"></button>
           <button id="logoutBtn" class="cx-logout-btn" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
           <button id="themeToggle" class="cx-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
@@ -499,6 +500,19 @@
       </button>
     </div>
   </div>
+</div>
+<div class="cx-ws" id="workspacePanel" hidden>
+  <header class="cx-ws-head">
+    <button id="wsBack" class="cx-icon-btn cx-ws-back" type="button" aria-label="返回" title="返回"></button>
+    <div class="cx-ws-titlewrap">
+      <strong class="cx-ws-title" id="wsTitle">工作区</strong>
+      <span class="cx-ws-subtitle" id="wsSubtitle"></span>
+    </div>
+    <button id="wsRefresh" class="cx-icon-btn cx-ws-refresh" type="button" aria-label="刷新" title="刷新"></button>
+  </header>
+  <div class="cx-ws-notice" id="wsNotice" hidden></div>
+  <div class="cx-ws-body" id="wsBody" aria-live="polite"></div>
+  <footer class="cx-ws-foot" id="wsFoot" hidden></footer>
 </div>
 <script src="execution-ui.js"></script>
 </body>

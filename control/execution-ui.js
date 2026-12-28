@@ -590,6 +590,20 @@
       add('path', {d: 'M9.6 3.7l2.7 2.7M4.8 8.4l2.8 2.8'});
     } else if (name === 'download') {
       add('path', {d: 'M8 2.6v7.2M5.2 7.2L8 10l2.8-2.8M3 12.8h10'});
+    } else if (name === 'branch') {
+      add('circle', {cx: '4.3', cy: '3.4', r: '1.4'});
+      add('circle', {cx: '11.7', cy: '3.4', r: '1.4'});
+      add('circle', {cx: '4.3', cy: '12.6', r: '1.4'});
+      add('path', {d: 'M4.3 4.8v6.4M11.7 4.8c0 2.5-2.3 3.3-3.8 3.5'});
+    } else if (name === 'refresh') {
+      add('path', {d: 'M13 8a5 5 0 1 1-1.5-3.5'});
+      add('path', {d: 'M13.2 2.2v2.9h-2.9'});
+    } else if (name === 'check') {
+      add('path', {d: 'M3.2 8.4l3 3 6.6-6.8'});
+    } else if (name === 'minus') {
+      add('path', {d: 'M3.2 8h9.6'});
+    } else if (name === 'link') {
+      add('path', {d: 'M6.8 9.2a2.3 2.3 0 0 0 3.2 0l2-2a2.3 2.3 0 0 0-3.2-3.2l-.7.7M9.2 6.8a2.3 2.3 0 0 0-3.2 0l-2 2a2.3 2.3 0 0 0 3.2 3.2l.7-.7'});
     } else {
       add('circle', {cx: '8', cy: '8', r: '4.5'});
     }
@@ -977,6 +991,41 @@
     mdPreview: new Set(),
     fileChanges: new Map(),
     fileViewer: null,
+    workspace: {
+      open: false,
+      stack: [],
+      seq: 0,
+      conversationId: '',
+      workspace: '',
+      status: null,
+      statusLoading: false,
+      statusError: '',
+      tree: new Map(),
+      expanded: new Set(),
+      search: {query: '', results: [], loading: false, error: ''},
+      searchSeq: 0,
+      searchTimer: null,
+      commits: null,
+      commitsLoading: false,
+      commitsError: '',
+      commitDetail: null,
+      commitDetailLoading: false,
+      commitDetailError: '',
+      branches: null,
+      branchesLoading: false,
+      branchesError: '',
+      pr: null,
+      prLoading: false,
+      prError: '',
+      sourceTab: 'changes',
+      commitMessage: '',
+      busy: '',
+      notice: '',
+      noticeKind: 'info',
+      noticeTimer: null,
+      pollTimer: null,
+      lastSig: ''
+    },
     sessionRename: null,
     attachments: new Map(),
     imageViewer: null,
@@ -2867,6 +2916,7 @@
     const app = $('app');
     if (app) app.dataset.pane = state.pane;
     updateCloseListButton();
+    updateWorkspaceEntry();
   }
 
   // ---------- mobile navigation history: system back gesture steps through in-page panes ----------
@@ -7256,14 +7306,15 @@ ${session.projectName}` : ''}`;
     bumpProjectLayout();
   }
 
-  const confirmUi = {action: null, busy: false, label: '确认删除'};
+  const confirmUi = {action: null, busy: false, label: '确认删除', after: null};
 
-  function openConfirmDialog({title = '确认', message = '', detail = '', confirmLabel = '确认删除', danger = true, onConfirm = null} = {}) {
+  function openConfirmDialog({title = '确认', message = '', detail = '', confirmLabel = '确认删除', danger = true, onConfirm = null, afterConfirm = null} = {}) {
     const modal = $('confirmModal');
     if (!modal) return;
     confirmUi.action = onConfirm;
     confirmUi.busy = false;
     confirmUi.label = confirmLabel;
+    confirmUi.after = typeof afterConfirm === 'function' ? afterConfirm : null;
     const titleNode = $('confirmTitle');
     if (titleNode) titleNode.textContent = title;
     const messageNode = $('confirmMessage');
@@ -7293,6 +7344,7 @@ ${session.projectName}` : ''}`;
     const modal = $('confirmModal');
     if (modal) modal.hidden = true;
     confirmUi.action = null;
+    confirmUi.after = null;
     trackOverlayClosed('confirmModal');
   }
 
@@ -7309,9 +7361,14 @@ ${session.projectName}` : ''}`;
       await confirmUi.action();
       confirmUi.busy = false;
       confirmUi.action = null;
+      const after = confirmUi.after;
+      confirmUi.after = null;
       const modal = $('confirmModal');
       if (modal) modal.hidden = true;
       trackOverlayClosed('confirmModal');
+      if (typeof after === 'function') {
+        try { after(); } catch { /* follow-up navigation is best effort */ }
+      }
     } catch (error) {
       confirmUi.busy = false;
       if (errorNode) {
@@ -8169,6 +8226,7 @@ ${session.projectName}` : ''}`;
   }
 
   function renderCrumb(data) {
+    updateWorkspaceEntry();
     const crumb = $('crumb');
     const badge = $('crumbMode');
     const switchMain = $('switchMain');
@@ -10719,10 +10777,12 @@ ${session.projectName}` : ''}`;
       if (foot && view.sourceNote) foot.append(el('span', '', view.sourceNote));
     } else if (view.mode === 'diff') {
       const rows = view.diff?.rows || [];
+      let hiddenRows = 0;
       if (rows.length) {
         const box = el('div', 'cx-diff');
-        appendDiffRows(box, rows, {
+        hiddenRows = appendDiffRows(box, rows, {
           onlyChanges: false,
+          cap: view.rowCap || Infinity,
           highlight: Boolean(view.diff?.highlight),
           beforeTokens: view.diff?.beforeTokens || null,
           afterTokens: view.diff?.afterTokens || null
@@ -10733,7 +10793,11 @@ ${session.projectName}` : ''}`;
       }
       if (foot) {
         const stats = diffStats(rows);
-        const note = [`+${countText(stats.added)} -${countText(stats.removed)}`, view.diff?.note].filter(Boolean).join(' · ');
+        const note = [
+          `+${countText(stats.added)} -${countText(stats.removed)}`,
+          view.diff?.note,
+          hiddenRows ? `仅显示前 ${countText(view.rowCap)} 行（共 ${countText(rows.length)} 行）` : ''
+        ].filter(Boolean).join(' · ');
         foot.append(el('span', '', note));
       }
     }
@@ -10756,6 +10820,7 @@ ${session.projectName}` : ''}`;
       lineStart: Number(options.lineStart) > 0 ? Number(options.lineStart) : 1,
       focusLine: Number(options.focusLine) > 0 ? Number(options.focusLine) : 0,
       diff: options.diff || null,
+      rowCap: Number(options.rowCap) > 0 ? Number(options.rowCap) : 0,
       terminal: options.terminal || null,
       modes: [],
       mode: ''
@@ -10854,6 +10919,1576 @@ ${session.projectName}` : ''}`;
         errorText: `无法预览文件：${String(error?.message || error)}`
       });
     }
+  }
+
+  // ---------- workspace panel (源代码管理 / 文件 / 检查项) ----------
+  const WS_POLL_MS = 4000;
+  const WS_DIFF_ROW_CAP = 4000;
+  const WS_COMMIT_DRAFT_PREFIX = 'bridge-execution-ws-commit:';
+  let wsStatusSeq = 0;
+
+  function wsState() {
+    return state.workspace;
+  }
+
+  function wsConversationId() {
+    const trace = state.data?.trace;
+    const nav = trace?.navigation;
+    if (nav?.parent?.conversationId) return nav.parent.conversationId;
+    return state.data?.selected || trace?.conversation?.id || state.conversation || '';
+  }
+
+  function wsRepoName(value) {
+    const parts = String(value || '').replace(/[\\/]+$/, '').split(/[\\/]+/).filter(Boolean);
+    return parts.at(-1) || '';
+  }
+
+  function wsDateText(seconds) {
+    const value = Number(seconds);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    try {
+      return new Date(value * 1000).toLocaleString('zh-CN', {hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'});
+    } catch { return ''; }
+  }
+
+  function wsDraftKey(conversationId) {
+    return `${WS_COMMIT_DRAFT_PREFIX}${conversationId}`;
+  }
+
+  function wsLoadCommitDraft(conversationId) {
+    try { return sessionStorage.getItem(wsDraftKey(conversationId)) || ''; } catch { return ''; }
+  }
+
+  function wsSaveCommitDraft() {
+    const ws = wsState();
+    try {
+      const key = wsDraftKey(ws.conversationId);
+      if (ws.commitMessage) sessionStorage.setItem(key, ws.commitMessage);
+      else sessionStorage.removeItem(key);
+    } catch { /* storage is optional */ }
+  }
+
+  function updateWorkspaceEntry() {
+    const button = $('workspaceOpen');
+    if (!button) return;
+    const id = wsConversationId();
+    const visible = state.pane === 'detail' && Boolean(id);
+    button.hidden = !visible;
+    const ws = state.workspace;
+    if (ws?.open && ws.conversationId && id && ws.conversationId !== id) closeWorkspacePanel();
+  }
+
+  function wsTopEntry() {
+    const ws = wsState();
+    return ws.stack.length ? ws.stack[ws.stack.length - 1] : {view: 'hub', token: 'workspacePanel', params: {}};
+  }
+
+  function wsTopView() {
+    return wsTopEntry().view;
+  }
+
+  function wsResetScroll() {
+    const body = $('wsBody');
+    if (body) body.scrollTop = 0;
+  }
+
+  function wsApiError(error) {
+    if (error?.code === 'git_timeout') return `${error.message || '操作超时'}：可能已完成，请刷新查看最新状态`;
+    return String(error?.message || error);
+  }
+
+  async function wsFetch(pathname, {method = 'GET', body} = {}) {
+    const response = await apiFetch(pathname, {
+      method,
+      headers: authHeaders(),
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    let data = null;
+    try { data = await response.json(); } catch { /* handled below */ }
+    if (response.status === 401) noteAccessRequired();
+    if (!response.ok || !data || data.ok === false) {
+      const error = new Error(data?.error || `HTTP ${response.status}`);
+      error.status = response.status;
+      error.code = typeof data?.code === 'string' ? data.code : '';
+      error.payload = data;
+      throw error;
+    }
+    return data;
+  }
+
+  function renderWsNotice() {
+    const node = $('wsNotice');
+    if (!node) return;
+    const ws = wsState();
+    node.hidden = !ws.notice;
+    node.textContent = ws.notice || '';
+    if (ws.notice) node.dataset.kind = ws.noticeKind || 'info';
+    else delete node.dataset.kind;
+  }
+
+  function setWsNotice(text, kind = 'info') {
+    const ws = wsState();
+    ws.notice = String(text || '');
+    ws.noticeKind = kind;
+    if (ws.noticeTimer) { clearTimeout(ws.noticeTimer); ws.noticeTimer = null; }
+    if (ws.notice) {
+      ws.noticeTimer = setTimeout(() => {
+        ws.noticeTimer = null;
+        ws.notice = '';
+        renderWsNotice();
+      }, kind === 'error' ? 7000 : 4000);
+    }
+    renderWsNotice();
+  }
+
+  function wsLoadingNode(text) {
+    const node = el('div', 'cx-ws-loading');
+    node.append(spinnerSpan(), el('span', '', text));
+    return node;
+  }
+
+  function wsLoadingCard(text) {
+    const card = el('div', 'cx-ws-section');
+    card.append(wsLoadingNode(text));
+    return card;
+  }
+
+  function wsErrorCard(text, retry) {
+    const card = el('div', 'cx-ws-section');
+    card.append(el('div', 'cx-ws-error', text));
+    if (typeof retry === 'function') {
+      const actions = el('div', 'cx-ws-error-actions');
+      const button = el('button', 'cx-ws-btn', '重试');
+      button.type = 'button';
+      button.addEventListener('click', retry);
+      actions.append(button);
+      card.append(actions);
+    }
+    return card;
+  }
+
+  function wsOpenPanel() {
+    const conversationId = wsConversationId();
+    if (!conversationId) return;
+    const ws = wsState();
+    if (ws.open) return;
+    ws.open = true;
+    ws.stack = [];
+    ws.seq = 0;
+    ws.conversationId = conversationId;
+    ws.workspace = state.data?.trace?.conversation?.workspace || '';
+    ws.status = null;
+    ws.statusLoading = false;
+    ws.statusError = '';
+    ws.tree = new Map();
+    ws.expanded = new Set();
+    ws.search = {query: '', results: [], loading: false, error: ''};
+    ws.searchSeq += 1;
+    if (ws.searchTimer) { clearTimeout(ws.searchTimer); ws.searchTimer = null; }
+    ws.commits = null;
+    ws.commitsLoading = false;
+    ws.commitsError = '';
+    ws.commitDetail = null;
+    ws.commitDetailLoading = false;
+    ws.commitDetailError = '';
+    ws.branches = null;
+    ws.branchesLoading = false;
+    ws.branchesError = '';
+    ws.pr = null;
+    ws.prLoading = false;
+    ws.prError = '';
+    ws.sourceTab = 'changes';
+    ws.commitMessage = wsLoadCommitDraft(conversationId);
+    ws.busy = '';
+    ws.notice = '';
+    ws.noticeKind = 'info';
+    ws.lastSig = '';
+    const panel = $('workspacePanel');
+    if (!panel) return;
+    panel.hidden = false;
+    document.body.classList.add('cx-ws-panel-open');
+    trackOverlayOpen('workspacePanel', closeWorkspacePanel);
+    renderWsNotice();
+    renderWorkspace();
+    refreshWorkspaceStatus({silent: false});
+    startWorkspacePoll();
+  }
+
+  function closeWorkspacePanel() {
+    const ws = wsState();
+    if (!ws.open) return;
+    if (confirmUi.busy) return;
+    if (state.fileViewer) closeFileViewer();
+    const modal = $('confirmModal');
+    if (modal && !modal.hidden) closeConfirmDialog();
+    const entries = [...ws.stack].reverse();
+    ws.stack = [];
+    for (const entry of entries) trackOverlayClosed(entry.token);
+    trackOverlayClosed('workspacePanel');
+    ws.open = false;
+    ws.busy = '';
+    stopWorkspacePoll();
+    if (ws.noticeTimer) { clearTimeout(ws.noticeTimer); ws.noticeTimer = null; }
+    ws.notice = '';
+    if (ws.searchTimer) { clearTimeout(ws.searchTimer); ws.searchTimer = null; }
+    ws.searchSeq += 1;
+    ws.lastSig = '';
+    const panel = $('workspacePanel');
+    if (panel) panel.hidden = true;
+    const body = $('wsBody');
+    if (body) body.textContent = '';
+    const foot = $('wsFoot');
+    if (foot) { foot.hidden = true; foot.textContent = ''; }
+    document.body.classList.remove('cx-ws-panel-open');
+    renderWsNotice();
+  }
+
+  function workspacePush(view, params = {}) {
+    const ws = wsState();
+    if (!ws.open) return;
+    const token = `workspace:${++ws.seq}`;
+    ws.stack.push({token, view, params: {...params}});
+    trackOverlayOpen(token, () => workspaceBack(token));
+    ws.lastSig = '';
+    renderWorkspace();
+    wsResetScroll();
+    wsAfterNavigate();
+  }
+
+  function workspaceBack(token) {
+    const ws = wsState();
+    if (!ws.open) return;
+    let target = token;
+    if (!target) {
+      if (!ws.stack.length) { closeWorkspacePanel(); return; }
+      target = ws.stack[ws.stack.length - 1].token;
+    }
+    const index = ws.stack.findIndex((entry) => entry.token === target);
+    if (index < 0) return;
+    const removed = ws.stack.splice(index);
+    for (let i = removed.length - 1; i >= 0; i -= 1) trackOverlayClosed(removed[i].token);
+    ws.lastSig = '';
+    renderWorkspace();
+    wsResetScroll();
+    wsAfterNavigate();
+  }
+
+  function workspaceHeaderBack() {
+    const ws = wsState();
+    if (!ws.open) return;
+    if (ws.stack.length) workspaceBack(ws.stack[ws.stack.length - 1].token);
+    else closeWorkspacePanel();
+  }
+
+  function workspaceBackToView(view) {
+    const ws = wsState();
+    const top = ws.stack[ws.stack.length - 1];
+    if (!top) return;
+    if (top.view === view) { ws.lastSig = ''; renderWorkspace(); wsAfterNavigate(); return; }
+    const target = [...ws.stack].reverse().find((entry) => entry.view === view);
+    if (!target) return;
+    const index = ws.stack.indexOf(target);
+    const removed = ws.stack.splice(index + 1);
+    for (let i = removed.length - 1; i >= 0; i -= 1) trackOverlayClosed(removed[i].token);
+    ws.lastSig = '';
+    renderWorkspace();
+    wsResetScroll();
+    wsAfterNavigate();
+  }
+
+  function wsAfterNavigate() {
+    const ws = wsState();
+    if (!ws.open) return;
+    const entry = wsTopEntry();
+    if (entry.view === 'hub' || entry.view === 'source') {
+      refreshWorkspaceStatus({silent: false});
+      if (entry.view === 'source' && ws.sourceTab === 'pr') loadWsPr();
+    } else if (entry.view === 'files') {
+      loadWsTree('');
+      refreshWorkspaceStatus({silent: true});
+    } else if (entry.view === 'commits') {
+      loadWsLog();
+    } else if (entry.view === 'commit') {
+      loadWsCommitDetail(entry.params?.sha || '');
+    } else if (entry.view === 'branches') {
+      loadWsBranches();
+    } else if (entry.view === 'checks') {
+      loadWsPr();
+    }
+  }
+
+  function startWorkspacePoll() {
+    const ws = wsState();
+    stopWorkspacePoll();
+    const tick = () => {
+      ws.pollTimer = null;
+      if (!ws.open) return;
+      const view = wsTopView();
+      if (!document.hidden && (view === 'source' || view === 'hub') && !ws.busy) {
+        refreshWorkspaceStatus({silent: true});
+      }
+      if (ws.open) ws.pollTimer = setTimeout(tick, WS_POLL_MS);
+    };
+    ws.pollTimer = setTimeout(tick, WS_POLL_MS);
+  }
+
+  function stopWorkspacePoll() {
+    const ws = wsState();
+    if (ws.pollTimer) { clearTimeout(ws.pollTimer); ws.pollTimer = null; }
+  }
+
+  async function refreshWorkspaceStatus({silent = false} = {}) {
+    const ws = wsState();
+    if (!ws.open) return;
+    const conversationId = ws.conversationId;
+    const seq = ++wsStatusSeq;
+    if (!silent) ws.statusLoading = true;
+    try {
+      const data = await wsFetch(`api/execution/git/status?conversation=${encodeURIComponent(conversationId)}`);
+      if (!ws.open || ws.conversationId !== conversationId || seq !== wsStatusSeq) return;
+      ws.status = data;
+      ws.statusError = '';
+      if (data.workspace) ws.workspace = data.workspace;
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId || seq !== wsStatusSeq) return;
+      ws.statusError = wsApiError(error);
+    } finally {
+      if (ws.open && ws.conversationId === conversationId && seq === wsStatusSeq) {
+        ws.statusLoading = false;
+        ws.lastSig = '';
+        renderWorkspace();
+      }
+    }
+  }
+
+  async function wsRunAction(action, fn, {successMessage = ''} = {}) {
+    const ws = wsState();
+    if (ws.busy) return null;
+    ws.busy = action;
+    ws.lastSig = '';
+    renderWorkspace();
+    try {
+      const result = await fn();
+      if (result?.status) ws.status = result.status;
+      ws.busy = '';
+      if (successMessage) setWsNotice(successMessage, 'info');
+      ws.lastSig = '';
+      renderWorkspace();
+      return result;
+    } catch (error) {
+      if (error?.payload?.status) ws.status = error.payload.status;
+      ws.busy = '';
+      ws.lastSig = '';
+      setWsNotice(wsApiError(error), 'error');
+      renderWorkspace();
+      return null;
+    }
+  }
+
+  function wsViewSignature(entry) {
+    const ws = wsState();
+    const base = `${entry.token}|${entry.view}|${ws.busy}|`;
+    if (entry.view === 'hub') {
+      return base + JSON.stringify({status: ws.status ? {repo: ws.status.repo, totals: ws.status.totals} : null, err: ws.statusError, loading: ws.statusLoading, pr: ws.pr ? {available: ws.pr.available, number: ws.pr.pr?.number || 0, state: ws.pr.pr?.checks?.state || ''} : null});
+    }
+    if (entry.view === 'source') {
+      return base + `${ws.sourceTab}|${JSON.stringify(ws.status)}|${ws.statusError}|${ws.statusLoading}|${ws.prLoading ? 1 : 0}|${ws.pr ? JSON.stringify({a: ws.pr.available, r: ws.pr.reason, n: ws.pr.pr?.number || 0, s: ws.pr.pr?.checks?.state || '', e: ws.pr.message || ''}) : ''}`;
+    }
+    if (entry.view === 'files') {
+      const treeState = [...ws.tree.entries()].map(([dir, node]) => [dir, Boolean(node.loading), node.error || '', node.entries.length]);
+      return base + JSON.stringify({
+        tree: treeState,
+        expanded: [...ws.expanded],
+        q: ws.search.query,
+        sl: ws.search.loading,
+        se: ws.search.error,
+        sr: (ws.search.results || []).map((item) => item.path),
+        sm: ws.status ? ws.status.files : null
+      });
+    }
+    if (entry.view === 'checks') return base + JSON.stringify(ws.pr) + ws.prError + ws.prLoading;
+    if (entry.view === 'commits') return base + JSON.stringify(ws.commits) + ws.commitsError + ws.commitsLoading;
+    if (entry.view === 'commit') return base + JSON.stringify(ws.commitDetail) + ws.commitDetailError + ws.commitDetailLoading;
+    if (entry.view === 'branches') return base + JSON.stringify(ws.branches) + ws.branchesError + ws.branchesLoading;
+    return base;
+  }
+
+  function updateWsHeader(entry = wsTopEntry()) {
+    const ws = wsState();
+    const view = entry.view;
+    const status = ws.status;
+    const branch = status ? (status.repo.detached ? '' : (status.repo.branch || '')) : '';
+    const repoName = wsRepoName(ws.workspace || status?.workspace || '');
+    let title = '工作区';
+    let subtitle = repoName;
+    if (view === 'hub') {
+      title = branch || repoName || '工作区';
+      subtitle = repoName || ws.workspace || '';
+    } else if (view === 'source') {
+      title = '源代码管理';
+      subtitle = branch || (status?.repo.detached ? '无分支' : '') || repoName;
+    } else if (view === 'files') {
+      title = '文件';
+      subtitle = branch || repoName;
+    } else if (view === 'checks') {
+      title = '检查项';
+      subtitle = branch || repoName;
+    } else if (view === 'commits') {
+      title = '提交记录';
+      subtitle = branch || repoName;
+    } else if (view === 'commit') {
+      title = '提交';
+      subtitle = String(entry.params?.sha || '').slice(0, 7);
+    } else if (view === 'branches') {
+      title = '分支';
+      subtitle = branch || repoName;
+    }
+    const titleNode = $('wsTitle');
+    if (titleNode) titleNode.textContent = title;
+    const subNode = $('wsSubtitle');
+    if (subNode) subNode.textContent = subtitle || '';
+    const back = $('wsBack');
+    if (back) back.setAttribute('aria-label', ws.stack.length ? '返回' : '关闭工作区');
+    const refresh = $('wsRefresh');
+    if (refresh) refresh.disabled = Boolean(ws.busy);
+  }
+
+  function renderWorkspace() {
+    const ws = wsState();
+    if (!ws.open) return;
+    const entry = wsTopEntry();
+    const view = entry.view;
+    const sig = wsViewSignature(entry);
+    if (sig === ws.lastSig) { updateWsHeader(entry); return; }
+    ws.lastSig = sig;
+    updateWsHeader(entry);
+    renderWsNotice();
+    const body = $('wsBody');
+    if (!body) return;
+    const active = document.activeElement;
+    let focusInfo = null;
+    if (active && body.contains(active) && active.id && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+      focusInfo = {id: active.id, start: active.selectionStart, end: active.selectionEnd};
+    }
+    const scrollTop = body.scrollTop;
+    body.textContent = '';
+    const stack = el('div', 'cx-ws-stack');
+    body.append(stack);
+    if (view === 'hub') renderWsHub(stack);
+    else if (view === 'source') renderWsSource(stack);
+    else if (view === 'files') renderWsFiles(stack);
+    else if (view === 'checks') renderWsChecks(stack);
+    else if (view === 'commits') renderWsCommits(stack);
+    else if (view === 'commit') renderWsCommitDetail(stack);
+    else if (view === 'branches') renderWsBranches(stack);
+    renderWsFoot();
+    if (focusInfo) {
+      const node = $(focusInfo.id);
+      if (node) {
+        try {
+          node.focus({preventScroll: true});
+          if (Number.isInteger(focusInfo.start) && typeof node.setSelectionRange === 'function') node.setSelectionRange(focusInfo.start, focusInfo.end);
+        } catch { /* focus is best effort */ }
+      }
+    }
+    body.scrollTop = scrollTop;
+  }
+
+  function refreshCurrentWorkspaceView() {
+    const ws = wsState();
+    if (ws.busy) return;
+    const entry = wsTopEntry();
+    if (entry.view === 'hub' || entry.view === 'source') refreshWorkspaceStatus({silent: false});
+    else if (entry.view === 'files') {
+      const dirs = ws.tree.size ? [...ws.tree.keys()] : [''];
+      if (!dirs.includes('')) dirs.push('');
+      for (const dir of dirs) loadWsTree(dir, {force: true});
+      refreshWorkspaceStatus({silent: true});
+    } else if (entry.view === 'commits') loadWsLog();
+    else if (entry.view === 'commit') loadWsCommitDetail(entry.params?.sha || '');
+    else if (entry.view === 'branches') loadWsBranches();
+    else if (entry.view === 'checks') loadWsPr({fresh: true});
+  }
+
+  // ----- hub -----
+
+  function wsChecksLabel(stateValue) {
+    if (stateValue === 'failing') return '检查失败';
+    if (stateValue === 'pending') return '检查等待中';
+    if (stateValue === 'passing') return '检查通过';
+    if (stateValue === 'neutral') return '中性';
+    return '无检查项';
+  }
+
+  function renderWsHub(container) {
+    const ws = wsState();
+    const status = ws.status;
+    const metaText = ws.workspace || status?.workspace || '';
+    if (metaText) container.append(el('div', 'cx-ws-hub-meta', metaText));
+    if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
+    const card = el('div', 'cx-ws-section cx-ws-hub');
+    const addItem = ({icon, name, desc, badge, onClick}) => {
+      const button = el('button', 'cx-ws-hub-item');
+      button.type = 'button';
+      const iconBox = el('span', 'cx-ws-hub-icon');
+      iconBox.append(svgIcon(icon));
+      const copy = el('span', 'cx-ws-hub-copy');
+      copy.append(el('span', 'cx-ws-hub-name', name), el('span', 'cx-ws-hub-desc', desc || ''));
+      button.append(iconBox, copy);
+      if (badge) button.append(el('span', 'cx-ws-hub-count', String(badge)));
+      const chev = el('span', 'cx-ws-hub-chevron');
+      chev.append(svgIcon('chevron'));
+      button.append(chev);
+      button.addEventListener('click', onClick);
+      card.append(button);
+    };
+    const totals = status?.totals;
+    const changeCount = totals ? (totals.unstaged + totals.staged + totals.conflicted) : 0;
+    let branchDesc = '查看更改与提交';
+    if (status) branchDesc = status.repo.detached ? '无分支' : (status.repo.branch ? `分支 ${status.repo.branch}` : branchDesc);
+    else if (ws.statusLoading) branchDesc = '读取中…';
+    addItem({icon: 'branch', name: '源代码管理', desc: branchDesc, badge: changeCount || '', onClick: () => workspacePush('source')});
+    addItem({icon: 'folder', name: '文件', desc: wsRepoName(ws.workspace || status?.workspace) || '浏览工作区文件', onClick: () => workspacePush('files')});
+    let checksDesc = 'PR 与 CI 检查';
+    if (ws.pr?.available && ws.pr.pr) checksDesc = `#${ws.pr.pr.number} · ${wsChecksLabel(ws.pr.pr.checks?.state)}`;
+    else if (ws.pr && ws.pr.available === false) checksDesc = 'PR 与 CI 检查（需 GitHub CLI）';
+    addItem({icon: 'check', name: '检查项', desc: checksDesc, onClick: () => workspacePush('checks')});
+    container.append(card);
+  }
+
+  // ----- source control -----
+
+  function wsRepoStateLabel(repo) {
+    switch (repo?.state) {
+      case 'uptodate': return '已是最新';
+      case 'ahead': return `${repo.ahead} 个未推送`;
+      case 'behind': return `落后 ${repo.behind}`;
+      case 'diverged': return `已分叉（领先 ${repo.ahead}，落后 ${repo.behind}）`;
+      case 'unpublished': return '未发布';
+      case 'unborn': return '尚无提交';
+      case 'detached': return '无分支';
+      default: return '';
+    }
+  }
+
+  function wsRepoAction(repo) {
+    if (!repo) return null;
+    if (repo.behind > 0 && repo.ahead === 0) return {id: 'pull', label: '拉取'};
+    if (repo.ahead > 0 && repo.behind === 0) return {id: 'push', label: '推送'};
+    if (repo.state === 'unpublished' && !repo.unborn && !repo.detached) return {id: 'push', label: '发布分支'};
+    return null;
+  }
+
+  function wsRunRepoAction(id) {
+    const ws = wsState();
+    const endpoint = id === 'pull' ? 'pull' : 'push';
+    wsRunAction(id, () => wsFetch(`api/execution/git/${endpoint}`, {method: 'POST', body: {conversation: ws.conversationId}}), {
+      successMessage: id === 'pull' ? '已拉取' : '已推送'
+    });
+  }
+
+  function wsStagePath(entry) {
+    const ws = wsState();
+    return wsRunAction('stage', () => wsFetch('api/execution/git/stage', {method: 'POST', body: {conversation: ws.conversationId, paths: [entry.path]}}));
+  }
+
+  function wsUnstagePath(entry) {
+    const ws = wsState();
+    const body = {conversation: ws.conversationId, paths: [entry.path]};
+    if (entry.origPath) body.origPath = entry.origPath;
+    return wsRunAction('unstage', () => wsFetch('api/execution/git/unstage', {method: 'POST', body}));
+  }
+
+  function wsDiscardEntry(entry) {
+    const ws = wsState();
+    if (ws.busy) return;
+    const message = entry.untracked
+      ? `放弃对 ${entry.path} 的更改？未跟踪文件将被删除。`
+      : `放弃对 ${entry.path} 的更改？`;
+    openConfirmDialog({
+      title: '放弃更改',
+      message,
+      detail: entry.path,
+      confirmLabel: '放弃更改',
+      danger: true,
+      onConfirm: async () => {
+        const result = await wsFetch('api/execution/git/discard', {method: 'POST', body: {conversation: state.workspace.conversationId, paths: [entry.path]}});
+        if (result?.status) state.workspace.status = result.status;
+        state.workspace.lastSig = '';
+        renderWorkspace();
+      }
+    });
+  }
+
+  function wsFileRow(entry, scope, {conflicted = false} = {}) {
+    const ws = wsState();
+    const disabled = Boolean(entry.unsupported) || conflicted || scope === 'commit';
+    const row = el('div', `cx-ws-row${conflicted ? ' is-conflict' : ''}${entry.unsupported ? ' is-disabled' : ''}`);
+    const glyph = el('span', 'cx-ws-glyph', entry.status || 'M');
+    glyph.dataset.status = entry.status || '';
+    row.append(glyph);
+    const {name, dir} = splitPath(entry.path);
+    const copy = el('div', 'cx-ws-row-copy');
+    copy.append(el('span', 'cx-ws-row-name', name || entry.path));
+    if (dir) copy.append(el('span', 'cx-ws-row-path', dir));
+    row.append(copy);
+    if (entry.binary) {
+      row.append(el('span', 'cx-ws-row-tag', '二进制'));
+    } else if (Number.isFinite(entry.additions) || Number.isFinite(entry.deletions)) {
+      const stats = el('span', 'cx-ws-stats');
+      if (Number.isFinite(entry.additions)) stats.append(el('span', 'cx-ws-stat-add', `+${countText(entry.additions)}`));
+      if (Number.isFinite(entry.deletions) && entry.deletions > 0) stats.append(el('span', 'cx-ws-stat-del', `-${countText(entry.deletions)}`));
+      if (stats.childNodes.length) row.append(stats);
+    }
+    const actions = el('div', 'cx-ws-row-actions');
+    if (conflicted) {
+      row.classList.add('is-disabled');
+    } else if (scope === 'commit') {
+      if (!entry.unsupported) {
+        row.classList.add('is-tap');
+        row.addEventListener('click', () => openWorkspaceDiff({path: entry.path, origPath: entry.origPath, commit: entry.commit}, 'commit'));
+      }
+    } else if (!entry.unsupported && scope === 'unstaged') {
+      const stageBtn = el('button', 'cx-ws-row-btn');
+      stageBtn.type = 'button';
+      stageBtn.title = '暂存';
+      stageBtn.setAttribute('aria-label', `暂存 ${entry.path}`);
+      stageBtn.append(svgIcon('plus'));
+      stageBtn.disabled = Boolean(ws.busy);
+      stageBtn.addEventListener('click', (event) => { event.stopPropagation(); wsStagePath(entry); });
+      actions.append(stageBtn);
+      if (!entry.untrackedDir) {
+        const discardBtn = el('button', 'cx-ws-row-btn');
+        discardBtn.type = 'button';
+        discardBtn.title = '放弃更改';
+        discardBtn.setAttribute('aria-label', `放弃 ${entry.path} 的更改`);
+        discardBtn.append(svgIcon('trash'));
+        discardBtn.disabled = Boolean(ws.busy);
+        discardBtn.addEventListener('click', (event) => { event.stopPropagation(); wsDiscardEntry(entry); });
+        actions.append(discardBtn);
+      }
+      row.classList.add('is-tap');
+      row.addEventListener('click', () => openWorkspaceDiff(entry, entry.untracked ? 'untracked' : 'unstaged'));
+    } else if (!entry.unsupported && scope === 'staged') {
+      const unstageBtn = el('button', 'cx-ws-row-btn');
+      unstageBtn.type = 'button';
+      unstageBtn.title = '取消暂存';
+      unstageBtn.setAttribute('aria-label', `取消暂存 ${entry.path}`);
+      unstageBtn.append(svgIcon('minus'));
+      unstageBtn.disabled = Boolean(ws.busy);
+      unstageBtn.addEventListener('click', (event) => { event.stopPropagation(); wsUnstagePath(entry); });
+      actions.append(unstageBtn);
+      row.classList.add('is-tap');
+      row.addEventListener('click', () => openWorkspaceDiff(entry, 'staged'));
+    } else if (disabled) {
+      row.classList.add('is-disabled');
+    }
+    if (actions.childNodes.length) row.append(actions);
+    return row;
+  }
+
+  async function openWorkspaceDiff(entry, scope) {
+    const ws = wsState();
+    if (!entry?.path || !ws.conversationId) return;
+    const {name} = splitPath(entry.path);
+    const seq = openFileViewer({path: entry.path, title: name, meta: '读取差异…', loading: true});
+    if (!seq) return;
+    try {
+      const params = new URLSearchParams({conversation: ws.conversationId, path: entry.path, scope});
+      if (entry.origPath) params.set('origPath', entry.origPath);
+      if (entry.commit) params.set('commit', entry.commit);
+      const data = await wsFetch(`api/execution/git/diff?${params.toString()}`);
+      if (!state.fileViewer || state.fileViewer.seq !== seq) return;
+      if (data.binary) {
+        openFileViewer({path: entry.path, title: name, meta: '二进制文件', errorText: '二进制文件，不支持文本差异'});
+        return;
+      }
+      const diff = viewerDiff(data.before || '', data.after || '', entry.path, data.note || '');
+      const stats = diffStats(diff.rows);
+      const metaParts = [`+${countText(stats.added)} -${countText(stats.removed)}`];
+      if (data.scope === 'staged') metaParts.unshift('已暂存');
+      if (data.scope === 'commit') metaParts.unshift('提交变更');
+      const resolvedPath = String(data.path || entry.path);
+      const title = data.origPath ? `${splitPath(data.origPath).name} → ${splitPath(resolvedPath).name}` : splitPath(resolvedPath).name;
+      openFileViewer({
+        path: resolvedPath,
+        title,
+        meta: metaParts.join(' · '),
+        diff,
+        rowCap: WS_DIFF_ROW_CAP,
+        defaultMode: 'diff'
+      });
+    } catch (error) {
+      if (!state.fileViewer || state.fileViewer.seq !== seq) return;
+      openFileViewer({path: entry.path, title: name, errorText: `无法读取差异：${error?.message || error}`});
+    }
+  }
+
+  function renderWsSource(container) {
+    const ws = wsState();
+    const status = ws.status;
+    if (!status) {
+      if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
+      else container.append(wsLoadingCard('正在读取更改…'));
+      return;
+    }
+    const repo = status.repo;
+    const operation = status.operation || {};
+    const branchBar = el('div', 'cx-ws-branchbar');
+    const branchBtn = el('button', 'cx-ws-branch-btn');
+    branchBtn.type = 'button';
+    branchBtn.append(svgIcon('branch'));
+    const branchName = repo.detached ? '无分支' : (repo.branch || (repo.unborn ? '（尚未提交）' : '无分支'));
+    branchBtn.append(el('span', '', branchName));
+    const branchChev = el('span', 'cx-ws-branch-chevron');
+    branchChev.append(svgIcon('chevron'));
+    branchBtn.append(branchChev);
+    branchBtn.addEventListener('click', () => workspacePush('branches'));
+    branchBar.append(branchBtn);
+    branchBar.append(el('span', 'cx-ws-branch-state', wsRepoStateLabel(repo)));
+    const action = wsRepoAction(repo);
+    if (action) {
+      const btn = el('button', 'cx-ws-btn cx-ws-btn-primary cx-ws-branch-action', ws.busy === action.id ? '处理中…' : action.label);
+      btn.type = 'button';
+      btn.disabled = Boolean(ws.busy);
+      btn.addEventListener('click', () => wsRunRepoAction(action.id));
+      branchBar.append(btn);
+    }
+    container.append(branchBar);
+    if (repo.state === 'diverged') container.append(el('div', 'cx-ws-banner', '本地与远端已分叉，请在桌面端处理'));
+    if (operation.kind === 'merge' || operation.kind === 'rebase' || operation.kind === 'cherry-pick') {
+      const label = operation.kind === 'merge' ? '正在合并' : operation.kind === 'rebase' ? '正在变基' : '正在挑选';
+      container.append(el('div', 'cx-ws-banner', `${label} · ${status.totals.conflicted} 个待解决`));
+    } else if (status.totals.conflicted > 0) {
+      container.append(el('div', 'cx-ws-banner', `存在 ${status.totals.conflicted} 个冲突待解决`));
+    }
+    const tabs = el('div', 'cx-ws-tabs');
+    for (const [id, label] of [['changes', '更改'], ['pr', 'PR']]) {
+      const button = el('button', 'cx-ws-tab', label);
+      button.type = 'button';
+      button.setAttribute('aria-pressed', ws.sourceTab === id ? 'true' : 'false');
+      button.addEventListener('click', () => {
+        if (ws.sourceTab === id) return;
+        ws.sourceTab = id;
+        ws.lastSig = '';
+        renderWorkspace();
+        if (id === 'pr') loadWsPr();
+      });
+      tabs.append(button);
+    }
+    container.append(tabs);
+    if (ws.sourceTab === 'pr') {
+      const card = el('div', 'cx-ws-section');
+      const wrap = el('div', 'cx-ws-prwrap');
+      appendWsPrContent(wrap);
+      card.append(wrap);
+      container.append(card);
+      return;
+    }
+    if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
+    const conflicts = status.files.conflicted || [];
+    const unstaged = status.files.unstaged || [];
+    const staged = status.files.staged || [];
+    if (!conflicts.length && !unstaged.length && !staged.length) {
+      const empty = el('div', 'cx-ws-section');
+      empty.append(el('div', 'cx-ws-empty', '没有更改'));
+      container.append(empty);
+      container.append(wsHistoryEntryButton());
+      return;
+    }
+    if (conflicts.length) {
+      const section = el('div', 'cx-ws-section');
+      section.append(el('div', 'cx-ws-section-head', `冲突 ${conflicts.length}`));
+      for (const entry of conflicts) section.append(wsFileRow(entry, 'conflict', {conflicted: true}));
+      container.append(section);
+    }
+    if (unstaged.length) {
+      const section = el('div', 'cx-ws-section');
+      section.append(el('div', 'cx-ws-section-head', `未提交 ${unstaged.length}`));
+      for (const entry of unstaged) section.append(wsFileRow(entry, 'unstaged'));
+      container.append(section);
+    }
+    if (staged.length) {
+      const section = el('div', 'cx-ws-section');
+      const head = el('div', 'cx-ws-section-head');
+      head.append(el('span', '', `已暂存 ${staged.length}`));
+      const unstageAll = el('button', 'cx-ws-btn', ws.busy === 'unstage-all' ? '处理中…' : '全部取消暂存');
+      unstageAll.type = 'button';
+      unstageAll.disabled = Boolean(ws.busy) || conflicts.length > 0;
+      unstageAll.addEventListener('click', () => {
+        const currentWs = wsState();
+        wsRunAction('unstage-all', () => wsFetch('api/execution/git/unstage', {method: 'POST', body: {conversation: currentWs.conversationId, all: true}}));
+      });
+      head.append(unstageAll);
+      section.append(head);
+      for (const entry of staged) section.append(wsFileRow(entry, 'staged'));
+      container.append(section);
+    }
+    container.append(wsHistoryEntryButton());
+  }
+
+  function wsHistoryEntryButton() {
+    const button = el('button', 'cx-ws-btn cx-ws-more-btn', '提交记录');
+    button.type = 'button';
+    button.addEventListener('click', () => workspacePush('commits'));
+    return button;
+  }
+
+  function renderWsFoot() {
+    const foot = $('wsFoot');
+    if (!foot) return;
+    const ws = wsState();
+    const entry = wsTopEntry();
+    foot.textContent = '';
+    if (entry.view !== 'source' || ws.sourceTab !== 'changes' || !ws.status) {
+      foot.hidden = true;
+      return;
+    }
+    foot.hidden = false;
+    const status = ws.status;
+    const totals = status.totals;
+    const conflicts = (status.operation?.conflicts || 0) + (totals.conflicted || 0);
+    const hasChanges = (totals.unstaged + totals.staged + conflicts) > 0;
+    const box = el('div', 'cx-ws-commit-box');
+    const input = document.createElement('textarea');
+    input.id = 'wsCommitInput';
+    input.className = 'cx-ws-commit-input';
+    input.rows = 1;
+    input.maxLength = 5000;
+    input.placeholder = hasChanges ? '提交信息' : '没有更改';
+    input.value = ws.commitMessage || '';
+    input.disabled = !hasChanges || conflicts > 0 || Boolean(ws.busy);
+    input.addEventListener('input', () => {
+      ws.commitMessage = input.value;
+      wsSaveCommitDraft();
+      syncWsCommitControls();
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        wsPrimaryCommitAction();
+      }
+    });
+    box.append(input);
+    const row = el('div', 'cx-ws-commit-actions');
+    const primary = el('button', 'cx-ws-btn cx-ws-btn-primary', '全部暂存');
+    primary.id = 'wsCommitPrimary';
+    primary.type = 'button';
+    primary.addEventListener('click', wsPrimaryCommitAction);
+    const pushBtn = el('button', 'cx-ws-btn', '提交并推送');
+    pushBtn.id = 'wsCommitPush';
+    pushBtn.type = 'button';
+    pushBtn.addEventListener('click', () => wsCommitCurrent(true));
+    row.append(primary, pushBtn);
+    box.append(row);
+    const hint = el('div', 'cx-ws-commit-hint');
+    hint.id = 'wsCommitHint';
+    box.append(hint);
+    foot.append(box);
+    syncWsCommitControls();
+  }
+
+  function syncWsCommitControls() {
+    const ws = wsState();
+    const status = ws.status;
+    const primary = $('wsCommitPrimary');
+    const pushBtn = $('wsCommitPush');
+    const hint = $('wsCommitHint');
+    const input = $('wsCommitInput');
+    if (!primary || !pushBtn || !status) return;
+    const totals = status.totals;
+    const conflicts = (status.operation?.conflicts || 0) + (totals.conflicted || 0);
+    const busy = Boolean(ws.busy);
+    const message = String(ws.commitMessage || '').trim();
+    const hasChanges = (totals.unstaged + totals.staged + conflicts) > 0;
+    let hintText = '';
+    if (conflicts > 0) {
+      primary.textContent = '全部暂存';
+      primary.disabled = true;
+      pushBtn.hidden = true;
+      hintText = '请先在桌面端解决冲突';
+    } else if (!hasChanges) {
+      primary.textContent = '全部暂存';
+      primary.disabled = true;
+      pushBtn.hidden = true;
+      hintText = '没有更改';
+    } else if (!totals.staged) {
+      primary.textContent = ws.busy === 'stage-all' ? '暂存中…' : '全部暂存';
+      primary.disabled = busy || !totals.unstaged;
+      pushBtn.hidden = true;
+    } else {
+      primary.textContent = ws.busy === 'commit' || ws.busy === 'commit-push' ? '提交中…' : '提交';
+      primary.disabled = busy || !message;
+      pushBtn.hidden = false;
+      pushBtn.textContent = ws.busy === 'commit-push' ? '提交中…' : '提交并推送';
+      pushBtn.disabled = busy || !message;
+      if (!message) hintText = '请输入提交信息';
+      else if (message.length > 5000) hintText = '提交信息过长（最多 5000 字符）';
+    }
+    if (input) input.disabled = !hasChanges || conflicts > 0 || busy;
+    if (hint) hint.textContent = hintText;
+  }
+
+  function wsPrimaryCommitAction() {
+    const ws = wsState();
+    const status = ws.status;
+    if (!status || ws.busy) return;
+    if (!status.totals.staged) {
+      wsRunAction('stage-all', () => wsFetch('api/execution/git/stage', {method: 'POST', body: {conversation: ws.conversationId, all: true}}));
+      return;
+    }
+    wsCommitCurrent(false);
+  }
+
+  async function wsCommitCurrent(andPush) {
+    const ws = wsState();
+    if (ws.busy) return;
+    const message = String(ws.commitMessage || '').trim();
+    if (!message) {
+      setWsNotice('请输入提交信息', 'error');
+      return;
+    }
+    ws.busy = andPush ? 'commit-push' : 'commit';
+    ws.lastSig = '';
+    syncWsCommitControls();
+    renderWorkspace();
+    let committed = null;
+    try {
+      const result = await wsFetch('api/execution/git/commit', {method: 'POST', body: {conversation: ws.conversationId, message}});
+      committed = result;
+      if (result.status) ws.status = result.status;
+      ws.commitMessage = '';
+      wsSaveCommitDraft();
+      const sha = result.commit?.sha ? result.commit.sha.slice(0, 7) : '';
+      setWsNotice(sha ? `已提交 ${sha}${result.commit?.subject ? `（${result.commit.subject}）` : ''}` : '已提交', 'info');
+    } catch (error) {
+      if (error?.payload?.status) ws.status = error.payload.status;
+      ws.busy = '';
+      ws.lastSig = '';
+      setWsNotice(wsApiError(error), 'error');
+      renderWorkspace();
+      return;
+    }
+    if (andPush) {
+      ws.busy = 'push';
+      ws.lastSig = '';
+      renderWorkspace();
+      try {
+        const pushed = await wsFetch('api/execution/git/push', {method: 'POST', body: {conversation: ws.conversationId}});
+        if (pushed.status) ws.status = pushed.status;
+        const sha = committed?.commit?.sha ? committed.commit.sha.slice(0, 7) : '';
+        setWsNotice(`已提交 ${sha} 并推送`, 'info');
+      } catch (error) {
+        if (error?.payload?.status) ws.status = error.payload.status;
+        const sha = committed?.commit?.sha ? committed.commit.sha.slice(0, 7) : '';
+        setWsNotice(`已提交 ${sha}，推送失败：${wsApiError(error)}`, 'error');
+      }
+    }
+    ws.busy = '';
+    ws.lastSig = '';
+    renderWorkspace();
+  }
+
+  // ----- files -----
+
+  function wsStatusLetterMap() {
+    const map = new Map();
+    const status = wsState().status;
+    if (!status) return map;
+    for (const list of [status.files.staged, status.files.unstaged, status.files.conflicted]) {
+      for (const entry of list || []) {
+        if (!map.has(entry.path)) map.set(entry.path, entry.status || 'M');
+      }
+    }
+    return map;
+  }
+
+  function wsDirStatusLetter(prefix, map) {
+    const letters = new Set();
+    const head = `${prefix}/`;
+    for (const [filePath, letter] of map) {
+      if (filePath.startsWith(head)) letters.add(letter);
+    }
+    for (const candidate of ['D', 'M', 'A', 'R', 'U', 'C', 'T']) {
+      if (letters.has(candidate)) return candidate;
+    }
+    return '';
+  }
+
+  function wsTreeMessageRow(depth, text, retry) {
+    const row = el('div', 'cx-ws-tree-row is-static');
+    row.style.paddingLeft = `${10 + depth * 16}px`;
+    row.append(el('span', 'cx-ws-row-path', text));
+    if (typeof retry === 'function') {
+      const button = el('button', 'cx-ws-btn', '重试');
+      button.type = 'button';
+      button.addEventListener('click', () => retry());
+      row.append(button);
+    }
+    return row;
+  }
+
+  function renderWsFiles(container) {
+    const ws = wsState();
+    const bar = el('div', 'cx-ws-search');
+    const icon = el('span', 'cx-icon');
+    icon.append(svgIcon('search'));
+    bar.append(icon);
+    const input = document.createElement('input');
+    input.id = 'wsSearchInput';
+    input.className = 'cx-ws-search-input';
+    input.type = 'search';
+    input.placeholder = '搜索文件';
+    input.autocomplete = 'off';
+    input.spellcheck = false;
+    input.value = ws.search.query || '';
+    input.setAttribute('aria-label', '搜索文件');
+    input.addEventListener('input', () => wsOnSearchInput(input.value));
+    const clear = el('button', 'cx-ws-search-clear', '✕');
+    clear.id = 'wsSearchClear';
+    clear.type = 'button';
+    clear.setAttribute('aria-label', '清空搜索');
+    clear.hidden = !ws.search.query;
+    clear.addEventListener('click', () => {
+      const field = $('wsSearchInput');
+      if (field) { field.value = ''; try { field.focus(); } catch { /* ignore */ } }
+      wsOnSearchInput('');
+    });
+    bar.append(input, clear);
+    container.append(bar);
+    const list = el('div', 'cx-ws-section cx-ws-tree-list');
+    list.id = 'wsFilesList';
+    container.append(list);
+    renderWsFilesList();
+  }
+
+  function renderWsFilesList() {
+    const node = $('wsFilesList');
+    if (!node) return;
+    const ws = wsState();
+    node.textContent = '';
+    const query = String(ws.search.query || '').trim();
+    if (query) {
+      if (ws.search.loading) { node.append(wsLoadingNode('正在搜索…')); return; }
+      if (ws.search.error) { node.append(el('div', 'cx-ws-error', ws.search.error)); return; }
+      const results = ws.search.results || [];
+      if (!results.length) {
+        node.append(el('div', 'cx-ws-empty', '未找到匹配文件（搜索不包含 node_modules / vendor 等目录）'));
+        return;
+      }
+      for (const item of results) node.append(wsSearchRow(item));
+      return;
+    }
+    const root = ws.tree.get('');
+    if (!root) { node.append(wsLoadingNode('正在加载文件…')); return; }
+    if (root.error && !root.entries.length) { node.append(wsTreeMessageRow(0, `加载失败：${root.error}`, () => loadWsTree('', {force: true}))); return; }
+    if (root.loading && !root.entries.length) { node.append(wsLoadingNode('正在加载文件…')); return; }
+    if (!root.entries.length) { node.append(el('div', 'cx-ws-empty', '空目录')); return; }
+    const map = wsStatusLetterMap();
+    appendWsTreeEntries(node, '', 0, map);
+    if (root.truncated) node.append(el('div', 'cx-ws-tree-note', '仅显示前 1000 项'));
+  }
+
+  function appendWsTreeEntries(container, dir, depth, map) {
+    const ws = wsState();
+    const node = ws.tree.get(dir);
+    if (!node) return;
+    if (node.loading && !node.entries.length) { container.append(wsTreeMessageRow(depth, '正在加载…')); return; }
+    if (node.error && !node.entries.length) { container.append(wsTreeMessageRow(depth, `加载失败：${node.error}`, () => loadWsTree(dir, {force: true}))); return; }
+    for (const entry of node.entries || []) {
+      const row = el('div', 'cx-ws-tree-row');
+      if (entry.type === 'symlink') row.classList.add('is-static');
+      if (entry.ignored) row.classList.add('is-ignored');
+      row.style.paddingLeft = `${10 + depth * 16}px`;
+      const chev = el('span', 'cx-ws-tree-chevron');
+      if (entry.type === 'dir') {
+        chev.append(svgIcon('chevron'));
+        chev.dataset.open = ws.expanded.has(entry.path) ? '1' : '0';
+      } else {
+        chev.classList.add('is-empty');
+      }
+      const icon = el('span', 'cx-ws-tree-icon');
+      icon.append(svgIcon(entry.type === 'dir' ? 'folder' : entry.type === 'symlink' ? 'link' : 'file'));
+      const name = el('span', 'cx-ws-tree-name', entry.name);
+      row.append(chev, icon, name);
+      const letter = entry.type === 'dir' ? wsDirStatusLetter(entry.path, map) : map.get(entry.path);
+      if (letter) {
+        const badge = el('span', 'cx-ws-glyph', letter);
+        badge.dataset.status = letter;
+        row.append(badge);
+      }
+      if (entry.ignored) row.append(el('span', 'cx-ws-tree-ignored', '⊘'));
+      if (entry.type === 'dir') {
+        row.addEventListener('click', () => wsToggleDir(entry.path));
+      } else if (entry.type === 'file') {
+        row.addEventListener('click', () => openWorkspacePreview(entry.path));
+      }
+      container.append(row);
+      if (entry.type === 'dir' && ws.expanded.has(entry.path)) {
+        appendWsTreeEntries(container, entry.path, depth + 1, map);
+      }
+    }
+  }
+
+  function wsSearchRow(item) {
+    const {name, dir} = splitPath(item.path);
+    const row = el('div', 'cx-ws-tree-row');
+    const icon = el('span', 'cx-ws-tree-icon');
+    icon.append(svgIcon(item.type === 'dir' ? 'folder' : 'file'));
+    const copy = el('div', 'cx-ws-row-copy');
+    copy.append(el('span', 'cx-ws-tree-name', name || item.path));
+    if (dir) copy.append(el('span', 'cx-ws-row-path', dir));
+    row.append(icon, copy);
+    const map = wsStatusLetterMap();
+    const letter = item.type === 'dir' ? wsDirStatusLetter(item.path, map) : map.get(item.path);
+    if (letter) {
+      const badge = el('span', 'cx-ws-glyph', letter);
+      badge.dataset.status = letter;
+      row.append(badge);
+    }
+    if (item.type === 'file') row.addEventListener('click', () => openWorkspacePreview(item.path));
+    else row.classList.add('is-static');
+    return row;
+  }
+
+  function wsToggleDir(dir) {
+    const ws = wsState();
+    if (ws.expanded.has(dir)) {
+      ws.expanded.delete(dir);
+      ws.lastSig = '';
+      renderWorkspace();
+      return;
+    }
+    ws.expanded.add(dir);
+    ws.lastSig = '';
+    if (!ws.tree.has(dir)) {
+      renderWorkspace();
+      loadWsTree(dir);
+    } else {
+      renderWorkspace();
+    }
+  }
+
+  async function loadWsTree(dir = '', {force = false} = {}) {
+    const ws = wsState();
+    const key = dir || '';
+    const existing = ws.tree.get(key);
+    if (!force && existing && !existing.error && (existing.loading || existing.entries)) {
+      if (!existing.loading) return;
+    }
+    const conversationId = ws.conversationId;
+    ws.tree.set(key, {entries: existing?.entries || [], loading: true, error: '', truncated: Boolean(existing?.truncated)});
+    ws.lastSig = '';
+    if (wsTopView() === 'files') renderWorkspace();
+    try {
+      const data = await wsFetch(`api/execution/workspace/tree?conversation=${encodeURIComponent(conversationId)}&dir=${encodeURIComponent(key)}`);
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.tree.set(key, {entries: data.entries || [], loading: false, error: '', truncated: Boolean(data.truncated)});
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.tree.set(key, {entries: existing?.entries || [], loading: false, error: wsApiError(error), truncated: false});
+    }
+    ws.lastSig = '';
+    if (ws.open && wsTopView() === 'files') renderWorkspace();
+  }
+
+  function wsOnSearchInput(value) {
+    const ws = wsState();
+    ws.search.query = value;
+    const clear = $('wsSearchClear');
+    if (clear) clear.hidden = !value;
+    if (ws.searchTimer) { clearTimeout(ws.searchTimer); ws.searchTimer = null; }
+    const query = String(value || '').trim();
+    ws.searchSeq += 1;
+    if (!query) {
+      ws.search.results = [];
+      ws.search.loading = false;
+      ws.search.error = '';
+      renderWsFilesList();
+      return;
+    }
+    ws.search.loading = true;
+    ws.search.error = '';
+    renderWsFilesList();
+    ws.searchTimer = setTimeout(() => {
+      ws.searchTimer = null;
+      wsFetchSearch(query);
+    }, 250);
+  }
+
+  async function wsFetchSearch(query) {
+    const ws = wsState();
+    const conversationId = ws.conversationId;
+    const seq = ++ws.searchSeq;
+    try {
+      const data = await wsFetch(`api/execution/workspace-files?conversation=${encodeURIComponent(conversationId)}&q=${encodeURIComponent(query)}`);
+      if (!ws.open || ws.conversationId !== conversationId || seq !== ws.searchSeq) return;
+      ws.search.results = Array.isArray(data.items) ? data.items : [];
+      ws.search.error = '';
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId || seq !== ws.searchSeq) return;
+      ws.search.results = [];
+      ws.search.error = wsApiError(error);
+    }
+    ws.search.loading = false;
+    if (ws.open && wsTopView() === 'files') renderWsFilesList();
+  }
+
+  async function openWorkspacePreview(filePath) {
+    const ws = wsState();
+    if (!filePath || !ws.conversationId) return;
+    const {name} = splitPath(filePath);
+    const seq = openFileViewer({path: filePath, title: name, meta: '读取中…', loading: true});
+    if (!seq) return;
+    try {
+      const {response, data} = await fetchFilePreview(ws.conversationId, filePath);
+      if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+      if (!state.fileViewer || state.fileViewer.seq !== seq) return;
+      const resolvedPath = String(data.path || filePath);
+      const markdown = isMarkdownPath(resolvedPath);
+      const lineCount = Math.max(0, Number(data.lines) || 0);
+      const meta = [`${countText(lineCount)} 行`, data.truncated ? '已截断' : ''].filter(Boolean).join(' · ');
+      openFileViewer({
+        path: resolvedPath,
+        title: splitPath(resolvedPath).name,
+        meta,
+        markdown,
+        sourceText: String(data.text ?? ''),
+        sourceNote: data.truncated ? '文件较大：已截断显示' : '',
+        defaultMode: markdown ? 'preview' : 'source'
+      });
+    } catch (error) {
+      if (!state.fileViewer || state.fileViewer.seq !== seq) return;
+      openFileViewer({path: filePath, title: name, errorText: `无法预览文件：${String(error?.message || error)}`});
+    }
+  }
+
+  // ----- commits / commit detail / branches -----
+
+  async function loadWsLog() {
+    const ws = wsState();
+    const conversationId = ws.conversationId;
+    ws.commitsLoading = true;
+    ws.commitsError = '';
+    ws.lastSig = '';
+    if (wsTopView() === 'commits') renderWorkspace();
+    try {
+      const data = await wsFetch(`api/execution/git/log?conversation=${encodeURIComponent(conversationId)}&limit=20`);
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.commits = data;
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.commitsError = wsApiError(error);
+    }
+    if (!ws.open || ws.conversationId !== conversationId) return;
+    ws.commitsLoading = false;
+    ws.lastSig = '';
+    if (wsTopView() === 'commits') renderWorkspace();
+  }
+
+  async function loadWsLogMore() {
+    const ws = wsState();
+    if (!ws.commits || ws.commitsLoading) return;
+    const conversationId = ws.conversationId;
+    const skip = (ws.commits.commits || []).length;
+    ws.commitsLoading = true;
+    ws.lastSig = '';
+    if (wsTopView() === 'commits') renderWorkspace();
+    try {
+      const data = await wsFetch(`api/execution/git/log?conversation=${encodeURIComponent(conversationId)}&limit=20&skip=${skip}`);
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      const seen = new Set((ws.commits.commits || []).map((item) => item.sha));
+      const more = (data.commits || []).filter((item) => !seen.has(item.sha));
+      ws.commits = {commits: [...(ws.commits.commits || []), ...more], ahead: data.ahead, hasMore: data.hasMore};
+    } catch (error) {
+      setWsNotice(wsApiError(error), 'error');
+    }
+    ws.commitsLoading = false;
+    ws.lastSig = '';
+    if (ws.open && wsTopView() === 'commits') renderWorkspace();
+  }
+
+  async function loadWsCommitDetail(sha) {
+    const ws = wsState();
+    if (!sha) { ws.commitDetailError = '缺少提交 ID'; return; }
+    const conversationId = ws.conversationId;
+    ws.commitDetailLoading = true;
+    ws.commitDetailError = '';
+    ws.commitDetail = null;
+    ws.lastSig = '';
+    if (wsTopView() === 'commit') renderWorkspace();
+    try {
+      const data = await wsFetch(`api/execution/git/commit?conversation=${encodeURIComponent(conversationId)}&sha=${encodeURIComponent(sha)}`);
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.commitDetail = data;
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.commitDetailError = wsApiError(error);
+    }
+    if (!ws.open || ws.conversationId !== conversationId) return;
+    ws.commitDetailLoading = false;
+    ws.lastSig = '';
+    if (wsTopView() === 'commit') renderWorkspace();
+  }
+
+  async function loadWsBranches() {
+    const ws = wsState();
+    const conversationId = ws.conversationId;
+    ws.branchesLoading = true;
+    ws.branchesError = '';
+    ws.lastSig = '';
+    if (wsTopView() === 'branches') renderWorkspace();
+    try {
+      const data = await wsFetch(`api/execution/git/branches?conversation=${encodeURIComponent(conversationId)}`);
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.branches = data;
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.branchesError = wsApiError(error);
+    }
+    if (!ws.open || ws.conversationId !== conversationId) return;
+    ws.branchesLoading = false;
+    ws.lastSig = '';
+    if (wsTopView() === 'branches') renderWorkspace();
+  }
+
+  async function wsPerformCheckout(name) {
+    const ws = wsState();
+    if (ws.busy) return;
+    ws.busy = 'checkout';
+    ws.lastSig = '';
+    renderWorkspace();
+    try {
+      const result = await wsFetch('api/execution/git/checkout', {method: 'POST', body: {conversation: ws.conversationId, branch: name}});
+      if (result?.status) ws.status = result.status;
+      ws.busy = '';
+      setWsNotice(`已切换到 ${name}`, 'info');
+      workspaceBackToView('source');
+    } catch (error) {
+      if (error?.payload?.status) ws.status = error.payload.status;
+      ws.busy = '';
+      ws.lastSig = '';
+      setWsNotice(wsApiError(error), 'error');
+      renderWorkspace();
+    }
+  }
+
+  function wsCheckoutBranch(name) {
+    const ws = wsState();
+    const status = ws.status;
+    const dirty = Boolean(status && (status.totals.unstaged + status.totals.staged + status.totals.conflicted) > 0);
+    if (!dirty) { wsPerformCheckout(name); return; }
+    openConfirmDialog({
+      title: '切换分支',
+      message: `切换到 ${name}？当前有未提交的更改。`,
+      detail: '若更改会与目标分支冲突，git 将拒绝切换。',
+      confirmLabel: '切换分支',
+      danger: true,
+      onConfirm: async () => {
+        const result = await wsFetch('api/execution/git/checkout', {method: 'POST', body: {conversation: state.workspace.conversationId, branch: name}});
+        if (result?.status) state.workspace.status = result.status;
+      },
+      afterConfirm: () => { workspaceBackToView('source'); }
+    });
+  }
+
+  // ----- checks / PR -----
+
+  async function loadWsPr({fresh = false} = {}) {
+    const ws = wsState();
+    const conversationId = ws.conversationId;
+    ws.prLoading = true;
+    ws.prError = '';
+    ws.lastSig = '';
+    if (wsTopView() === 'checks' || (wsTopView() === 'source' && ws.sourceTab === 'pr')) renderWorkspace();
+    try {
+      const data = await wsFetch(`api/execution/git/pr?conversation=${encodeURIComponent(conversationId)}${fresh ? '&fresh=1' : ''}`);
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.pr = data;
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.prError = wsApiError(error);
+    }
+    if (!ws.open || ws.conversationId !== conversationId) return;
+    ws.prLoading = false;
+    ws.lastSig = '';
+    if (wsTopView() === 'checks' || (wsTopView() === 'source' && ws.sourceTab === 'pr') || wsTopView() === 'hub') renderWorkspace();
+  }
+
+  function appendWsPrContent(container) {
+    const ws = wsState();
+    if (ws.prError) { container.append(el('div', 'cx-ws-error', ws.prError)); return; }
+    if (!ws.pr) { container.append(wsLoadingNode(ws.prLoading ? '正在查询 PR…' : '正在加载…')); return; }
+    const data = ws.pr;
+    if (!data.available) {
+      const guide = el('div', 'cx-ws-pr-guide');
+      guide.append(el('div', 'cx-ws-pr-guide-title', '检查项不可用'));
+      guide.append(el('div', 'cx-ws-pr-guide-text', data.message || 'GitHub CLI 不可用'));
+      if (data.reason === 'gh_missing') guide.append(el('div', 'cx-ws-pr-guide-code', '安装后执行：gh auth login'));
+      else if (data.reason === 'gh_unauthenticated') guide.append(el('div', 'cx-ws-pr-guide-code', '在电脑上执行：gh auth login'));
+      container.append(guide);
+      return;
+    }
+    const pr = data.pr;
+    if (!pr) { container.append(el('div', 'cx-ws-empty', '当前分支还没有关联 PR')); return; }
+    const summary = el('div', 'cx-ws-pr');
+    const titleRow = el('div', 'cx-ws-pr-title');
+    const stateBadge = el('span', 'cx-ws-pr-state', pr.state === 'OPEN' ? '打开' : pr.state === 'MERGED' ? '已合并' : pr.state === 'CLOSED' ? '已关闭' : (pr.state || 'PR'));
+    stateBadge.dataset.state = pr.state || '';
+    titleRow.append(stateBadge, el('span', 'cx-ws-pr-number', `#${pr.number}`), el('span', 'cx-ws-pr-name', pr.title || ''));
+    summary.append(titleRow);
+    const meta = el('div', 'cx-ws-pr-meta');
+    meta.append(el('span', '', `${pr.headRefName || ''} → ${pr.baseRefName || ''}`));
+    if (pr.url) {
+      const link = el('a', 'cx-ws-link', '在 GitHub 上打开');
+      link.href = pr.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      meta.append(link);
+    }
+    summary.append(meta);
+    const checks = pr.checks || {state: 'none', failing: [], pending: [], passed: [], neutral: []};
+    let any = false;
+    for (const [key, label] of [['failing', '失败'], ['pending', '等待'], ['passed', '通过'], ['neutral', '中性']]) {
+      const list = checks[key] || [];
+      if (!list.length) continue;
+      any = true;
+      const section = el('div', 'cx-ws-checks');
+      section.append(el('div', 'cx-ws-checks-head', `${label} ${list.length}`));
+      for (const item of list) {
+        const row = el('div', 'cx-ws-check-row');
+        const dot = el('span', 'cx-ws-check-dot');
+        dot.dataset.state = key;
+        row.append(dot);
+        const copy = el('div', 'cx-ws-row-copy');
+        copy.append(el('span', 'cx-ws-check-name', item.name));
+        if (item.workflow) copy.append(el('span', 'cx-ws-row-path', item.workflow));
+        row.append(copy);
+        if (item.url) {
+          const link = el('a', 'cx-ws-link', '打开');
+          link.href = item.url;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          row.append(link);
+        }
+        section.append(row);
+      }
+      summary.append(section);
+    }
+    if (!any) summary.append(el('div', 'cx-ws-empty', '无检查项'));
+    container.append(summary);
+  }
+
+  // ----- views: checks / commits / commit detail / branches -----
+
+  function renderWsChecks(container) {
+    const ws = wsState();
+    const card = el('div', 'cx-ws-section');
+    const wrap = el('div', 'cx-ws-prwrap');
+    appendWsPrContent(wrap);
+    card.append(wrap);
+    container.append(card);
+    if (!ws.pr && !ws.prLoading && !ws.prError) loadWsPr();
+  }
+
+  function renderWsCommits(container) {
+    const ws = wsState();
+    if (ws.commitsError) { container.append(wsErrorCard(ws.commitsError, () => loadWsLog())); return; }
+    const data = ws.commits;
+    if (!data) { container.append(wsLoadingCard('正在读取提交记录…')); return; }
+    const section = el('div', 'cx-ws-section');
+    if (!(data.commits || []).length) {
+      section.append(el('div', 'cx-ws-empty', '暂无提交'));
+      container.append(section);
+      return;
+    }
+    (data.commits || []).forEach((commit, index) => {
+      const row = el('div', 'cx-ws-row is-tap');
+      const glyph = el('span', 'cx-ws-glyph');
+      glyph.append(svgIcon('check'));
+      row.append(glyph);
+      const copy = el('div', 'cx-ws-row-copy');
+      copy.append(el('span', 'cx-ws-row-name', commit.subject || '（无提交信息）'));
+      const metaParts = [commit.author || '', wsDateText(commit.date), commit.short].filter(Boolean);
+      copy.append(el('span', 'cx-ws-row-path', metaParts.join(' · ')));
+      row.append(copy);
+      if (index < (data.ahead || 0)) row.append(el('span', 'cx-ws-row-tag', '未推送'));
+      if (commit.isHead) row.append(el('span', 'cx-ws-row-tag cx-ws-row-tag-ok', 'HEAD'));
+      row.addEventListener('click', () => workspacePush('commit', {sha: commit.sha}));
+      section.append(row);
+    });
+    container.append(section);
+    if (data.hasMore) {
+      const more = el('button', 'cx-ws-btn cx-ws-more-btn', ws.commitsLoading ? '加载中…' : '加载更多');
+      more.type = 'button';
+      more.disabled = ws.commitsLoading;
+      more.addEventListener('click', loadWsLogMore);
+      container.append(more);
+    }
+  }
+
+  function renderWsCommitDetail(container) {
+    const ws = wsState();
+    if (ws.commitDetailError) {
+      const sha = wsTopEntry().params?.sha || '';
+      container.append(wsErrorCard(ws.commitDetailError, () => loadWsCommitDetail(sha)));
+      return;
+    }
+    const detail = ws.commitDetail;
+    if (!detail) { container.append(wsLoadingCard('正在读取提交详情…')); return; }
+    const commit = detail.commit;
+    const card = el('div', 'cx-ws-section cx-ws-commitcard');
+    const head = el('div', 'cx-ws-commitcard-head');
+    head.append(el('div', 'cx-ws-commitcard-subject', commit.subject || '（无提交信息）'));
+    if (commit.body) head.append(el('div', 'cx-ws-commitcard-body', commit.body));
+    card.append(head);
+    const meta = el('div', 'cx-ws-commitcard-meta');
+    if (commit.author) meta.append(el('span', '', commit.author));
+    const dateText = wsDateText(commit.date);
+    if (dateText) meta.append(el('span', '', dateText));
+    meta.append(el('span', 'cx-mono', commit.short));
+    if (detail.pushed === true) meta.append(el('span', 'cx-ws-row-tag cx-ws-row-tag-ok', '已推送'));
+    else if (detail.pushed === false) meta.append(el('span', 'cx-ws-row-tag', '未推送'));
+    card.append(meta);
+    container.append(card);
+    const section = el('div', 'cx-ws-section');
+    section.append(el('div', 'cx-ws-section-head', `文件 ${(detail.files || []).length}`));
+    for (const file of detail.files || []) {
+      section.append(wsFileRow({...file, commit: commit.sha}, 'commit'));
+    }
+    container.append(section);
+  }
+
+  function renderWsBranches(container) {
+    const ws = wsState();
+    if (ws.branchesError) { container.append(wsErrorCard(ws.branchesError, () => loadWsBranches())); return; }
+    const data = ws.branches;
+    if (!data) { container.append(wsLoadingCard('正在读取分支…')); return; }
+    const section = el('div', 'cx-ws-section');
+    for (const branch of data.branches || []) {
+      const row = el('div', 'cx-ws-row');
+      const icon = el('span', 'cx-ws-glyph');
+      icon.append(svgIcon('branch'));
+      row.append(icon);
+      const copy = el('div', 'cx-ws-row-copy');
+      copy.append(el('span', 'cx-ws-row-name', branch.name));
+      const metaParts = [];
+      if (branch.upstream) metaParts.push(branch.upstream);
+      else metaParts.push('未发布');
+      if (branch.occupiedBy) metaParts.push('已在其他工作区签出');
+      copy.append(el('span', 'cx-ws-row-path', metaParts.join(' · ')));
+      row.append(copy);
+      if (branch.current) {
+        row.append(el('span', 'cx-ws-row-tag cx-ws-row-tag-ok', '当前'));
+      } else if (branch.occupiedBy) {
+        row.classList.add('is-disabled');
+      } else {
+        row.classList.add('is-tap');
+        row.addEventListener('click', () => wsCheckoutBranch(branch.name));
+      }
+      section.append(row);
+    }
+    container.append(section);
   }
 
   function toggleMdPreview(key) {
@@ -12699,6 +14334,21 @@ ${session.projectName}` : ''}`;
   // ---------- wiring ----------
   function wire() {
     setupSelectPickers();
+    const workspaceOpenBtn = $('workspaceOpen');
+    if (workspaceOpenBtn) {
+      if (!workspaceOpenBtn.firstChild) workspaceOpenBtn.append(svgIcon('branch'));
+      workspaceOpenBtn.addEventListener('click', wsOpenPanel);
+    }
+    const wsBackBtn = $('wsBack');
+    if (wsBackBtn) {
+      if (!wsBackBtn.firstChild) wsBackBtn.append(svgIcon('back'));
+      wsBackBtn.addEventListener('click', workspaceHeaderBack);
+    }
+    const wsRefreshBtn = $('wsRefresh');
+    if (wsRefreshBtn) {
+      if (!wsRefreshBtn.firstChild) wsRefreshBtn.append(svgIcon('refresh'));
+      wsRefreshBtn.addEventListener('click', refreshCurrentWorkspaceView);
+    }
     try { state.composerCollapsed = localStorage.getItem(COMPOSER_COLLAPSED_STORAGE) === '1'; } catch { /* storage is optional */ }
     applyComposerCollapsed();
     const follow = $('followToggle');
@@ -13276,6 +14926,14 @@ ${session.projectName}` : ''}`;
       if (event.key !== 'Escape' || !state.fileViewer) return;
       event.preventDefault();
       closeFileViewer();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !state.workspace.open) return;
+      if (state.fileViewer) return;
+      const confirmModal = $('confirmModal');
+      if (confirmModal && !confirmModal.hidden) return;
+      event.preventDefault();
+      workspaceHeaderBack();
     });
     syncComposerHeight();
     updateComposer();

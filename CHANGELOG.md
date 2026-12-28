@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.59（引擎 0.2.72 不变：远程控制页新增「工作区」面板——源代码管理 / 文件 / 检查项）
+
+- **工作区面板（参考 Orca 移动端会话右侧栏）**：会话页顶栏新增分支图标入口（`#workspaceOpen`），打开全屏「工作区」页（`#workspacePanel`，`z-index: 65`，低于确认弹窗 70 与文件查看器 110），首页三个入口：**源代码管理**、**文件**、**检查项**；手机系统返回手势逐级回退（预览/确认框 → 二级页 → 首页 → 会话）。
+- **源代码管理**（`control/execution-ui.js`）：
+  - 分支头显示当前分支与同步状态（已是最新 / 落后 N / N 个未推送 / 未发布 / 尚无提交 / 无分支 / 已分叉），提供「拉取 / 推送 / 发布分支」主操作（分叉时隐藏并提示到桌面端处理）；合并/变基/挑选进行中显示提示条。
+  - 更改 / PR 两 Tab：未提交 / 已暂存 / 冲突分区列表（状态字母 U/M/A/D/R、`+N -N`、重命名来源 `origPath`）；行内 `+` 暂存、`−` 取消暂存、「全部取消暂存」、回收站放弃（`openConfirmDialog` 二次确认，位于面板之上）；点击行打开差异视图（复用 `fileViewer` diff 模式与语法高亮；服务端每侧 128 KiB 上限 + 前端 4000 行上限，截断时提示）。
+  - 底部提交栏：空变更显示「没有更改」并禁用；存在冲突时禁用暂存/提交并提示「请先在桌面端解决冲突」；无暂存时主按钮为「全部暂存」（`all:true`），有暂存时为「提交」/「提交并推送」；提交草稿按会话存 `sessionStorage`；超时/失败响应附最新状态并提示可能已完成。
+  - 提交记录（未推送/HEAD 标签、加载更多）、提交详情（作者/时间/推送状态/文件列表 → 提交内 diff）、分支选择（当前/未发布/被其他 worktree 占用禁用；有未提交改动时确认后切换并自动返回）。
+- **文件面板**：`GET /api/execution/workspace/tree` 单层懒加载（附 `git check-ignore` 忽略标记，含 worktree `.git` 跳过与符号链接不跟随），目录/文件状态徽标（含父目录聚合），点击文件复用 `/api/execution/file` 全屏预览（Markdown 预览/源码切换），搜索框复用 `workspace-files`（防抖、结果预览、无结果提示、焦点保持）。
+- **检查项 / PR Tab**：经本机 `gh pr view --json` 读取 PR 摘要与 `statusCheckRollup`，归一化 CheckRun / StatusContext 并按失败/等待/通过/中性四分组；`gh` 缺失、未登录、非 GitHub 远端或无 PR 时显示引导或空态；60 秒缓存、刷新按钮最小间隔 10 秒。
+- **服务端**（新增 `control/execution-git.js`；`control/execution-server.js` 新增 `/api/execution/git/*` 与 `/api/execution/workspace/tree`）：所有 git 命令 `execFile/spawn` 参数数组、`-C repoRoot` + `--literal-pathspecs`（兼容 `app/[id]` 等文件名）+ `core.fsmonitor=false`，`commit/push` 带 `--no-verify`；环境变量按平台白名单（POSIX/Windows），`git`/`gh` 均用 `findExecutable` 定位；路径基准对外为工作区相对、对内为仓库根相对，子目录工作区按前缀过滤/裁剪；porcelain v2 `-z` 解析（含 NUL 分支头、detached/unborn、重命名、未跟踪目录降级）、numstat、name-status；diff 用 `cat-file -s` + 有界 `cat-file blob` 读取，工作区文件 `realpath` 边界校验；写操作每仓库串行锁 + 远程操作互斥（含排队），状态 2 秒缓存 + single-flight，未跟踪行数统计预算（30 文件 × 128 KiB + 缓存），已认证读写限速（180/60 次每分）与 git/gh 子进程并发上限 4；错误统一 `{ok:false,error,code}` 并附最新 `status`（`not_a_repo` / `path_outside_workspace` / `path_not_in_status` / `unsupported_path` / `conflicts_unresolved` / `staged_outside_workspace` / `nothing_staged` / `no_remote` / `no_upstream` / `no_branch` / `non_fast_forward` / `diverged` / `index_locked` / `remote_operation_in_progress` / `git_timeout` 等）。
+- **安全**：新接口继承既有 Host/Origin/Cookie/TOTP/token 守卫，只接受会话 ID 解析出的工作区（不接受 `workspace` 参数）；`discard` 仅允许当前未暂存/未跟踪路径且未跟踪项仅删除普通文件（`lstat` + `unlink`，拒绝目录/符号链接/越界/gitdir/`.git` 段）；冲突未解决时禁止全部暂存/取消暂存/提交；不支持强制推送、`reset --hard`、删除分支与历史重写；非 UTF-8 文件名只读；提交信息拒绝 NUL 并以 `--message=` 传递；子进程不透传整个 `process.env`。
+- **手机端顶栏精简**（`control/execution.css`）：≤860px 时隐藏会话页顶栏重复的「退出连接」「主题切换」按钮（左侧栏已保留同款按钮），顶栏保留工作区入口与设置。
+- **验证**：全量 `node --test test/*.test.js` 711 项 681 通过 / 0 失败 / 30 Windows 跳过（新增 `test/execution-git.test.js` 22 项：状态/差异/重命名/大文件截断/方括号路径/放弃白名单/子目录作用域/冲突守卫/推送拉取与分叉/分支占用/提交历史/忽略规则/路径校验/并发锁/gh 降级与缓存/解析器/环境白名单，另 `test/execution.test.js` 新增工作区路由、限流与 gh 注入、前端源码断言）；真机（`tunnel-1.230350.xyz` + ego 浏览器，390×844 手机视口与桌面视口，使用临时测试仓库与会话、测后清理）验证：首页、状态/分支/同步、修改/未跟踪/已暂存/提交内 diff、放弃确认弹窗层级与真实放弃、暂存/取消暂存/全部暂存/全部取消暂存、提交、提交并推送、推送、提交记录/详情、分支切换确认与返回、外部改动 4 秒轮询、冲突状态与写操作禁用、2 万行大文件 128 KiB/4000 行截断、文件树展开/忽略标记/预览/搜索、检查项与 PR Tab 的 `gh` 未登录引导、系统返回手势逐级回退。
+- 版本号升至 0.3.59（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.58（引擎 0.2.72 不变：远程控制会话图片/文件上传与拍照、新建会话草稿态、长按重命名、Agent Host 保活与自动唤醒）
 
 - **远程控制会话附件上传与拍照**：

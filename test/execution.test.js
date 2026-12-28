@@ -3145,3 +3145,217 @@ test('execution state carries a custom host label and falls back to the OS hostn
   assert.equal(fallback.host.name, os.hostname());
   assert.equal(fallback.host.custom, false);
 });
+
+function initWorkspaceGitRepo(dir) {
+  const env = {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_AUTHOR_NAME: 'T',
+    GIT_AUTHOR_EMAIL: 't@t.io',
+    GIT_COMMITTER_NAME: 'T',
+    GIT_COMMITTER_EMAIL: 't@t.io'
+  };
+  const run = (args) => execFileSync('git', ['-C', dir, ...args], {encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe']});
+  fs.mkdirSync(dir, {recursive: true});
+  run(['init', '-q', '-b', 'main']);
+  run(['config', 'user.email', 't@t.io']);
+  run(['config', 'user.name', 'T']);
+  run(['config', 'commit.gpgsign', 'false']);
+  fs.writeFileSync(path.join(dir, 'base.txt'), 'base\n');
+  run(['add', '-A']);
+  run(['commit', '-q', '--no-verify', '-m', 'base']);
+}
+
+test('execution workspace panel routes expose status, diff, tree and mutations', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ws-git-'));
+  t.after(() => fs.rmSync(repoRoot, {recursive: true, force: true}));
+  const repo = path.join(repoRoot, 'repo');
+  initWorkspaceGitRepo(repo);
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'ignored.log\n');
+  fs.mkdirSync(path.join(repo, 'sub'), {recursive: true});
+  fs.writeFileSync(path.join(repo, 'sub', 'new.txt'), 'one\ntwo\n');
+  fs.writeFileSync(path.join(repo, 'ignored.log'), 'ignored\n');
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-ws', NULL, ${T(800000)});
+INSERT INTO messages VALUES ('conv-ws', 'ws-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${repo}\n</user_info>`))}, NULL, ${T(799900)});
+`);
+
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const json = async (pathname, opts = {}) => {
+    const response = await request(port, {path: pathname, headers: {...headers, ...(opts.headers || {})}, method: opts.method || 'GET', body: opts.body});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+
+  assert.equal((await request(port, {path: '/api/execution/git/status?conversation=conv-ws'})).status, 403);
+  assert.equal((await json('/api/execution/git/status?conversation=bad%20id')).status, 400);
+  assert.equal((await json('/api/execution/git/status?conversation=conv-missing')).status, 404);
+
+  let status = await json('/api/execution/git/status?conversation=conv-ws');
+  assert.equal(status.status, 200);
+  assert.equal(status.data.ok, true);
+  assert.equal(status.data.repo.branch, 'main');
+  assert.equal(status.data.files.unstaged.some((item) => item.path === 'sub/new.txt' && item.status === 'U' && item.untracked === true), true);
+  assert.equal(status.data.files.unstaged.some((item) => item.path === '.gitignore'), true);
+
+  // Passing a bogus workspace query parameter is ignored: only conversation decides.
+  const ignoredParam = await json(`/api/execution/git/status?conversation=conv-ws&workspace=${encodeURIComponent('/etc')}`);
+  assert.equal(ignoredParam.status, 200);
+  assert.equal(ignoredParam.data.workspace, fs.realpathSync(repo));
+
+  const tree = await json('/api/execution/workspace/tree?conversation=conv-ws');
+  assert.equal(tree.status, 200);
+  assert.equal(tree.data.ok, true);
+  assert.ok(tree.data.entries.some((item) => item.name === 'sub' && item.type === 'dir'));
+  const ignoredEntry = tree.data.entries.find((item) => item.name === 'ignored.log');
+  assert.equal(ignoredEntry.ignored, true);
+  assert.equal(tree.data.entries.some((item) => item.name === 'base.txt' && item.ignored === false), true);
+  assert.equal((await json(`/api/execution/workspace/tree?conversation=conv-ws&dir=${encodeURIComponent('../')}`)).status, 403);
+  assert.equal((await json(`/api/execution/workspace/tree?conversation=conv-ws&dir=${encodeURIComponent('.git')}`)).status, 403);
+  const subTree = await json('/api/execution/workspace/tree?conversation=conv-ws&dir=sub');
+  assert.equal(subTree.data.entries.some((item) => item.path === 'sub/new.txt' && item.type === 'file'), true);
+
+  const diff = await json('/api/execution/git/diff?conversation=conv-ws&path=sub%2Fnew.txt&scope=untracked');
+  assert.equal(diff.status, 200);
+  assert.equal(diff.data.after, 'one\ntwo\n');
+
+  // POST requires application/json.
+  const noContentType = await request(port, {
+    method: 'POST', path: '/api/execution/git/stage',
+    headers: {[TOKEN_HEADER_NAME]: token},
+    body: JSON.stringify({conversation: 'conv-ws', paths: ['sub/new.txt']})
+  });
+  assert.equal(noContentType.status, 415);
+  const badPath = await json('/api/execution/git/stage', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', paths: ['../x']})});
+  assert.equal(badPath.status, 403);
+  assert.equal(badPath.data.code, 'path_outside_workspace');
+
+  const staged = await json('/api/execution/git/stage', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', paths: ['sub/new.txt']})});
+  assert.equal(staged.status, 200);
+  assert.equal(staged.data.status.files.staged.some((item) => item.path === 'sub/new.txt'), true);
+
+  const committed = await json('/api/execution/git/commit', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', message: 'add new'})});
+  assert.equal(committed.status, 200);
+  assert.equal(committed.data.commit.subject, 'add new');
+  assert.equal(committed.data.status.files.staged.length, 0);
+  assert.equal(committed.data.status.totals.unstaged, 1, 'only .gitignore remains modified/untracked');
+
+  const log = await json('/api/execution/git/log?conversation=conv-ws&limit=5');
+  assert.equal(log.data.commits[0].subject, 'add new');
+  const detail = await json(`/api/execution/git/commit?conversation=conv-ws&sha=${committed.data.commit.sha}`);
+  assert.equal(detail.data.commit.subject, 'add new');
+  assert.equal(detail.data.files[0].path, 'sub/new.txt');
+  const branches = await json('/api/execution/git/branches?conversation=conv-ws');
+  assert.equal(branches.data.current, 'main');
+  const push = await json('/api/execution/git/push', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws'})});
+  assert.equal(push.status, 409);
+  assert.equal(push.data.code, 'no_remote');
+  assert.ok(push.data.status, 'failed write responses carry the latest status');
+
+  fs.writeFileSync(path.join(repo, 'base.txt'), 'changed\n');
+  const restored = await json('/api/execution/git/discard', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', paths: ['base.txt']})});
+  assert.equal(restored.status, 200);
+  assert.equal(restored.data.status.files.unstaged.some((item) => item.path === 'base.txt'), false);
+});
+
+test('execution workspace panel routes enforce per-client rate limits and accept injected gh runner', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ws-rate-'));
+  t.after(() => fs.rmSync(repoRoot, {recursive: true, force: true}));
+  const repo = path.join(repoRoot, 'repo');
+  initWorkspaceGitRepo(repo);
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'a\n');
+  fs.writeFileSync(path.join(repo, 'b.txt'), 'b\n');
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-ws', NULL, ${T(800000)});
+INSERT INTO messages VALUES ('conv-ws', 'ws-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${repo}\n</user_info>`))}, NULL, ${T(799900)});
+`);
+  let ghCalls = 0;
+  const ghRunner = async () => {
+    ghCalls += 1;
+    return {code: null, stdout: '', stderr: '', failure: 'not_found'};
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, host: '127.0.0.1', log: () => {},
+    ghRunner, workspaceRateLimits: {read: 2, write: 2}
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const json = async (pathname, opts = {}) => {
+    const response = await request(port, {path: pathname, headers, method: opts.method || 'GET', body: opts.body});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+
+  assert.equal((await json('/api/execution/git/status?conversation=conv-ws')).status, 200);
+  assert.equal((await json('/api/execution/git/status?conversation=conv-ws')).status, 200);
+  const limitedRead = await json('/api/execution/git/status?conversation=conv-ws');
+  assert.equal(limitedRead.status, 429);
+  assert.equal(limitedRead.data.code, 'rate_limited');
+
+  assert.equal((await json('/api/execution/git/stage', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', paths: ['a.txt']})})).status, 200);
+  assert.equal((await json('/api/execution/git/stage', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', paths: ['b.txt']})})).status, 200);
+  const limitedWrite = await json('/api/execution/git/unstage', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', all: true})});
+  assert.equal(limitedWrite.status, 429);
+  assert.equal(limitedWrite.data.code, 'rate_limited');
+
+  // A fresh server with its own buckets so the gh route can be exercised.
+  const second = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, ghRunner});
+  t.after(() => new Promise((resolve) => second.server.close(resolve)));
+  const token2 = await authToken(second.port);
+  const headers2 = {[TOKEN_HEADER_NAME]: token2, 'content-type': 'application/json'};
+  const prResponse = await request(second.port, {path: '/api/execution/git/pr?conversation=conv-ws', headers: headers2});
+  const prData = JSON.parse(prResponse.body);
+  assert.equal(prResponse.status, 200);
+  assert.equal(prData.ok, true);
+  assert.equal(prData.available, false);
+  assert.equal(prData.reason, 'gh_missing');
+  assert.equal(ghCalls >= 1, true);
+});
+
+test('execution page ships the workspace panel shell, styles and API wiring', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+
+  assert.match(html, /<button id="workspaceOpen" class="cx-ws-open"/);
+  assert.match(html, /<div class="cx-ws" id="workspacePanel" hidden>/);
+  assert.match(html, /id="wsBack"/);
+  assert.match(html, /id="wsTitle"/);
+  assert.match(html, /id="wsNotice" hidden/);
+  assert.match(html, /id="wsBody"/);
+  assert.match(html, /id="wsFoot" hidden/);
+  // The topbar entry must not reuse .cx-display-toggle (that class opens display settings).
+  assert.equal(/id="workspaceOpen"[^>]*cx-display-toggle/.test(html), false);
+
+  // Panel sits above the topbar/composer but below modal (70) and fileViewer (110).
+  assert.match(css, /\.cx-ws \{ position: fixed; inset: 0; z-index: 65;/);
+  assert.match(css, /\.cx-modal \{ position: fixed; inset: 0; z-index: 70;/);
+  assert.match(css, /\.cx-file-viewer \{ position: fixed; inset: 0; z-index: 110;/);
+  assert.match(css, /\.cx-ws-row-btn/);
+  assert.match(css, /\.cx-ws-tree-row/);
+  // The body class used while the panel is open must not collide with the
+  // topbar button class (.cx-ws-open sets inline-flex;36px and broke mobile).
+  assert.match(js, /classList\.add\('cx-ws-panel-open'\)/);
+  assert.equal(js.includes("classList.add('cx-ws-open')"), false);
+
+  assert.match(js, /function wsOpenPanel\(\)/);
+  assert.match(js, /trackOverlayOpen\('workspacePanel', closeWorkspacePanel\)/);
+  assert.match(js, /const token = `workspace:\$\{\+\+ws\.seq\}`/);
+  assert.match(js, /trackOverlayClosed\(removed\[i\]\.token\)/);
+  assert.match(js, /api\/execution\/git\/status\?conversation=/);
+  assert.match(js, /api\/execution\/workspace\/tree\?conversation=/);
+  assert.match(js, /api\/execution\/git\/stage/);
+  assert.match(js, /api\/execution\/git\/commit/);
+  assert.match(js, /api\/execution\/git\/pr\?conversation=/);
+  assert.match(js, /rowCap: WS_DIFF_ROW_CAP/);
+  assert.match(js, /if \(confirmUi\.busy\) return;/);
+  assert.match(js, /'cx-ws-panel-open'/);
+  // 手机会话页顶栏不再重复退出/主题按钮，左侧栏保留
+  assert.match(css, /\.cx-top-right #logoutBtn,\s*\.cx-top-right #themeToggle \{ display: none; \}/);
+});
