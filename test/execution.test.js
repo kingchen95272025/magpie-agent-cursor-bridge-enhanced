@@ -2107,10 +2107,15 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('theme'/);
   assert.match(script, /queueSettingSync\('sidebar'/);
   assert.match(script, /queueSettingSync\('sidebarWidth'/);
-  assert.match(script, /queueSettingSync\('jumpPosition'/);
   assert.match(script, /queueSettingSync\('composerCollapsed'/);
   assert.match(script, /queueSettingSync\('newSession'/);
   assert.match(script, /queueSettingSync\('conversationModes'/);
+  // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom'\]/);
+  assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
+  assert.doesNotMatch(script, /key === 'jumpPosition'/);
+  assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v2'/);
+  assert.match(script, /localStorage\.removeItem\(LEGACY_JUMP_POSITION_STORAGE\)/);
   assert.match(script, /keepalive: true/);
   assert.match(script, /function normalizeProjectLayout/);
   assert.match(script, /box\.open === state\.expandedSessionSubagents\.has\(info\.mainId\)/);
@@ -2198,6 +2203,7 @@ test('console keeps an execution entry and settings card while the page stays st
   const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(css, /\.cx-composer \{ position: fixed;/);
   assert.match(css, /\.cx-jump \{\n  display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px;/);
+  assert.match(css, /\.cx-jump-stack \{ position: fixed; right: 20px; bottom: var\(--cx-jump-bottom, 22px\);/);
   assert.match(css, /\.cx-composer-fold \{/);
   assert.match(css, /\.cx-queue-panel \{/);
   assert.match(css, /\.cx-queue-item \{/);

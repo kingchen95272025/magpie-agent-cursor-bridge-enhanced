@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.54（引擎 0.2.72 不变：跳转按钮默认会话右下角，位置仅本机保存不再跨设备同步）
+
+- **现象**：远程控制页 ↑/↓ 跳转按钮组显示在侧栏右侧中部，而不是默认的会话右下角——其它设备拖动过的位置经服务端设置同步到了当前设备，且位置会跨设备互相覆盖。
+- **修复（`control/execution-ui.js`）**：
+  - **移除服务端同步**：`SERVER_SETTING_KEYS` 去掉 `jumpPosition`；删除 `localSettingValue` / `applyRemoteSetting` 的 `jumpPosition` 分支；拖动结束不再 `queueSettingSync('jumpPosition', ...)`，仅写入本机 `localStorage`（服务端仍兼容接收旧客户端上传，避免旧版本反复重试）。
+  - **默认右下角锚点**：本地存储键升级为 `bridge-execution-jump-position-v2`，启动时清理旧键 `bridge-execution-jump-position`，丢弃历史跨设备同步坐标，回到 CSS 默认定位（桌面 `right: 20px; bottom: var(--cx-jump-bottom)`，移动端 `right: 12px` 且浮在输入岛上方）；手动拖动后按本机坐标固定，仍可随时拖动调整。
+- **验证**：`test/execution.test.js` 29/29（`SERVER_SETTING_KEYS` 不含 `jumpPosition`、无 `queueSettingSync('jumpPosition')` / `key === 'jumpPosition'`、v2 存储键与旧键清理、CSS 默认右下角锚点断言）；全量 `node --test test/*.test.js` 659 项 630 通过、29 平台跳过、0 失败。
+- 版本号升至 0.3.54（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.53（引擎 0.2.72 不变：小米浏览器浅色主题省略 theme-color 走默认白色兜底，shell=xiaomi 标记）
 
 - **现象**：0.3.52 重装后小米浏览器仍显示灰色状态栏（`fullscreen` 未被外壳采用），白色 `theme-color` 继续被外壳压暗成 `#999999`。

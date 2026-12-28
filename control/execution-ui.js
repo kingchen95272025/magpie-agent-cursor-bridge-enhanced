@@ -40,7 +40,7 @@
   const ZOOM_MIN = 50;
   const ZOOM_MAX = 200;
   const SIZE_STEP = 5;
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom'];
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom'];
   let composerSlash = null;
   let composerFullscreenSlash = null;
   let newSessionSlash = null;
@@ -1688,7 +1688,10 @@
   const SIDEBAR_WIDTH_MAX = 560;
   const SIDEBAR_MAIN_MIN = 420;
   const COMPOSER_COLLAPSED_STORAGE = 'bridge-execution-composer-collapsed';
-  const JUMP_POSITION_STORAGE = 'bridge-execution-jump-position';
+  // 跳转按钮位置仅本机有效（localStorage），不回传服务端、不跨设备同步。
+  // v2：丢弃历史上跨设备同步过的旧坐标，统一回到默认「会话右下角」锚点。
+  const JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v2';
+  const LEGACY_JUMP_POSITION_STORAGE = 'bridge-execution-jump-position';
 
   function sidebarWidthBounds() {
     const viewport = toLayoutPx(Number(window.innerWidth) || 0);
@@ -1902,8 +1905,9 @@
   // ---------- server-side UI settings (multi-device sync) ----------
   // localStorage stays a first-paint cache; the execution service holds the
   // authoritative copy so pinned projects/sessions, layout, theme, sidebar,
-  // jump-button position, composer fold, new-session prefs and conversation
-  // modes follow the user across browsers and phones.
+  // composer fold, new-session prefs and conversation modes follow the user
+  // across browsers and phones. The jump-button position is deliberately
+  // local-only (per device, never uploaded).
   const settingsPending = new Map();
   const settingsTimers = new Map();
   const settingsChains = new Map();
@@ -1984,14 +1988,6 @@
       if (key === 'composerCollapsed') {
         const value = localStorage.getItem(COMPOSER_COLLAPSED_STORAGE);
         return value === '0' ? false : value === '1' ? true : undefined;
-      }
-      if (key === 'jumpPosition') {
-        const raw = localStorage.getItem(JUMP_POSITION_STORAGE);
-        if (!raw) return undefined;
-        const parsed = JSON.parse(raw);
-        return parsed && Number.isFinite(parsed.left) && Number.isFinite(parsed.top)
-          ? {left: Number(parsed.left), top: Number(parsed.top)}
-          : undefined;
       }
       if (key === 'layout') {
         const raw = localStorage.getItem(PROJECT_LAYOUT_STORAGE);
@@ -2106,29 +2102,6 @@
       if (state.sidebarWidth !== next) {
         state.sidebarWidth = next;
         applySidebarWidth();
-        changed = true;
-      }
-      return changed;
-    }
-    if (key === 'jumpPosition') {
-      const next = value && Number.isFinite(Number(value.left)) && Number.isFinite(Number(value.top))
-        ? {left: Math.round(Number(value.left)), top: Math.round(Number(value.top))}
-        : null;
-      let changed = false;
-      try {
-        const cached = localStorage.getItem(JUMP_POSITION_STORAGE) || '';
-        const serialized = next ? JSON.stringify(next) : '';
-        if (cached !== serialized) {
-          if (next) localStorage.setItem(JUMP_POSITION_STORAGE, serialized);
-          else localStorage.removeItem(JUMP_POSITION_STORAGE);
-          changed = true;
-        }
-      } catch { /* optional */ }
-      const current = state.jumpPosition;
-      const same = (!next && !current) || Boolean(next && current && current.left === next.left && current.top === next.top);
-      if (!same) {
-        state.jumpPosition = next;
-        applyJumpPosition();
         changed = true;
       }
       return changed;
@@ -8594,7 +8567,6 @@ ${session.projectName}` : ''}`;
       const rect = stack.getBoundingClientRect();
       state.jumpPosition = {left: Math.round(rect.left / z), top: Math.round(rect.top / z)};
       try { localStorage.setItem(JUMP_POSITION_STORAGE, JSON.stringify(state.jumpPosition)); } catch { /* storage is optional */ }
-      queueSettingSync('jumpPosition', state.jumpPosition);
       suppressClick = true;
       setTimeout(() => { suppressClick = false; }, 80);
     };
@@ -9087,6 +9059,7 @@ ${session.projectName}` : ''}`;
     setupPinchZoom();
     $('sidebarLogout')?.addEventListener('click', logoutConnection);
     $('logoutBtn')?.addEventListener('click', logoutConnection);
+    try { localStorage.removeItem(LEGACY_JUMP_POSITION_STORAGE); } catch { /* storage is optional */ }
     state.jumpPosition = loadJumpPosition();
     setupJumpDrag();
     applyJumpPosition();
