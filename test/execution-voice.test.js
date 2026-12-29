@@ -9,6 +9,7 @@ import {EventEmitter} from 'node:events';
 import platform from '../lib/platform.js';
 import {
   decryptCursorSafeStorage,
+  decryptCursorWindowsSafeStorage,
   decodeJwtPayload,
   encodeConnectFrame,
   encodeEndStreamFrame,
@@ -74,6 +75,14 @@ function encryptSafeStorage(plain, password) {
   const cipher = crypto.createCipheriv('aes-128-cbc', key, Buffer.alloc(16, 0x20));
   const data = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
   return `cursor-safe-storage:v1:${Buffer.concat([Buffer.from('v10', 'latin1'), data]).toString('base64')}`;
+}
+
+// Chromium's Windows v10 format: nonce (12) || ciphertext || GCM tag (16).
+function encryptWindowsSafeStorage(plain, key) {
+  const nonce = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  const data = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final(), cipher.getAuthTag()]);
+  return `cursor-safe-storage:v1:${Buffer.concat([Buffer.from('v10', 'latin1'), nonce, data]).toString('base64')}`;
 }
 
 function request(port, {method = 'GET', path: pathname = '/', headers = {}, body} = {}) {
@@ -159,6 +168,19 @@ test('decryptCursorSafeStorage round-trips the v10 safeStorage format', () => {
   assert.equal(decryptCursorSafeStorage(encrypted, password), plain);
   assert.throws(() => decryptCursorSafeStorage('plain-token', password));
   assert.throws(() => decryptCursorSafeStorage(encrypted, 'wrong-secret'));
+});
+
+test('decryptCursorWindowsSafeStorage round-trips the v10 AES-256-GCM format', () => {
+  const key = crypto.randomBytes(32);
+  const plain = makeJwt({sub: 'windows-user', exp: 1900000000});
+  const encrypted = encryptWindowsSafeStorage(plain, key);
+  assert.equal(decryptCursorWindowsSafeStorage(encrypted, key), plain);
+  assert.throws(() => decryptCursorWindowsSafeStorage('plain-token', key));
+  assert.throws(() => decryptCursorWindowsSafeStorage(encrypted, crypto.randomBytes(32)), 'wrong AES key fails the GCM tag');
+  assert.throws(() => decryptCursorWindowsSafeStorage(encrypted, crypto.randomBytes(16)), 'a non-256-bit key is rejected');
+  const tampered = Buffer.from(encrypted.slice('cursor-safe-storage:v1:'.length), 'base64');
+  tampered[tampered.length - 1] ^= 0xff;
+  assert.throws(() => decryptCursorWindowsSafeStorage(`cursor-safe-storage:v1:${tampered.toString('base64')}`, key));
 });
 
 test('decodeJwtPayload reads exp and returns null for malformed tokens', () => {
@@ -263,6 +285,94 @@ test('createExecutionVoice status probes the engine backend via the access token
   const status = await voice.status();
   assert.deepEqual(status, {ok: true, available: true, voiceChat: true, voiceId: 'ara'});
   assert.ok(calls.some((call) => call.url.includes('GetRealtimeVoice')));
+});
+
+test('createExecutionVoice decrypts Windows safeStorage via the DPAPI Local State key', async (t) => {
+  const {root} = fakeRoot(t);
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({state: 'connected', backend: 'http://127.0.0.1:4321'}));
+  const key = crypto.randomBytes(32);
+  const token = makeJwt({sub: 'user', exp: Math.floor(Date.now() / 1000) + 3600});
+  const encrypted = encryptWindowsSafeStorage(token, key);
+  const commands = [];
+  const voice = createExecutionVoice({
+    root,
+    platformName: 'win32',
+    readSqlite: async () => JSON.stringify([{value: encrypted}]),
+    runCommandImpl: async (file, args, options) => {
+      commands.push({file, args, options});
+      return key.toString('base64');
+    },
+    fetchImpl: async (url, options) => {
+      if (String(url).endsWith('/__byok-api__/account')) return jsonResponse(200, {account: {mode: 'real'}});
+      if (String(url).includes('/aiserver.v1.AiService/GetRealtimeVoice')) {
+        assert.equal(options.headers.authorization, `Bearer ${token}`);
+        return jsonResponse(200, {voiceId: 'ara', voiceChat: 'VOICE_CHAT_STATE_ON'});
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    }
+  });
+  const status = await voice.status();
+  assert.deepEqual(status, {ok: true, available: true, voiceChat: true, voiceId: 'ara'});
+  assert.equal(commands.length, 1, 'the DPAPI key is unwrapped once and cached');
+  assert.match(commands[0].file, /powershell(\.exe)?$|pwsh(\.exe)?$/i);
+  assert.ok(commands[0].args.includes('-NoProfile'));
+  assert.ok(commands[0].args.some((arg) => arg.includes('Local State')), 'PowerShell reads Local State itself');
+  assert.ok(commands[0].args.some((arg) => arg.includes('ProtectedData]::Unprotect')), 'unwraps os_crypt.encrypted_key with DPAPI');
+  assert.ok(commands[0].options?.timeout >= 10000);
+});
+
+test('createExecutionVoice accepts an injected Windows key and reports a missing key', async (t) => {
+  const {root} = fakeRoot(t);
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({state: 'connected', backend: 'http://127.0.0.1:4321'}));
+  const key = crypto.randomBytes(32);
+  const token = makeJwt({sub: 'user', exp: Math.floor(Date.now() / 1000) + 3600});
+  const encrypted = encryptWindowsSafeStorage(token, key);
+  const fetchImpl = async (url, options) => {
+    if (String(url).endsWith('/__byok-api__/account')) return jsonResponse(200, {account: {mode: 'real'}});
+    if (String(url).includes('/aiserver.v1.AiService/GetRealtimeVoice')) {
+      assert.equal(options.headers.authorization, `Bearer ${token}`);
+      return jsonResponse(200, {voiceId: 'ara', voiceChat: 'VOICE_CHAT_STATE_OFF'});
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const ok = createExecutionVoice({
+    root,
+    platformName: 'win32',
+    windowsKey: key.toString('base64'),
+    readSqlite: async () => JSON.stringify([{value: encrypted}]),
+    fetchImpl
+  });
+  assert.equal((await ok.status()).available, true);
+
+  const failed = createExecutionVoice({
+    root,
+    platformName: 'win32',
+    readSqlite: async () => JSON.stringify([{value: encrypted}]),
+    runCommandImpl: async () => { throw new Error('DPAPI unavailable'); },
+    fetchImpl
+  });
+  const status = await failed.status();
+  assert.equal(status.available, false);
+  assert.equal(status.reason, 'no_keychain');
+  assert.match(status.detail, /DPAPI unavailable/);
+});
+
+test('createExecutionVoice reports unsupported_platform for encrypted credentials on Linux', async (t) => {
+  const {root} = fakeRoot(t);
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({state: 'connected', backend: 'http://127.0.0.1:4321'}));
+  const encrypted = encryptSafeStorage(makeJwt({sub: 'user', exp: 1900000000}), 'keychain-secret');
+  const voice = createExecutionVoice({
+    root,
+    platformName: 'linux',
+    readSqlite: async () => JSON.stringify([{value: encrypted}]),
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/__byok-api__/account')) return jsonResponse(200, {account: {mode: 'real'}});
+      throw new Error(`unexpected fetch: ${url}`);
+    }
+  });
+  const status = await voice.status();
+  assert.equal(status.available, false);
+  assert.equal(status.reason, 'unsupported_platform');
 });
 
 test('createExecutionVoice status reports engine offline when status.json is absent', async (t) => {

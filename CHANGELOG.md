@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.72（引擎 0.2.74 不变：远程控制页语音能力支持 Windows 凭据）
+
+- **问题与根因**：0.3.71 的语音能力（Voice Input / Voice Chat）凭据层只实现了 macOS Keychain 解密——`control/execution-voice.js` 的 `keychainSecret()` 对非 darwin 平台直接抛出 `unsupported_platform`（设计文档原计划「其它平台（Windows DPAPI / Linux keyring）后续适配」）；Windows 上 `/api/execution/voice/status` 返回 `{available:false, reason:"unsupported_platform"}`，前端提示「当前平台暂不支持语音」，开启语音按钮后麦克风与语音对话均不可用。语音 RPC（`StreamStt` / `MintRealtimeVoiceSecret`）与 xAI Realtime 中继本身跨平台（引擎同一份二进制），缺的只是读取 Cursor 登录令牌。
+- **Windows 凭据解密**（`control/execution-voice.js`）：新增 `decryptCursorWindowsSafeStorage` 与 `windowsSafeStorageKey()`——读取 `<APPDATA>/Cursor/Local State` 的 `os_crypt.encrypted_key`（base64，去掉 `DPAPI` 前缀），经 PowerShell `[System.Security.Cryptography.ProtectedData]::Unprotect`（CurrentUser）解出 32 字节 AES 密钥（插件宿主 PATH 可能不含 WindowsPowerShell，按 `lib/install.js` 的 `powershellExecutable()` 绝对路径解析；PowerShell 脚本自行读取 Local State，blob 不经过命令行）；再按 Chromium Windows `v10` 格式 `nonce(12) || AES-256-GCM 密文 || tag(16)` 解密 `cursor-safe-storage:v1:` 载荷，得到与 macOS 相同的 Cursor 访问 JWT。密钥与令牌只驻留执行服务内存并缓存，不写日志不落盘。macOS 钥匙串路径不变；Linux（keyring / basic_text）仍未适配（返回 `unsupported_platform`）；明文令牌在各平台仍可直接使用。
+- **验证**：`node --test test/*.test.js` 751 项 635 通过 / 116 Windows 跳过 / 0 失败（`test/execution-voice.test.js` 新增 4 项：Windows `v10` AES-256-GCM 往返与错误密钥/长度/篡改校验、DPAPI Local State 密钥路径与 PowerShell 调用断言、注入密钥与密钥读取失败 `no_keychain`、Linux `unsupported_platform`）；本机 Windows 真机（Bun 1.5.0 运行时，真实 Cursor `state.vscdb` + `Local State` + 运行中的 0.2.74 引擎）：`voice.status()` 返回 `{ok:true, available:true, voiceChat:true, voiceId:"ara"}`；Voice Input `transcribe` 用 Windows 中文 TTS（Microsoft Huihui，16 kHz PCM16）实测转写「你好，请用一句话介绍你现在能做什么。」（约 1.1 s）；Voice Chat `callStart`（`MintRealtimeVoiceSecret` → DoH → api.x.ai WebSocket）连接成功（约 1.8 s）后 `callStop` 正常关闭。
+- 版本号升至 0.3.72（引擎 0.2.74 不变，引擎资产仍指向 v0.3.71）。
+
 ## 0.3.71（引擎 0.2.74：远程控制页语音能力 Voice Input / Voice Chat、历史会话整页与控制页体验优化）
 
 - **远程控制页语音能力**（`control/execution-voice.js` 新增，`control/execution-server.js`、`control/execution-ui.js`、`control/execution.html`、`control/execution.css` 等接入；设置弹窗「语音按钮」两个独立开关 `voiceButtons` 服务端同步、默认隐藏）

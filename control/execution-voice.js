@@ -4,7 +4,8 @@ import path from 'node:path';
 import http2 from 'node:http2';
 import crypto, {randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
-import platform from '../lib/platform.js';
+import platform, {cursorUserDirFor} from '../lib/platform.js';
+import {powershellExecutable} from '../lib/install.js';
 import {sqlite, quoteText} from './database.js';
 
 // Voice capabilities for the remote execution page (Voice Input + Voice
@@ -19,8 +20,9 @@ import {sqlite, quoteText} from './database.js';
 //                server VAD, `send_task` function tool bridged to Agent Host.
 //
 // Credentials never leave this process: the Cursor access token is read from
-// Cursor's state.vscdb and decrypted locally with the macOS Keychain secret
-// (`Cursor Safe Storage`), the same way Cursor's own safeStorage does it.
+// Cursor's state.vscdb and decrypted locally with the platform's safeStorage
+// secret — macOS Keychain (`Cursor Safe Storage`) or, on Windows, the DPAPI
+// key in Cursor's `Local State` — the same way Cursor's own safeStorage does it.
 
 export const VOICE_SAMPLE_RATE = 24000;
 export const VOICE_BYTES_PER_SAMPLE = 2;
@@ -83,6 +85,28 @@ export function decryptCursorSafeStorage(encoded, keychainPassword) {
   const key = crypto.pbkdf2Sync(String(keychainPassword), SAFE_STORAGE_SALT, 1003, 16, 'sha1');
   const decipher = crypto.createDecipheriv('aes-128-cbc', key, Buffer.alloc(16, 0x20));
   return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+}
+
+// Windows: Electron's os_crypt keeps a random 256-bit AES key in `Local State`
+// as `os_crypt.encrypted_key` (base64, `DPAPI` prefix + DPAPI blob, current-user
+// scope) and encrypts each value as `v10 || 12-byte nonce || AES-256-GCM
+// (ciphertext || 16-byte tag)` — Chromium's Windows v10 format. Cursor wraps
+// that buffer with the same `cursor-safe-storage:v1:` prefix it uses on macOS.
+export function decryptCursorWindowsSafeStorage(encoded, aesKey) {
+  if (typeof encoded !== 'string' || !encoded.startsWith(SAFE_STORAGE_PREFIX)) {
+    throw new Error('凭据编码格式不支持');
+  }
+  const key = Buffer.isBuffer(aesKey) ? aesKey : (aesKey instanceof Uint8Array ? Buffer.from(aesKey) : null);
+  if (!key || key.length !== 32) throw new Error('缺少 Windows 凭据密钥');
+  const raw = Buffer.from(encoded.slice(SAFE_STORAGE_PREFIX.length), 'base64');
+  if (raw.length < 3 + 12 + 16) throw new Error('凭据内容无效');
+  if (!(raw[0] === 0x76 && raw[1] === 0x31 && raw[2] === 0x30)) throw new Error('凭据编码格式不支持');
+  const nonce = raw.subarray(3, 15);
+  const body = raw.subarray(15, raw.length - 16);
+  const tag = raw.subarray(raw.length - 16);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
 }
 
 export function decodeJwtPayload(token) {
@@ -517,6 +541,8 @@ export function createExecutionVoice({
   readSqlite = sqlite,
   readToken = null,
   keychainPassword = null,
+  windowsKey = null,
+  platformName = process.platform,
   voiceSocketFactory = null,
   dohResolver = null,
   sendTask = null,
@@ -529,6 +555,7 @@ export function createExecutionVoice({
   const sttSessions = new Set();
   let tokenCache = null;
   let keychainCache = null;
+  let windowsKeyCache = null;
   let statusCache = null;
   let dohCache = null;
 
@@ -548,7 +575,7 @@ export function createExecutionVoice({
       keychainCache = String(keychainPassword);
       return keychainCache;
     }
-    if (process.platform !== 'darwin') {
+    if (platformName !== 'darwin') {
       throw voiceError(503, 'unsupported_platform', '当前平台暂不支持读取 Cursor 凭据');
     }
     const output = await runCommandImpl('security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-a', KEYCHAIN_ACCOUNT, '-w']);
@@ -556,6 +583,44 @@ export function createExecutionVoice({
     if (!secret) throw voiceError(503, 'no_keychain', '未能读取 Cursor 钥匙串凭据');
     keychainCache = secret;
     return secret;
+  }
+
+  async function windowsSafeStorageKey() {
+    if (windowsKeyCache) return windowsKeyCache;
+    if (windowsKey) {
+      const value = Buffer.isBuffer(windowsKey) ? Buffer.from(windowsKey) : Buffer.from(String(windowsKey), 'base64');
+      if (value.length !== 32) throw voiceError(503, 'no_keychain', 'Windows 凭据密钥长度无效');
+      windowsKeyCache = value;
+      return value;
+    }
+    if (platformName !== 'win32') {
+      throw voiceError(503, 'unsupported_platform', '当前平台暂不支持读取 Cursor 凭据');
+    }
+    const localState = path.join(path.dirname(cursorUserDirFor(homeDir, platformName)), 'Local State');
+    // PowerShell is not guaranteed on the plugin host's PATH (issue #53), so
+    // resolve it by absolute path; the DPAPI blob never crosses the command
+    // line, PowerShell reads `Local State` itself and prints only the base64
+    // unwrapped AES key on stdout.
+    const quoted = localState.replace(/'/g, "''");
+    const script = [
+      'Add-Type -AssemblyName System.Security',
+      `$s = Get-Content -Raw -LiteralPath '${quoted}'`,
+      '$k = [Convert]::FromBase64String(($s | ConvertFrom-Json).os_crypt.encrypted_key)',
+      "if ([Text.Encoding]::ASCII.GetString($k, 0, 5) -ne 'DPAPI') { throw 'encrypted_key is not DPAPI' }",
+      '[byte[]]$blob = $k[5..($k.Length - 1)]',
+      '$plain = [System.Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)',
+      '[Convert]::ToBase64String($plain)'
+    ].join('; ');
+    let output;
+    try {
+      output = await runCommandImpl(powershellExecutable(), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {timeout: 15000});
+    } catch (error) {
+      throw voiceError(503, 'no_keychain', `未能读取 Cursor Windows 凭据密钥：${String(error?.message || error)}`);
+    }
+    const key = Buffer.from(String(output || '').trim(), 'base64');
+    if (key.length !== 32) throw voiceError(503, 'no_keychain', '未能读取 Cursor Windows 凭据密钥');
+    windowsKeyCache = key;
+    return key;
   }
 
   async function accountBackupToken() {
@@ -617,7 +682,9 @@ export function createExecutionVoice({
     const stored = (await readStoredTokenText()).trim();
     let token = stored;
     if (stored.startsWith(SAFE_STORAGE_PREFIX)) {
-      token = decryptCursorSafeStorage(stored, await keychainSecret());
+      token = platformName === 'win32'
+        ? decryptCursorWindowsSafeStorage(stored, await windowsSafeStorageKey())
+        : decryptCursorSafeStorage(stored, await keychainSecret());
     }
     token = String(token || '').trim();
     if (!token) throw voiceError(503, 'no_credentials', '无法解密 Cursor 登录凭据');

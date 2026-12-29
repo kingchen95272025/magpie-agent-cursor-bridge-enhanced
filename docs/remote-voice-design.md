@@ -4,7 +4,7 @@
 
 > **实施进展（2026-12-30，`feat/remote-voice` 分支，未提交未发版）**
 >
-> 桥接已实现：`control/execution-voice.js`（凭据读取/解密：state.vscdb + Keychain、虚拟账号回退 account-backup.json；`status` GetRealtimeVoice 探测；`transcribe` StreamStt h2c；Voice Chat 中继：Mint → DoH → xAI Realtime WS，音频上行/下行、转写；**默认语音工具集 8 个**：`send_task`、`recall_text_messages`、`search_conversations`、`peek_changes`、`peek_runs`、`peek_agents`、`stay_silent`、`end_the_call`（对齐 Cursor 默认计划，工具名/参数一致）；`send_task` → `sendUserMessage(voiceCall:true)` + `function_call_output` + `response.create`；**`work_landed` 进展播报**：任务完成后以 `async_update.add`（topic `work_landed`）推给实时模型播报最终答复；并发/空闲超时）· `control/execution-server.js` 新增 `/api/execution/voice/{status,stt,call/start,call/audio,call/cancel-response,call/stop,call/events}`（沿用 `/api/` 鉴权，SSE 周期复核）+ 只读工具实现（`voiceRecallMessages` / `voiceSearchConversations` / `voicePeekChanges` / `voicePeekRuns` / `voicePeekAgents`）+ `voiceWatchWork` 轮询会话完成并回传最终答复 · `control/execution.js` 新增 `searchExecutionMessages`（跨会话消息搜索，供 `search_conversations`）、导出 `computeDiffRows`（供 `peek_changes`）· `control/agent-host.js` `sendUserMessage` 支持 `voiceCall`（`sentByVoiceCall`）· 前端：圆环移至上一行工具条最左、输入框左侧麦克风按钮（图标加大，长按输入框亦可触发语音输入）、顶栏右上角波形语音对话按钮（默认隐藏）、设置弹窗「语音按钮」两个独立开关（server 键 `voiceButtons`，默认 `{input:false,chat:false}`，说明文案收进 `?` tips）、Voice Input 录音（24k PCM 重采样）→ 转写填入输入框、Voice Chat 通话面板（转写/工具/任务/静音/打断/挂断 + PCM 播放队列 + 工具中文标签）、状态探测与不可用/非安全上下文提示。
+> 桥接已实现：`control/execution-voice.js`（凭据读取/解密：state.vscdb + macOS Keychain / Windows DPAPI + AES-256-GCM、虚拟账号回退 account-backup.json；`status` GetRealtimeVoice 探测；`transcribe` StreamStt h2c；Voice Chat 中继：Mint → DoH → xAI Realtime WS，音频上行/下行、转写；**默认语音工具集 8 个**：`send_task`、`recall_text_messages`、`search_conversations`、`peek_changes`、`peek_runs`、`peek_agents`、`stay_silent`、`end_the_call`（对齐 Cursor 默认计划，工具名/参数一致）；`send_task` → `sendUserMessage(voiceCall:true)` + `function_call_output` + `response.create`；**`work_landed` 进展播报**：任务完成后以 `async_update.add`（topic `work_landed`）推给实时模型播报最终答复；并发/空闲超时）· `control/execution-server.js` 新增 `/api/execution/voice/{status,stt,call/start,call/audio,call/cancel-response,call/stop,call/events}`（沿用 `/api/` 鉴权，SSE 周期复核）+ 只读工具实现（`voiceRecallMessages` / `voiceSearchConversations` / `voicePeekChanges` / `voicePeekRuns` / `voicePeekAgents`）+ `voiceWatchWork` 轮询会话完成并回传最终答复 · `control/execution.js` 新增 `searchExecutionMessages`（跨会话消息搜索，供 `search_conversations`）、导出 `computeDiffRows`（供 `peek_changes`）· `control/agent-host.js` `sendUserMessage` 支持 `voiceCall`（`sentByVoiceCall`）· 前端：圆环移至上一行工具条最左、输入框左侧麦克风按钮（图标加大，长按输入框亦可触发语音输入）、顶栏右上角波形语音对话按钮（默认隐藏）、设置弹窗「语音按钮」两个独立开关（server 键 `voiceButtons`，默认 `{input:false,chat:false}`，说明文案收进 `?` tips）、Voice Input 录音（24k PCM 重采样）→ 转写填入输入框、Voice Chat 通话面板（转写/工具/任务/静音/打断/挂断 + PCM 播放队列 + 工具中文标签）、状态探测与不可用/非安全上下文提示。
 >
 > 引擎（cursor-byok-enhanced）已实现：§4 proto 字段补齐（UserMessage 27/28/34/35/36/41、AgentRunRequest 35、ConversationStateStructure 43–47、InteractionUpdate 30 + VoiceCallUtterance/PendingAnswer/Notes）、§5.A/B/C 状态机（clearStale / addVoiceCallTimeMessage / fallback reminder / closeVoiceCallAnswer TERMINAL 话语事件 / checkpoint 回写 / stale / 失败取消路径 / reopen / clip）、**§5.D M2**（`duringVoiceCall` + `SendToCall`：reminder 切换（`voiceCallSystemReminder` / 继承文案）、工具定义注入（根 run）、`record_voice_call_send` SEND 话语与 `ended_on_send`、`voiceCallUtterance` 事件、turn 结束跳过 text fallback）、**§5.E M3**（`voice_call_notes` 日志透传、`voice_call_time_task_ids` 状态透传回写、`inherits_voice_call` 继承判定）；`cargo fmt` + `clippy -D warnings` + `cargo test -p cursor-server` 全量通过（voice_call 单测 24 + 集成 3）。
 >
@@ -51,7 +51,7 @@
 关键事实：
 
 - **不需要改 Cursor 客户端，也不需要改引擎路由**：语音 RPC 走引擎的 `fallback(proxy::forward)` 原样转发到 `api2.cursor.sh`；执行服务只要带上本机 Cursor 登录令牌调用引擎后端（`status.json.backend`）即可。
-- **凭据**：`state.vscdb` 的 `cursorAuth/accessToken` 是 OS 安全存储加密值（`cursor-safe-storage:v1:`），macOS 上可用钥匙串条目 `Cursor Safe Storage` / `Cursor Key` 解密为有效 JWT；执行服务侧自行解密，浏览器永远拿不到令牌。
+- **凭据**：`state.vscdb` 的 `cursorAuth/accessToken` 是 OS 安全存储加密值（`cursor-safe-storage:v1:`）：macOS 上可用钥匙串条目 `Cursor Safe Storage` / `Cursor Key` 解密为有效 JWT；Windows 上用 Cursor `Local State` 的 `os_crypt.encrypted_key`（DPAPI，当前用户）解出 32 字节 AES 密钥，再以 AES-256-GCM 解 `v10` 载荷（12 字节 nonce + 密文 + 16 字节 tag）同样得到有效 JWT（0.3.72 起）。执行服务侧自行解密，浏览器永远拿不到令牌。
 - **Voice Input 必须用 `StreamStt`**：实测 `TranscribeAudio` 与 `TextToSpeech` 均返回 `401 "Upgrade to Pro."`，`GetDictationAccess` 返回 404；`StreamStt` 可用且实时（partial/segment/final 事件模型）。
 - **Voice Chat 走 xAI Realtime**：`MintRealtimeVoiceSecret` 返回 `clientSecret` / `model: grok-voice-3.0` / `websocketUrl: wss://api.x.ai/v1/realtime?strip_transcript_speech_tags=true` / `voiceId: ara` / `idleSeconds: 600`。WebSocket 用子协议 `xai-client-secret.<clientSecret>` 鉴权，OpenAI Realtime 兼容事件流；输入/输出 PCM16 均为 24 kHz。
 - **网络前提（必须处理）**：本机系统 DNS 把 `api.x.ai` 污染解析到 `108.160.172.200`（直连超时）；DoH（`cloudflare-dns.com`）返回真实 Cloudflare 边缘 `104.18.18.80 / 104.18.19.80`，以「IP 建连 + `servername: api.x.ai` + `Host: api.x.ai`」可通。**Bun 运行时会忽略 JS 层 `dns.lookup` 补丁**，实现必须用 DoH + 显式 IP/SNI（Bun 的 `WebSocket` 构造支持 `{protocols, headers, tls:{serverName}}`，已实测）。
@@ -152,12 +152,13 @@ Voice Chat（对话）：   浏览器音频 ⇄ 执行服务中继 ⇄ wss://api
 
 ### 5.1 凭据层（新增 `control/execution-voice.js` 或独立 `control/voice-auth.js`）
 
-- `readCursorAccessToken({home})`（macOS 优先）：
+- `readCursorAccessToken({home})`（macOS / Windows）：
   1. 只读读 `state.vscdb` 的 `ItemTable.cursorAuth/accessToken`（`cursor-safe-storage:v1:` + base64；解密后为 JWT）；
-  2. 钥匙串 `security find-generic-password -s "Cursor Safe Storage" -a "Cursor Key" -w` → `PBKDF2-SHA1(1003, 16)` → `AES-128-CBC`（IV 16 个 0x20，去首 3 字节 `v10`，去 PKCS#7 填充）；
-  3. 解析 JWT `exp` 做内存缓存（到期前 10 分钟重读；RPC 401 时强制重读一次）。
+  2. macOS：钥匙串 `security find-generic-password -s "Cursor Safe Storage" -a "Cursor Key" -w` → `PBKDF2-SHA1(1003, 16)` → `AES-128-CBC`（IV 16 个 0x20，去首 3 字节 `v10`，去 PKCS#7 填充）；
+  3. Windows（0.3.72）：`<APPDATA>/Cursor/Local State` 的 `os_crypt.encrypted_key`（base64，去 `DPAPI` 前缀）经 PowerShell `ProtectedData.Unprotect`（CurrentUser，插件宿主 PATH 可能缺 WindowsPowerShell，按绝对路径解析）解出 32 字节 AES 密钥 → `AES-256-GCM` 解 `v10` 载荷（12 字节 nonce + 密文 + 16 字节 tag）；
+  4. 解析 JWT `exp` 做内存缓存（到期前 10 分钟重读；RPC 401 时强制重读一次）。
 - 虚拟账号模式（`/__byok-api__/account` 返回 `mode: "virtual"`）时，`state.vscdb` 内是本地假令牌；真实令牌在引擎管理的 `account-backup.json`（备份文件位置由引擎决定），读不到则提示「请在电脑上切回真实账号后重试」。
-- 其它平台（Windows DPAPI / Linux keyring）后续适配；不支持时 Voice 功能整体禁用并给出原因。
+- Linux（keyring / basic_text）尚未适配：加密凭据返回 `unsupported_platform`，Voice 功能整体禁用并给出原因（明文令牌仍可用）。
 - 令牌只驻留执行服务内存，不写日志、不进前端、不写 `bridge.db`。
 
 ### 5.2 引擎转发适配
