@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.68（引擎 0.2.72 不变：修复移动端新建会话首次点击无反应）
+
+- **修复移动端「新建会话」首次无反馈、第二次才成功**（`control/execution-ui.js`）：`startNewSessionDraft` 在 `state.pane !== 'detail'` 分支只更新状态与 history，漏调 `applyPane()`；移动端 CSS 以 `.cx-app[data-pane="list"] .cx-main { display: none; }` 隐藏主区，导致从列表页首次进入草稿态时 `data-pane` 仍为 `list`、弹窗已关闭而草稿输入栏被隐藏（没有任何反馈、也没进入会话页面）；第二次因 `state.pane` 已是 `detail` 走 else 分支补上 `applyPane()` 才成功。现改为条件分支后统一调用 `applyPane()`，与 `selectConversation` / `openPendingConversation` 对齐。
+- **草稿态 URL 与 history 不再携带旧会话**（`control/execution-ui.js`）：`paneUrlFor` / `paneHistoryState` 在 `state.newSessionDraft` 存在时把 conversation 视为空，避免从列表页进入草稿态时把上一个会话的 `?conversation=` 写回 URL 与 `history.state.cxConversation`（刷新或返回会误入旧会话并丢失草稿）。
+- **验证**：全量 `node --test test/*.test.js` 714 项 684 通过 / 0 失败 / 30 Windows 跳过（`test/execution.test.js` 新增静态断言）；隔离临时 home + 临时执行服务 + ego 浏览器移动视口 390×844 实测：列表页「新建会话 → 开始会话」首次即切到草稿页（`data-pane="detail"`、`.cx-main` 可见、空状态提示与输入栏提示可见），从旧会话返回列表再新建时草稿态 URL 无 `conversation`、`history.state.cxConversation` 为空、刷新回到列表，桌面 1400×900 新建会话回归正常。
+- 版本号升至 0.3.68（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.67（引擎 0.2.72 不变：工具授权审批、子代理页审批与新建会话修复）
 
 - **工具授权（exec approval）协议适配**（`control/agent-host.js`）：`WatchSessionInteractions` 的 `AgentHostPendingInteraction.execApproval`（`AgentHostApprovalRequest`）纳入 `normalizeInteractions`——输出 `kind: 'exec_approval'`、`operation`（delete/write/read/shell/mcp）、`path/command/workingDirectory/reason/toolName/toolTitle/isNewFile/blockReason/allowlistEntries`，并从 `interactionId` 解析子代理气泡归属（`:subagent:<childSessionId>:<parentToolCallId>:` / `:subagent-surfaced:`，不携带大体积 write diff）；新增 `respondExecApproval`，通过 `RespondToInteraction` 的 `execApproval` oneof 提交（`answeredByThePerson: true`）。

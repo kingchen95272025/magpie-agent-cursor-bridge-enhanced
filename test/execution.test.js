@@ -2933,6 +2933,13 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function startNewSessionDraft/);
   assert.match(script, /function renderNewSessionDraftState/);
   assert.match(script, /NEW_SESSION_DRAFT_ID/);
+  // 新建会话草稿态：从列表页进入也必须无条件 applyPane()，否则移动端
+  // data-pane 仍是 list（.cx-main 被隐藏），首次新建停在列表页、第二次才成功
+  assert.match(script, /if \(state\.pane !== 'detail'\) \{\n\s+state\.pane = 'detail';\n\s+if \(isMobileView\(\)\) pushPaneHistory\(\);\n\s+else syncUrl\(\);\n\s+\}\n(?:\s+\/\/[^\n]*\n)*\s+applyPane\(\);/);
+  assert.doesNotMatch(script, /else \{\n\s+applyPane\(\);\n\s+\}\n\s+if \(state\.caches\.overview\?\.data\)/);
+  // 草稿态不属于任何已有会话：URL 与 history 不携带旧会话的 conversation
+  assert.match(script, /const target = state\.newSessionDraft \? '' : conversationId;/);
+  assert.match(script, /cxConversation: state\.pane === 'detail' && !state\.newSessionDraft \? \(state\.conversation \|\| ''\) : ''/);
   assert.doesNotMatch(page, /id="newSessionPrompt"/);
   assert.match(script, /api\/execution\/message/);
   assert.match(script, /api\/execution\/interrupt/);

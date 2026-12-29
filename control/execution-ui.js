@@ -3004,7 +3004,10 @@
   // detail -> list (and between conversations) instead of leaving the page/app.
   function paneUrlFor(pane = state.pane, conversationId = state.conversation) {
     const url = new URL(location.href);
-    if (pane === 'detail' && !state.follow && conversationId) url.searchParams.set('conversation', conversationId);
+    // 草稿态（新建会话尚未发送）不属于任何已有会话：URL 不带旧会话的
+    // conversation 参数，避免刷新/返回误入旧会话并丢失草稿。
+    const target = state.newSessionDraft ? '' : conversationId;
+    if (pane === 'detail' && !state.follow && target) url.searchParams.set('conversation', target);
     else url.searchParams.delete('conversation');
     return url.href;
   }
@@ -3017,7 +3020,7 @@
     return {
       ...rest,
       cxPane: state.pane,
-      cxConversation: state.pane === 'detail' ? (state.conversation || '') : '',
+      cxConversation: state.pane === 'detail' && !state.newSessionDraft ? (state.conversation || '') : '',
       cxDepth: Number.isFinite(depth) ? depth : (Number(rest.cxDepth) || 0)
     };
   }
@@ -5972,9 +5975,11 @@
       state.pane = 'detail';
       if (isMobileView()) pushPaneHistory();
       else syncUrl();
-    } else {
-      applyPane();
     }
+    // 无论从列表页还是详情页进入草稿态都要把 data-pane 同步到 DOM：移动端
+    // CSS 以 .cx-app[data-pane="list"] 隐藏 .cx-main，漏掉会停在列表页、
+    // 看不到草稿输入栏（表现为「第一次新建会话没反应，第二次才成功」）。
+    applyPane();
     if (state.caches.overview?.data) {
       const data = refreshView({render: false});
       state.data = data;
