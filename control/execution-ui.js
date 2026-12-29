@@ -970,6 +970,10 @@
     queued: false,
     pollTimer: null,
     firstRender: true,
+    // 粘性跟随最新：由真实滚动事件维护，标记用户是否想追随最新内容。
+    // 内容异步增高（live 卡、composer 留白、图片、后台挂起恢复）不会破坏它，
+    // 只有用户上滑离开底部才置 false（见 syncStickFromScroll）。
+    stickBottom: true,
     detailLoading: false,
     focusReturn: null,
     optionsCache: new Map(),
@@ -1497,6 +1501,8 @@
       queueError: '',
       focusReturn: null,
       scrollTop: 0,
+      // 离开会话时是否停在底部跟随最新；再次进入时据此决定恢复旧位置还是滚到最新
+      atBottom: true,
       visited: false
     };
   }
@@ -1597,7 +1603,10 @@
     try {
       // saveScroll=false：从列表页进入详情时 scrollView().top() 是列表的滚动位置，
       // 不能拿它覆盖上一个会话记住的详情滚动位置。
-      if (saveScroll) entry.ui.scrollTop = scrollView().top();
+      if (saveScroll) {
+        entry.ui.scrollTop = scrollView().top();
+        entry.ui.atBottom = state.stickBottom || isNearBottom(160);
+      }
       entry.ui.foldsOpen = new Set([...document.querySelectorAll('#timeline details[data-fold][open]')].map((node) => node.dataset.fold));
     } catch { /* DOM may be absent during teardown */ }
   }
@@ -1710,6 +1719,8 @@
     updateTimers();
     updateComposer();
     scheduleJump();
+    // live 卡追加/content 微调都会改变页面高度，粘底状态下要补滚到最新
+    followLatestIfSticky();
   }
 
   function recordLoopError(error) {
@@ -2876,9 +2887,13 @@
       state.focusReturn = null;
       entry.ui.focusReturn = null;
     }
-    state._restoreScroll = revisiting ? (Number(entry.ui.scrollTop) || 0) : null;
-    state.firstRender = !revisiting;
-    state.detailScroll = revisiting ? entry.ui.scrollTop : 0;
+    // 上次离开时在底部跟随最新：回来继续跟随（滚到最新），而不是恢复旧位置
+    // ——运行中的会话在离开期间已增长多屏，旧位置会让人误以为不再跟随。
+    const followBottom = !revisiting || entry.ui.atBottom === true;
+    state._restoreScroll = revisiting && !followBottom ? (Number(entry.ui.scrollTop) || 0) : null;
+    state.firstRender = followBottom;
+    state.stickBottom = followBottom;
+    state.detailScroll = revisiting && !followBottom ? entry.ui.scrollTop : 0;
     if (!hasCache && !keepListPane && (!state.pendingConversation || state.pendingConversation !== id)) {
       renderDetailLoading('正在加载会话…');
     }
@@ -3063,7 +3078,10 @@
     if (state.pane === 'detail') {
       try { state.detailScroll = scrollView().top(); } catch { state.detailScroll = 0; }
       const entry = state.activeUiId ? state.caches.conversations.get(state.activeUiId) : null;
-      if (entry) entry.ui.scrollTop = state.detailScroll;
+      if (entry) {
+        entry.ui.scrollTop = state.detailScroll;
+        entry.ui.atBottom = state.stickBottom || isNearBottom(160);
+      }
     }
   }
 
@@ -5220,25 +5238,32 @@
 
   // C 主题输入岛增强：实测 composer（含提问面板/队列）总高度写入 CSS 变量，替代 60dvh 魔数留白
   let composerOffsetObserver = null;
+  let contentGrowthObserver = null;
+  let lastComposerOffsetHeight = -1;
   function syncComposerOffset() {
     const box = $('composer');
     if (!box) return;
     const root = document.documentElement;
     // offsetHeight 是未缩放的布局高度（与下方 padding 的布局坐标系一致）；
     // getBoundingClientRect().height 在 html zoom 下是视觉高度，会双重放大。
+    const measured = box.hidden ? 0 : Math.ceil(box.offsetHeight || 0);
     if (box.hidden) {
       root.style.setProperty('--cx-composer-h', '0px');
       root.style.removeProperty('--cx-jump-bottom');
-      if (typeof scheduleJump === 'function') scheduleJump();
-      return;
+    } else {
+      root.style.setProperty('--cx-composer-h', `${measured}px`);
+      // 跳转按钮始终浮在输入岛上方（同时避开桌面/缩放后输入框撑满发现的遮挡）
+      const top = box.getBoundingClientRect().top;
+      const jumpBottom = Math.ceil((window.innerHeight - top) / displayTotalZoom() + 10);
+      root.style.setProperty('--cx-jump-bottom', `${Math.max(22, jumpBottom)}px`);
     }
-    const h = Math.ceil(box.offsetHeight || 0);
-    root.style.setProperty('--cx-composer-h', `${h}px`);
-    // 跳转按钮始终浮在输入岛上方（同时避开桌面/缩放后输入框撑满发现的遮挡）
-    const top = box.getBoundingClientRect().top;
-    const jumpBottom = Math.ceil((window.innerHeight - top) / displayTotalZoom() + 10);
-    root.style.setProperty('--cx-jump-bottom', `${Math.max(22, jumpBottom)}px`);
     if (typeof scheduleJump === 'function') scheduleJump();
+    // 留白高度变化（提问面板展开、队列出现、输入框长高、composer 隐藏）也会撑大页面，
+    // 粘底状态下补滚到最新，避免被新增留白甩离底部。
+    if (measured !== lastComposerOffsetHeight) {
+      lastComposerOffsetHeight = measured;
+      if (typeof followLatestIfSticky === 'function') followLatestIfSticky();
+    }
   }
 
   // Ask 提问面板最小化：收起为待回答胶囊，方便查看上方代码后再展开作答
@@ -5987,6 +6012,7 @@
     }
     if (state.activeUiId !== conversationId) activateEntryUi(conversationId, {saveScroll: !fromList});
     state.firstRender = true;
+    state.stickBottom = true;
     state.detailScroll = 0;
     state._restoreScroll = null;
     renderDetailLoading('正在创建新会话…');
@@ -7455,6 +7481,7 @@ ${session.projectName}` : ''}`;
           state.etag = '';
           state.selected = '';
           state.firstRender = true;
+          state.stickBottom = true;
           state.activeUiId = '';
           state.seen.clear();
           state.folds.clear();
@@ -14035,7 +14062,66 @@ ${session.projectName}` : ''}`;
     return view.top() + view.height() >= view.full() - margin;
   }
 
+  // ----- 粘底跟随（sticky bottom）-----
+  // state.stickBottom 表示「用户意图跟随最新」：由真实滚动事件（scroll）维护，
+  // 不依赖每次渲染前实时测距。内容异步增高（live 卡/图片/composer 留白/后台恢复）
+  // 不会把跟随状态甩掉，只有用户上滑离开底部（或显式回到顶部）才解除。
+  const STICK_BOTTOM_MARGIN = 160;
+  let stickLockUntil = 0;
+  let stickSyncFrame = 0;
+  let stickyFollowFrame = 0;
+  // 用户主动滚动手势窗口：只有触摸/滚轮/拖滚动条/键盘滚动期间才按实时距底改写粘底状态，
+  // 程序滚动（回到最新/回顶/恢复位置）与内容增高触发的 scroll anchoring 不改写跟随意图。
+  let userScrollUntil = 0;
+
+  function detailScrollActive() {
+    if (state.pane !== 'detail') return false;
+    if (state.detailLoading) return false;
+    return true;
+  }
+
+  function markUserScroll() {
+    userScrollUntil = Date.now() + 350;
+    // 用户主动手势优先于程序平滑滚动的锁定
+    if (Date.now() < stickLockUntil) stickLockUntil = 0;
+  }
+
+  function syncStickFromScroll() {
+    if (!detailScrollActive()) return;
+    const now = Date.now();
+    if (now < stickLockUntil) return;
+    if (now >= userScrollUntil) return;
+    // 惯性滚动/拖动滚动条期间 scroll 事件陆续到来 → 持续续期
+    userScrollUntil = now + 350;
+    state.stickBottom = isNearBottom(STICK_BOTTOM_MARGIN);
+  }
+
+  function scheduleStickSync() {
+    if (stickSyncFrame) return;
+    stickSyncFrame = requestAnimationFrame(() => {
+      stickSyncFrame = 0;
+      syncStickFromScroll();
+    });
+  }
+
+  // 内容或留白增长后，若仍处于粘底状态则补滚到最新（合并到下一帧）
+  function followLatestIfSticky() {
+    if (!state.stickBottom || !detailScrollActive()) return;
+    if (!state.data?.trace) return;
+    if (stickyFollowFrame) return;
+    stickyFollowFrame = requestAnimationFrame(() => {
+      stickyFollowFrame = 0;
+      if (!state.stickBottom || !detailScrollActive()) return;
+      syncComposerOffset();
+      scrollToLatest(false);
+      updateJump();
+    });
+  }
+
   function scrollToLatest(smooth = false) {
+    // 显式回到最新 → 重新进入粘底跟随
+    state.stickBottom = true;
+    stickLockUntil = Date.now() + (smooth ? 900 : 150);
     const view = scrollView();
     const distance = view.full() - (view.top() + view.height());
     // A 7000px smooth scroll takes a noticeable while on phones and leaves the
@@ -14044,6 +14130,7 @@ ${session.projectName}` : ''}`;
   }
 
   function scrollToTop(smooth = false) {
+    state.stickBottom = false;
     const view = scrollView();
     const distance = view.top();
     view.to(0, smooth && distance < 2400);
@@ -14214,7 +14301,7 @@ ${session.projectName}` : ''}`;
     }
     const view = scrollView();
     const nearTop = view.top() <= 140;
-    const nearBottom = view.top() + view.height() >= view.full() - 160;
+    const nearBottom = state.stickBottom || view.top() + view.height() >= view.full() - 160;
     topButton.hidden = nearTop;
     if (nearBottom) {
       latestButton.hidden = true;
@@ -14513,7 +14600,9 @@ ${session.projectName}` : ''}`;
       : null;
     const restoring = state._restoreScroll;
     state._restoreScroll = null;
-    const nearBottom = !hiddenDetail && !focus && restoring === null && (state.firstRender || isNearBottom(160));
+    // 跟随判定用粘底状态（scroll 事件维护）而非渲染前实时测距：
+    // 异步内容增高或后台挂起导致滚动没跟上时，测距会误判「用户已离开底部」并永久停更。
+    const nearBottom = !hiddenDetail && !focus && restoring === null && (state.firstRender || state.stickBottom);
     const view = scrollView();
     const prevTop = view.top();
     // Typing in an AskQuestion freeform box must survive transcript re-renders
@@ -14572,6 +14661,7 @@ ${session.projectName}` : ''}`;
           if (card) {
             scrollToTaskCard(card);
             markTaskCardLocated(card);
+            state.stickBottom = isNearBottom(STICK_BOTTOM_MARGIN);
           } else {
             scrollToLatest(false);
           }
@@ -14585,6 +14675,7 @@ ${session.projectName}` : ''}`;
         // composer 同步后页面高度可能才最终确定，rAF 里再校准一次再恢复位置
         syncComposerOffset();
         try { scrollView().setTop(targetTop); } catch { /* ignore */ }
+        state.stickBottom = isNearBottom(STICK_BOTTOM_MARGIN);
         updateJump();
       });
     } else if (nearBottom) {
@@ -14904,6 +14995,7 @@ ${session.projectName}` : ''}`;
         updateCloseListButton();
         if (defaultId && defaultId !== displayed) {
           state.firstRender = true;
+          state.stickBottom = true;
           selectConversation(defaultId, {source: 'follow'});
         } else {
           refreshNow({overview: true, live: true});
@@ -14921,6 +15013,7 @@ ${session.projectName}` : ''}`;
       if (document.visibilityState === 'visible') {
         if (polling.paused) {
           resumeAllLoops();
+          followLatestIfSticky();
           return;
         }
         const context = composerContext();
@@ -14937,6 +15030,8 @@ ${session.projectName}` : ''}`;
           syncStreamTarget({resetFailures: true});
         }
         refreshNow({overview: true, live: true, trace: true});
+        // 后台期间页面被挂起，滚动可能没跟上内容增长；回前台恢复跟随
+        followLatestIfSticky();
       } else {
         clearTimeout(polling.live.timer);
         polling.live.timer = null;
@@ -14981,8 +15076,21 @@ ${session.projectName}` : ''}`;
     const scroll = $('scroll');
     scroll.addEventListener('scroll', scheduleJump, {passive: true});
     scroll.addEventListener('scroll', scheduleOlderAutoCheck, {passive: true});
+    scroll.addEventListener('scroll', scheduleStickSync, {passive: true});
     window.addEventListener('scroll', scheduleJump, {passive: true});
     window.addEventListener('scroll', scheduleOlderAutoCheck, {passive: true});
+    window.addEventListener('scroll', scheduleStickSync, {passive: true});
+    // 用户滚动手势标记：只有主动滚动才改写粘底状态（smooth 程序滚动、scroll anchoring 不算）
+    window.addEventListener('touchstart', markUserScroll, {passive: true});
+    window.addEventListener('touchmove', markUserScroll, {passive: true});
+    window.addEventListener('wheel', markUserScroll, {passive: true});
+    // 点中滚动容器本身（桌面滚动条拖拽）；点内容子节点的冒泡不算
+    scroll.addEventListener('pointerdown', (event) => { if (event.target === scroll) markUserScroll(); });
+    scroll.addEventListener('mousedown', (event) => { if (event.target === scroll) markUserScroll(); });
+    window.addEventListener('keydown', (event) => {
+      if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+      if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) markUserScroll();
+    });
     $('jumpLatest').addEventListener('click', () => {
       scrollToLatest(true);
       scheduleJump();
@@ -15510,6 +15618,12 @@ ${session.projectName}` : ''}`;
     if (typeof ResizeObserver === 'function' && $('composer')) {
       composerOffsetObserver = new ResizeObserver(() => syncComposerOffset());
       composerOffsetObserver.observe($('composer'));
+    }
+    // 时间线/摘要的异步增高（live 卡替换、图片加载、折叠展开）也要在粘底状态下补滚到最新
+    if (typeof ResizeObserver === 'function') {
+      contentGrowthObserver = new ResizeObserver(() => followLatestIfSticky());
+      if ($('timeline')) contentGrowthObserver.observe($('timeline'));
+      if ($('summary')) contentGrowthObserver.observe($('summary'));
     }
 
     setInterval(() => { if (!document.hidden) updateTimers(); }, 250);

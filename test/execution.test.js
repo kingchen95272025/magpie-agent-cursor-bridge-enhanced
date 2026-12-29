@@ -2661,6 +2661,15 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /card\.dataset\.taskCallId = String\(call\.id\)/);
   assert.match(script, /card\.dataset\.subagentId = String\(sub\.conversationId\)/);
   assert.match(script, /function scrollToTaskCard/);
+  // 粘性跟随最新：跟随状态由真实滚动事件维护（不再依赖渲染前测距），
+  // 异步内容增高/后台恢复不丢跟；离开在底部再次进入继续滚到最新
+  assert.match(script, /function syncStickFromScroll/);
+  assert.match(script, /function followLatestIfSticky/);
+  assert.match(script, /state\.firstRender \|\| state\.stickBottom/);
+  assert.match(script, /entry\.ui\.atBottom = state\.stickBottom \|\| isNearBottom\(160\)/);
+  assert.match(script, /const followBottom = !revisiting \|\| entry\.ui\.atBottom === true;/);
+  assert.match(script, /scheduleStickSync, \{passive: true\}/);
+  assert.match(script, /ResizeObserver\(\(\) => followLatestIfSticky\(\)\)/);
   assert.match(script, /markTaskCardLocated/);
   assert.match(script, /returnToMain\(nav\)/);
   assert.match(script, /\$\('closeList'\)\.addEventListener\('click', \(\) => \{/);

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.65（引擎 0.2.72 不变：修复进行中会话不再跟随最新内容）
+
+- **根因**（`control/execution-ui.js`）：
+  - 跟随判定依赖每次 `render()` 前的实时测距 `isNearBottom(160)`：live 卡追加、图片加载、`--cx-composer-h` 留白变化、后台标签页 rAF 挂起恢复等**不经过 render 的高度增长**会把距底拉出 160px，下次 render 测距失败就被永久判为「已离开底部」，从此不再跟随（移动端单个工具卡片常超过 160px）。
+  - 手机从列表重进会话时无条件恢复离开时的 `scrollTop`，而运行中的会话在列表停留期间已增长多屏 → 停在旧位置（如第 18 轮附近）且后续同样不再跟随；离开时没有记录「当时是否在底部」。
+- **粘底跟随状态**（`control/execution-ui.js`）：新增 `state.stickBottom`（用户意图跟随最新），由真实滚动手势（触摸 / 滚轮 / 拖动滚动条 / 键盘）期间的 scroll 事件按距底 160px 维护；程序滚动（回到最新 / 回顶 / 恢复位置）与内容增高触发的 scroll anchoring 不改写它。`render()` 跟随判定改为 `state.firstRender || state.stickBottom`；上滑离开底部解除，滚回底部 / 点「回到最新」恢复，回顶 / 定位到任务卡解除。
+- **补滚触发**：`refreshLiveSurface()`（live 卡追加 / 替换）、`--cx-composer-h` 高度变化（提问面板展开、队列出现、输入框长高、输入岛隐藏）、`#timeline` / `#summary` 的 `ResizeObserver`、`visibilitychange` 回前台时，粘底状态下补滚到最新。
+- **离开记忆 `entry.ui.atBottom`**：离开会话（返回列表 / 切换会话）时记录是否在底部；再次进入若在底部 → 直接滚到最新继续跟随，读历史 → 仍恢复旧位置且不抢滚。
+- **回到最新按钮**：`updateJump()` 的底部判定同步参考粘底状态，异步增高瞬间不再闪现。
+- **验证**：全量 `node --test test/*.test.js` 712 项 682 通过 / 0 失败 / 30 Windows 跳过（`test/execution.test.js` 增加粘底跟随 / 离开记忆静态断言）；隔离执行服务 + 浏览器实测：移动 390×844（初始落底、DOM 异步增高 600px 自动补滚、触摸上滑读历史后内容增长不抢滚、点「回到最新」恢复跟随、底部离开列表重进滚到最新、中间位置离开重进恢复原位置且不跟随），真实 sqlite 增量经服务端推送（粘底自动跟随 / 读历史不抢滚），桌面 1650×870 内部滚动容器同场景回归通过。
+- 版本号升至 0.3.65（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.64（引擎 0.2.72 不变：桌面端宽屏布局优化 + 移动端下拉手势）
 
 - **桌面端会话页主列对齐**（`control/execution.css`）：≥861px 新增 `--cx-col-w: 1200px` 居中主列——顶栏 `.cx-topbar`、会话内容 `.cx-stream`、输入区 `.cx-composer-box` 及 ask 面板 / 消息队列 / 收起条 / 提示统一到 1200px 主列；`.cx-composer`、`.cx-stream` 左右内边距归零使三者左右边缘对齐；`.cx-scroll` 增加 `scrollbar-gutter: stable both-edges`，滚动条不再让内容列偏移（实测 1642px 视口：topbar / stream / composerBox 均 x=460、宽 1092；≤1200 主区时撑满对齐）。
