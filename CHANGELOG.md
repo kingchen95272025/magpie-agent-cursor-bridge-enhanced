@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.62（引擎 0.2.72 不变：移除远程控制页底部提示语与侧栏状态筛选按钮）
+
+- **移除底部提示语**（`control/execution.html` / `control/execution.css`）：会话页面底部三行提示语（连接密钥提醒 / 读取 bridge.db 说明 / 本机执行内容勿外传）整体删除，同步清理 `.cx-foot` 两条已无引用的样式规则；页面底部更清爽（安全说明仍保留在控制台与文档中）。
+- **移除侧栏会话状态筛选按钮**（`control/execution.html` / `control/execution.css` / `control/execution-ui.js`）：删除「全部 / 运行中 / 已完成」三个胶囊按钮（`#sideFilterBar`、`.cx-filter-pill` 等样式），并移除 `state.sessionStatusFilter`、`applyStatusFilter`、按钮事件绑定及 `sessionMatchesView` 的运行中/已完成判断；搜索过滤（`sessionSearch`）保持不变，活跃会话栏隐藏条件简化为「无活跃会话即隐藏」。
+- **验证**：执行页测试 41 项通过（断言改为校验筛选 UI 与状态变量已移除、底部提示语不再出现）；真实页面手机视口（375×812）验证侧栏布局与搜索过滤（29→3→29 行）正常；真机 `13590` 热同步验证后随本版正式发布。
+- 版本号升至 0.3.62（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.61（引擎 0.2.72 不变：SVG 图片预览、提交信息全屏输入、.mdc 规则文件预览）
 
 - **SVG 文件默认图片预览**（`control/execution-ui.js` / `control/execution.css`）：文件查看器支持按 `data:image/svg+xml` 渲染 SVG（`<img>` 展示，不注入 DOM；文本 ≤ 640K 字符且含 `<svg` 才启用）。标签页顺序「图片 / 变更 / 代码」，SVG 一律默认选中「图片」；文本来源取 `sourceText`，否则取 diff 的变更后文本（`viewerDiff` 新增 `afterText`），覆盖工作区差异/提交记录 diff（`openWorkspaceDiff` 对 SVG 额外传 `sourceText`）、文件面板预览、文件引用与工具卡片全屏（写文件/替换/读文件）等入口。点击图片复用全屏图片查看器（双指缩放、双击放大、拖动、保存 `.svg`）；渲染失败时提示切换到变更/代码视图。
