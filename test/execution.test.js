@@ -9,6 +9,7 @@ import {execFileSync, spawn} from 'node:child_process';
 import {gunzipSync} from 'node:zlib';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import platform from '../lib/platform.js';
+import {GIT_STATUS_CACHE_MS} from '../control/execution-git.js';
 import {version as appVersion} from '../version.js';
 import {createExecutionServer, executionAllowedHosts, readWorkspacePreview, listWorkspaceEntries} from '../control/execution-server.js';
 import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE} from '../control/execution-ui-settings.js';
@@ -2670,6 +2671,28 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /const followBottom = !revisiting \|\| entry\.ui\.atBottom === true;/);
   assert.match(script, /scheduleStickSync, \{passive: true\}/);
   assert.match(script, /ResizeObserver\(\(\) => followLatestIfSticky\(\)\)/);
+  // 源代码管理 diff 查看器：Markdown 默认预览（同时保留「变更」「源码」页签）
+  assert.match(script, /const markdown = isMarkdownPath\(resolvedPath\);\n\s+const svgSource/);
+  assert.match(script, /const markdownSource = markdown \? String\(data\.after \?\? ''\) : null;/);
+  assert.match(script, /defaultMode: markdown && markdownSource \? 'preview' : 'diff'/);
+  // 提问面板：选完一题自动定位到下一个未答问题
+  assert.match(script, /function askQuestionAnswered/);
+  assert.match(script, /function revealNextAskQuestion/);
+  assert.match(script, /revealNextAskQuestion\(question\.id, interaction\.questions \|\| \[\], draft, refs, body\);/);
+  // 待办清单固定在输入框上方（当前会话最新 TodoWrite）
+  assert.match(page, /id="todoDock"/);
+  assert.match(page, /id="todoDockCount"/);
+  assert.match(page, /id="todoDockProgressFill"/);
+  assert.match(page, /id="todoDockBody"/);
+  assert.match(script, /function latestTodoCall/);
+  assert.match(script, /function renderTodoDock/);
+  assert.match(script, /renderTodoDock\(\);/);
+  const executionCss = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  assert.match(executionCss, /\.cx-todo-dock \{/);
+  assert.match(executionCss, /\.cx-composer\[data-collapsed="1"\] \.cx-todo-dock \{ display: none; \}/);
+  // 子代理卡片「任务详情」默认折叠：详细档下也不自动展开，点击才展开
+  assert.match(script, /function foldOpen\(key, openKeys, autoOpen = false, \{ignoreDensity = false\} = \{\}\)/);
+  assert.match(script, /open: foldOpen\(key, openKeys, false, \{ignoreDensity: true\}\)/);
   assert.match(script, /markTaskCardLocated/);
   assert.match(script, /returnToMain\(nav\)/);
   assert.match(script, /\$\('closeList'\)\.addEventListener\('click', \(\) => \{/);
@@ -2845,8 +2868,31 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
-  assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v2'/);
-  assert.match(script, /localStorage\.removeItem\(LEGACY_JUMP_POSITION_STORAGE\)/);
+  assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
+  assert.match(script, /LEGACY_JUMP_POSITION_STORAGE = \['bridge-execution-jump-position-v2', 'bridge-execution-jump-position'\]/);
+  assert.match(script, /for \(const key of LEGACY_JUMP_POSITION_STORAGE\) localStorage\.removeItem\(key\)/);
+  // 跳转按钮组固定屏幕位置：反向补偿 zoom（视觉尺寸）+ 视觉坐标定位，缩放时不移动
+  assert.match(script, /function applyJumpZoom/);
+  assert.match(script, /function freezeJumpPosition/);
+  assert.match(script, /stack\.style\.zoom = String\(1 \/ z\)/);
+  assert.match(script, /freezeJumpPosition\(\);/);
+  assert.match(script, /state\.jumpPosition = \{left: Math\.round\(rect\.left\), top: Math\.round\(rect\.top\)\};/);
+  assert.match(script, /const jumpBottom = Math\.ceil\(window\.innerHeight - top \+ 10\);/);
+  assert.match(script, /Math\.floor\(composerTop - height - 10\)/);
+  const executionCssForJump = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  // 跳转按钮尺寸不再随缩放档位变化（反向 zoom 已固定视觉 38/40px）
+  assert.doesNotMatch(executionCssForJump, /data-zoom-tight="1"\] \.cx-jump \{/);
+  assert.doesNotMatch(executionCssForJump, /data-zoom-ultra="1"\] \.cx-jump \{/);
+  // 会话文件卡片操作标识：新增 / 编辑 / 读取 / 删除（徽标 + 左侧色条）
+  assert.match(script, /const FILE_OP_LABELS = \{create: '新增', edit: '编辑', read: '读取', delete: '删除'\};/);
+  assert.match(script, /tag\.dataset\.op = op;/);
+  assert.match(script, /op: knownBefore \? 'edit' : 'create'/);
+  assert.match(script, /op: 'edit'/);
+  assert.match(script, /op: 'read'/);
+  assert.match(script, /op: 'delete'/);
+  assert.match(executionCssForJump, /\.cx-file-op \{/);
+  assert.match(executionCssForJump, /\.cx-file-op\[data-op="create"\] \{/);
+  assert.doesNotMatch(executionCssForJump, /\.cx-card\.cx-file:has\(> summary\[data-file-op=/);
   assert.match(script, /keepalive: true/);
   assert.match(script, /function normalizeProjectLayout/);
   assert.match(script, /box\.open === state\.expandedSessionSubagents\.has\(info\.mainId\)/);
@@ -2954,6 +3000,13 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-composer-collapsed-bar \{/);
   assert.match(css, /\.cx-jump-stack\[data-dragging="1"\]/);
   assert.match(css, /\.cx-file-actions \{/);
+  // 源代码管理文件操作徽标：区分新增 / 修改 / 删除 / 重命名 / 冲突
+  assert.match(script, /function wsFileOpInfo/);
+  assert.match(script, /opBadge\.dataset\.op = opInfo\.op;/);
+  assert.match(script, /label: '新增'/);
+  assert.match(script, /label: '修改'/);
+  assert.match(css, /\.cx-ws-op\[data-op="create"\] \{/);
+  assert.match(css, /\.cx-ws-op\[data-op="edit"\] \{/);
   assert.match(css, /\.cx-file-action \{/);
   assert.match(css, /\.cx-file-viewer \{ position: fixed;/);
   assert.match(css, /\.cx-tok-keyword \{/);
@@ -3285,6 +3338,14 @@ INSERT INTO messages VALUES ('conv-ws', 'ws-p', 'user', 'prompt', ${S(parts(`<us
   assert.ok(push.data.status, 'failed write responses carry the latest status');
 
   fs.writeFileSync(path.join(repo, 'base.txt'), 'changed\n');
+  // git status 有 2s 缓存：等过期后再读取修改 + 新增混合列表
+  await new Promise((resolve) => setTimeout(resolve, GIT_STATUS_CACHE_MS + 100));
+  // 修改的文件排在前面，新增（未跟踪）文件排在后面
+  const mixed = await json('/api/execution/git/status?conversation=conv-ws');
+  assert.equal(mixed.data.files.unstaged[0].path, 'base.txt');
+  assert.equal(mixed.data.files.unstaged[0].status, 'M');
+  assert.equal(mixed.data.files.unstaged[0].untracked, false);
+  assert.equal(mixed.data.files.unstaged.slice(1).every((item) => item.untracked === true), true);
   const restored = await json('/api/execution/git/discard', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', paths: ['base.txt']})});
   assert.equal(restored.status, 200);
   assert.equal(restored.data.status.files.unstaged.some((item) => item.path === 'base.txt'), false);

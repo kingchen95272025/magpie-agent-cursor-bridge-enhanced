@@ -268,9 +268,19 @@
     }
   }
 
+  let appliedDisplayZoom = 0;
+
   function applyDisplayScale({relayout = true} = {}) {
     const root = document.documentElement;
-    root.style.setProperty('--cx-zoom', String(displayTotalZoom()));
+    const nextZoom = displayTotalZoom();
+    // 字体大小 / 缩放比例变化时：把跳转按钮组当前屏幕位置冻结成视觉坐标，
+    // 缩放后不再移动它（固定屏幕位置）。
+    if (appliedDisplayZoom > 0 && Math.abs(nextZoom - appliedDisplayZoom) > 0.0001) {
+      freezeJumpPosition();
+    }
+    appliedDisplayZoom = nextZoom;
+    root.style.setProperty('--cx-zoom', String(nextZoom));
+    applyJumpZoom();
     root.dataset.fontSize = String(state.fontSize);
     root.dataset.zoom = String(state.zoom);
     updateCompactMode();
@@ -1482,7 +1492,7 @@
   };
   let tokenPromise = null;
   let restoredOpenKeys = null;
-  const uiSigs = {summary: '', crumb: '', subagentBar: '', askDock: '', composerQueue: ''};
+  const uiSigs = {summary: '', crumb: '', subagentBar: '', askDock: '', todoDock: '', composerQueue: ''};
 
   function createUiState() {
     return {
@@ -1638,6 +1648,7 @@
     uiSigs.crumb = '';
     uiSigs.subagentBar = '';
     uiSigs.askDock = '';
+    uiSigs.todoDock = '';
     uiSigs.composerQueue = '';
     state.activeUiId = id;
     return entry;
@@ -1707,6 +1718,7 @@
     renderNotice(data);
     renderSessions(data);
     renderAskDock();
+    renderTodoDock();
     renderComposerQueue();
     if (data.trace) {
       renderSummary(data.trace);
@@ -3224,9 +3236,9 @@
   const SIDEBAR_MAIN_MIN = 420;
   const COMPOSER_COLLAPSED_STORAGE = 'bridge-execution-composer-collapsed';
   // 跳转按钮位置仅本机有效（localStorage），不回传服务端、不跨设备同步。
-  // v2：丢弃历史上跨设备同步过的旧坐标，统一回到默认「会话右下角」锚点。
-  const JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v2';
-  const LEGACY_JUMP_POSITION_STORAGE = 'bridge-execution-jump-position';
+  // v3：位置改为屏幕视觉坐标（viewport px），不再随字体大小 / 缩放比例移动。
+  const JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3';
+  const LEGACY_JUMP_POSITION_STORAGE = ['bridge-execution-jump-position-v2', 'bridge-execution-jump-position'];
 
   function sidebarWidthBounds() {
     const viewport = toLayoutPx(Number(window.innerWidth) || 0);
@@ -5252,9 +5264,9 @@
       root.style.removeProperty('--cx-jump-bottom');
     } else {
       root.style.setProperty('--cx-composer-h', `${measured}px`);
-      // 跳转按钮始终浮在输入岛上方（同时避开桌面/缩放后输入框撑满发现的遮挡）
+      // 跳转按钮始终浮在输入岛上方；按钮组已反向补偿 zoom（视觉 px 定位），这里直接用视觉距离
       const top = box.getBoundingClientRect().top;
-      const jumpBottom = Math.ceil((window.innerHeight - top) / displayTotalZoom() + 10);
+      const jumpBottom = Math.ceil(window.innerHeight - top + 10);
       root.style.setProperty('--cx-jump-bottom', `${Math.max(22, jumpBottom)}px`);
     }
     if (typeof scheduleJump === 'function') scheduleJump();
@@ -6439,6 +6451,29 @@
     }
   }
 
+  function askQuestionAnswered(draft, question) {
+    if (!draft || !question) return false;
+    return (draft.selected.get(question.id) || []).length > 0
+      || String(draft.text.get(question.id) || '').trim().length > 0;
+  }
+
+  // 选完一题后自动把下一个未答问题滚入可视区（已完整可见则不动），省去手动滑动
+  function revealNextAskQuestion(currentId, questions, draft, refs, body) {
+    const list = Array.isArray(questions) ? questions : [];
+    const index = list.findIndex((item) => item.id === currentId);
+    if (index < 0 || !body) return;
+    const next = list.slice(index + 1).find((item) => !askQuestionAnswered(draft, item));
+    if (!next) return;
+    const wrap = refs.find((entry) => entry.questionId === next.id)?.wrap;
+    if (!wrap) return;
+    const box = body.getBoundingClientRect();
+    const rect = wrap.getBoundingClientRect();
+    if (rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1) return;
+    const target = Math.max(0, body.scrollTop + (rect.top - box.top) - 6);
+    try { body.scrollTo({top: target, behavior: 'smooth'}); }
+    catch { body.scrollTop = target; }
+  }
+
   function renderAskDock() {
     const dock = $('askDock');
     if (!dock) return;
@@ -6535,6 +6570,10 @@
               if (entry.questionId !== question.id) continue;
               for (const item of entry.buttons) item.dataset.selected = chosen.includes(item.dataset.optionId) ? '1' : '0';
             }
+            // 单选点选即本题作答完成：自动定位到下一个未答问题；多选由用户自行决定何时继续
+            if (!question.allowMultiple) {
+              revealNextAskQuestion(question.id, interaction.questions || [], draft, refs, body);
+            }
           });
           buttons.push(button);
           choices.append(button);
@@ -6554,7 +6593,7 @@
         errorNode.hidden = true;
       });
       wrap.append(input);
-      refs.push({questionId: question.id, buttons, input});
+      refs.push({questionId: question.id, buttons, input, wrap});
       body.append(wrap);
     }
     foot.append(errorNode);
@@ -6624,6 +6663,107 @@
     } finally {
       state.answering = '';
     }
+  }
+
+  // ---------- 待办清单（固定在会话输入框上方） ----------
+  // 显示当前会话最新的 TodoWrite 清单与进度：不随时间线滚走，可折叠
+  let todoDockCollapsed = false;
+  let todoDockDetailPending = '';
+
+  function latestTodoCall(trace) {
+    const steps = Array.isArray(trace?.steps) ? trace.steps : [];
+    for (let i = steps.length - 1; i >= 0; i -= 1) {
+      const step = steps[i];
+      if (step?.kind !== 'round') continue;
+      const calls = Array.isArray(step.calls) ? step.calls : [];
+      for (let j = calls.length - 1; j >= 0; j -= 1) {
+        if (String(calls[j]?.name || '') === 'TodoWrite') return calls[j];
+      }
+    }
+    return null;
+  }
+
+  function todoItemsOfCall(call) {
+    const entry = currentDetailEntry();
+    const detail = entry && call.detailKey ? cachedDetailFor(entry, call.detailKey, call.detailHash || '') : null;
+    const view = mergeCallView(call, detail);
+    let todos = [];
+    try {
+      const parsed = JSON.parse(fieldsOf(view).todosRaw || '[]');
+      if (Array.isArray(parsed)) todos = parsed;
+    } catch { todos = []; }
+    if (!todos.length) {
+      const fallback = parseArgs(view);
+      if (Array.isArray(fallback.todos)) todos = fallback.todos;
+    }
+    // 清单较长时 trace 只带计数（todosRaw 被延迟），补拉一次详情后重绘
+    if (!todos.length && !detail && entry && call.detailKey && call.fieldMeta?.todosRaw?.deferred) {
+      const token = call.detailKey;
+      if (todoDockDetailPending !== token) {
+        todoDockDetailPending = token;
+        loadCallDetail(entry, call.detailKey, call.detailHash || '')
+          .then(() => { todoDockDetailPending = ''; renderTodoDock(); })
+          .catch(() => { todoDockDetailPending = ''; });
+      }
+    }
+    return todos;
+  }
+
+  function renderTodoDock() {
+    const dock = $('todoDock');
+    if (!dock) return;
+    const context = state.pendingConversation || state.newSessionDraft || state.detailLoading ? null : composerContext();
+    const call = context && !context.subagent ? latestTodoCall(context.trace) : null;
+    const todos = call ? todoItemsOfCall(call) : [];
+    if (!call || !todos.length) {
+      if (!dock.hidden) {
+        dock.hidden = true;
+        dock.dataset.collapsed = '0';
+        syncComposerOffset();
+      }
+      uiSigs.todoDock = '';
+      const staleBody = $('todoDockBody');
+      if (staleBody) staleBody.textContent = '';
+      return;
+    }
+    const completed = todos.filter((item) => item?.status === 'completed').length;
+    const current = todos.find((item) => item?.status === 'in_progress');
+    const sig = JSON.stringify({
+      collapsed: todoDockCollapsed,
+      todos: todos.map((item) => [String(item?.content || item?.title || ''), String(item?.status || '')])
+    });
+    if (!dock.hidden && sig === uiSigs.todoDock) return;
+    uiSigs.todoDock = sig;
+    dock.hidden = false;
+    dock.dataset.collapsed = todoDockCollapsed ? '1' : '0';
+    const count = $('todoDockCount');
+    if (count) {
+      const currentText = current ? String(current?.content || current?.title || '') : '';
+      count.textContent = `${completed}/${todos.length} 完成${currentText ? ` · ${currentText}` : ''}`;
+    }
+    const toggle = $('todoDockToggle');
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', todoDockCollapsed ? 'false' : 'true');
+      toggle.setAttribute('aria-label', todoDockCollapsed ? '展开待办清单' : '收起待办清单');
+      toggle.title = todoDockCollapsed ? '展开待办清单' : '收起待办清单';
+    }
+    const fill = $('todoDockProgressFill');
+    if (fill) fill.style.width = `${Math.round((completed / todos.length) * 100)}%`;
+    const body = $('todoDockBody');
+    if (body) {
+      body.textContent = '';
+      const list = el('ul', 'cx-todo-list');
+      for (const item of todos) {
+        const statusValue = String(item?.status || 'pending');
+        const row = el('li', 'cx-todo-item');
+        row.dataset.status = statusValue;
+        const mark = el('span', 'cx-todo-mark', statusValue === 'completed' ? '✓' : statusValue === 'in_progress' ? '◐' : '○');
+        row.append(mark, el('span', 'cx-todo-text', String(item?.content || item?.title || '')));
+        list.append(row);
+      }
+      body.append(list);
+    }
+    syncComposerOffset();
   }
 
   // ---------- render: notice / crumb / sessions / summary ----------
@@ -8503,10 +8643,11 @@ ${session.projectName}` : ''}`;
 
   // ---------- lazy folds ----------
   // 折叠区最终展开状态：用户手动覆盖 > 详细档全部展开 > 原规则（openKeys 保留展开态 + 首次出错 / 等待中自动展开）。
-  function foldOpen(key, openKeys, autoOpen = false) {
+  // ignoreDensity：某些区块（如子代理卡片的「任务详情」）在详细档下也保持默认折叠，只由用户点击展开。
+  function foldOpen(key, openKeys, autoOpen = false, {ignoreDensity = false} = {}) {
     const override = state.foldOverrides.get(key);
     if (override !== undefined) return override;
-    if (state.conversationDensity === 'detailed') return true;
+    if (!ignoreDensity && state.conversationDensity === 'detailed') return true;
     return openKeys.has(key) || Boolean(autoOpen);
   }
 
@@ -10299,10 +10440,19 @@ ${session.projectName}` : ''}`;
   }
 
   // ---------- render: tool cards (Cursor style) ----------
-  function fileSummary({path, stats = [], meta, metaState = '', actions = []}) {
+  // 文件操作类型标识：新增（绿色）/ 编辑（蓝色）/ 读取（灰色）/ 删除（红色）
+  const FILE_OP_LABELS = {create: '新增', edit: '编辑', read: '读取', delete: '删除'};
+
+  function fileSummary({path, stats = [], meta, metaState = '', actions = [], op = ''}) {
     const summary = document.createElement('summary');
     const {name, dir, full} = splitPath(path);
     summary.title = full;
+    if (op) {
+      const tag = el('span', 'cx-file-op', FILE_OP_LABELS[op] || op);
+      tag.dataset.op = op;
+      summary.append(tag);
+      summary.dataset.fileOp = op;
+    }
     summary.append(fileBadge(path), el('span', 'cx-file-name', name), el('span', 'cx-file-path', dir));
     for (const stat of stats) summary.append(el('span', `cx-file-stat ${stat.cls || ''}`.trim(), stat.text));
     if (meta) {
@@ -11795,15 +11945,29 @@ ${session.projectName}` : ''}`;
     });
   }
 
+  // 源代码管理文件操作徽标：区分新增 / 修改 / 删除 / 重命名 / 冲突
+  function wsFileOpInfo(entry, {conflicted = false} = {}) {
+    if (conflicted) return {op: 'conflict', label: '冲突'};
+    if (entry.untracked) return {op: 'create', label: '新增'};
+    const status = String(entry.status || '').toUpperCase();
+    if (status === 'A' || status === 'C') return {op: 'create', label: '新增'};
+    if (status === 'D') return {op: 'delete', label: '删除'};
+    if (status === 'R') return {op: 'rename', label: '重命名'};
+    if (status === 'U') return {op: 'conflict', label: '冲突'};
+    return {op: 'edit', label: '修改'};
+  }
+
   function wsFileRow(entry, scope, {conflicted = false} = {}) {
     const ws = wsState();
     const disabled = Boolean(entry.unsupported) || conflicted || scope === 'commit';
     const row = el('div', `cx-ws-row${conflicted ? ' is-conflict' : ''}${entry.unsupported ? ' is-disabled' : ''}`);
     const rowScope = scope === 'unstaged' && entry.untracked ? 'untracked' : scope;
     if (ws.preview && ws.preview.key === wsDiffPreviewKey(entry, rowScope)) row.classList.add('is-selected');
-    const glyph = el('span', 'cx-ws-glyph', entry.status || 'M');
-    glyph.dataset.status = entry.status || '';
-    row.append(glyph);
+    const opInfo = wsFileOpInfo(entry, {conflicted});
+    const opBadge = el('span', 'cx-ws-op', opInfo.label);
+    opBadge.dataset.op = opInfo.op;
+    if (entry.status) opBadge.title = `git 状态：${entry.status}`;
+    row.append(opBadge);
     const {name, dir} = splitPath(entry.path);
     const copy = el('div', 'cx-ws-row-copy');
     copy.append(el('span', 'cx-ws-row-name', name || entry.path));
@@ -11890,15 +12054,20 @@ ${session.projectName}` : ''}`;
     if (data.scope === 'commit') metaParts.unshift('提交变更');
     const resolvedPath = String(data.path || entry.path);
     const title = data.origPath ? `${splitPath(data.origPath).name} → ${splitPath(resolvedPath).name}` : splitPath(resolvedPath).name;
+    const markdown = isMarkdownPath(resolvedPath);
     const svgSource = isSvgPath(resolvedPath) && data.after ? String(data.after) : null;
+    // 与文件面板 / 工具卡保持一致：Markdown 默认渲染预览，同时保留「变更」「源码」页签
+    const markdownSource = markdown ? String(data.after ?? '') : null;
     return {
       path: resolvedPath,
       title,
       meta: metaParts.join(' · '),
+      markdown,
       diff,
-      sourceText: svgSource,
+      sourceText: svgSource ?? markdownSource,
+      sourceNote: markdown && data.truncated ? '文件较大：已截断显示' : '',
       rowCap: WS_DIFF_ROW_CAP,
-      defaultMode: 'diff'
+      defaultMode: markdown && markdownSource ? 'preview' : 'diff'
     };
   }
 
@@ -13008,7 +13177,8 @@ ${session.projectName}` : ''}`;
       stats,
       meta,
       metaState: pending ? 'waiting' : (error ? 'error' : ''),
-      actions
+      actions,
+      op: knownBefore ? 'edit' : 'create'
     }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
@@ -13113,7 +13283,8 @@ ${session.projectName}` : ''}`;
       stats,
       meta,
       metaState: pending ? 'waiting' : (error ? 'error' : ''),
-      actions
+      actions,
+      op: 'edit'
     }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
@@ -13179,9 +13350,10 @@ ${session.projectName}` : ''}`;
     else if (error) details.dataset.state = 'error';
     details.append(fileSummary({
       path,
-      stats: [{cls: 'del', text: '删除'}],
+      stats: [],
       meta: pending ? '删除中…' : (error ? '删除失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : '')),
-      metaState: pending ? 'waiting' : (error ? 'error' : '')
+      metaState: pending ? 'waiting' : (error ? 'error' : ''),
+      op: 'delete'
     }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
@@ -13262,7 +13434,8 @@ ${session.projectName}` : ''}`;
     details.append(fileSummary({
       path,
       stats: [{cls: 'muted', text: hints.join(' · ')}],
-      actions
+      actions,
+      op: 'read'
     }));
     const body = el('div', 'cx-card-body');
     body.dataset.body = '';
@@ -13502,7 +13675,7 @@ ${session.projectName}` : ''}`;
       main.append(el('span', 'cx-task-go', '查看子代理 →'));
       main.addEventListener('click', () => navigateTo(sub.conversationId));
       card.append(main);
-      const details = makeFold('cx-task-more', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
+      const details = makeFold('cx-task-more', key, {open: foldOpen(key, openKeys, false, {ignoreDensity: true}), locked: toolCardLocked(pending, error)});
       const summary = document.createElement('summary');
       const chev = el('span', 'cx-chevron');
       chev.append(svgIcon('chevron'));
@@ -14181,6 +14354,25 @@ ${session.projectName}` : ''}`;
     return null;
   }
 
+  // 跳转按钮组固定屏幕位置：反向补偿 html 的 zoom，让按钮组以视觉像素（viewport px）
+  // 显示与定位，不随字体大小 / 缩放比例放大缩小或移动；位置一律按屏幕视觉坐标保存。
+  function applyJumpZoom() {
+    const stack = $('jumpStack');
+    if (!stack) return;
+    const z = displayTotalZoom();
+    if (Math.abs(z - 1) < 0.0001) stack.style.removeProperty('zoom');
+    else stack.style.zoom = String(1 / z);
+  }
+
+  // 缩放变化前把当前位置冻结成视觉坐标（未拖动过的默认位置也从此固定，不再随缩放移动）
+  function freezeJumpPosition() {
+    const stack = $('jumpStack');
+    if (!stack || state.jumpPosition) return;
+    const rect = stack.getBoundingClientRect();
+    if (!rect.width && !rect.height) return;
+    state.jumpPosition = {left: Math.round(rect.left), top: Math.round(rect.top)};
+  }
+
   function applyJumpPosition() {
     const stack = $('jumpStack');
     if (!stack) return;
@@ -14191,18 +14383,24 @@ ${session.projectName}` : ''}`;
       stack.style.removeProperty('bottom');
       return;
     }
-    const z = displayTotalZoom();
     const rect = stack.getBoundingClientRect();
-    const width = rect.width / z || 40;
-    const height = rect.height / z || 86;
+    const width = rect.width || 40;
+    const height = rect.height || 86;
     const margin = 8;
-    const viewWidth = window.innerWidth / z;
-    const viewHeight = window.innerHeight / z;
-    const left = Math.max(margin, Math.min(viewWidth - width - margin, state.jumpPosition.left));
-    const top = Math.max(margin, Math.min(viewHeight - height - margin, state.jumpPosition.top));
-    state.jumpPosition = {left: Math.round(left), top: Math.round(top)};
-    stack.style.left = `${state.jumpPosition.left}px`;
-    stack.style.top = `${state.jumpPosition.top}px`;
+    const viewWidth = window.innerWidth;
+    const viewHeight = window.innerHeight;
+    let left = Math.max(margin, Math.min(viewWidth - width - margin, state.jumpPosition.left));
+    let top = Math.max(margin, Math.min(viewHeight - height - margin, state.jumpPosition.top));
+    // 固定屏幕坐标仍避开输入岛：底部被输入岛盖住时顶到输入岛上方 10px（不改写记住的位置，
+    // 缩放恢复后回到原屏幕位置）。
+    const composerBox = $('composer');
+    if (composerBox && !composerBox.hidden) {
+      const composerTop = composerBox.getBoundingClientRect().top;
+      const limit = Math.floor(composerTop - height - 10);
+      if (limit >= margin && top > limit) top = limit;
+    }
+    stack.style.left = `${Math.round(left)}px`;
+    stack.style.top = `${Math.round(top)}px`;
     stack.style.right = 'auto';
     stack.style.bottom = 'auto';
   }
@@ -14214,9 +14412,9 @@ ${session.projectName}` : ''}`;
     let suppressClick = false;
     const onMove = (event) => {
       if (!drag || event.pointerId !== drag.pointerId) return;
-      const z = displayTotalZoom();
-      const dx = toLayoutPx(event.clientX - drag.startX);
-      const dy = toLayoutPx(event.clientY - drag.startY);
+      // 按钮组已反向补偿 zoom，指针与尺寸都按视觉像素直接计算
+      const dx = event.clientX - drag.startX;
+      const dy = event.clientY - drag.startY;
       if (!drag.moved && Math.hypot(dx, dy) < 6) return;
       if (!drag.moved) {
         drag.moved = true;
@@ -14227,8 +14425,8 @@ ${session.projectName}` : ''}`;
       stack.dataset.dragging = '1';
       event.preventDefault();
       const margin = 8;
-      const left = Math.max(margin, Math.min(window.innerWidth / z - drag.width - margin, drag.left + dx));
-      const top = Math.max(margin, Math.min(window.innerHeight / z - drag.height - margin, drag.top + dy));
+      const left = Math.max(margin, Math.min(window.innerWidth - drag.width - margin, drag.left + dx));
+      const top = Math.max(margin, Math.min(window.innerHeight - drag.height - margin, drag.top + dy));
       stack.style.left = `${Math.round(left)}px`;
       stack.style.top = `${Math.round(top)}px`;
       stack.style.right = 'auto';
@@ -14244,25 +14442,23 @@ ${session.projectName}` : ''}`;
       window.removeEventListener('pointercancel', finish);
       try { stack.releasePointerCapture?.(event.pointerId); } catch { /* optional */ }
       if (!moved) return;
-      const z = displayTotalZoom();
       const rect = stack.getBoundingClientRect();
-      state.jumpPosition = {left: Math.round(rect.left / z), top: Math.round(rect.top / z)};
+      state.jumpPosition = {left: Math.round(rect.left), top: Math.round(rect.top)};
       try { localStorage.setItem(JUMP_POSITION_STORAGE, JSON.stringify(state.jumpPosition)); } catch { /* storage is optional */ }
       suppressClick = true;
       setTimeout(() => { suppressClick = false; }, 80);
     };
     stack.addEventListener('pointerdown', (event) => {
       if (event.button !== undefined && event.button !== 0) return;
-      const z = displayTotalZoom();
       const rect = stack.getBoundingClientRect();
       drag = {
         pointerId: event.pointerId,
         startX: event.clientX,
         startY: event.clientY,
-        left: rect.left / z,
-        top: rect.top / z,
-        width: rect.width / z || 40,
-        height: rect.height / z || 86,
+        left: rect.left,
+        top: rect.top,
+        width: rect.width || 40,
+        height: rect.height || 86,
         moved: false
       };
       window.addEventListener('pointermove', onMove, {passive: false});
@@ -14483,9 +14679,12 @@ ${session.projectName}` : ''}`;
     uiSigs.crumb = '';
     uiSigs.subagentBar = '';
     uiSigs.askDock = '';
+    uiSigs.todoDock = '';
     uiSigs.composerQueue = '';
     const summary = $('summary');
     if (summary) { summary.hidden = true; summary.textContent = ''; }
+    const todoDockNode = $('todoDock');
+    if (todoDockNode) { todoDockNode.hidden = true; todoDockNode.dataset.collapsed = '0'; }
     const bar = $('subagentBar');
     if (bar) { bar.hidden = true; bar.textContent = ''; }
     const emptyBox = $('empty');
@@ -14548,7 +14747,10 @@ ${session.projectName}` : ''}`;
     uiSigs.crumb = '';
     uiSigs.subagentBar = '';
     uiSigs.askDock = '';
+    uiSigs.todoDock = '';
     uiSigs.composerQueue = '';
+    const hiddenTodoDock = $('todoDock');
+    if (hiddenTodoDock) { hiddenTodoDock.hidden = true; hiddenTodoDock.dataset.collapsed = '0'; }
     for (const id of ['jumpTop', 'jumpLatest']) {
       const button = $(id);
       if (button) button.hidden = true;
@@ -14622,6 +14824,7 @@ ${session.projectName}` : ''}`;
     }
     state.fileChanges = activeEntry?.fileChanges || new Map();
     renderAskDock();
+    renderTodoDock();
     renderComposerQueue();
     const traceChanged = trace !== state._renderedTrace || viewId !== state._renderedConversationId || state._forceTimeline;
     state._forceTimeline = false;
@@ -15160,7 +15363,7 @@ ${session.projectName}` : ''}`;
     setupPullGestures();
     $('sidebarLogout')?.addEventListener('click', logoutConnection);
     $('logoutBtn')?.addEventListener('click', logoutConnection);
-    try { localStorage.removeItem(LEGACY_JUMP_POSITION_STORAGE); } catch { /* storage is optional */ }
+    try { for (const key of LEGACY_JUMP_POSITION_STORAGE) localStorage.removeItem(key); } catch { /* storage is optional */ }
     state.jumpPosition = loadJumpPosition();
     setupJumpDrag();
     applyJumpPosition();
@@ -15614,6 +15817,16 @@ ${session.projectName}` : ''}`;
     syncComposerHeight();
     updateComposer();
     ensureAskMinButton();
+    const todoDockToggle = $('todoDockToggle');
+    if (todoDockToggle) todoDockToggle.append(svgIcon('chevron'));
+    const todoDockHead = $('todoDockHead');
+    if (todoDockHead) {
+      todoDockHead.addEventListener('click', () => {
+        todoDockCollapsed = !todoDockCollapsed;
+        uiSigs.todoDock = '';
+        renderTodoDock();
+      });
+    }
     syncComposerOffset();
     if (typeof ResizeObserver === 'function' && $('composer')) {
       composerOffsetObserver = new ResizeObserver(() => syncComposerOffset());

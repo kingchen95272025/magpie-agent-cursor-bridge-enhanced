@@ -746,8 +746,11 @@ export function createGitService({
       unstaged.push(item);
     }
     const byPath = (a, b) => a.path.localeCompare(b.path);
-    unstaged.sort(byPath);
-    staged.sort(byPath);
+    // 未提交 / 已暂存列表：修改（含删除、重命名）排在前面，新增（未跟踪 / A / C）排在后面，再按路径排序
+    const isNewFile = (entry) => Boolean(entry.untracked) || ['A', 'C'].includes(String(entry.status || '').toUpperCase());
+    const changeOrder = (a, b) => (Number(isNewFile(a)) - Number(isNewFile(b))) || byPath(a, b);
+    unstaged.sort(changeOrder);
+    staged.sort(changeOrder);
     conflicted.sort(byPath);
     const sumStats = (list) => {
       let additions = 0;

@@ -491,6 +491,12 @@ details[open] > summary .cx-chevron { transform: rotate(90deg); }
 .cx-file-stat.add { color: var(--green-ink); background: var(--cx-ok-wash); }
 .cx-file-stat.del { color: var(--red-ink); background: var(--cx-bad-wash); }
 .cx-file-stat.muted { color: var(--muted-2); font-weight: 600; background: var(--card-2); }
+/* 文件操作类型标识：新增（绿）/ 编辑（蓝）/ 读取（灰）/ 删除（红） */
+.cx-file-op { flex-shrink: 0; display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border: 1px solid transparent; border-radius: 999px; font-size: 10.5px; font-weight: 700; letter-spacing: .02em; line-height: 1; white-space: nowrap; }
+.cx-file-op[data-op="create"] { color: var(--green-ink); background: var(--cx-ok-wash); border-color: var(--cx-ok-line); }
+.cx-file-op[data-op="edit"] { color: var(--cx-accent); background: var(--cx-accent-wash); border-color: var(--cx-accent-line); }
+.cx-file-op[data-op="read"] { color: var(--cx-muted); background: var(--card-2); border-color: var(--cx-line); }
+.cx-file-op[data-op="delete"] { color: var(--red-ink); background: var(--cx-bad-wash); border-color: var(--cx-bad-line); }
 .cx-file-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .cx-file-action { appearance: none; height: 28px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--cx-line); background: var(--cx-card); color: var(--cx-muted); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 3px; transition: all .12s; }
 .cx-file-action:hover { color: var(--cx-accent); border-color: var(--cx-accent-line); background: var(--cx-accent-wash); }
@@ -754,6 +760,25 @@ details[open] > summary .cx-chevron { transform: rotate(90deg); }
 .cx-ask-dock-foot { flex-shrink: 0; display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 11px 16px; border-top: 1px solid var(--cx-line); background: var(--cx-card); }
 .cx-ask-dock-foot .cx-ask-error { flex: 1; min-width: 0; }
 .cx-ask-dock-foot .cx-ask-submit-row { margin-left: auto; }
+
+/* 待办清单（固定在输入框上方，展示当前会话最新的 TodoWrite 清单） */
+.cx-todo-dock { width: 100%; max-width: 940px; margin: 0 auto 8px; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--line); border-radius: 18px; background: var(--cx-card); box-shadow: var(--sh-card); }
+.cx-todo-dock-head { flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 8px 10px 8px 14px; background: var(--cx-card); cursor: pointer; user-select: none; }
+.cx-todo-dock-title { flex-shrink: 0; font-size: 12.5px; font-weight: 700; color: var(--cx-fg); white-space: nowrap; }
+.cx-todo-dock-count { flex: 1; min-width: 0; font-size: 11.5px; font-weight: 600; color: var(--cx-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.cx-todo-dock-toggle { appearance: none; flex-shrink: 0; width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--cx-muted); cursor: pointer; transition: background .12s; }
+.cx-todo-dock-toggle:hover { background: var(--card-2); color: var(--cx-fg); }
+.cx-todo-dock-toggle svg { width: 15px; height: 15px; transform: rotate(90deg); transition: transform .18s ease; }
+.cx-todo-dock[data-collapsed="1"] .cx-todo-dock-toggle svg { transform: none; }
+.cx-todo-dock-progress { flex-shrink: 0; height: 3px; background: var(--surface-3); overflow: hidden; }
+.cx-todo-dock-progress-fill { display: block; height: 100%; background: var(--accent-solid); transition: width .2s ease; }
+.cx-todo-dock-body { flex: 1; min-height: 0; overflow-y: auto; max-height: min(calc(30vh / var(--cx-zoom, 1)), 220px); scrollbar-width: thin; }
+.cx-todo-dock-body .cx-todo-list { padding: 8px 14px 12px; gap: 7px; }
+.cx-todo-dock-body .cx-todo-item { font-size: 12.5px; gap: 9px; }
+.cx-todo-dock-body .cx-todo-mark { width: 18px; height: 18px; font-size: 10px; }
+.cx-todo-dock[data-collapsed="1"] .cx-todo-dock-progress,
+.cx-todo-dock[data-collapsed="1"] .cx-todo-dock-body { display: none; }
+.cx-composer[data-collapsed="1"] .cx-todo-dock { display: none; }
 .cx-ask-form .cx-ask-q { padding: 0; }
 .cx-ask-choices { display: flex; flex-direction: column; gap: 7px; margin-top: 4px; }
 .cx-ask-choice { appearance: none; width: 100%; text-align: left; display: flex; align-items: center; gap: 11px; padding: 11px 13px; border-radius: 13px; border: 1.5px solid var(--cx-line); background: var(--card-2); color: var(--cx-fg); font: inherit; font-size: 13px; cursor: pointer; transition: border-color .14s, background .14s; }
@@ -1207,6 +1232,10 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-ask-dock-body { padding: 10px 12px; gap: 12px; }
   .cx-ask-dock-foot { padding: 10px 12px; }
   .cx-ask-dock-foot .cx-ask-submit { height: 44px; padding: 0 18px; font-size: 13.5px; }
+  .cx-todo-dock { margin-bottom: 8px; border-radius: 16px; }
+  .cx-todo-dock-head { padding: 8px 8px 8px 12px; }
+  .cx-todo-dock-body .cx-todo-item { font-size: 13px; }
+  .cx-todo-dock-body .cx-todo-mark { width: 20px; height: 20px; font-size: 10.5px; }
   .cx-ask-choice { min-height: 48px; font-size: 13.5px; padding: 11px 12px; }
   .cx-ask-other { font-size: 16px; min-height: 44px; }
   .cx-ask-submit { height: 44px; }
@@ -1645,11 +1674,9 @@ html[data-zoom-tight="1"] .cx-field-grid-3 { grid-template-columns: minmax(0, 1f
 html[data-zoom-tight="1"] .cx-field-hint { white-space: normal; overflow: visible; }
 html[data-zoom-tight="1"] .cx-range-head { flex-wrap: wrap; row-gap: 2px; }
 html[data-zoom-tight="1"] .cx-range-head .cx-field-label { white-space: nowrap; }
-html[data-zoom-tight="1"] .cx-jump { width: 34px; height: 34px; font-size: 14px; }
 html[data-zoom-tight="1"] .cx-composer-summary .cx-summary-pill { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 html[data-zoom-tight="1"] .cx-composer-summary .cx-summary-pill:first-child { flex-shrink: 0; }
 html[data-zoom-tight="1"] .cx-composer-summary .cx-summary-pill:nth-child(n+3) { display: none; }
-html[data-zoom-ultra="1"] .cx-jump { width: 30px; height: 30px; font-size: 12px; }
 html[data-zoom-ultra="1"] .cx-composer-plus { display: none; }
 html[data-zoom-ultra="1"] .cx-composer-summary .cx-summary-pill:not(:first-child) { display: none; }
 html[data-zoom-ultra="1"] .cx-composer-tools { gap: 4px; }
@@ -2004,6 +2031,12 @@ body.cx-image-viewer-open { overflow: hidden; }
 .cx-ws-glyph[data-status="D"] { color: var(--red-ink); }
 .cx-ws-glyph[data-status="R"] { color: var(--cx-accent); }
 .cx-ws-glyph[data-status="U"] { color: var(--amber); }
+/* 源代码管理文件操作徽标：新增 / 修改 / 删除 / 重命名 / 冲突 */
+.cx-ws-op { flex-shrink: 0; display: inline-flex; align-items: center; height: 22px; padding: 0 7px; border: 1px solid transparent; border-radius: 999px; font-size: 10.5px; font-weight: 700; line-height: 1; white-space: nowrap; }
+.cx-ws-op[data-op="create"] { color: var(--green-ink); background: var(--cx-ok-wash); border-color: var(--cx-ok-line); }
+.cx-ws-op[data-op="edit"] { color: var(--cx-accent); background: var(--cx-accent-wash); border-color: var(--cx-accent-line); }
+.cx-ws-op[data-op="delete"], .cx-ws-op[data-op="conflict"] { color: var(--red-ink); background: var(--cx-bad-wash); border-color: var(--cx-bad-line); }
+.cx-ws-op[data-op="rename"] { color: var(--amber); background: var(--cx-warn-wash); border-color: var(--cx-warn-line); }
 .cx-ws-row-copy { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .cx-ws-row-name { font-size: 13px; font-weight: 600; color: var(--cx-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cx-ws-row-path { font-size: 11px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2122,6 +2155,7 @@ body.cx-image-viewer-open { overflow: hidden; }
   .cx-composer-collapsed-bar,
   .cx-composer-note,
   .cx-ask-dock,
+  .cx-todo-dock,
   .cx-queue-panel { max-width: var(--cx-col-w); }
 
   /* ---- 工作区：单列视图放宽到 1200px 主列 ---- */

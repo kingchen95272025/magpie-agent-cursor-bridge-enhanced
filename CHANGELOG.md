@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.66（引擎 0.2.72 不变：远程控制页交互与标识优化）
+
+- **源代码管理 Markdown 默认预览**（`control/execution-ui.js`）：`workspaceDiffViewerOptions` 识别 `.md/.markdown/.mdx/.mdc`，传入 `sourceText = data.after`、`markdown: true`，有正文时 `defaultMode: 'preview'`，同时保留「变更 / 预览 / 源码」页签；截断时提示「文件较大：已截断显示」，被删除的文件仍回退「变更」视图；移动端全屏查看器与桌面双栏右列预览共用。
+- **提问面板答完一题自动定位下一题**（`control/execution-ui.js`）：新增 `askQuestionAnswered` / `revealNextAskQuestion`；单选题点选后自动找下一个未答问题，未完整可见时平滑滚动到面板顶部附近（已完整可见则不动，最后一题不动）；多选题与手填文本不自动跳，避免打断输入。
+- **待办清单固定在输入框上方**（`control/execution.html` / `execution.css` / `execution-ui.js`）：新增 `#todoDock` 停靠在 `#composer` 输入框上方，展示当前会话时间线里最新 TodoWrite 清单——「x/y 完成 · 当前进行中项」、细进度条与完整列表（复用待办样式）；点击头部可折叠/展开；输入框收起时隐藏；高度经 `--cx-composer-h` 参与底部留白与粘底跟随；清单过长被 trace 延迟时自动补拉一次 call 详情再渲染；子代理 / 新建会话 / 待机状态不显示。
+- **子代理卡片「任务详情」默认折叠**（`control/execution-ui.js`）：`foldOpen` 新增 `{ignoreDensity}` 选项，子代理卡片 `cx-task-more` 改为 `foldOpen(key, openKeys, false, {ignoreDensity: true})`——即使「详细」对话密度档或首次出错也不自动展开，只有用户点击（或已保存展开态）才展开。
+- **跳转按钮组固定屏幕位置**（`control/execution-ui.js` / `execution.css`）：`#jumpStack` 反向补偿 html zoom（`applyJumpZoom`，`style.zoom = 1/总缩放`）使按钮保持视觉 38/40px、右边距 12/20px，不随字体大小 / 缩放比例变化；位置存储改屏幕视觉坐标（`bridge-execution-jump-position-v3`，清理 v2/v1）；缩放 / 字体变化时 `freezeJumpPosition()` 把当前屏幕位置冻结，拖动与 `applyJumpPosition` 直接使用视觉 px（不再除以缩放倍率）；被输入岛遮挡时自动顶到输入岛上方 10px 且不改写保存坐标；`--cx-jump-bottom` 改用视觉值；删除 `data-zoom-tight/ultra` 下把 `.cx-jump` 缩成 34/30px 的旧规则。
+- **会话文件卡片操作标识**（`control/execution-ui.js` / `execution.css`）：`fileSummary` 新增 `op` 参数与 `FILE_OP_LABELS`，在摘要最前显示彩色胶囊徽标——新增（绿）/ 编辑（蓝）/ 读取（灰）/ 删除（红）；`Write` 且服务端 `knownBefore`（先前完整读过该文件）→ 编辑，否则新增；`StrReplace` → 编辑；`Read` → 读取；`Delete` → 删除（去掉统计区重复的红色「删除」胶囊）。初版同时加的左侧 3px 色条已按反馈去掉，只保留徽标。
+- **源代码管理区分新增 / 修改并排序**（`control/execution-ui.js` / `execution.css` / `control/execution-git.js`）：文件行左侧裸字母（U/M/A/D）改为中文操作徽标 `cx-ws-op`——新增（绿，未跟踪 / A / C）、修改（蓝，M 及其他）、删除（红，D）、重命名（琥珀，R）、冲突（红）；徽标 `title` 保留原始 git 状态（如「git 状态：M」）；`statusForRepo` 的未提交 / 已暂存列表排序改为**修改类（M/D/R 等）在前、新增（untracked / A / C）在后**，同类按路径排序。
+- **验证**：全量 `node --test test/*.test.js` 712 项 682 通过 / 0 失败 / 30 Windows 跳过（`test/execution.test.js` 新增静态断言与 git status 混合排序断言，等待 `GIT_STATUS_CACHE_MS` 缓存过期）；隔离临时 home + 临时执行服务 + ego 浏览器实测：md 默认预览与页签切换、提问面板 3 题自动定位（0→292→456）、待办清单显示 / 折叠 / 进度、详细密度下 50/51 折叠区仅 task-more 默认折叠且点击展开、移动 390×844 与桌面 1650×870 的 jumpStack 缩放固定与拖动保存 v3、文件卡 6 种标识与颜色、源代码管理混合仓库排序（修改→删除→新增）与已暂存（修改→新增）徽标。
+- 版本号升至 0.3.66（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.65（引擎 0.2.72 不变：修复进行中会话不再跟随最新内容）
 
 - **根因**（`control/execution-ui.js`）：
