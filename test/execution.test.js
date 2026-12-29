@@ -1198,6 +1198,54 @@ test('execution server split endpoints cache per conversation and support gzip/3
   assert.ok(notifications.includes('conv-extra') || true);
 });
 
+test('execution server merges parent-bubbled approvals into the subagent view', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const byConversation = new Map();
+  const control = {
+    interactionsFor: (id) => ({interactions: byConversation.get(id) || [], version: 3, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token};
+
+  const approval = {
+    interactionId: 'turn-sub:subagent:conv-sub:call_task_done:0:scope:1',
+    turnId: 'turn-sub',
+    kind: 'exec_approval',
+    toolCallId: 'call_del',
+    operation: 'delete',
+    path: '/Users/demo/project/tmp.txt',
+    subagent: {childSessionId: 'conv-sub', parentToolCallId: 'call_task_done', surfaced: false}
+  };
+  byConversation.set('conv-run', [approval]);
+  byConversation.set('conv-sub', []);
+
+  // trace 构建时记录父子关系
+  const subTrace = JSON.parse((await request(port, {path: '/api/execution/trace?conversation=conv-sub', headers})).body);
+  assert.equal(subTrace.navigation.parent.conversationId, 'conv-run');
+
+  // 子代理 live/state 合并父会话 bubble 过来的审批，并标注 ownerConversationId 供提交使用
+  const live = JSON.parse((await request(port, {path: '/api/execution/live?conversation=conv-sub', headers})).body);
+  assert.equal(live.interactions.length, 1);
+  assert.equal(live.interactions[0].interactionId, approval.interactionId);
+  assert.equal(live.interactions[0].ownerConversationId, 'conv-run');
+  const state = JSON.parse((await request(port, {path: '/api/execution/state?conversation=conv-sub', headers})).body);
+  assert.equal(state.selected, 'conv-sub');
+  assert.equal(state.interactions.length, 1);
+  assert.equal(state.interactions[0].ownerConversationId, 'conv-run');
+
+  // 父会话页面保持原样（不附加 ownerConversationId）
+  const parentLive = JSON.parse((await request(port, {path: '/api/execution/live?conversation=conv-run', headers})).body);
+  assert.equal(parentLive.interactions.length, 1);
+  assert.equal(parentLive.interactions[0].ownerConversationId, undefined);
+
+  // 不相关会话不代入别家的审批
+  const otherLive = JSON.parse((await request(port, {path: '/api/execution/live?conversation=conv-sub-pending', headers})).body);
+  assert.deepEqual(otherLive.interactions, []);
+});
+
 test('execution SSE stream sends hello, pushes live/trace/settings/ping and cleans up', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   let watch = {interactions: [], version: 0, error: ''};
@@ -1928,6 +1976,10 @@ test('execution server control endpoints drive Agent Host and merge pending ques
       calls.push({kind: 'respond', args});
       return {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'};
     },
+    respondExecApproval: async (args) => {
+      calls.push({kind: 'respond-approval', args});
+      return {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'};
+    },
     listQueuedTurns: async ({sessionId}) => {
       calls.push({kind: 'queue-list', sessionId});
       return queueState;
@@ -2100,6 +2152,35 @@ test('execution server control endpoints drive Agent Host and merge pending ques
     sessionId: 'conv-run', interactionId: 'turn-9:2', queryId: 2,
     answers: [{questionId: 'q1', selectedOptionIds: ['a'], freeformText: ''}]
   });
+
+  // 工具授权（Delete 等）走同一接口但 kind=exec_approval：布尔 approved，不走 queryId
+  const badApproval = await request(port, {
+    method: 'POST', path: '/api/execution/interactions/respond', headers,
+    body: JSON.stringify({conversation: 'conv-run', interactionId: 'turn-9:host:scope:2', kind: 'exec_approval'})
+  });
+  assert.equal(badApproval.status, 400);
+  const approved = await request(port, {
+    method: 'POST', path: '/api/execution/interactions/respond', headers,
+    body: JSON.stringify({conversation: 'conv-run', interactionId: 'turn-9:host:scope:2', kind: 'exec_approval', approved: true})
+  });
+  assert.equal(approved.status, 200);
+  assert.equal(JSON.parse(approved.body).status, 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED');
+  assert.deepEqual(calls.filter((call) => call.kind === 'respond-approval').at(-1).args, {
+    sessionId: 'conv-run', interactionId: 'turn-9:host:scope:2', approved: true, reason: ''
+  });
+  const deniedApproval = await request(port, {
+    method: 'POST', path: '/api/execution/interactions/respond', headers,
+    body: JSON.stringify({conversation: 'conv-run', interactionId: 'turn-9:subagent:child-1:call_task:0:scope:3', kind: 'exec_approval', approved: false, reason: '用户拒绝'})
+  });
+  assert.equal(deniedApproval.status, 200);
+  assert.deepEqual(calls.filter((call) => call.kind === 'respond-approval').at(-1).args, {
+    sessionId: 'conv-run', interactionId: 'turn-9:subagent:child-1:call_task:0:scope:3', approved: false, reason: '用户拒绝'
+  });
+  const missingApprovalId = await request(port, {
+    method: 'POST', path: '/api/execution/interactions/respond', headers,
+    body: JSON.stringify({conversation: 'conv-run', interactionId: ' ', kind: 'exec_approval', approved: true})
+  });
+  assert.equal(missingApprovalId.status, 400);
 
   const noConfirm = await request(port, {
     method: 'POST', path: '/api/execution/sessions/delete', headers,
@@ -2823,6 +2904,30 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="askDockMeta"/);
   assert.match(page, /id="askDockBody"/);
   assert.match(page, /id="askDockFoot"/);
+  // 工具授权（exec approval）：面板 + 卡片内嵌授权条 + 子代理审批标识
+  assert.match(page, /id="approvalDock"/);
+  assert.match(page, /id="approvalDockIcon"/);
+  assert.match(page, /id="approvalDockTitle"/);
+  assert.match(page, /id="approvalDockMeta"/);
+  assert.match(page, /id="approvalDockBody"/);
+  assert.match(page, /id="approvalDockFoot"/);
+  assert.match(script, /function renderApprovalDock/);
+  assert.match(script, /function submitApprovalDecision/);
+  assert.match(script, /function attachApprovalBar/);
+  assert.match(script, /function approvalForCall/);
+  assert.match(script, /function approvalSourceText/);
+  assert.match(script, /function approvalOperationIcon/);
+  assert.match(script, /function approvalStepSig/);
+  assert.match(script, /kind: 'exec_approval'/);
+  assert.match(script, /kind === 'exec_approval'/);
+  assert.match(script, /子代理请求授权/);
+  assert.match(script, /等待授权/);
+  // 子代理会话页：合并的审批带 ownerConversationId（父会话），提交必须用它
+  assert.match(script, /const conversation = interaction\.ownerConversationId\s*\n?\s*\|\| state\.data\?\.selected/);
+  // 拒绝时必须带 reason（与 Cursor 客户端 Skip 文案一致），否则模型收到空错误会误报已删除
+  assert.match(script, /function approvalRejectReason/);
+  assert.match(script, /User rejected the delete operation/);
+  assert.match(script, /\.\.\.\(approved \? \{\} : \{reason: approvalRejectReason\(interaction\)\}\)/);
   assert.match(script, /api\/execution\/options/);
   assert.match(script, /api\/execution\/sessions\/new/);
   assert.match(script, /function startNewSessionDraft/);

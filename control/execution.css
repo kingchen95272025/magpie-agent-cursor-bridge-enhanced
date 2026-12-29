@@ -2224,3 +2224,72 @@ body.cx-image-viewer-open { overflow: hidden; }
   .cx-pull-hint[data-state="older"] { color: var(--cx-accent); border-color: var(--cx-accent-line); }
   .cx-pull-hint[data-state="reload"] { color: #fff; background: var(--accent-solid); border-color: transparent; }
 }
+
+/* ==========================================================================
+ * 工具授权（exec approval：删除 / 写入 / 读取 / Shell / MCP）
+ * 悬浮授权面板（#approvalDock）+ 工具卡片内嵌授权条（.cx-approval）。
+ * 放在样式表末尾，确保覆盖 .cx-btn / .cx-ask-dock 的通用规则。
+ * ========================================================================== */
+.cx-approval-dock {
+  border-color: var(--cx-warn-line);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--amber) 10%, var(--cx-card)) 0, var(--cx-card) 96px);
+}
+.cx-approval-dock .cx-ask-dock-head { gap: 10px; padding: 13px 16px 7px; border-bottom-color: transparent; background: transparent; }
+.cx-approval-dock .cx-ask-dock-title { font-size: 14px; letter-spacing: .01em; }
+.cx-approval-dock .cx-ask-dock-meta[data-state="denied"] { color: var(--red-ink); background: var(--cx-bad-wash); }
+.cx-approval-dock .cx-ask-dock-body { gap: 10px; padding: 0 16px 14px; }
+.cx-approval-dock .cx-ask-dock-foot { gap: 10px; padding: 11px 16px 13px; border-top-color: var(--cx-line); background: transparent; }
+.cx-approval-badge { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 30px; height: 30px; border: 1px solid var(--cx-warn-line); border-radius: 10px; background: var(--cx-warn-wash); color: var(--amber); }
+.cx-approval-badge svg { width: 15px; height: 15px; }
+.cx-approval-info { display: flex; align-items: flex-start; gap: 10px; flex: 1; min-width: 0; }
+.cx-approval-main { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
+.cx-approval-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.cx-approval-op { display: inline-flex; align-items: center; flex-shrink: 0; height: 22px; padding: 0 9px; border: 1px solid var(--cx-warn-line); border-radius: 999px; background: var(--cx-warn-wash); color: var(--amber); font-size: 11px; font-weight: 700; letter-spacing: .01em; white-space: nowrap; }
+.cx-approval-source { font-size: 11.5px; font-weight: 600; color: var(--cx-muted); overflow-wrap: anywhere; }
+.cx-approval-target { min-width: 0; max-height: 112px; overflow-y: auto; padding: 8px 10px; border: 1px solid var(--cx-line); border-radius: 10px; background: var(--code-bg); color: var(--cx-fg); font: 12px/1.55 var(--code); white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-width: thin; }
+.cx-approval-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 34px; height: 34px; border: 1px solid var(--cx-warn-line); border-radius: 11px; background: var(--cx-warn-wash); color: var(--amber); }
+.cx-approval-icon svg { width: 16px; height: 16px; }
+.cx-approval-note { font-size: 11.5px; color: var(--cx-muted); overflow-wrap: anywhere; }
+.cx-approval-extra { font-size: 12px; color: var(--cx-muted); }
+.cx-approval-hint { margin-right: auto; min-width: 0; padding-left: 2px; font-size: 11.5px; color: var(--cx-muted); }
+.cx-approval-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-shrink: 0; }
+.cx-approval-dock .cx-approval-deny,
+.cx-approval-dock .cx-approval-allow { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 92px; padding: 0 18px; }
+.cx-approval-dock .cx-approval-deny { color: var(--red-ink); border-color: var(--cx-bad-line); background: var(--cx-card); }
+.cx-approval-dock .cx-approval-deny:hover:not(:disabled) { border-color: var(--cx-bad-line); background: var(--cx-bad-wash); }
+.cx-approval-dock .cx-approval-allow { border-color: transparent; box-shadow: 0 6px 16px -6px rgba(43, 91, 255, .45); }
+.cx-approval-dock .cx-approval-allow:hover:not(:disabled) { border-color: transparent; background: var(--accent-solid); filter: brightness(1.06); }
+.cx-approval-dock .cx-approval-deny svg,
+.cx-approval-dock .cx-approval-allow svg { width: 13px; height: 13px; flex-shrink: 0; }
+.cx-approval-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 32px; padding: 0 14px; border: 1px solid var(--cx-line); border-radius: 999px; background: var(--cx-card); color: var(--cx-fg); font: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; flex-shrink: 0; cursor: pointer; transition: background .12s, border-color .12s, filter .12s; }
+.cx-approval-btn:hover:not(:disabled) { border-color: var(--line-strong); background: var(--card-2); }
+.cx-approval-btn:disabled { opacity: .55; cursor: default; }
+.cx-approval-btn.is-deny { color: var(--red-ink); border-color: var(--cx-bad-line); background: var(--cx-card); }
+.cx-approval-btn.is-deny:hover:not(:disabled) { border-color: var(--cx-bad-line); background: var(--cx-bad-wash); }
+.cx-approval-btn.is-allow { border-color: transparent; background: var(--accent-solid); color: #fff; box-shadow: 0 5px 12px -5px rgba(43, 91, 255, .42); }
+.cx-approval-btn.is-allow:hover:not(:disabled) { border-color: transparent; background: var(--accent-solid); filter: brightness(1.06); }
+.cx-approval-btn svg { width: 12px; height: 12px; flex-shrink: 0; }
+/* 卡片内嵌授权条：位于工具卡片摘要与正文之间（对应 Cursor 的 Pending approval 卡片） */
+.cx-approval { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 12px; padding: 10px 12px; border: 1px solid var(--cx-warn-line); border-radius: 14px; background: linear-gradient(180deg, color-mix(in srgb, var(--amber) 7%, var(--cx-card)) 0, var(--cx-card) 76%); }
+.cx-approval .cx-approval-info { flex: 1; min-width: 200px; }
+.cx-approval .cx-approval-actions { margin-left: auto; }
+.cx-approval .cx-approval-target { max-height: 72px; }
+.cx-approval-error { flex: 1 1 100%; font-size: 12px; color: var(--red-ink); overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .cx-approval-dock .cx-ask-dock-head { padding: 11px 13px 6px; }
+  .cx-approval-dock .cx-ask-dock-body { padding: 0 13px 12px; }
+  .cx-approval-dock .cx-ask-dock-foot { flex-wrap: wrap; row-gap: 8px; padding: 10px 13px 12px; }
+  .cx-approval-dock .cx-approval-hint { flex: 1 1 100%; }
+  .cx-approval-dock .cx-ask-submit-row { flex: 1; min-width: 0; }
+  .cx-approval-dock .cx-approval-deny,
+  .cx-approval-dock .cx-approval-allow { flex: 1; height: 44px; font-size: 13.5px; }
+  .cx-approval { margin: 0 10px 10px; padding: 9px 10px; }
+  .cx-approval .cx-approval-actions { width: 100%; }
+  .cx-approval .cx-approval-btn { flex: 1; height: 42px; font-size: 13px; }
+  .cx-approval-icon { width: 30px; height: 30px; border-radius: 10px; }
+}
+
+/* 子代理页仅有授权面板时：保留底部容器与面板，隐藏输入框相关块 */
+.cx-composer[data-approval-only="1"] > .cx-composer-box,
+.cx-composer[data-approval-only="1"] > .cx-composer-collapsed-bar,
+.cx-composer[data-approval-only="1"] > .cx-composer-note { display: none !important; }

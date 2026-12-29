@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http2 from 'node:http2';
 import os from 'node:os';
 import path from 'node:path';
-import {createAgentHostControl, createAgentHostKeepalive, openAgentHostSurfaceKeepalive, spawnAgentHostDaemon, AGENT_MODES, agentHostWindowsPipe, agentHostSocketCandidates, windowsAgentHostPipeCandidates, findAgentHostSocket} from '../control/agent-host.js';
+import {createAgentHostControl, createAgentHostKeepalive, openAgentHostSurfaceKeepalive, spawnAgentHostDaemon, AGENT_MODES, agentHostWindowsPipe, agentHostSocketCandidates, windowsAgentHostPipeCandidates, findAgentHostSocket, normalizeInteractions} from '../control/agent-host.js';
 
 const SKIP = process.platform === 'win32' ? 'Agent Host Unix socket tests run on POSIX only' : false;
 const WIN_SKIP = process.platform === 'win32' ? false : 'Agent Host Windows named-pipe tests run on Windows only';
@@ -292,6 +292,47 @@ test('agent host control creates sessions, sends modes/attachments, interrupts a
     }
   });
 
+  // 工具授权（Delete 等）：RespondToInteraction 的 execApproval oneof，不含 queryId
+  const approved = await control.respondExecApproval({
+    sessionId: 's2',
+    interactionId: 'turn-9:subagent:child-1:call_task:0:scope:1',
+    approved: true
+  });
+  assert.deepEqual(approved, {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'});
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'RespondToInteraction').at(-1).body, {
+    sessionId: 's2',
+    interactionId: 'turn-9:subagent:child-1:call_task:0:scope:1',
+    execApproval: {approved: true, answeredByThePerson: true}
+  });
+  const denied = await control.respondExecApproval({
+    sessionId: 's2',
+    interactionId: 'turn-9:host:scope:2',
+    approved: false,
+    reason: '用户拒绝'
+  });
+  assert.deepEqual(denied, {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'});
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'RespondToInteraction').at(-1).body, {
+    sessionId: 's2',
+    interactionId: 'turn-9:host:scope:2',
+    execApproval: {approved: false, answeredByThePerson: true, reason: '用户拒绝'}
+  });
+  // 未给 reason 的拒绝也要带默认原因：空 reason 会让工具结果为空错误，模型可能误称「已删除」
+  const deniedWithoutReason = await control.respondExecApproval({
+    sessionId: 's2',
+    interactionId: 'turn-9:host:scope:3',
+    approved: false
+  });
+  assert.deepEqual(deniedWithoutReason, {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'});
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'RespondToInteraction').at(-1).body, {
+    sessionId: 's2',
+    interactionId: 'turn-9:host:scope:3',
+    execApproval: {approved: false, answeredByThePerson: true, reason: 'User rejected the operation'}
+  });
+  await assert.rejects(
+    () => control.respondExecApproval({sessionId: 's2', interactionId: '  ', approved: true}),
+    /授权请求已失效/
+  );
+
   const queued = await control.listQueuedTurns({sessionId: 's2'});
   assert.deepEqual(queued, {
     turns: [{turnId: 'queued-1', kind: 'user_message', text: 'queued text', messageId: 'msg-1', mode: 'AGENT_MODE_AGENT', held: false}],
@@ -362,7 +403,7 @@ test('agent host interactions watcher parses pending AskQuestion snapshots', {sk
     return view.interactions.length ? view : null;
   });
   assert.ok(found, 'watcher should deliver the snapshot');
-  assert.equal(found.interactions.length, 1);
+  assert.equal(found.interactions.length, 2);
   assert.deepEqual(found.interactions[0], {
     interactionId: 'turn-1:7',
     turnId: 'turn-1',
@@ -375,6 +416,117 @@ test('agent host interactions watcher parses pending AskQuestion snapshots', {sk
       options: [{id: 'a', label: '甲'}, {id: 'b', label: '乙'}]
     }]
   });
+  assert.deepEqual(found.interactions[1], {
+    interactionId: 'approval-1',
+    turnId: 'turn-1',
+    kind: 'exec_approval',
+    toolCallId: 'call_shell',
+    operation: ''
+  });
+});
+
+test('normalizeInteractions parses exec approvals (delete / shell / write / read / mcp) and subagent bubbles', () => {
+  const normalized = normalizeInteractions([
+    {
+      interactionId: 'turn-1:host:scope:1',
+      turnId: 'turn-1',
+      execApproval: {
+        toolCallId: 'call_del',
+        operation: {type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_DELETE', delete: {path: '/repo/tmp.txt'}}
+      }
+    },
+    {
+      interactionId: 'turn-1:host:scope:2',
+      turnId: 'turn-1',
+      execApproval: {
+        toolCallId: 'call_shell',
+        offeredAllowlistEntries: ['rm echo'],
+        operation: {
+          type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL',
+          shell: {command: 'ls -la', workingDirectory: '/repo', reason: '需要列出目录'}
+        }
+      }
+    },
+    {
+      interactionId: 'turn-1:subagent:child-9:call_task:0:scope:3',
+      turnId: 'turn-1',
+      execApproval: {
+        toolCallId: 'call_child_del',
+        operation: {type: 4, delete: {path: '/repo/child.txt'}}
+      }
+    },
+    {
+      interactionId: 'turn-1:subagent-surfaced:child-8:call_task2:0:scope:4',
+      turnId: 'turn-1',
+      execApproval: {
+        toolCallId: 'call_child_write',
+        operation: {
+          type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_WRITE',
+          write: {path: '/repo/new.txt', reason: '写入新文件', isNewFile: true, diffString: 'x'.repeat(5000)}
+        }
+      }
+    },
+    {
+      interactionId: 'turn-1:host:scope:5',
+      turnId: 'turn-1',
+      execApproval: {
+        toolCallId: 'call_read',
+        operation: {type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_READ', read: {path: '/etc/hosts', reason: '读取外部文件'}}
+      }
+    },
+    {
+      interactionId: 'turn-1:host:scope:6',
+      turnId: 'turn-1',
+      execApproval: {
+        toolCallId: 'call_mcp',
+        operation: {
+          type: 'AGENT_HOST_APPROVAL_OPERATION_TYPE_MCP',
+          mcp: {name: 'mysql', toolName: 'query', toolTitle: '执行 SQL'}
+        }
+      }
+    }
+  ]);
+  assert.equal(normalized.length, 6);
+  assert.deepEqual(normalized[0], {
+    interactionId: 'turn-1:host:scope:1',
+    turnId: 'turn-1',
+    kind: 'exec_approval',
+    toolCallId: 'call_del',
+    operation: 'delete',
+    path: '/repo/tmp.txt'
+  });
+  assert.deepEqual(normalized[1], {
+    interactionId: 'turn-1:host:scope:2',
+    turnId: 'turn-1',
+    kind: 'exec_approval',
+    toolCallId: 'call_shell',
+    operation: 'shell',
+    command: 'ls -la',
+    workingDirectory: '/repo',
+    reason: '需要列出目录',
+    allowlistEntries: ['rm echo']
+  });
+  assert.deepEqual(normalized[2], {
+    interactionId: 'turn-1:subagent:child-9:call_task:0:scope:3',
+    turnId: 'turn-1',
+    kind: 'exec_approval',
+    toolCallId: 'call_child_del',
+    operation: 'delete',
+    path: '/repo/child.txt',
+    subagent: {childSessionId: 'child-9', parentToolCallId: 'call_task', surfaced: false}
+  });
+  assert.equal(normalized[3].operation, 'write');
+  assert.equal(normalized[3].path, '/repo/new.txt');
+  assert.equal(normalized[3].isNewFile, true);
+  assert.equal(normalized[3].diffString, undefined);
+  assert.deepEqual(normalized[3].subagent, {childSessionId: 'child-8', parentToolCallId: 'call_task2', surfaced: true});
+  assert.equal(normalized[4].operation, 'read');
+  assert.equal(normalized[4].path, '/etc/hosts');
+  assert.equal(normalized[4].reason, '读取外部文件');
+  assert.equal(normalized[5].operation, 'mcp');
+  assert.equal(normalized[5].toolName, 'query');
+  assert.equal(normalized[5].toolTitle, '执行 SQL');
+  assert.equal(normalized[5].subagent, undefined);
 });
 
 test('agent host watcher failures are reported without crashing and logs are deduplicated', {skip: SKIP}, async (t) => {

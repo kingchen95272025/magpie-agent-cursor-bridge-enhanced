@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.67（引擎 0.2.72 不变：工具授权审批、子代理页审批与新建会话修复）
+
+- **工具授权（exec approval）协议适配**（`control/agent-host.js`）：`WatchSessionInteractions` 的 `AgentHostPendingInteraction.execApproval`（`AgentHostApprovalRequest`）纳入 `normalizeInteractions`——输出 `kind: 'exec_approval'`、`operation`（delete/write/read/shell/mcp）、`path/command/workingDirectory/reason/toolName/toolTitle/isNewFile/blockReason/allowlistEntries`，并从 `interactionId` 解析子代理气泡归属（`:subagent:<childSessionId>:<parentToolCallId>:` / `:subagent-surfaced:`，不携带大体积 write diff）；新增 `respondExecApproval`，通过 `RespondToInteraction` 的 `execApproval` oneof 提交（`answeredByThePerson: true`）。
+- **拒绝原因与文案修复**（`control/agent-host.js` / `control/execution-ui.js`）：拒绝必须带 `reason`（与 Cursor 客户端 Skip 一致：delete=`User rejected the delete operation`、read=`User rejected the read operation`、shell/mcp=`User chose to skip`、write=`Review cancelled or rejected`，兜底 `User rejected the operation`）；修复不带 reason 时 daemon `DeleteRejected{reason:""}` 让模型收到空错误、误称「已删除」的问题。
+- **授权接口**（`control/execution-server.js`）：`POST /api/execution/interactions/respond` 支持 `kind: 'exec_approval'` + `approved` 布尔值（缺宿主方法返回 501），与 AskQuestion 的 `interactionResponse` 分流。
+- **远程控制页审批 UI**（`control/execution.html` / `execution.css` / `execution-ui.js`）：输入岛上方新增 `#approvalDock` 审批面板（盾牌徽标、待授权/已允许/已拒绝状态、操作胶囊、来源、等宽路径/命令框、确认提示与「拒绝 / ✓ 允许」）；工具卡片（Delete/Write/Shell/Read/MCP/Task）内嵌 `.cx-approval` 授权条（操作图标 + 路径框 + 胶囊按钮），Delete 卡片 meta 改为「等待授权…」、正文提示「等待授权后执行删除…」；live 卡与顶栏显示「等待授权」；审批交互变化时按 step 签名只重渲染命中卡片；子代理 Task 卡片按 `parentToolCallId` 关联授权条。
+- **子代理会话页授权**（`control/execution-server.js` / `control/execution-ui.js`）：服务端 `interactionsWatchFor` 合并 bubble 到父会话的审批（记录父子归属、按 `childSessionId` 过滤并附加 `ownerConversationId`、SSE 额外订阅父会话、trace 构建后刷新流），live/state/SSE 共用；前端 `updateComposer` 对子代理页有授权时保留底部容器（`data-approval-only="1"`，隐藏输入框相关块），`submitApprovalDecision` 优先用 `ownerConversationId`（父会话）提交，`approvalSourceText` 在子代理页取 `navigation.parent.description` 作为子代理名；trace 到达后补拉一次 live 消除首次进入竞态。
+- **新建会话健壮性**（`control/execution-ui.js`）：新建会话弹窗不再依赖会话数据就绪即可打开；`loadOptions` 合并并发请求并加 20s 超时（超时/网络错误给出中文提示）；提交时选项不可用或出错强制重拉、模型未就绪回退默认/首个可用模型、创建期间显示「正在创建新会话…」且请求 60s 超时；等待新会话落库窗口由 25s 放宽到 120s。
+- **验证**：全量 `node --test test/*.test.js` 714 项 684 通过 / 0 失败 / 30 Windows 跳过（`test/agent-host.test.js` 新增 exec approval 解析与 `respondExecApproval` 断言；`test/execution.test.js` 新增接口分流、子代理合并、审批 UI 静态断言）；真机（隔离临时 home + 临时执行服务 + ego 浏览器）：普通 Delete 允许→文件删除 / 拒绝→保留，子代理删除在父会话与子代理页均出现授权并可审批，移动端 585px 视口与桌面 1650px 视口布局正常。
+- 版本号升至 0.3.67（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.66（引擎 0.2.72 不变：远程控制页交互与标识优化）
 
 - **源代码管理 Markdown 默认预览**（`control/execution-ui.js`）：`workspaceDiffViewerOptions` 识别 `.md/.markdown/.mdx/.mdc`，传入 `sourceText = data.after`、`markdown: true`，有正文时 `defaultMode: 'preview'`，同时保留「变更 / 预览 / 源码」页签；截断时提示「文件较大：已截断显示」，被删除的文件仍回退「变更」视图；移动端全屏查看器与桌面双栏右列预览共用。

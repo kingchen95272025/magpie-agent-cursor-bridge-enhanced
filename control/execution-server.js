@@ -949,6 +949,76 @@ export function createExecutionServer({
     return false;
   }
 
+  // ---------- 子代理会话的待授权合并 ----------
+  // 子代理里触发的审批（Delete/Write/Shell/Read/MCP）会被 daemon bubble 到父会话的
+  // interaction registry，只挂在父会话的 watch 上（interactionId 形如
+  // `<turnId>:subagent:<childSessionId>:<parentToolCallId>:...`）。
+  // 查看子代理会话时按 childSessionId 从父会话合并这些待授权，并标注
+  // ownerConversationId（父会话 ID）供前端提交，这样子代理页面也能看到并审批。
+  const SUBAGENT_PARENT_TTL_MS = 5 * 60 * 1000;
+  const subagentParents = new Map();
+
+  function rememberSubagentParent(conversationId, trace) {
+    const id = String(conversationId || '').trim();
+    if (!id || !CONVERSATION_ID.test(id)) return;
+    const parentId = String(trace?.navigation?.parent?.conversationId || '').trim();
+    if (!parentId || parentId === id || !CONVERSATION_ID.test(parentId)) return;
+    subagentParents.set(id, {id: parentId, at: now()});
+  }
+
+  function parentConversationFor(conversationId) {
+    const id = String(conversationId || '').trim();
+    if (!id || !CONVERSATION_ID.test(id)) return '';
+    const cached = subagentParents.get(id);
+    if (cached) {
+      if (now() - cached.at < SUBAGENT_PARENT_TTL_MS) return cached.id;
+      subagentParents.delete(id);
+    }
+    const entry = traceCache.get(id);
+    const parentId = String(entry?.trace?.navigation?.parent?.conversationId || '').trim();
+    if (parentId && parentId !== id && CONVERSATION_ID.test(parentId)) {
+      subagentParents.set(id, {id: parentId, at: now()});
+      return parentId;
+    }
+    return '';
+  }
+
+  function interactionsWatchFor(conversationId) {
+    if (typeof control.interactionsFor !== 'function') return {interactions: [], version: 0, error: ''};
+    const id = String(conversationId || '').trim();
+    if (!id) return {interactions: [], version: 0, error: ''};
+    let own;
+    try { own = control.interactionsFor(id); } catch (error) {
+      return {interactions: [], version: 0, error: String(error?.message || error)};
+    }
+    const ownList = Array.isArray(own?.interactions) ? own.interactions : [];
+    const ownVersion = Number(own?.version) || 0;
+    const ownError = own?.error ? String(own.error) : '';
+    // bubble 交互的 interactionId 自带子代理归属（子代理会话页据此合并父会话待授权）
+    for (const item of ownList) {
+      const childId = String(item?.subagent?.childSessionId || '').trim();
+      if (childId && childId !== id && CONVERSATION_ID.test(childId)) {
+        subagentParents.set(childId, {id, at: now()});
+      }
+    }
+    const parentId = parentConversationFor(id);
+    if (!parentId) return {interactions: ownList, version: ownVersion, error: ownError};
+    if (typeof control.subscribe === 'function' && streamHub.subscriptions.has(id)) {
+      ensureStreamParentSubscription(id, parentId);
+    }
+    let parentWatch = null;
+    try { parentWatch = control.interactionsFor(parentId); } catch { parentWatch = null; }
+    const parentList = Array.isArray(parentWatch?.interactions) ? parentWatch.interactions : [];
+    const bubbled = parentList
+      .filter((item) => item && item.subagent && String(item.subagent.childSessionId || '') === id)
+      .map((item) => ({...item, ownerConversationId: parentId}));
+    const seen = new Set(ownList.map((item) => item?.interactionId));
+    const interactions = [...ownList, ...bubbled.filter((item) => !seen.has(item.interactionId))];
+    const parentVersion = Number(parentWatch?.version) || 0;
+    const error = ownError || (parentWatch?.error ? String(parentWatch.error) : '');
+    return {interactions, version: `${ownVersion}:${parentVersion}`, error};
+  }
+
   async function ensureRevision(conversationId, {force = false} = {}) {
     if (!CONVERSATION_ID.test(conversationId)) return null;
     const stamp = now();
@@ -1076,6 +1146,7 @@ export function createExecutionServer({
         return {entry: null, exists, pending, revision: '', mode: buildMode};
       }
       const relatedIds = relatedIdsFromTrace(conversationId, trace);
+      rememberSubagentParent(conversationId, trace);
       let rows = [];
       try { rows = await readConversationFingerprints(database, relatedIds); } catch { rows = []; }
       const configSig = await modelConfigsSig();
@@ -1113,6 +1184,10 @@ export function createExecutionServer({
         globalSig
       });
       try { control.noteSessionChanged?.(conversationId); } catch { /* optional */ }
+      // 子代理会话的父级刚解析出来时，已有 SSE 订阅需要立刻拿到合并后的待授权
+      if (streamHub.byConversation.get(conversationId)?.size) {
+        refreshStreamConversation(conversationId, {forceRevision: false, forceQueue: false}).catch(() => {});
+      }
       return {entry, exists: true, pending: false, revision, mode: buildMode};
     })();
     traceBuildJobs.set(conversationId, job);
@@ -1271,9 +1346,9 @@ export function createExecutionServer({
     }
     let interactions = [];
     let interactionError = '';
-    if (exists && !pending && typeof control.interactionsFor === 'function') {
+    if (exists && !pending) {
       try {
-        const watch = control.interactionsFor(conversationId);
+        const watch = interactionsWatchFor(conversationId);
         interactions = Array.isArray(watch?.interactions) ? watch.interactions : [];
         interactionError = watch?.error ? String(watch.error) : '';
       } catch (error) {
@@ -1318,9 +1393,9 @@ export function createExecutionServer({
     } else if (exists && !pending) {
       try { live = await readExecutionLiveState(database, conversationId); } catch { live = {state: 'idle'}; }
     }
-    if (exists && !pending && typeof control.interactionsFor === 'function') {
+    if (exists && !pending) {
       try {
-        const watch = control.interactionsFor(conversationId);
+        const watch = interactionsWatchFor(conversationId);
         interactions = Array.isArray(watch?.interactions) ? watch.interactions : [];
         interactionError = watch?.error ? String(watch.error) : '';
       } catch (error) {
@@ -1611,16 +1686,44 @@ export function createExecutionServer({
       });
       subscribing = false;
       streamHub.subscriptions.set(conversationId, {unsubscribe: typeof unsubscribe === 'function' ? unsubscribe : null});
+      const parentId = parentConversationFor(conversationId);
+      if (parentId) ensureStreamParentSubscription(conversationId, parentId);
     } catch (error) {
       streamHub.subscriptions.set(conversationId, {unsubscribe: null});
       logStreamIssue(`subscribe:${conversationId}`, `execution stream subscribe failed (${conversationId}): ${error?.message || error}`);
     }
   }
 
+  // 子代理会话同时订阅父会话的 interaction 快照：bubble 到父会话的审批出现/消失时刷新子代理页
+  function ensureStreamParentSubscription(conversationId, parentId) {
+    if (typeof control.subscribe !== 'function' || !parentId) return;
+    const sub = streamHub.subscriptions.get(conversationId);
+    if (!sub) return;
+    if (sub.parentId === parentId && sub.parentSubscribed) return;
+    try { sub.parentUnsubscribe?.(); } catch { /* ignore */ }
+    sub.parentId = parentId;
+    sub.parentSubscribed = true;
+    let subscribing = true;
+    let unsubscribe = null;
+    try {
+      unsubscribe = control.subscribe(parentId, () => {
+        if (subscribing) return;
+        if (!streamHub.byConversation.get(conversationId)?.size) return;
+        refreshStreamConversation(conversationId, {forceRevision: false, forceQueue: false});
+      });
+    } catch (error) {
+      sub.parentSubscribed = false;
+      logStreamIssue(`subscribe-parent:${conversationId}`, `execution stream parent subscribe failed (${conversationId}): ${error?.message || error}`);
+    }
+    subscribing = false;
+    sub.parentUnsubscribe = typeof unsubscribe === 'function' ? unsubscribe : null;
+  }
+
   function releaseStreamConversation(conversationId) {
     const sub = streamHub.subscriptions.get(conversationId);
     if (sub) {
       try { sub.unsubscribe?.(); } catch { /* ignore */ }
+      try { sub.parentUnsubscribe?.(); } catch { /* ignore */ }
       streamHub.subscriptions.delete(conversationId);
     }
     streamHub.snapshots.delete(conversationId);
@@ -1659,9 +1762,9 @@ export function createExecutionServer({
     }
     let interactions = current.interactions || [];
     let interactionError = current.interactionError || '';
-    if (!streamHub.subscriptions.has(conversationId) && typeof control.interactionsFor === 'function') {
+    if (!streamHub.subscriptions.has(conversationId)) {
       try {
-        const watch = control.interactionsFor(conversationId);
+        const watch = interactionsWatchFor(conversationId);
         interactions = Array.isArray(watch?.interactions) ? watch.interactions : [];
         interactionError = watch?.error ? String(watch.error) : '';
       } catch (error) {
@@ -1965,6 +2068,7 @@ export function createExecutionServer({
     }
     for (const [conversationId, sub] of [...streamHub.subscriptions]) {
       try { sub.unsubscribe?.(); } catch { /* ignore */ }
+      try { sub.parentUnsubscribe?.(); } catch { /* ignore */ }
       streamHub.subscriptions.delete(conversationId);
     }
     streamHub.snapshots.clear();
@@ -2817,8 +2921,8 @@ export function createExecutionServer({
               try { live = await readExecutionLiveState(database, conversation); } catch { live = {state: 'idle'}; }
             }
           }
-          const interactions = conversation && exists && !pending && typeof control.interactionsFor === 'function'
-            ? (control.interactionsFor(conversation)?.interactions || [])
+          const interactions = conversation && exists && !pending
+            ? (interactionsWatchFor(conversation)?.interactions || [])
             : [];
           const queue = conversation && exists && !pending
             ? await queueForLive(conversation)
@@ -2865,7 +2969,7 @@ export function createExecutionServer({
           }
         };
         const previewId = conversation || memo?.selected || '';
-        const preview = previewId ? control.interactionsFor(previewId) : emptyWatch;
+        const preview = previewId ? interactionsWatchFor(previewId) : emptyWatch;
         const previewQueue = await queueFor(previewId);
         const previewKey = `${previewId}:${preview.version}:${preview.error || ''}`;
         const previewQueueKey = `${previewId}:${JSON.stringify(previewQueue)}`;
@@ -2877,8 +2981,9 @@ export function createExecutionServer({
             return sendJson(res, 200, {ok: true, unchanged: true, etag: etagParam, now: stamp, mode, settingsVersion, host});
           }
           const state = await readExecutionState(database, {conversation, now: stamp});
+          rememberSubagentParent(state.selected || '', state.trace);
           const watchId = state.selected || previewId || '';
-          const watch = watchId === previewId ? preview : (watchId ? control.interactionsFor(watchId) : emptyWatch);
+          const watch = watchId ? interactionsWatchFor(watchId) : emptyWatch;
           const queue = watchId === previewId ? previewQueue : await queueFor(watchId);
           const interactions = watch.interactions || [];
           const full = {...state, mode, interactions, queue, settingsVersion, host};
@@ -3344,10 +3449,31 @@ export function createExecutionServer({
         try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
         const conversation = String(body.conversation || '').trim();
         const interactionId = String(body.interactionId || '').trim();
+        const kind = String(body.kind || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!interactionId) return sendJson(res, 400, {ok: false, error: '缺少交互 ID'});
+        // 工具授权（Delete/Write/Shell/Read/MCP）：approved 布尔值，走 RespondToInteraction
+        // 的 execApproval oneof；与 AskQuestion 的 interactionResponse 分开处理。
+        if (kind === 'exec_approval') {
+          if (typeof body.approved !== 'boolean') return sendJson(res, 400, {ok: false, error: '缺少授权结论'});
+          if (typeof control.respondExecApproval !== 'function') {
+            return sendJson(res, 501, {ok: false, error: '当前 Agent Host 暂不支持工具授权'});
+          }
+          try {
+            const result = await control.respondExecApproval({
+              sessionId: conversation,
+              interactionId,
+              approved: body.approved,
+              reason: String(body.reason || '')
+            });
+            noteSessionTouched(conversation);
+            return sendJson(res, 200, {ok: true, ...result});
+          } catch (error) {
+            return sendJson(res, 502, {ok: false, error: `提交授权失败：${error.message}`});
+          }
+        }
         const queryId = Number(body.queryId);
         const answers = Array.isArray(body.answers) ? body.answers : [];
-        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
-        if (!interactionId) return sendJson(res, 400, {ok: false, error: '缺少提问交互 ID'});
         if (!Number.isInteger(queryId) || queryId <= 0) return sendJson(res, 400, {ok: false, error: '提问交互编号无效'});
         if (!answers.length) return sendJson(res, 400, {ok: false, error: '缺少回答内容'});
         try {

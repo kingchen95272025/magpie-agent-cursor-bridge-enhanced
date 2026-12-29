@@ -1029,9 +1029,94 @@ function normalizeAnswerList(answers) {
   }));
 }
 
+// AgentHostApprovalOperationType（proto 枚举）→ 前端使用的操作标识。
+// Connect JSON 把枚举编码成字符串名（AGENT_HOST_APPROVAL_OPERATION_TYPE_DELETE），
+// 旧版本或二进制桥接也可能给数字 1..5，这里统一兼容。
+const APPROVAL_OPERATION_TYPES = {
+  1: 'write',
+  2: 'read',
+  3: 'shell',
+  4: 'delete',
+  5: 'mcp',
+  AGENT_HOST_APPROVAL_OPERATION_TYPE_WRITE: 'write',
+  AGENT_HOST_APPROVAL_OPERATION_TYPE_READ: 'read',
+  AGENT_HOST_APPROVAL_OPERATION_TYPE_SHELL: 'shell',
+  AGENT_HOST_APPROVAL_OPERATION_TYPE_DELETE: 'delete',
+  AGENT_HOST_APPROVAL_OPERATION_TYPE_MCP: 'mcp'
+};
+
+function approvalOperationType(value) {
+  if (typeof value === 'number') return APPROVAL_OPERATION_TYPES[value] || '';
+  const text = textOf(value).trim().toUpperCase();
+  if (!text) return '';
+  return APPROVAL_OPERATION_TYPES[text] || APPROVAL_OPERATION_TYPES[text.replace(/^AGENT_HOST_APPROVAL_OPERATION_TYPE_/, '')] || '';
+}
+
+// 子代理气泡到父会话的交互 ID（见 daemon interaction listener）：
+//   <turnId>:subagent:<childSessionId>:<parentToolCallId>:<queryId>:<scope>:<seq>
+//   <turnId>:subagent-surfaced:<childSessionId>:<parentToolCallId>:<queryId>:<scope>:<seq>
+// 父会话页面据此把审批标记为「来自子代理」，并关联到父会话的 Task 工具调用。
+function approvalSubagent(interactionId) {
+  const parts = textOf(interactionId).split(':');
+  if (parts.length < 7) return null;
+  const marker = parts[1];
+  if (marker !== 'subagent' && marker !== 'subagent-surfaced') return null;
+  const childSessionId = textOf(parts[2]);
+  const parentToolCallId = textOf(parts[3]);
+  if (!childSessionId) return null;
+  return {childSessionId, parentToolCallId, surfaced: marker === 'subagent-surfaced'};
+}
+
+// 工具授权（exec approval）待处理项：WatchSessionInteractions 的
+// AgentHostPendingInteraction.question oneof = {execApproval: AgentHostApprovalRequest}。
+// 只提取展示/审批需要的字段；write 的 diffString/before/after 可能非常大，不带进列表。
+function normalizeExecApproval(item, interactionId, turnId) {
+  const approval = item?.execApproval;
+  if (!approval || typeof approval !== 'object') return null;
+  const operation = approval.operation && typeof approval.operation === 'object' ? approval.operation : {};
+  const type = approvalOperationType(operation.type);
+  const details = type && operation[type] && typeof operation[type] === 'object' ? operation[type] : {};
+  const out = {
+    interactionId,
+    turnId,
+    kind: 'exec_approval',
+    toolCallId: textOf(approval.toolCallId),
+    operation: type
+  };
+  const path = textOf(details.path);
+  if (path) out.path = path;
+  const command = textOf(details.command);
+  if (command) out.command = command;
+  const workingDirectory = textOf(details.workingDirectory);
+  if (workingDirectory) out.workingDirectory = workingDirectory;
+  const reason = textOf(details.reason);
+  if (reason) out.reason = reason;
+  const toolName = textOf(details.toolName);
+  if (toolName) out.toolName = toolName;
+  const toolTitle = textOf(details.toolTitle);
+  if (toolTitle) out.toolTitle = toolTitle;
+  if (details.isNewFile) out.isNewFile = true;
+  const blockReason = textOf(details.blockReason);
+  if (blockReason) out.blockReason = blockReason;
+  const allowlistEntries = (Array.isArray(approval.offeredAllowlistEntries) ? approval.offeredAllowlistEntries : [])
+    .map(textOf)
+    .filter(Boolean);
+  if (allowlistEntries.length) out.allowlistEntries = allowlistEntries;
+  const subagent = approvalSubagent(interactionId);
+  if (subagent) out.subagent = subagent;
+  return out;
+}
+
 export function normalizeInteractions(items) {
   const out = [];
   for (const item of items || []) {
+    const interactionId = textOf(item?.interactionId);
+    const turnId = textOf(item?.turnId);
+    const approval = normalizeExecApproval(item, interactionId, turnId);
+    if (approval) {
+      out.push(approval);
+      continue;
+    }
     const query = item?.interactionQuery || {};
     const ask = query.askQuestionInteractionQuery;
     if (!ask) continue;
@@ -1046,8 +1131,8 @@ export function normalizeInteractions(items) {
       }))
     }));
     out.push({
-      interactionId: textOf(item.interactionId),
-      turnId: textOf(item.turnId),
+      interactionId,
+      turnId,
       queryId: Number(query.id) || 0,
       toolCallId: textOf(ask.toolCallId),
       kind: 'ask_question',
@@ -1502,6 +1587,26 @@ export function createAgentHostControl({
     return {status: textOf(response?.status)};
   }
 
+  // 工具授权（Delete/Write/Shell/Read/MCP 的 pending approval）。
+  // 响应走 RespondToInteraction 的 execApproval oneof（不是 interactionResponse）：
+  //   {sessionId, interactionId, execApproval: {approved, reason?, answeredByThePerson?}}
+  // 子代理审批（interactionId 含 :subagent:）同样发到父会话的 sessionId。
+  async function respondExecApproval({sessionId, interactionId, approved = false, reason = ''}) {
+    const sock = requireSocket();
+    const id = textOf(interactionId).trim();
+    if (!id) throw new Error('授权请求已失效，请刷新后重试');
+    const payload = {approved: Boolean(approved), answeredByThePerson: true};
+    const why = textOf(reason).trim();
+    // 拒绝必须带 reason：空 reason 会让工具结果为空的错误，模型可能误判操作已成功。
+    if (!payload.approved) payload.reason = why || 'User rejected the operation';
+    const response = await rpcCall(sock, 'RespondToInteraction', {
+      sessionId,
+      interactionId: id,
+      execApproval: payload
+    }, {timeoutMs: 12000});
+    return {status: textOf(response?.status)};
+  }
+
   function closeWatcher(entry) {
     if (!entry) return;
     entry.closed = true;
@@ -1785,6 +1890,7 @@ export function createAgentHostControl({
     deleteSessions,
     interruptTurn,
     respondAskQuestion,
+    respondExecApproval,
     interactionsFor,
     subscribe,
     noteSessionChanged,

@@ -588,6 +588,10 @@
       add('circle', {cx: '8', cy: '8', r: '2'});
     } else if (name === 'trash') {
       add('path', {d: 'M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.2h5.8l.6-8.2M6.8 7v3.6M9.2 7v3.6'});
+    } else if (name === 'shield') {
+      add('path', {d: 'M8 2.2l4.6 1.8v3.5c0 2.7-1.8 4.9-4.6 6.3-2.8-1.4-4.6-3.6-4.6-6.3V4z'});
+      add('path', {d: 'M8 5.6v2.6'});
+      add('circle', {cx: '8', cy: '10.2', r: '.55', fill: 'currentColor', stroke: 'none'});
     } else if (name === 'image') {
       add('rect', {x: '2.2', y: '3', width: '11.6', height: '10', rx: '2'});
       add('circle', {cx: '5.7', cy: '6.4', r: '1.1'});
@@ -991,6 +995,9 @@
     answeredInteractions: new Set(),
     answeredCalls: new Set(),
     answering: '',
+    approving: '',
+    approvalError: '',
+    approvalResults: new Map(),
     composerSending: false,
     interrupting: false,
     composerNote: '',
@@ -1492,7 +1499,7 @@
   };
   let tokenPromise = null;
   let restoredOpenKeys = null;
-  const uiSigs = {summary: '', crumb: '', subagentBar: '', askDock: '', todoDock: '', composerQueue: ''};
+  const uiSigs = {summary: '', crumb: '', subagentBar: '', askDock: '', approvalDock: '', todoDock: '', composerQueue: ''};
 
   function createUiState() {
     return {
@@ -1648,6 +1655,7 @@
     uiSigs.crumb = '';
     uiSigs.subagentBar = '';
     uiSigs.askDock = '';
+    uiSigs.approvalDock = '';
     uiSigs.todoDock = '';
     uiSigs.composerQueue = '';
     state.activeUiId = id;
@@ -1718,12 +1726,22 @@
     renderNotice(data);
     renderSessions(data);
     renderAskDock();
+    renderApprovalDock();
     renderTodoDock();
     renderComposerQueue();
     if (data.trace) {
       renderSummary(data.trace);
       renderCrumb(data);
       renderSubagentBar(data.trace);
+      // 待授权交互出现/消失时，重渲染对应工具卡片（「删除中…」→「等待授权…」与授权条）
+      const sig = interactionSignature();
+      const sigChanged = state._interactionSig !== undefined && state._interactionSig !== sig;
+      state._interactionSig = sig;
+      if (sigChanged) {
+        renderTimeline(data.trace);
+        state._renderedTrace = data.trace;
+        state._renderedConversationId = data.selected || '';
+      }
       renderTimelineLive(data.trace);
     }
     updateCloseListButton();
@@ -2157,6 +2175,11 @@
     state.fileChanges = currentEntry?.fileChanges || new Map();
     const dataView = refreshView({render: false});
     if (dataView) render(dataView);
+    if (!data.unchanged && dataView?.trace?.navigation?.parent?.conversationId) {
+      // 子代理页：服务端在 trace 构建时才获知父子归属，trace 到达后补拉一次 live
+      // 以合并父会话 bubble 过来的待授权（首次进入子代理页时的竞态兜底）。
+      refreshNow({live: true});
+    }
   }
 
   function refreshNow({overview = false, live = false, trace = false} = {}) {
@@ -5391,8 +5414,11 @@
     const box = $('composer');
     if (!box) return;
     const context = state.pendingConversation ? null : composerContext();
-    const visible = Boolean(context && !context.subagent);
+    // 子代理会话页没有输入框，但有等待授权时仍需保留底部容器显示授权面板
+    const subagentApproval = Boolean(context && context.subagent && approvalList().length);
+    const visible = Boolean(context && !context.subagent) || subagentApproval;
     box.hidden = !visible;
+    box.dataset.approvalOnly = visible && context?.subagent ? '1' : '0';
     if (!visible) {
       composerSlash?.close();
       composerMention?.close();
@@ -6138,6 +6164,317 @@
   function activeAskInteraction() {
     const list = Array.isArray(state.data?.interactions) ? state.data.interactions : [];
     return list.find((item) => item.kind === 'ask_question') || null;
+  }
+
+  // ---------- exec approval（工具授权：删除 / 写入 / 读取 / Shell / MCP） ----------
+  // 待授权交互来自 WatchSessionInteractions 的 execApproval（AgentHostApprovalRequest）。
+  // 子代理里的审批会被 daemon bubble 到父会话（interactionId 含 :subagent:），
+  // 因此在父会话页面渲染并提交；sessionId 仍用当前（父）会话。
+  const APPROVAL_OPERATION_LABELS = {delete: '删除文件', write: '写入文件', read: '读取文件', shell: '执行命令', mcp: '调用 MCP 工具'};
+
+  function approvalList() {
+    const list = Array.isArray(state.data?.interactions) ? state.data.interactions : [];
+    return list.filter((item) => item && item.kind === 'exec_approval' && item.interactionId);
+  }
+
+  function approvalForCall(call) {
+    if (!call?.id) return null;
+    return approvalList().find((item) => (item.toolCallId && item.toolCallId === call.id)
+      || (item.subagent?.parentToolCallId && item.subagent.parentToolCallId === call.id)) || null;
+  }
+
+  function approvalDecision(interaction) {
+    const id = interaction?.interactionId;
+    if (!id) return '';
+    if (state.approvalResults.has(id)) return state.approvalResults.get(id) || '';
+    if (state.answeredInteractions.has(id)) return 'done';
+    return '';
+  }
+
+  function approvalStatusMeta(interaction) {
+    const id = interaction?.interactionId || '';
+    if (state.approving === id) return {text: '提交中…', state: 'waiting'};
+    const decision = approvalDecision(interaction);
+    if (decision === 'allow') return {text: '已允许', state: 'done'};
+    if (decision === 'deny') return {text: '已拒绝', state: 'denied'};
+    if (decision === 'done') return {text: '已提交', state: 'done'};
+    return {text: '待授权', state: 'waiting'};
+  }
+
+  function approvalOperationLabel(interaction) {
+    return APPROVAL_OPERATION_LABELS[String(interaction?.operation || '')] || '工具操作';
+  }
+
+  function approvalOperationIcon(interaction) {
+    switch (interaction?.operation) {
+      case 'delete': return 'trash';
+      case 'shell': return 'terminal';
+      case 'mcp': return 'wrench';
+      case 'write':
+      case 'read': return 'file';
+      default: return 'shield';
+    }
+  }
+
+  function approvalTargetText(interaction) {
+    if (!interaction) return '';
+    if (interaction.operation === 'shell') return String(interaction.command || interaction.workingDirectory || '').trim();
+    if (interaction.path) return String(interaction.path);
+    if (interaction.toolTitle || interaction.toolName) {
+      const title = String(interaction.toolTitle || '');
+      const name = String(interaction.toolName || '');
+      return title && name && title !== name ? `${title}（${name}）` : (title || name);
+    }
+    return '';
+  }
+
+  function approvalSourceText(interaction) {
+    const sub = interaction?.subagent;
+    if (!sub) return '';
+    const child = String(sub.childSessionId || '');
+    const trace = state.data?.trace || null;
+    const nav = trace?.navigation || null;
+    // 当前就在子代理会话页：用父侧记录的任务描述作为子代理名
+    const currentId = String(state.data?.selected || trace?.conversation?.id || '');
+    if (child && child === currentId) {
+      const label = String(nav?.parent?.description || trace?.conversation?.title || '').trim();
+      return label ? `来自子代理「${label}」` : '来自子代理';
+    }
+    const list = Array.isArray(nav?.subagents) ? nav.subagents : [];
+    const linked = list.find((item) => String(item?.conversationId || '') === child);
+    const title = String(linked?.title || '').trim();
+    if (title) return `来自子代理「${title}」`;
+    return child ? `来自子代理 ${child.slice(0, 8)}` : '来自子代理';
+  }
+
+  function approvalInfoBlock(interaction, {withIcon = true} = {}) {
+    const wrap = el('div', 'cx-approval-info');
+    if (withIcon) {
+      const icon = el('span', 'cx-approval-icon');
+      icon.dataset.op = String(interaction?.operation || '');
+      icon.append(svgIcon(approvalOperationIcon(interaction)));
+      wrap.append(icon);
+    }
+    const main = el('div', 'cx-approval-main');
+    const head = el('div', 'cx-approval-head');
+    head.append(el('span', 'cx-approval-op', approvalOperationLabel(interaction)));
+    const source = approvalSourceText(interaction);
+    if (source) head.append(el('span', 'cx-approval-source', source));
+    main.append(head);
+    const target = approvalTargetText(interaction);
+    if (target) {
+      const box = el('div', 'cx-approval-target', target);
+      box.title = target;
+      main.append(box);
+    }
+    const notes = [];
+    if (interaction.operation === 'shell' && interaction.workingDirectory && target !== interaction.workingDirectory) {
+      notes.push(`工作目录：${interaction.workingDirectory}`);
+    }
+    if (interaction.isNewFile) notes.push('新文件');
+    if (interaction.reason) notes.push(`原因：${interaction.reason}`);
+    if (interaction.blockReason) notes.push(`限制：${interaction.blockReason}`);
+    if (notes.length) main.append(el('div', 'cx-approval-note', notes.join(' · ')));
+    wrap.append(main);
+    return wrap;
+  }
+
+  function approvalButtons(interaction, {inline = false} = {}) {
+    const decision = approvalDecision(interaction);
+    const busy = state.approving === interaction.interactionId;
+    const locked = busy || Boolean(decision);
+    const row = el('div', inline ? 'cx-approval-actions' : 'cx-ask-submit-row');
+    const deny = el('button', inline ? 'cx-approval-btn is-deny' : 'cx-btn cx-approval-deny', decision === 'deny' ? '已拒绝' : '拒绝');
+    deny.type = 'button';
+    deny.disabled = locked;
+    const allow = el('button', inline ? 'cx-approval-btn is-allow' : 'cx-btn cx-btn-primary cx-approval-allow', '');
+    allow.type = 'button';
+    allow.disabled = locked;
+    allow.append(svgIcon('check'), el('span', '', busy ? '提交中…' : decision === 'allow' ? '已允许' : '允许'));
+    deny.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      submitApprovalDecision(interaction, false);
+    });
+    allow.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      submitApprovalDecision(interaction, true);
+    });
+    row.append(deny, allow);
+    return row;
+  }
+
+  function approvalErrorText() {
+    return String(state.approvalError || '').trim();
+  }
+
+  // 拒绝时必须带原因：daemon 会把 reason 作为 DeleteRejected/WriteRejected 等的说明回传给模型；
+  // 缺省空串会让工具结果变成空错误，模型无从得知被拒绝（甚至会误称「已删除」）。
+  // 文案与 Cursor 客户端点 Skip 时发送的 rejectionReason 保持一致。
+  function approvalRejectReason(interaction) {
+    switch (interaction?.operation) {
+      case 'delete': return 'User rejected the delete operation';
+      case 'read': return 'User rejected the read operation';
+      case 'shell':
+      case 'mcp': return 'User chose to skip';
+      case 'write': return 'Review cancelled or rejected';
+      default: return 'User chose to skip';
+    }
+  }
+
+  async function submitApprovalDecision(interaction, approved) {
+    if (!interaction?.interactionId || state.approving) return;
+    // 子代理会话页合并的审批带 ownerConversationId（父会话）：RespondToInteraction 必须发到父会话
+    const conversation = interaction.ownerConversationId
+      || state.data?.selected
+      || state.data?.trace?.conversation?.id
+      || state.conversation;
+    if (!conversation) return;
+    state.approving = interaction.interactionId;
+    state.approvalError = '';
+    refreshApprovalSurfaces();
+    try {
+      const result = await apiJson('api/execution/interactions/respond', {
+        method: 'POST',
+        body: {
+          conversation,
+          interactionId: interaction.interactionId,
+          kind: 'exec_approval',
+          approved: Boolean(approved),
+          ...(approved ? {} : {reason: approvalRejectReason(interaction)})
+        }
+      });
+      state.answeredInteractions.add(interaction.interactionId);
+      state.approvalResults.set(interaction.interactionId, approved ? 'allow' : 'deny');
+      if (interaction.toolCallId) state.answeredCalls.add(interaction.toolCallId);
+      if (String(result?.status || '') === 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ALREADY_RESOLVED') {
+        setComposerNote('授权请求已处理或已失效，已为你刷新');
+      }
+    } catch (error) {
+      state.approvalError = String(error?.message || error);
+    } finally {
+      state.approving = '';
+      refreshApprovalSurfaces();
+      refreshNow({live: true, trace: true});
+    }
+  }
+
+  function refreshApprovalSurfaces() {
+    renderApprovalDock();
+    updateComposer();
+    const trace = state.data?.trace;
+    if (trace) {
+      renderTimeline(trace);
+      state._renderedTrace = trace;
+    }
+  }
+
+  // 审批面板：与提问面板同位置、同样式（输入岛上方），展示当前会话第一条待授权请求。
+  function renderApprovalDock() {
+    const dock = $('approvalDock');
+    if (!dock) return;
+    const context = state.pendingConversation || state.newSessionDraft ? null : composerContext();
+    const list = context ? approvalList() : [];
+    const interaction = list[0] || null;
+    const approvalSig = JSON.stringify({
+      c: context ? [context.id, Boolean(context.subagent)] : null,
+      i: interaction || null,
+      n: list.length,
+      answered: [...state.answeredInteractions],
+      result: interaction ? (state.approvalResults.get(interaction.interactionId) || '') : '',
+      approving: state.approving,
+      error: state.approvalError,
+      pending: Boolean(state.pendingConversation),
+      hidden: dock.hidden
+    });
+    if (approvalSig === uiSigs.approvalDock) return;
+    uiSigs.approvalDock = approvalSig;
+    const body = $('approvalDockBody');
+    const foot = $('approvalDockFoot');
+    const title = $('approvalDockTitle');
+    const meta = $('approvalDockMeta');
+    if (!interaction) {
+      dock.hidden = true;
+      dock.dataset.interactionId = '';
+      if (body) body.textContent = '';
+      if (foot) foot.textContent = '';
+      if (state.approvalError) state.approvalError = '';
+      syncComposerOffset();
+      return;
+    }
+    dock.hidden = false;
+    dock.dataset.interactionId = interaction.interactionId;
+    const icon = $('approvalDockIcon');
+    if (icon && !icon.firstChild) icon.append(svgIcon('shield'));
+    if (title) title.textContent = interaction.subagent ? '子代理请求授权' : '需要授权';
+    const status = approvalStatusMeta(interaction);
+    if (meta) {
+      meta.textContent = status.text;
+      meta.dataset.state = status.state;
+    }
+    if (!body || !foot) return;
+    body.textContent = '';
+    foot.textContent = '';
+    body.append(approvalInfoBlock(interaction, {withIcon: false}));
+    if (list.length > 1) body.append(el('div', 'cx-approval-extra', `另有 ${list.length - 1} 个待处理授权，处理完当前请求后依次显示`));
+    const errorText = approvalErrorText();
+    if (errorText) {
+      foot.append(el('div', 'cx-ask-error', errorText));
+    } else {
+      const decision = approvalDecision(interaction);
+      const hint = state.approving === interaction.interactionId
+        ? '正在提交授权结果…'
+        : decision === 'allow' ? '已允许，等待会话继续…'
+          : decision === 'deny' ? '已拒绝，等待会话继续…'
+            : '确认后才会执行该操作';
+      foot.append(el('div', 'cx-approval-hint', hint));
+    }
+    foot.append(approvalButtons(interaction));
+    syncComposerOffset();
+  }
+
+  function attachApprovalBar(node, interaction) {
+    if (!node || !interaction) return node;
+    const bar = el('div', 'cx-approval');
+    bar.dataset.interactionId = interaction.interactionId;
+    bar.append(approvalInfoBlock(interaction));
+    bar.append(approvalButtons(interaction, {inline: true}));
+    const errorText = approvalErrorText();
+    if (errorText) bar.append(el('div', 'cx-approval-error', errorText));
+    if (node.classList?.contains('cx-task')) {
+      // 子代理卡片（div.cx-task）：审批条放在主行与「任务详情」折叠之间
+      const more = node.querySelector(':scope > .cx-task-more');
+      if (more) node.insertBefore(bar, more);
+      else node.append(bar);
+      return node;
+    }
+    const body = node.querySelector('.cx-card-body');
+    if (body && body.parentNode === node) node.insertBefore(bar, body);
+    else node.append(bar);
+    if (node.tagName === 'DETAILS') node.open = true;
+    return node;
+  }
+
+  // 审批交互出现/消失/提交后，强制重渲染对应工具卡片（step sig 拼接了匹配到的授权状态）。
+  function approvalStepSig(step) {
+    const list = approvalList();
+    if (!list.length) return '';
+    const ids = new Set();
+    for (const call of step?.calls || []) if (call?.id) ids.add(call.id);
+    if (!ids.size) return '';
+    const matched = [];
+    for (const item of list) {
+      const hit = ids.has(item.toolCallId) || (item.subagent?.parentToolCallId && ids.has(item.subagent.parentToolCallId));
+      if (!hit) continue;
+      matched.push(`${item.interactionId}:${approvalDecision(item)}:${state.approving === item.interactionId ? '1' : '0'}`);
+    }
+    return matched.length ? `|approval:${matched.join('|')}` : '';
+  }
+
+  function interactionSignature() {
+    const list = Array.isArray(state.data?.interactions) ? state.data.interactions : [];
+    return list.map((item) => `${item.kind || ''}:${item.interactionId || ''}`).join('|');
   }
 
   // ---------- queued follow-up messages ----------
@@ -8636,6 +8973,10 @@ ${session.projectName}` : ''}`;
     dot.dataset.state = info.state;
     const live = data.trace.live;
     let label = info.label;
+    if (live.state === 'tool' && approvalList().length) {
+      dot.dataset.state = 'waiting';
+      label = '等待授权';
+    }
     if (live.state === 'model' && live.model) label += ` · ${live.model}`;
     if (live.state === 'tool' && live.names?.length) label += ` · ${live.names.join('、')}`;
     text.textContent = label;
@@ -13348,10 +13689,12 @@ ${session.projectName}` : ''}`;
     const details = makeFold('cx-card cx-file cx-delete', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
+    const approval = pending ? approvalForCall(call) : null;
+    const waitingApproval = Boolean(approval) && !approvalDecision(approval);
     details.append(fileSummary({
       path,
       stats: [],
-      meta: pending ? '删除中…' : (error ? '删除失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : '')),
+      meta: pending ? (waitingApproval ? '等待授权…' : '删除中…') : (error ? '删除失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : '')),
       metaState: pending ? 'waiting' : (error ? 'error' : ''),
       op: 'delete'
     }));
@@ -13363,7 +13706,7 @@ ${session.projectName}` : ''}`;
         target.textContent = '';
         const view = mergeCallView(call, detail);
         const resultText = view.result?.text || '';
-        if (pending && !resultText) target.append(el('div', 'cx-empty-body', '等待删除结果…'));
+        if (pending && !resultText) target.append(el('div', 'cx-empty-body', waitingApproval ? '等待授权后执行删除…' : '等待删除结果…'));
         else appendPre(target, resultText || '（空）');
         if (view.result?.truncated) appendNote(target, `结果较长：显示前 ${countText(resultText.length)} / 共 ${countText(view.result.length)} 字符`);
       });
@@ -14169,6 +14512,16 @@ ${session.projectName}` : ''}`;
   }
 
   function renderToolCall(round, call, openKeys) {
+    const node = renderToolCallCard(round, call, openKeys);
+    // 待授权工具（Delete/Write/Shell/Read/MCP/Task 子代理）卡片内嵌审批条与按钮
+    if (node && callIsPending(call)) {
+      const approval = approvalForCall(call);
+      if (approval) attachApprovalBar(node, approval);
+    }
+    return node;
+  }
+
+  function renderToolCallCard(round, call, openKeys) {
     switch (call.name) {
       case 'Write': return renderWriteCall(round, call, openKeys);
       case 'StrReplace': return renderReplaceCall(round, call, openKeys);
@@ -14521,9 +14874,10 @@ ${session.projectName}` : ''}`;
   function renderLive(live) {
     const card = el('div', 'cx-live-card');
     card.append(spinnerSpan());
+    const waitingApproval = approvalList().length > 0;
     let label = '运行中…';
     if (live.state === 'model') label = `思考中…${live.model ? ` · ${live.model}` : ''}`;
-    else if (live.state === 'tool') label = `等待工具结果…${live.names?.length ? ` · ${live.names.join('、')}` : ''}`;
+    else if (live.state === 'tool') label = `${waitingApproval ? '等待授权' : '等待工具结果'}…${live.names?.length ? ` · ${live.names.join('、')}` : ''}`;
     else if (live.state === 'waiting') label = '等待客户端响应…';
     card.append(el('span', 'cx-live-label', label));
     const sub = el('span', 'cx-live-sub');
@@ -14531,7 +14885,10 @@ ${session.projectName}` : ''}`;
     const elapsed = el('span', '', '0s');
     elapsed.id = 'liveElapsed';
     sub.append(elapsed);
-    sub.append(document.createTextNode(` · 开始于 ${clockText(live.startedAt)}${live.state === 'tool' ? ' · 可能正在执行长命令或等待审批' : ''}`));
+    const note = live.state === 'tool'
+      ? (waitingApproval ? ' · 等待用户授权后继续' : ' · 可能正在执行长命令或等待审批')
+      : '';
+    sub.append(document.createTextNode(` · 开始于 ${clockText(live.startedAt)}${note}`));
     card.append(sub);
     return card;
   }
@@ -14551,6 +14908,7 @@ ${session.projectName}` : ''}`;
     state.folds.clear();
     state._renderedTrace = null;
     state._renderedConversationId = '';
+    state._interactionSig = undefined;
   }
 
   function dropNodeFoldKeys(node) {
@@ -14571,7 +14929,7 @@ ${session.projectName}` : ''}`;
       timelineLiveNode = null;
       return;
     }
-    const sig = JSON.stringify(live);
+    const sig = `${JSON.stringify(live)}|${approvalList().map((item) => item.interactionId).join(',')}`;
     if (timelineLiveNode && timelineLiveNode.sig === sig && timelineLiveNode.node?.isConnected) return;
     const node = renderLive(live);
     node.dataset.stepKey = 'l:live';
@@ -14624,6 +14982,8 @@ ${session.projectName}` : ''}`;
       activeKeys.add(key);
       let sig;
       try { sig = JSON.stringify(step); } catch { sig = `${step.id}:${step.updatedAt || step.at || ''}`; }
+      // 审批交互（出现/消失/已提交）也参与签名：只影响含匹配工具调用的 step，避免整页重绘
+      sig += approvalStepSig(step);
       const record = timelineNodes.get(key);
       if (record && record.sig === sig && record.node?.isConnected) {
         nextNodes.set(key, record);
@@ -14679,6 +15039,7 @@ ${session.projectName}` : ''}`;
     uiSigs.crumb = '';
     uiSigs.subagentBar = '';
     uiSigs.askDock = '';
+    uiSigs.approvalDock = '';
     uiSigs.todoDock = '';
     uiSigs.composerQueue = '';
     const summary = $('summary');
@@ -14747,6 +15108,7 @@ ${session.projectName}` : ''}`;
     uiSigs.crumb = '';
     uiSigs.subagentBar = '';
     uiSigs.askDock = '';
+    uiSigs.approvalDock = '';
     uiSigs.todoDock = '';
     uiSigs.composerQueue = '';
     const hiddenTodoDock = $('todoDock');
@@ -14774,6 +15136,9 @@ ${session.projectName}` : ''}`;
     const activeInteractionIds = new Set((Array.isArray(data.interactions) ? data.interactions : []).map((item) => item.interactionId));
     for (const id of state.answeredInteractions) {
       if (!activeInteractionIds.has(id)) state.answeredInteractions.delete(id);
+    }
+    for (const id of state.approvalResults.keys()) {
+      if (!activeInteractionIds.has(id)) state.approvalResults.delete(id);
     }
     renderCrumb(data);
     const trace = data.trace;
@@ -14824,6 +15189,7 @@ ${session.projectName}` : ''}`;
     }
     state.fileChanges = activeEntry?.fileChanges || new Map();
     renderAskDock();
+    renderApprovalDock();
     renderTodoDock();
     renderComposerQueue();
     const traceChanged = trace !== state._renderedTrace || viewId !== state._renderedConversationId || state._forceTimeline;
@@ -14835,6 +15201,7 @@ ${session.projectName}` : ''}`;
     } else {
       syncLiveNode(trace);
     }
+    state._interactionSig = interactionSignature();
     if (conversationChanged && restoring === null) {
       const timelineNode = $('timeline');
       timelineNode.classList.remove('cx-trace-enter');
