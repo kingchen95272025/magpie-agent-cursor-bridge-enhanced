@@ -2635,8 +2635,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /api\/execution\/sessions/);
   assert.match(script, /loadMoreSessions/);
   assert.match(script, /renderActiveSessions/);
-  // 活跃会话栏：无活跃会话（或已完成筛选）整栏隐藏，有活跃会话动态显示
-  assert.match(script, /activeSection\.hidden = !active\.length \|\| state\.sessionStatusFilter === 'completed'/);
+  // 活跃会话栏：无活跃会话时整栏隐藏，有活跃会话动态显示（状态筛选按钮已移除）
+  assert.match(script, /activeSection\.hidden = !active\.length;/);
   assert.doesNotMatch(script, /暂无正在工作的会话/);
   assert.doesNotMatch(script, /cx-active-empty/);
   assert.match(script, /const PROJECT_PAGE_SIZE = 5;/);
@@ -3066,10 +3066,11 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /input\.placeholder = isMobileView\(\) \? '输入消息…'/);
   assert.match(page, /id="sessionSearchInput"/);
   assert.match(page, /id="sessionSearchClear"/);
-  assert.match(page, /data-filter="all"[^>]*data-active="1"/);
-  assert.match(page, /data-filter="running"/);
-  assert.match(page, /data-filter="completed"/);
-  assert.match(css, /\.cx-filter-pill\[data-active="1"\]/);
+  // 会话状态筛选按钮已移除（全部 / 运行中 / 已完成）
+  assert.doesNotMatch(page, /id="sideFilterBar"/);
+  assert.doesNotMatch(page, /cx-filter-pill/);
+  assert.doesNotMatch(css, /cx-filter-pill/);
+  assert.doesNotMatch(script, /applyStatusFilter|sessionStatusFilter/);
   assert.match(css, /\.cx-side-search-input\s*\{[^}]*font-size: 16px/);
   assert.match(script, /function sessionMatchesView/);
   assert.match(script, /function isSessionFiltering/);
@@ -3078,7 +3079,6 @@ test('console keeps an execution entry and settings card while the page stays st
   // 设计稿补齐：左滑手势 / 模式网格卡（底部 Tab 栏已按反馈移除）
   assert.doesNotMatch(page, /id="mobileTabbar"/);
   assert.match(script, /function bindSessionSwipe/);
-  assert.match(script, /function applyStatusFilter/);
   assert.match(script, /cx-mode-pick-hint/);
   assert.match(script, /classList\.add\('is-swiped'\)/);
   assert.match(css, /\.cx-swipe-actions \{/);

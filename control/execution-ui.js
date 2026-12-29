@@ -951,7 +951,6 @@
     data: null,
     sessionsKey: '',
     sessionSearch: '',
-    sessionStatusFilter: 'all',
     filterCollapsedProjects: new Set(),
     filterCollapsedGroups: new Set(),
     activeKey: '',
@@ -6664,15 +6663,11 @@
   }
 
   function isSessionFiltering() {
-    return Boolean(String(state.sessionSearch || '').trim()) || (state.sessionStatusFilter && state.sessionStatusFilter !== 'all');
+    return Boolean(String(state.sessionSearch || '').trim());
   }
 
   function sessionMatchesView(session, entry) {
     if (!session) return false;
-    const filter = state.sessionStatusFilter || 'all';
-    const running = Boolean(session.running || session.status === 'running');
-    if (filter === 'running' && !running) return false;
-    if (filter === 'completed' && (running || session.status !== 'completed')) return false;
     const q = String(state.sessionSearch || '').trim().toLowerCase();
     if (!q) return true;
     const haystack = [
@@ -6697,7 +6692,6 @@
 
   function clearSessionFilter() {
     state.sessionSearch = '';
-    state.sessionStatusFilter = 'all';
     state.filterCollapsedProjects.clear();
     state.filterCollapsedGroups.clear();
     updateSideFilterUi();
@@ -6711,25 +6705,18 @@
     const clear = $('sessionSearchClear');
     if (input && input.value !== (state.sessionSearch || '')) input.value = state.sessionSearch || '';
     if (clear) clear.hidden = !String(state.sessionSearch || '');
-    const currentFilter = state.sessionStatusFilter || 'all';
-    for (const btn of document.querySelectorAll('.cx-filter-pill')) {
-      const on = btn.dataset.filter === currentFilter;
-      btn.dataset.active = on ? '1' : '0';
-      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    }
   }
 
   function renderActiveSessions(data, selectedMain) {
     const activeAll = data.active || [];
     const active = isSessionFiltering() ? activeAll.filter((s) => sessionMatchesView(s, {project: {name: s.projectName || '', path: ''}})) : activeAll;
     const activeSection = $('activeList')?.closest('.cx-active');
-    // 无活跃会话（或处于「已完成」筛选）时整栏隐藏，有活跃会话时动态显示
-    if (activeSection) activeSection.hidden = !active.length || state.sessionStatusFilter === 'completed';
+    // 无活跃会话时整栏隐藏，有活跃会话时动态显示
+    if (activeSection) activeSection.hidden = !active.length;
     $('activeCount').textContent = active.length ? String(active.length) : '';
     const list = $('activeList');
     const key = JSON.stringify({
       selectedMain,
-      filter: state.sessionStatusFilter || 'all',
       q: state.sessionSearch || '',
       active: active.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.updatedAt, session.projectName, session.status])
     });
@@ -7873,17 +7860,6 @@ ${session.projectName}` : ''}`;
     }
   }
 
-  function applyStatusFilter(value) {
-    state.sessionStatusFilter = value === 'running' || value === 'completed' ? value : 'all';
-    state.filterCollapsedProjects.clear();
-    state.filterCollapsedGroups.clear();
-    updateSideFilterUi();
-    state.sessionsKey = '';
-    state.activeKey = '';
-    if (state.data) renderSessions(state.data);
-    updateCollapseAllButton();
-  }
-
   function isSubagentRunning(sub) {
     return Boolean(sub && (sub.running || sub.status === 'running'));
   }
@@ -8120,7 +8096,7 @@ ${session.projectName}` : ''}`;
     refreshPinnedSessionSnapshots(expanded);
     const signature = JSON.stringify({
       selectedMain,
-      viewFilter: filtering ? {q: state.sessionSearch || '', f: state.sessionStatusFilter || 'all'} : null,
+      viewFilter: filtering ? {q: state.sessionSearch || ''} : null,
       version: state.sessionListVersion,
       subagents: subagentInfo ? {
         mainId: subagentInfo.mainId,
@@ -14758,9 +14734,6 @@ ${session.projectName}` : ''}`;
       clearSessionFilter();
       $('sessionSearchInput')?.focus();
     });
-    for (const btn of document.querySelectorAll('.cx-filter-pill')) {
-      btn.addEventListener('click', () => applyStatusFilter(btn.dataset.filter || 'all'));
-    }
     bindSessionSwipe();
     setupSessionLongPress();
     updateSideFilterUi();

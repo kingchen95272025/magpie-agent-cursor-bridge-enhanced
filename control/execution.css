@@ -1338,8 +1338,7 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-composer-main:has(> .cx-expand-btn) .cx-composer-input { padding-right: 38px; }
 }
 
-/* ---------- 侧栏搜索与状态筛选胶囊（C 风格） ---------- */
-.cx-side-filter { flex-shrink: 0; padding: 0 12px 8px; display: flex; flex-direction: column; gap: 8px; }
+/* ---------- 侧栏搜索（C 风格） ---------- */
 .cx-side-search { position: relative; display: flex; align-items: center; }
 .cx-side-search-icon { position: absolute; left: 11px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted-2); pointer-events: none; }
 .cx-side-search-icon svg { width: 14px; height: 14px; }
@@ -1357,27 +1356,15 @@ body.cx-fullscreen-open { overflow: hidden; }
   display: inline-flex; align-items: center; justify-content: center;
 }
 .cx-side-search-clear:hover { background: var(--cx-accent-wash); color: var(--cx-accent); }
-.cx-filter-pills { display: flex; align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none; }
-.cx-filter-pills::-webkit-scrollbar { display: none; }
-.cx-filter-pill {
-  appearance: none; flex: 1 0 auto; height: 30px; padding: 0 11px; border-radius: 999px;
-  border: 1px solid transparent; background: var(--card-2); color: var(--cx-muted);
-  font: 600 12px/1 var(--font); cursor: pointer; white-space: nowrap; transition: all .14s;
-}
-.cx-filter-pill:hover { color: var(--cx-fg); background: var(--surface-3); }
-.cx-filter-pill[data-active="1"] { background: var(--cx-accent-wash); color: var(--cx-accent); border-color: var(--cx-accent-line); font-weight: 700; }
 .cx-filter-empty { margin: 8px 4px; padding: 26px 16px; text-align: center; background: var(--cx-card); border: 1px solid var(--line); border-radius: 18px; box-shadow: var(--sh-card); display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .cx-filter-empty-title { font-size: 14px; font-weight: 700; color: var(--cx-fg); }
 .cx-filter-empty-desc { font-size: 12px; color: var(--muted-2); }
 .cx-filter-reset { margin-top: 6px; }
 
 @media (max-width: 860px) {
-  .cx-side-filter { padding: 2px 14px 10px; gap: 10px; }
   .cx-side-search-input { height: 44px; font-size: 16px; border-radius: 14px; background: var(--cx-card); border: 1px solid var(--line); box-shadow: var(--sh-card); }
   .cx-side-search-input:focus { border-color: var(--cx-accent-line); }
   .cx-side-search-clear { width: 30px; height: 30px; right: 7px; }
-  .cx-filter-pill { height: 34px; font-size: 12.5px; padding: 0 12px; background: var(--cx-card); border-color: var(--line); box-shadow: var(--sh-card); flex: 1 1 0; }
-  .cx-filter-pill[data-active="1"] { background: var(--cx-accent-wash); border-color: var(--cx-accent-line); color: var(--cx-accent); box-shadow: none; }
 }
 
 /* ==========================================================================
@@ -1404,7 +1391,6 @@ body.cx-fullscreen-open { overflow: hidden; }
 
 .cx-side-search-wrap { flex-shrink: 0; padding: 2px 14px 10px; }
 .cx-side-search-wrap .cx-side-search-input { height: 38px; background: var(--card-2); border: 1px solid transparent; }
-.cx-side-filter { padding: 0 14px 8px; }
 .cx-side-section-row { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 6px 16px 4px; }
 .cx-side-section-row .cx-side-title { font-size: 12px; font-weight: 700; color: var(--cx-muted); }
 .cx-side-section-row .cx-side-count { font-size: 11px; }
@@ -1509,7 +1495,6 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-new-session-wrap { padding: 0 14px 10px; }
   .cx-new-session-btn { height: 46px; font-size: 15px; }
   .cx-new-group-btn { height: 46px; font-size: 13px; }
-  .cx-side-filter { padding: 0 14px 10px; }
   .cx-side-section-row { padding: 8px 18px 4px; }
   .cx-side-section-row .cx-side-title { font-size: 12px; }
 
@@ -1684,8 +1669,6 @@ html[data-zoom-tight="1"] .cx-session-title { text-overflow: ellipsis; }
 html[data-zoom-tight="1"] .cx-active-name { text-overflow: ellipsis; }
 html[data-zoom-tight="1"] .cx-project-handle,
 html[data-zoom-tight="1"] .cx-project-add { display: none; }
-html[data-zoom-tight="1"] .cx-filter-pills { flex-wrap: wrap; overflow-x: visible; }
-html[data-zoom-tight="1"] .cx-filter-pill { flex: 1 1 auto; }
 html[data-zoom-tight="1"] .cx-composer-summary .cx-summary-pill { display: inline-block; line-height: 26px; }
 html[data-zoom-tight="1"] .cx-new-session-btn,
 html[data-zoom-tight="1"] .cx-new-group-btn { white-space: nowrap; }
