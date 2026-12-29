@@ -1571,7 +1571,8 @@
     }
   }
 
-  function saveActiveUi() {
+  // 手机列表页（pane=list）的滚动位置不属于任何会话详情；默认不拿它覆盖会话记住的滚动位置
+  function saveActiveUi({saveScroll = state.pane !== 'list'} = {}) {
     const id = state.activeUiId;
     if (!id) return;
     const entry = state.caches.conversations.get(id);
@@ -1590,15 +1591,17 @@
     entry.ui.focusReturn = state.focusReturn;
     entry.ui.foldReset = state.foldReset;
     try {
-      entry.ui.scrollTop = scrollView().top();
+      // saveScroll=false：从列表页进入详情时 scrollView().top() 是列表的滚动位置，
+      // 不能拿它覆盖上一个会话记住的详情滚动位置。
+      if (saveScroll) entry.ui.scrollTop = scrollView().top();
       entry.ui.foldsOpen = new Set([...document.querySelectorAll('#timeline details[data-fold][open]')].map((node) => node.dataset.fold));
     } catch { /* DOM may be absent during teardown */ }
   }
 
-  function activateEntryUi(id) {
+  function activateEntryUi(id, {saveScroll = true} = {}) {
     if (!id) return null;
     if (state.activeUiId === id) return state.caches.conversations.get(id) || entryById(id, {create: true});
-    saveActiveUi();
+    saveActiveUi({saveScroll});
     const entry = entryById(id, {create: true});
     const ui = entry.ui;
     state.foldOverrides = ui.foldOverrides;
@@ -2855,7 +2858,7 @@
       traceLoop.queued = false;
       traceLoop.controller = null;
     }
-    if (state.activeUiId !== id) activateEntryUi(id);
+    if (state.activeUiId !== id) activateEntryUi(id, {saveScroll: !enteringDetail});
     const hasCache = Boolean(entry.trace);
     const revisiting = hasCache && entry.ui.visited === true;
     if (focus && (focus.taskCallId || focus.subagentId)) {
@@ -5339,6 +5342,8 @@
       closeAttachSheet();
       closeUsagePop();
       renderAttachments();
+      // composer 隐藏后同步把 --cx-composer-h 归零，避免底部留白沿用旧高度
+      syncComposerOffset();
       return;
     }
     ensureComposerControls(context);
@@ -5352,6 +5357,9 @@
       note.dataset.kind = state.composerNoteKind || '';
     }
     updateComposerUsage(context.trace);
+    // 同步测量 --cx-composer-h：进入会话时紧随其后的 rAF scrollToLatest 依赖它撑起的
+    // 底部留白；只靠 ResizeObserver 异步回调会晚一帧，滚到的“底”比最终内容矮一截。
+    syncComposerOffset();
   }
 
   async function sendComposerMessage({fromFullscreen = false} = {}) {
@@ -5955,7 +5963,7 @@
       entry.traceEtag = '';
       entry.revision = '';
     }
-    if (state.activeUiId !== conversationId) activateEntryUi(conversationId);
+    if (state.activeUiId !== conversationId) activateEntryUi(conversationId, {saveScroll: !fromList});
     state.firstRender = true;
     state.detailScroll = 0;
     state._restoreScroll = null;
@@ -14277,11 +14285,13 @@ ${session.projectName}` : ''}`;
       const targetTop = Number(restoring) || 0;
       try { scrollView().setTop(targetTop); } catch { /* ignore */ }
       requestAnimationFrame(() => {
+        // composer 同步后页面高度可能才最终确定，rAF 里再校准一次再恢复位置
+        syncComposerOffset();
         try { scrollView().setTop(targetTop); } catch { /* ignore */ }
         updateJump();
       });
     } else if (nearBottom) {
-      requestAnimationFrame(() => { scrollToLatest(false); updateJump(); });
+      requestAnimationFrame(() => { syncComposerOffset(); scrollToLatest(false); updateJump(); });
     } else if (!hiddenDetail) {
       view.setTop(prevTop);
     }

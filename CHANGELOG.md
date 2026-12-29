@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.63（引擎 0.2.72 不变：修复进入会话后滚动定位错位）
+
+- **根因 1：底部留白晚一帧**（`control/execution-ui.js` `updateComposer`）：手机端 `.cx-stream` 底部留白由 `--cx-composer-h` 决定；进入会话时输入岛从隐藏变显示，但 `updateComposer()` 没有同步调用 `syncComposerOffset()`，该变量只靠 `ResizeObserver` 异步回调更新，晚于紧随其后的 `requestAnimationFrame(scrollToLatest)`，滚动用的是输入岛隐藏时的高度，滚完后页面又被 composer 高度（实测 123px，个别会话 277px）撑高，停在「旧底」之上，不同会话差值不同。
+- **根因 2：列表位置覆盖会话记忆**（`saveActiveUi` / `activateEntryUi` / `selectConversation` / `openPendingConversation`）：手机从列表页点会话时，`selectConversation` 先把 `pane` 置为 `detail` 再调 `activateEntryUi` → `saveActiveUi()` 把当前 `scrollView().top()`（列表页的 0）写进上一个会话的 `entry.ui.scrollTop`，该会话下次重访就回到顶部；桌面不受影响（始终为 detail）。
+- **修复**：`updateComposer()` 的 visible / hidden 分支都同步调用 `syncComposerOffset()`；`saveActiveUi({saveScroll})` 默认仅在 `state.pane !== 'list'` 时保存 `scrollTop`，`selectConversation` 传 `{saveScroll: !enteringDetail}`、`openPendingConversation` 传 `{saveScroll: !fromList}`；`render()` 的 restoring / nearBottom 的 rAF 内再同步一次 composer 留白后执行定位作为兜底。
+- **验证**：手机视口（375×812，真机 `13590`）：A 首次到底、滚到 120 后回列表再进入恢复 120（连续 3 次稳定）；B 首次到底、重访恢复上次位置；桌面视口（1650×870）：A 首次 418/418 到底、A 滚 150→B→A 恢复 150、B 重访恢复 2382/2383；`test/execution.test.js` 41 项通过。残余 5~15px 级小偏差来自手机浏览器地址栏收起导致 `innerHeight` 828→812 变化对即时滚动的 clamp（浏览器行为，非逻辑问题）。
+- 版本号升至 0.3.63（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.62（引擎 0.2.72 不变：移除远程控制页底部提示语与侧栏状态筛选按钮）
 
 - **移除底部提示语**（`control/execution.html` / `control/execution.css`）：会话页面底部三行提示语（连接密钥提醒 / 读取 bridge.db 说明 / 本机执行内容勿外传）整体删除，同步清理 `.cx-foot` 两条已无引用的样式规则；页面底部更清爽（安全说明仍保留在控制台与文档中）。
