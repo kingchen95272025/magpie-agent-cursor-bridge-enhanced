@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.64（引擎 0.2.72 不变：桌面端宽屏布局优化 + 移动端下拉手势）
+
+- **桌面端会话页主列对齐**（`control/execution.css`）：≥861px 新增 `--cx-col-w: 1200px` 居中主列——顶栏 `.cx-topbar`、会话内容 `.cx-stream`、输入区 `.cx-composer-box` 及 ask 面板 / 消息队列 / 收起条 / 提示统一到 1200px 主列；`.cx-composer`、`.cx-stream` 左右内边距归零使三者左右边缘对齐；`.cx-scroll` 增加 `scrollbar-gutter: stable both-edges`，滚动条不再让内容列偏移（实测 1642px 视口：topbar / stream / composerBox 均 x=460、宽 1092；≤1200 主区时撑满对齐）。
+- **桌面端工作区双栏布局**（`control/execution.css` / `execution.html` / `execution-ui.js`）：
+  - **hub**：三列横向入口卡（图标、名称、描述、右上数量徽标），去掉 860px 大留白。
+  - **双栏**（源代码管理「更改」Tab / 文件 / 提交详情）：`#workspacePanel[data-split="1"]` 网格 `clamp(300px, 32vw, 380px) + 1fr`——左列列表（源代码管理底部保留提交区 `#wsFoot`），右列新增 `#wsSide` 内嵌预览：点击行在右列渲染 diff / 文件预览 / 提交文件差异（选中行高亮、空态提示、模式页签（变更/代码/预览/源码）、「全屏查看」按钮），不打开全屏查看器、不压返回手势栈；轮询 / 写操作按 `sideSig` 去重不重建预览（选中不丢）；文件经暂存 / 取消暂存或外部改动离开当前分区时 `wsPrunePreview()` 清除过时预览。
+  - **查看器复用**：从 `renderFileViewer` / `openFileViewer` 抽出 `buildViewerModel()`、`renderViewerBody()`、`appendViewerTabs()` 供全屏查看器与右列内嵌预览共用（行为不变）。
+  - PR Tab / 检查项 / 提交记录 / 分支为 1200px 单列居中；窗口缩放跨 861px 断点或进出紧凑模式时 `syncWorkspaceLayoutOnResize()` 自动在双栏与单列间切换并清空选中；`syncOverlayHistoryForViewport()` 在跨断点进入移动视图时对齐 history overlay 深度，修复「桌面打开工作区 → 缩窗 → 打开并关闭全屏查看器误关工作区面板」。
+  - 移动端（≤860px）样式与交互零改动：仍为单列 + 全屏浮层查看器。
+- **移动端会话详情下拉手势**（`control/execution-ui.js` / `execution.css` / `execution.html`）：页面在顶部轻轻下拉（≥56px）自动触发「加载更早」继续拉取更早内容；继续下拉到 ≥200px 松开才 `location.reload()` 整页刷新；顶部状态胶囊 `#pullHint`（下拉加载更早内容 → 继续下拉松开刷新页面 → 松开刷新页面）；`body:has(.cx-app[data-pane="detail"]) { overscroll-behavior-y: contain; }` 屏蔽浏览器原生下拉刷新，避免轻拉误刷新；不在页面顶部、向上 / 横向滑动、输入区与各浮层内、桌面端（>860px）不接管，双指捏合缩放不冲突。
+- **验证**：全量 `node --test test/*.test.js` 712 项 682 通过 / 0 失败 / 30 Windows 跳过（新增宽屏主列 / 双栏 / 下拉手势静态断言）；tunnel-1 真机实测：桌面 1642 / 1600 视口对齐与双栏（hub 三列、源代码管理 / 文件 / 提交详情右列预览、PR / 检查项 / 提交记录 / 分支单列、暗黑主题、跨断点切换与嵌套浮层修复）、移动 390×844 回归（会话页 / 工作区 / 点击文件仍全屏查看器）、下拉手势（轻拉 130px 自动加载更早 41→47 节点、重拉 300px 松开 `navType=reload`、touchCancel 不刷新、非顶部与向上滑正常滚动、桌面端不触发）。
+- 版本号升至 0.3.64（引擎 0.2.72 不变，引擎资产仍指向 v0.3.47）。
+
 ## 0.3.63（引擎 0.2.72 不变：修复进入会话后滚动定位错位）
 
 - **根因 1：底部留白晚一帧**（`control/execution-ui.js` `updateComposer`）：手机端 `.cx-stream` 底部留白由 `--cx-composer-h` 决定；进入会话时输入岛从隐藏变显示，但 `updateComposer()` 没有同步调用 `syncComposerOffset()`，该变量只靠 `ResizeObserver` 异步回调更新，晚于紧随其后的 `requestAnimationFrame(scrollToLatest)`，滚动用的是输入岛隐藏时的高度，滚完后页面又被 composer 高度（实测 123px，个别会话 277px）撑高，停在「旧底」之上，不同会话差值不同。

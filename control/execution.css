@@ -2100,3 +2100,93 @@ body.cx-image-viewer-open { overflow: hidden; }
 
 /* 双击/双击点按会话标题回到顶部：禁止选中文本干扰双击 */
 #fixedTitle, .cx-crumb-current { cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+
+/* ==========================================================================
+ * 桌面端宽屏布局（≥861px，仅桌面生效，移动端 ≤860px 样式保持不变）
+ *   1) 会话页：头部卡片、会话内容流、输入区统一到 1200px 居中主列，左右边缘对齐；
+ *   2) 工作区：hub 三列入口卡；源代码管理（更改）/ 文件 / 提交详情双栏
+ *      （左列表 + 右内嵌预览）；其余视图放宽到 1200px 居中，消除大片留白。
+ * ========================================================================== */
+.cx-ws-side { display: none; }
+@media (min-width: 861px) {
+  :root { --cx-col-w: 1200px; }
+
+  /* ---- 会话页：头部 / 会话内容 / 输入框同宽对齐 ---- */
+  .cx-topbar { width: min(100%, var(--cx-col-w)); margin-left: auto; margin-right: auto; }
+  .cx-notice { width: min(100%, var(--cx-col-w)); margin-left: auto; margin-right: auto; }
+  /* 两侧对称预留滚动条槽位，保证会话内容列与头部/输入框同心中线 */
+  .cx-scroll { scrollbar-gutter: stable both-edges; }
+  .cx-stream { max-width: var(--cx-col-w); padding-left: 0; padding-right: 0; }
+  .cx-composer { padding-left: 0; padding-right: 0; }
+  .cx-composer-box,
+  .cx-composer-collapsed-bar,
+  .cx-composer-note,
+  .cx-ask-dock,
+  .cx-queue-panel { max-width: var(--cx-col-w); }
+
+  /* ---- 工作区：单列视图放宽到 1200px 主列 ---- */
+  .cx-ws-head { padding: 13px 22px; }
+  .cx-ws-notice { margin: 12px 24px 0; }
+  .cx-ws-body { padding: 18px 24px 30px; }
+  .cx-ws-stack { max-width: var(--cx-col-w); }
+  .cx-ws-commit-box { max-width: var(--cx-col-w); }
+
+  /* hub：三列横排入口卡 */
+  .cx-ws[data-view="hub"] .cx-ws-hub { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cx-ws[data-view="hub"] .cx-ws-hub-item { position: relative; flex-direction: column; align-items: flex-start; justify-content: flex-start; gap: 12px; min-height: 148px; padding: 18px 18px 16px; border-top: 0; border-left: 1px solid var(--line); }
+  .cx-ws[data-view="hub"] .cx-ws-hub-item:first-child { border-left: 0; }
+  .cx-ws[data-view="hub"] .cx-ws-hub-icon { width: 42px; height: 42px; border-radius: 13px; }
+  .cx-ws[data-view="hub"] .cx-ws-hub-icon svg { width: 20px; height: 20px; }
+  .cx-ws[data-view="hub"] .cx-ws-hub-copy { flex: 0 0 auto; gap: 4px; width: 100%; }
+  .cx-ws[data-view="hub"] .cx-ws-hub-name { font-size: 15px; }
+  .cx-ws[data-view="hub"] .cx-ws-hub-desc { font-size: 12px; }
+  .cx-ws[data-view="hub"] .cx-ws-hub-count { position: absolute; top: 16px; right: 16px; }
+  .cx-ws[data-view="hub"] .cx-ws-hub-chevron { display: none; }
+
+  /* 双栏：源代码管理（更改）/ 文件 / 提交详情 —— 左列表 + 右内嵌预览 */
+  .cx-ws[data-split="1"] { display: grid; grid-template-columns: clamp(300px, 32vw, 380px) minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; }
+  .cx-ws[data-split="1"] .cx-ws-head { grid-column: 1 / -1; grid-row: 1; }
+  .cx-ws[data-split="1"] .cx-ws-notice { grid-column: 1 / -1; grid-row: 2; }
+  .cx-ws[data-split="1"] .cx-ws-body { grid-column: 1; grid-row: 3; border-right: 1px solid var(--line); padding: 14px 16px 24px; }
+  .cx-ws[data-split="1"] .cx-ws-foot { grid-column: 1; grid-row: 4; border-right: 1px solid var(--line); padding: 10px 16px calc((10px + env(safe-area-inset-bottom, 0px)) / var(--cx-zoom, 1)); }
+  .cx-ws[data-split="1"] .cx-ws-side { grid-column: 2; grid-row: 3 / 5; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--cx-card); }
+  .cx-ws[data-split="1"] .cx-ws-stack { max-width: none; }
+  .cx-ws[data-split="1"] .cx-ws-commit-box { max-width: none; }
+  .cx-ws-row.is-selected, .cx-ws-tree-row.is-selected { background: var(--cx-accent-wash); }
+  .cx-ws-row.is-selected .cx-ws-row-name, .cx-ws-tree-row.is-selected .cx-ws-tree-name { color: var(--cx-accent); }
+
+  /* 右列：内嵌预览（复用 .cx-file-viewer-body 的代码/差异/预览渲染样式） */
+  .cx-ws-side-head { flex-shrink: 0; display: flex; align-items: center; gap: 10px; min-height: 54px; padding: 9px 16px; border-bottom: 1px solid var(--line); background: var(--cx-card); }
+  .cx-ws-side-titlewrap { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .cx-ws-side-title { font-size: 13.5px; font-weight: 700; color: var(--cx-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cx-ws-side-meta { font-size: 11.5px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cx-ws-side-tools { display: flex; align-items: center; gap: 8px; flex-shrink: 0; min-width: 0; }
+  .cx-ws-side-tools .cx-file-viewer-tabs { max-width: 240px; }
+  .cx-ws-side-body { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--code-bg); }
+  .cx-ws-side-empty { flex: 1 1 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 28px; text-align: center; color: var(--muted-2); }
+  .cx-ws-side-empty-icon { display: inline-flex; align-items: center; justify-content: center; width: 46px; height: 46px; border-radius: 15px; background: var(--card-2); color: var(--muted-2); margin-bottom: 4px; }
+  .cx-ws-side-empty-icon svg { width: 21px; height: 21px; }
+  .cx-ws-side-empty-title { font-size: 13px; font-weight: 600; color: var(--cx-muted); }
+  .cx-ws-side-empty-desc { font-size: 11.5px; color: var(--muted-2); }
+}
+
+/* ==========================================================================
+ * 移动端下拉手势（仅 ≤860px）：
+ *   - 会话详情页顶部轻拉（≥56px）自动加载更早内容；
+ *   - 继续下拉到较远距离（≥200px）松开才刷新整页；
+ *   - 屏蔽浏览器原生下拉刷新（overscroll-behavior），由页内手势接管。
+ * ========================================================================== */
+@media (max-width: 860px) {
+  body:has(.cx-app[data-pane="detail"]) { overscroll-behavior-y: contain; }
+  .cx-pull-hint {
+    position: fixed; left: 50%; top: calc((64px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1));
+    transform: translateX(-50%); z-index: 58; max-width: calc(100vw / var(--cx-zoom, 1) - 40px);
+    padding: 7px 14px; border: 1px solid var(--line); border-radius: 999px;
+    background: var(--glass); color: var(--cx-muted); font-size: 12px; font-weight: 600; line-height: 1.4;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    box-shadow: var(--sh-card); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    pointer-events: none;
+  }
+  .cx-pull-hint[data-state="older"] { color: var(--cx-accent); border-color: var(--cx-accent-line); }
+  .cx-pull-hint[data-state="reload"] { color: #fff; background: var(--accent-solid); border-color: transparent; }
+}

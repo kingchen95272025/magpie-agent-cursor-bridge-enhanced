@@ -3393,4 +3393,24 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(js, /trackOverlayOpen\('commitFullscreen', closeCommitFullscreen\)/);
   assert.match(css, /\.cx-ws-commit-field \{ position: relative; \}/);
   assert.match(css, /\.cx-ws-commit-input \{ width: 100%; resize: vertical; min-height: 84px;/);
+  // 桌面端宽屏：会话主列 1200 居中 + 工作区双栏（右列内嵌预览，仅 ≥861px 生效）
+  assert.match(html, /<aside class="cx-ws-side" id="wsSide" hidden/);
+  assert.match(css, /--cx-col-w: 1200px/);
+  assert.match(css, /\.cx-ws\[data-split="1"\] \{ display: grid;/);
+  assert.match(css, /\.cx-ws\[data-view="hub"\] \.cx-ws-hub \{ display: grid;/);
+  assert.match(js, /function wsIsSplit\(/);
+  assert.match(js, /function renderWsSide\(/);
+  assert.match(js, /function openWorkspaceDiffInSide\(/);
+  assert.match(js, /function openWorkspacePreviewInSide\(/);
+  assert.match(js, /function buildViewerModel\(/);
+  assert.match(js, /function renderViewerBody\(/);
+  assert.match(js, /function syncOverlayHistoryForViewport\(/);
+  // 移动端下拉手势：轻拉加载更早、拉远松开刷新整页
+  assert.match(html, /<div class="cx-pull-hint" id="pullHint" hidden/);
+  assert.match(css, /body:has\(\.cx-app\[data-pane="detail"\]\) \{ overscroll-behavior-y: contain; \}/);
+  assert.match(css, /\.cx-pull-hint \{/);
+  assert.match(js, /function setupPullGestures\(/);
+  assert.match(js, /const PULL_OLDER_PX = 56;/);
+  assert.match(js, /const PULL_RELOAD_PX = 200;/);
+  assert.match(js, /if \(shouldReload\) location\.reload\(\);/);
 });

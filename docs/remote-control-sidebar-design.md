@@ -504,7 +504,10 @@ limit 1–50（默认 20），skip 0–10000
 - 新增 `cx-ws-*` 命名段（约 180–230 行）：`cx-ws`（z-index 65）、`cx-ws-head`、`cx-ws-titlewrap`、`cx-ws-notice`、`cx-ws-body`、`cx-ws-foot`、`cx-ws-hub-item`、`cx-ws-row`（文件/提交行）、`cx-ws-badge`、`cx-ws-stat`（+/−）、`cx-ws-tree-row`、`cx-ws-empty`、`cx-ws-error`、`cx-ws-spinner`。
 - 手机安全区：头部 `padding-top: calc((… + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1))`，底部提交栏 `env(safe-area-inset-bottom)`（与 `.cx-topbar` / `.cx-composer` 现有写法一致）。
 - 触控目标 ≥ 40px；长路径单行省略 + `title`；暗黑主题走现有变量自动适配；缩放沿用 `--cx-zoom`（不新增缩放逻辑）。
-- 桌面宽屏下 `#workspacePanel` 内部内容 `max-width: 860px; margin: 0 auto`，避免整屏拉伸（面板本身仍全屏，视觉上居中）。
+- 桌面宽屏（≥861px，且非紧凑缩放）：
+  - 会话页头部卡片、会话内容流、输入区统一到 `--cx-col-w: 1200px` 居中主列（`.cx-topbar` / `.cx-stream` / `.cx-composer-box` 左右边缘对齐；`.cx-scroll` 预留 `scrollbar-gutter: stable both-edges` 保证滚动条不破坏居中）。
+  - 工作区：hub 改为三列横向入口卡；**源代码管理（更改 Tab）/ 文件 / 提交详情为双栏** —— 左列列表（源代码管理底部含提交区 `#wsFoot`），右列 `#wsSide` 内嵌预览（点击行在右列渲染 diff / 文件预览，行选中高亮；空态提示；支持模式页签与「全屏查看」按钮；不压返回手势栈、不打开全屏 `fileViewer`）；PR Tab / 检查项 / 提交记录 / 分支为 1200px 单列居中。双栏状态由 `#workspacePanel[data-split]` / `[data-view]` + `@media (min-width: 861px)` 控制，移动端（≤860px）保持原全屏浮层式 diff 与单列布局。
+  - 双栏内嵌预览复用 `buildViewerModel()` / `renderViewerBody()` / `appendViewerTabs()`（与全屏 `fileViewer` 共用）；窗口跨 861px 断点或进出紧凑模式时 `syncWorkspaceLayoutOnResize()` 自动切换并清空选中，`syncOverlayHistoryForViewport()` 对齐移动端 history overlay 深度。
 
 ---
 
@@ -601,7 +604,7 @@ limit 1–50（默认 20），skip 0–10000
 ### 9.2 真机验收清单
 
 - 手机（局域网 + 隧道）：顶栏进入工作区首页 → 三项入口；源代码管理显示分支/已是最新/未提交 N；文件行 `+N -N`；点文件看 diff（含大文件截断）；暂存/取消暂存/全部暂存/全部取消暂存；提交（空消息/无暂存/成功）；**面板内点放弃 → 确认弹窗可见可操作**；推送/拉取（或本地 bare 模拟）；文件树展开（含 vendor/bin 与忽略标记、符号链接）；搜索文件 → 预览 → 返回；系统返回手势逐级回退（预览 → 二级页 → 首页 → 会话）；PR/检查项（已登录 `gh` 环境）与降级引导；初始空仓库（unborn）与子目录工作区场景；隧道下慢 push 超时提示「可能已成功」。
-- 桌面宽屏：面板内容居中、布局不拉伸；键盘 Esc 关闭 diff（且不一次关多层）。
+- 桌面宽屏：会话页三者宽度对齐到 1200px 居中主列；工作区 hub 三列横排、源代码管理/文件/提交详情双栏（左列表 + 右内嵌预览，点击行右侧出 diff，轮询不丢选中、不重建预览），PR/检查项/提交记录/分支 1200px 单列；窄窗口（≤860px）自动回退移动单列与全屏查看器；键盘 Esc 关闭全屏查看器（且不一次关多层）。
 - 回归：现有会话页主流程（消息、附件、文件引用预览、返回手势、主题/缩放/密度）不受影响。
 
 ### 9.3 验收门槛

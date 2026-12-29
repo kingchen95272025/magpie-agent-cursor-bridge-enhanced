@@ -275,6 +275,7 @@
     root.dataset.zoom = String(state.zoom);
     updateCompactMode();
     updateDisplayControls();
+    syncWorkspaceLayoutOnResize();
     if (!relayout) return;
     // 缩放改变后，依赖视口/视觉坐标的布局重新钳制与测量
     applySidebarWidth();
@@ -1045,7 +1046,10 @@
       noticeKind: 'info',
       noticeTimer: null,
       pollTimer: null,
-      lastSig: ''
+      lastSig: '',
+      preview: null,
+      previewSeq: 0,
+      sideSig: ''
     },
     sessionRename: null,
     attachments: new Map(),
@@ -3018,6 +3022,24 @@
     overlays.splice(index, 1);
     if (!isMobileView() || overlayClosingFromHistory) return;
     scheduleOverlayReconcile();
+  }
+
+  // 桌面端打开的浮层不写 history 深度；窗口缩到 ≤860px 跨入移动视图时，
+  // 把当前 history 条目的 overlay 深度对齐到已打开浮层数，避免之后关闭内层
+  // 查看器时 go(-n) 回退过头把工作区面板一并关掉。
+  let overlayHistoryMobile = null;
+  function syncOverlayHistoryForViewport() {
+    const mobile = isMobileView();
+    if (mobile === overlayHistoryMobile) return;
+    overlayHistoryMobile = mobile;
+    if (!mobile || !overlays.length) return;
+    try {
+      const base = history.state && typeof history.state === 'object' ? history.state : {};
+      const top = overlays[overlays.length - 1];
+      if (Number(base.cxOverlayDepth || 0) !== overlays.length) {
+        history.replaceState({...base, cxOverlay: top ? top.id : '', cxOverlayDepth: overlays.length}, '', location.href);
+      }
+    } catch { /* history is optional */ }
   }
 
   function scheduleOverlayReconcile() {
@@ -10719,53 +10741,38 @@ ${session.projectName}` : ''}`;
     trackOverlayClosed('fileViewer');
   }
 
-  function renderFileViewer() {
-    const view = state.fileViewer;
-    if (!view) return;
-    const {name, dir} = splitPath(view.path);
-    const ext = view.terminal ? 'terminal' : (pathExtension(view.path) || 'file');
-    const badge = $('fileViewerBadge');
-    if (badge) {
-      badge.textContent = view.badge ? view.badge.slice(0, 4).toUpperCase() : ext.slice(0, 4).toUpperCase();
-      badge.dataset.ext = ext;
+  function appendViewerTabs(container, view, onChange) {
+    container.textContent = '';
+    container.hidden = view.modes.length <= 1;
+    for (const mode of view.modes) {
+      const button = el('button', 'cx-file-viewer-tab', mode.label);
+      button.type = 'button';
+      button.dataset.active = mode.id === view.mode ? '1' : '0';
+      button.setAttribute('role', 'tab');
+      button.setAttribute('aria-selected', mode.id === view.mode ? 'true' : 'false');
+      button.addEventListener('click', () => {
+        view.mode = mode.id;
+        if (typeof onChange === 'function') onChange();
+      });
+      container.append(button);
     }
-    const title = $('fileViewerTitle');
-    if (title) title.textContent = view.title || name || '文件';
-    const meta = $('fileViewerMeta');
-    if (meta) meta.textContent = [view.terminal ? '' : dir, view.meta].filter(Boolean).join(' · ');
-    const tabs = $('fileViewerTabs');
-    if (tabs) {
-      tabs.textContent = '';
-      tabs.hidden = view.modes.length <= 1;
-      for (const mode of view.modes) {
-        const button = el('button', 'cx-file-viewer-tab', mode.label);
-        button.type = 'button';
-        button.dataset.active = mode.id === view.mode ? '1' : '0';
-        button.setAttribute('role', 'tab');
-        button.setAttribute('aria-selected', mode.id === view.mode ? 'true' : 'false');
-        button.addEventListener('click', () => {
-          view.mode = mode.id;
-          renderFileViewer();
-        });
-        tabs.append(button);
-      }
-    }
-    const body = $('fileViewerBody');
+  }
+
+  // 全屏查看器与工作区右列内嵌预览共用的正文渲染（body/foot 由调用方提供）
+  function renderViewerBody(body, foot, view) {
     if (!body) return;
+    const {name} = splitPath(view.path);
     body.textContent = '';
     body.classList.toggle('is-md', view.mode === 'preview');
     body.classList.toggle('is-terminal', view.mode === 'terminal');
     body.classList.toggle('is-image', view.mode === 'image');
-    const foot = $('fileViewerFoot');
     if (foot) foot.textContent = '';
     if (view.loading) {
       body.append(el('div', 'cx-empty-body', '正在读取文件…'));
-      if (foot) foot.append(el('span', '', 'Esc 关闭'));
       return;
     }
     if (view.errorText) {
       body.append(el('div', 'cx-empty-body cx-file-viewer-error', view.errorText));
-      if (foot) foot.append(el('span', '', 'Esc 关闭'));
       return;
     }
     if (view.mode === 'image') {
@@ -10847,12 +10854,33 @@ ${session.projectName}` : ''}`;
         foot.append(el('span', '', note));
       }
     }
+  }
+
+  function renderFileViewer() {
+    const view = state.fileViewer;
+    if (!view) return;
+    const {name, dir} = splitPath(view.path);
+    const ext = view.terminal ? 'terminal' : (pathExtension(view.path) || 'file');
+    const badge = $('fileViewerBadge');
+    if (badge) {
+      badge.textContent = view.badge ? view.badge.slice(0, 4).toUpperCase() : ext.slice(0, 4).toUpperCase();
+      badge.dataset.ext = ext;
+    }
+    const title = $('fileViewerTitle');
+    if (title) title.textContent = view.title || name || '文件';
+    const meta = $('fileViewerMeta');
+    if (meta) meta.textContent = [view.terminal ? '' : dir, view.meta].filter(Boolean).join(' · ');
+    const tabs = $('fileViewerTabs');
+    if (tabs) appendViewerTabs(tabs, view, renderFileViewer);
+    const body = $('fileViewerBody');
+    if (!body) return;
+    const foot = $('fileViewerFoot');
+    renderViewerBody(body, foot, view);
     if (foot) foot.append(el('span', '', 'Esc 关闭'));
   }
 
-  function openFileViewer(options) {
-    const viewer = $('fileViewer');
-    if (!viewer) return 0;
+  // 由 options 构造查看器数据模型（全屏 openFileViewer 与工作区右列内嵌预览共用）
+  function buildViewerModel(options) {
     const view = {
       path: String(options.path || ''),
       title: String(options.title || ''),
@@ -10881,11 +10909,19 @@ ${session.projectName}` : ''}`;
     if (view.diff) view.modes.push({id: 'diff', label: '变更'});
     if (view.markdown && view.sourceText !== null) view.modes.push({id: 'preview', label: '预览'});
     if (view.sourceText !== null) view.modes.push({id: 'source', label: view.markdown ? '源码' : '代码'});
-    if (!view.loading && !view.errorText && !view.modes.length) return 0;
+    if (!view.loading && !view.errorText && !view.modes.length) return null;
     const preferred = view.image ? 'image' : options.defaultMode;
     view.mode = view.modes.some((mode) => mode.id === preferred)
       ? preferred
       : (view.modes[0]?.id || '');
+    return view;
+  }
+
+  function openFileViewer(options) {
+    const viewer = $('fileViewer');
+    if (!viewer) return 0;
+    const view = buildViewerModel(options);
+    if (!view) return 0;
     view.seq = ++viewerSeq;
     state.fileViewer = view;
     renderFileViewer();
@@ -11040,6 +11076,43 @@ ${session.projectName}` : ''}`;
     return wsTopEntry().view;
   }
 
+  // 桌面端（≥861px 且非紧凑缩放）才启用工作区双栏内嵌预览；移动端保持原全屏浮层
+  function wsSplitAvailable() {
+    return !isMobileView() && !isCompactMode();
+  }
+
+  function wsViewSupportsSplit(entry) {
+    if (!entry) return false;
+    if (entry.view === 'files' || entry.view === 'commit') return true;
+    if (entry.view === 'source') return wsState().sourceTab !== 'pr';
+    return false;
+  }
+
+  function wsIsSplit(entry = wsTopEntry()) {
+    return wsSplitAvailable() && wsViewSupportsSplit(entry);
+  }
+
+  function wsClearPreview() {
+    const ws = wsState();
+    ws.preview = null;
+    ws.previewSeq += 1;
+    ws.sideSig = '';
+  }
+
+  // 视口 / 缩放变化后（跨 861px 断点或进入/退出紧凑模式）同步工作区双栏状态
+  function syncWorkspaceLayoutOnResize() {
+    const ws = wsState();
+    if (!ws.open) return;
+    const panel = $('workspacePanel');
+    if (!panel) return;
+    const split = wsIsSplit(wsTopEntry());
+    if ((panel.dataset.split === '1') !== split) {
+      if (!split) wsClearPreview();
+      ws.lastSig = '';
+      renderWorkspace();
+    }
+  }
+
   function wsResetScroll() {
     const body = $('wsBody');
     if (body) body.scrollTop = 0;
@@ -11156,6 +11229,9 @@ ${session.projectName}` : ''}`;
     ws.notice = '';
     ws.noticeKind = 'info';
     ws.lastSig = '';
+    ws.preview = null;
+    ws.previewSeq += 1;
+    ws.sideSig = '';
     const panel = $('workspacePanel');
     if (!panel) return;
     panel.hidden = false;
@@ -11189,11 +11265,20 @@ ${session.projectName}` : ''}`;
     ws.searchSeq += 1;
     ws.lastSig = '';
     const panel = $('workspacePanel');
-    if (panel) panel.hidden = true;
+    if (panel) {
+      panel.hidden = true;
+      delete panel.dataset.split;
+      delete panel.dataset.view;
+    }
     const body = $('wsBody');
     if (body) body.textContent = '';
+    const side = $('wsSide');
+    if (side) { side.hidden = true; side.textContent = ''; }
     const foot = $('wsFoot');
     if (foot) { foot.hidden = true; foot.textContent = ''; }
+    ws.preview = null;
+    ws.previewSeq += 1;
+    ws.sideSig = '';
     document.body.classList.remove('cx-ws-panel-open');
     renderWsNotice();
   }
@@ -11204,6 +11289,7 @@ ${session.projectName}` : ''}`;
     const token = `workspace:${++ws.seq}`;
     ws.stack.push({token, view, params: {...params}});
     trackOverlayOpen(token, () => workspaceBack(token));
+    wsClearPreview();
     ws.lastSig = '';
     renderWorkspace();
     wsResetScroll();
@@ -11222,6 +11308,7 @@ ${session.projectName}` : ''}`;
     if (index < 0) return;
     const removed = ws.stack.splice(index);
     for (let i = removed.length - 1; i >= 0; i -= 1) trackOverlayClosed(removed[i].token);
+    wsClearPreview();
     ws.lastSig = '';
     renderWorkspace();
     wsResetScroll();
@@ -11239,12 +11326,13 @@ ${session.projectName}` : ''}`;
     const ws = wsState();
     const top = ws.stack[ws.stack.length - 1];
     if (!top) return;
-    if (top.view === view) { ws.lastSig = ''; renderWorkspace(); wsAfterNavigate(); return; }
+    if (top.view === view) { wsClearPreview(); ws.lastSig = ''; renderWorkspace(); wsAfterNavigate(); return; }
     const target = [...ws.stack].reverse().find((entry) => entry.view === view);
     if (!target) return;
     const index = ws.stack.indexOf(target);
     const removed = ws.stack.splice(index + 1);
     for (let i = removed.length - 1; i >= 0; i -= 1) trackOverlayClosed(removed[i].token);
+    wsClearPreview();
     ws.lastSig = '';
     renderWorkspace();
     wsResetScroll();
@@ -11304,6 +11392,7 @@ ${session.projectName}` : ''}`;
       ws.status = data;
       ws.statusError = '';
       if (data.workspace) ws.workspace = data.workspace;
+      wsPrunePreview(data);
     } catch (error) {
       if (!ws.open || ws.conversationId !== conversationId || seq !== wsStatusSeq) return;
       ws.statusError = wsApiError(error);
@@ -11316,6 +11405,15 @@ ${session.projectName}` : ''}`;
     }
   }
 
+  // 选中文件经暂存/取消暂存或外部改动离开当前分区后，清空右列内嵌预览（避免展示过时 diff）
+  function wsPrunePreview(status) {
+    const ws = wsState();
+    const pv = ws.preview;
+    if (!pv || pv.kind !== 'diff' || !status?.files || pv.scope === 'commit') return;
+    const pool = pv.scope === 'staged' ? status.files.staged : status.files.unstaged;
+    if (Array.isArray(pool) && !pool.some((item) => item.path === pv.path)) wsClearPreview();
+  }
+
   async function wsRunAction(action, fn, {successMessage = ''} = {}) {
     const ws = wsState();
     if (ws.busy) return null;
@@ -11325,6 +11423,7 @@ ${session.projectName}` : ''}`;
     try {
       const result = await fn();
       if (result?.status) ws.status = result.status;
+      wsPrunePreview(result?.status);
       ws.busy = '';
       if (successMessage) setWsNotice(successMessage, 'info');
       ws.lastSig = '';
@@ -11342,12 +11441,13 @@ ${session.projectName}` : ''}`;
 
   function wsViewSignature(entry) {
     const ws = wsState();
-    const base = `${entry.token}|${entry.view}|${ws.busy}|`;
+    const split = wsIsSplit(entry) ? 's' : 'n';
+    const base = `${entry.token}|${entry.view}|${ws.busy}|${split}|`;
     if (entry.view === 'hub') {
       return base + JSON.stringify({status: ws.status ? {repo: ws.status.repo, totals: ws.status.totals} : null, err: ws.statusError, loading: ws.statusLoading, pr: ws.pr ? {available: ws.pr.available, number: ws.pr.pr?.number || 0, state: ws.pr.pr?.checks?.state || ''} : null});
     }
     if (entry.view === 'source') {
-      return base + `${ws.sourceTab}|${JSON.stringify(ws.status)}|${ws.statusError}|${ws.statusLoading}|${ws.prLoading ? 1 : 0}|${ws.pr ? JSON.stringify({a: ws.pr.available, r: ws.pr.reason, n: ws.pr.pr?.number || 0, s: ws.pr.pr?.checks?.state || '', e: ws.pr.message || ''}) : ''}`;
+      return base + `${ws.sourceTab}|${JSON.stringify(ws.status)}|${ws.statusError}|${ws.statusLoading}|${ws.prLoading ? 1 : 0}|${ws.pr ? JSON.stringify({a: ws.pr.available, r: ws.pr.reason, n: ws.pr.pr?.number || 0, s: ws.pr.pr?.checks?.state || '', e: ws.pr.message || ''}) : ''}|${ws.preview?.key || ''}`;
     }
     if (entry.view === 'files') {
       const treeState = [...ws.tree.entries()].map(([dir, node]) => [dir, Boolean(node.loading), node.error || '', node.entries.length]);
@@ -11358,12 +11458,13 @@ ${session.projectName}` : ''}`;
         sl: ws.search.loading,
         se: ws.search.error,
         sr: (ws.search.results || []).map((item) => item.path),
-        sm: ws.status ? ws.status.files : null
+        sm: ws.status ? ws.status.files : null,
+        pv: ws.preview?.key || ''
       });
     }
     if (entry.view === 'checks') return base + JSON.stringify(ws.pr) + ws.prError + ws.prLoading;
     if (entry.view === 'commits') return base + JSON.stringify(ws.commits) + ws.commitsError + ws.commitsLoading;
-    if (entry.view === 'commit') return base + JSON.stringify(ws.commitDetail) + ws.commitDetailError + ws.commitDetailLoading;
+    if (entry.view === 'commit') return base + JSON.stringify(ws.commitDetail) + ws.commitDetailError + ws.commitDetailLoading + (ws.preview?.key || '');
     if (entry.view === 'branches') return base + JSON.stringify(ws.branches) + ws.branchesError + ws.branchesLoading;
     return base;
   }
@@ -11413,8 +11514,15 @@ ${session.projectName}` : ''}`;
     if (!ws.open) return;
     const entry = wsTopEntry();
     const view = entry.view;
+    const split = wsIsSplit(entry);
+    const panel = $('workspacePanel');
+    if (!split && ws.preview) wsClearPreview();
+    if (panel) {
+      panel.dataset.view = view;
+      panel.dataset.split = split ? '1' : '0';
+    }
     const sig = wsViewSignature(entry);
-    if (sig === ws.lastSig) { updateWsHeader(entry); return; }
+    if (sig === ws.lastSig) { updateWsHeader(entry); renderWsSide(); return; }
     ws.lastSig = sig;
     updateWsHeader(entry);
     renderWsNotice();
@@ -11447,6 +11555,91 @@ ${session.projectName}` : ''}`;
       }
     }
     body.scrollTop = scrollTop;
+    renderWsSide();
+  }
+
+  // 桌面端工作区右列：内嵌文件/差异预览（无选中时显示空态提示）
+  function wsSideEmpty(kind) {
+    const copy = kind === 'files'
+      ? {icon: 'file', title: '选择文件查看预览', desc: '点击左侧文件在右侧预览内容'}
+      : kind === 'commit'
+        ? {icon: 'check', title: '选择文件查看提交差异', desc: '点击左侧文件在右侧查看该提交的改动'}
+        : {icon: 'branch', title: '选择文件查看差异', desc: '点击左侧文件在右侧查看改动'};
+    const empty = el('div', 'cx-ws-side-empty');
+    const icon = el('span', 'cx-ws-side-empty-icon');
+    icon.append(svgIcon(copy.icon));
+    empty.append(icon, el('strong', 'cx-ws-side-empty-title', copy.title), el('span', 'cx-ws-side-empty-desc', copy.desc));
+    return empty;
+  }
+
+  function openPreviewFullscreen(preview) {
+    if (!preview?.view) return;
+    const view = preview.view;
+    openFileViewer({
+      path: view.path,
+      title: view.title,
+      meta: view.meta,
+      markdown: view.markdown,
+      sourceText: view.sourceText === null ? null : view.sourceText,
+      sourceNote: view.sourceNote,
+      lineStart: view.lineStart,
+      focusLine: view.focusLine,
+      diff: view.diff,
+      rowCap: view.rowCap,
+      terminal: view.terminal,
+      defaultMode: view.mode
+    });
+  }
+
+  function renderWsSide({force = false} = {}) {
+    const side = $('wsSide');
+    if (!side) return;
+    const ws = wsState();
+    const panel = $('workspacePanel');
+    if (!ws.open || panel?.dataset.split !== '1') {
+      side.hidden = true;
+      ws.sideSig = '';
+      return;
+    }
+    side.hidden = false;
+    const preview = ws.preview;
+    const sig = preview
+      ? `${preview.key}|${preview.loading ? 1 : 0}|${preview.errorText || ''}|${preview.view ? 1 : 0}|${preview.view?.mode || ''}`
+      : 'empty';
+    if (!force && sig === ws.sideSig) return;
+    ws.sideSig = sig;
+    side.textContent = '';
+    if (!preview) {
+      side.append(wsSideEmpty(wsTopView()));
+      return;
+    }
+    const head = el('header', 'cx-ws-side-head');
+    const titlewrap = el('div', 'cx-ws-side-titlewrap');
+    titlewrap.append(el('strong', 'cx-ws-side-title', preview.title || '预览'));
+    if (preview.meta) titlewrap.append(el('span', 'cx-ws-side-meta', preview.meta));
+    head.append(titlewrap);
+    const tools = el('div', 'cx-ws-side-tools');
+    if (preview.view) {
+      const tabs = el('div', 'cx-file-viewer-tabs');
+      appendViewerTabs(tabs, preview.view, () => renderWsSide({force: true}));
+      tools.append(tabs);
+      if (!preview.loading) {
+        const expand = el('button', 'cx-icon-btn cx-ws-side-expand');
+        expand.type = 'button';
+        expand.title = '全屏查看';
+        expand.setAttribute('aria-label', '全屏查看');
+        expand.append(svgIcon('expand'));
+        expand.addEventListener('click', () => openPreviewFullscreen(ws.preview));
+        tools.append(expand);
+      }
+    }
+    if (tools.childNodes.length) head.append(tools);
+    side.append(head);
+    const body = el('div', 'cx-file-viewer-body cx-ws-side-body');
+    if (preview.view) renderViewerBody(body, null, preview.view);
+    else if (preview.loading) body.append(el('div', 'cx-empty-body', '正在读取…'));
+    else if (preview.errorText) body.append(el('div', 'cx-empty-body cx-file-viewer-error', preview.errorText));
+    side.append(body);
   }
 
   function refreshCurrentWorkspaceView() {
@@ -11579,6 +11772,8 @@ ${session.projectName}` : ''}`;
     const ws = wsState();
     const disabled = Boolean(entry.unsupported) || conflicted || scope === 'commit';
     const row = el('div', `cx-ws-row${conflicted ? ' is-conflict' : ''}${entry.unsupported ? ' is-disabled' : ''}`);
+    const rowScope = scope === 'unstaged' && entry.untracked ? 'untracked' : scope;
+    if (ws.preview && ws.preview.key === wsDiffPreviewKey(entry, rowScope)) row.classList.add('is-selected');
     const glyph = el('span', 'cx-ws-glyph', entry.status || 'M');
     glyph.dataset.status = entry.status || '';
     row.append(glyph);
@@ -11601,7 +11796,7 @@ ${session.projectName}` : ''}`;
     } else if (scope === 'commit') {
       if (!entry.unsupported) {
         row.classList.add('is-tap');
-        row.addEventListener('click', () => openWorkspaceDiff({path: entry.path, origPath: entry.origPath, commit: entry.commit}, 'commit'));
+        row.addEventListener('click', () => wsOpenDiffTarget({path: entry.path, origPath: entry.origPath, commit: entry.commit}, 'commit'));
       }
     } else if (!entry.unsupported && scope === 'unstaged') {
       const stageBtn = el('button', 'cx-ws-row-btn');
@@ -11623,7 +11818,7 @@ ${session.projectName}` : ''}`;
         actions.append(discardBtn);
       }
       row.classList.add('is-tap');
-      row.addEventListener('click', () => openWorkspaceDiff(entry, entry.untracked ? 'untracked' : 'unstaged'));
+      row.addEventListener('click', () => wsOpenDiffTarget(entry, rowScope));
     } else if (!entry.unsupported && scope === 'staged') {
       const unstageBtn = el('button', 'cx-ws-row-btn');
       unstageBtn.type = 'button';
@@ -11634,12 +11829,50 @@ ${session.projectName}` : ''}`;
       unstageBtn.addEventListener('click', (event) => { event.stopPropagation(); wsUnstagePath(entry); });
       actions.append(unstageBtn);
       row.classList.add('is-tap');
-      row.addEventListener('click', () => openWorkspaceDiff(entry, 'staged'));
+      row.addEventListener('click', () => wsOpenDiffTarget(entry, 'staged'));
     } else if (disabled) {
       row.classList.add('is-disabled');
     }
     if (actions.childNodes.length) row.append(actions);
     return row;
+  }
+
+  function wsDiffPreviewKey(entry, scope) {
+    return scope === 'commit' ? `commit:${entry.commit || ''}:${entry.path}` : `${scope}:${entry.path}`;
+  }
+
+  // 桌面端双栏可用时在右列内嵌展示，否则沿用全屏查看器（移动端行为不变）
+  function wsOpenDiffTarget(entry, scope) {
+    if (wsIsSplit()) openWorkspaceDiffInSide(entry, scope);
+    else openWorkspaceDiff(entry, scope);
+  }
+
+  async function fetchWorkspaceDiff(entry, scope) {
+    const ws = wsState();
+    const params = new URLSearchParams({conversation: ws.conversationId, path: entry.path, scope});
+    if (entry.origPath) params.set('origPath', entry.origPath);
+    if (entry.commit) params.set('commit', entry.commit);
+    return wsFetch(`api/execution/git/diff?${params.toString()}`);
+  }
+
+  function workspaceDiffViewerOptions(data, entry) {
+    const diff = viewerDiff(data.before || '', data.after || '', entry.path, data.note || '');
+    const stats = diffStats(diff.rows);
+    const metaParts = [`+${countText(stats.added)} -${countText(stats.removed)}`];
+    if (data.scope === 'staged') metaParts.unshift('已暂存');
+    if (data.scope === 'commit') metaParts.unshift('提交变更');
+    const resolvedPath = String(data.path || entry.path);
+    const title = data.origPath ? `${splitPath(data.origPath).name} → ${splitPath(resolvedPath).name}` : splitPath(resolvedPath).name;
+    const svgSource = isSvgPath(resolvedPath) && data.after ? String(data.after) : null;
+    return {
+      path: resolvedPath,
+      title,
+      meta: metaParts.join(' · '),
+      diff,
+      sourceText: svgSource,
+      rowCap: WS_DIFF_ROW_CAP,
+      defaultMode: 'diff'
+    };
   }
 
   async function openWorkspaceDiff(entry, scope) {
@@ -11649,36 +11882,53 @@ ${session.projectName}` : ''}`;
     const seq = openFileViewer({path: entry.path, title: name, meta: '读取差异…', loading: true});
     if (!seq) return;
     try {
-      const params = new URLSearchParams({conversation: ws.conversationId, path: entry.path, scope});
-      if (entry.origPath) params.set('origPath', entry.origPath);
-      if (entry.commit) params.set('commit', entry.commit);
-      const data = await wsFetch(`api/execution/git/diff?${params.toString()}`);
+      const data = await fetchWorkspaceDiff(entry, scope);
       if (!state.fileViewer || state.fileViewer.seq !== seq) return;
       if (data.binary) {
         openFileViewer({path: entry.path, title: name, meta: '二进制文件', errorText: '二进制文件，不支持文本差异'});
         return;
       }
-      const diff = viewerDiff(data.before || '', data.after || '', entry.path, data.note || '');
-      const stats = diffStats(diff.rows);
-      const metaParts = [`+${countText(stats.added)} -${countText(stats.removed)}`];
-      if (data.scope === 'staged') metaParts.unshift('已暂存');
-      if (data.scope === 'commit') metaParts.unshift('提交变更');
-      const resolvedPath = String(data.path || entry.path);
-      const title = data.origPath ? `${splitPath(data.origPath).name} → ${splitPath(resolvedPath).name}` : splitPath(resolvedPath).name;
-      const svgSource = isSvgPath(resolvedPath) && data.after ? String(data.after) : null;
-      openFileViewer({
-        path: resolvedPath,
-        title,
-        meta: metaParts.join(' · '),
-        diff,
-        sourceText: svgSource,
-        rowCap: WS_DIFF_ROW_CAP,
-        defaultMode: 'diff'
-      });
+      openFileViewer(workspaceDiffViewerOptions(data, entry));
     } catch (error) {
       if (!state.fileViewer || state.fileViewer.seq !== seq) return;
       openFileViewer({path: entry.path, title: name, errorText: `无法读取差异：${error?.message || error}`});
     }
+  }
+
+  async function openWorkspaceDiffInSide(entry, scope) {
+    const ws = wsState();
+    if (!entry?.path || !ws.conversationId) return;
+    const {name} = splitPath(entry.path);
+    const seq = ++ws.previewSeq;
+    ws.preview = {
+      kind: 'diff',
+      key: wsDiffPreviewKey(entry, scope),
+      path: entry.path,
+      scope,
+      loading: true,
+      errorText: '',
+      view: null,
+      title: name,
+      meta: '读取差异…'
+    };
+    ws.lastSig = '';
+    renderWorkspace();
+    try {
+      const data = await fetchWorkspaceDiff(entry, scope);
+      if (!ws.open || ws.previewSeq !== seq || !ws.preview) return;
+      if (data.binary) {
+        ws.preview = {...ws.preview, loading: false, meta: '二进制文件', errorText: '二进制文件，不支持文本差异'};
+      } else {
+        const options = workspaceDiffViewerOptions(data, entry);
+        const view = buildViewerModel(options);
+        if (!view) throw new Error('无法渲染差异');
+        ws.preview = {...ws.preview, loading: false, view, title: options.title || name, meta: options.meta};
+      }
+    } catch (error) {
+      if (!ws.open || ws.previewSeq !== seq || !ws.preview) return;
+      ws.preview = {...ws.preview, loading: false, meta: '', errorText: `无法读取差异：${error?.message || error}`};
+    }
+    if (ws.open && ws.previewSeq === seq) renderWsSide();
   }
 
   function renderWsSource(container) {
@@ -11727,6 +11977,7 @@ ${session.projectName}` : ''}`;
       button.addEventListener('click', () => {
         if (ws.sourceTab === id) return;
         ws.sourceTab = id;
+        wsClearPreview();
         ws.lastSig = '';
         renderWorkspace();
         if (id === 'pr') loadWsPr();
@@ -12118,6 +12369,7 @@ ${session.projectName}` : ''}`;
       const row = el('div', 'cx-ws-tree-row');
       if (entry.type === 'symlink') row.classList.add('is-static');
       if (entry.ignored) row.classList.add('is-ignored');
+      if (ws.preview && ws.preview.kind === 'file' && ws.preview.path === entry.path) row.classList.add('is-selected');
       row.style.paddingLeft = `${10 + depth * 16}px`;
       const chev = el('span', 'cx-ws-tree-chevron');
       if (entry.type === 'dir') {
@@ -12140,7 +12392,7 @@ ${session.projectName}` : ''}`;
       if (entry.type === 'dir') {
         row.addEventListener('click', () => wsToggleDir(entry.path));
       } else if (entry.type === 'file') {
-        row.addEventListener('click', () => openWorkspacePreview(entry.path));
+        row.addEventListener('click', () => wsOpenPreviewTarget(entry.path));
       }
       container.append(row);
       if (entry.type === 'dir' && ws.expanded.has(entry.path)) {
@@ -12152,6 +12404,8 @@ ${session.projectName}` : ''}`;
   function wsSearchRow(item) {
     const {name, dir} = splitPath(item.path);
     const row = el('div', 'cx-ws-tree-row');
+    const wsPv = wsState().preview;
+    if (wsPv && wsPv.kind === 'file' && wsPv.path === item.path) row.classList.add('is-selected');
     const icon = el('span', 'cx-ws-tree-icon');
     icon.append(svgIcon(item.type === 'dir' ? 'folder' : 'file'));
     const copy = el('div', 'cx-ws-row-copy');
@@ -12165,7 +12419,7 @@ ${session.projectName}` : ''}`;
       badge.dataset.status = letter;
       row.append(badge);
     }
-    if (item.type === 'file') row.addEventListener('click', () => openWorkspacePreview(item.path));
+    if (item.type === 'file') row.addEventListener('click', () => wsOpenPreviewTarget(item.path));
     else row.classList.add('is-static');
     return row;
   }
@@ -12253,6 +12507,27 @@ ${session.projectName}` : ''}`;
     if (ws.open && wsTopView() === 'files') renderWsFilesList();
   }
 
+  function wsOpenPreviewTarget(filePath) {
+    if (wsIsSplit()) openWorkspacePreviewInSide(filePath);
+    else openWorkspacePreview(filePath);
+  }
+
+  function workspaceFileViewerOptions(data, filePath) {
+    const resolvedPath = String(data.path || filePath);
+    const markdown = isMarkdownPath(resolvedPath);
+    const lineCount = Math.max(0, Number(data.lines) || 0);
+    const meta = [`${countText(lineCount)} 行`, data.truncated ? '已截断' : ''].filter(Boolean).join(' · ');
+    return {
+      path: resolvedPath,
+      title: splitPath(resolvedPath).name,
+      meta,
+      markdown,
+      sourceText: String(data.text ?? ''),
+      sourceNote: data.truncated ? '文件较大：已截断显示' : '',
+      defaultMode: markdown ? 'preview' : 'source'
+    };
+  }
+
   async function openWorkspacePreview(filePath) {
     const ws = wsState();
     if (!filePath || !ws.conversationId) return;
@@ -12263,23 +12538,45 @@ ${session.projectName}` : ''}`;
       const {response, data} = await fetchFilePreview(ws.conversationId, filePath);
       if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
       if (!state.fileViewer || state.fileViewer.seq !== seq) return;
-      const resolvedPath = String(data.path || filePath);
-      const markdown = isMarkdownPath(resolvedPath);
-      const lineCount = Math.max(0, Number(data.lines) || 0);
-      const meta = [`${countText(lineCount)} 行`, data.truncated ? '已截断' : ''].filter(Boolean).join(' · ');
-      openFileViewer({
-        path: resolvedPath,
-        title: splitPath(resolvedPath).name,
-        meta,
-        markdown,
-        sourceText: String(data.text ?? ''),
-        sourceNote: data.truncated ? '文件较大：已截断显示' : '',
-        defaultMode: markdown ? 'preview' : 'source'
-      });
+      openFileViewer(workspaceFileViewerOptions(data, filePath));
     } catch (error) {
       if (!state.fileViewer || state.fileViewer.seq !== seq) return;
       openFileViewer({path: filePath, title: name, errorText: `无法预览文件：${String(error?.message || error)}`});
     }
+  }
+
+  async function openWorkspacePreviewInSide(filePath) {
+    const ws = wsState();
+    if (!filePath || !ws.conversationId) return;
+    const {name} = splitPath(filePath);
+    const seq = ++ws.previewSeq;
+    ws.preview = {
+      kind: 'file',
+      key: `file:${filePath}`,
+      path: filePath,
+      scope: 'file',
+      loading: true,
+      errorText: '',
+      view: null,
+      title: name,
+      meta: '读取中…'
+    };
+    ws.lastSig = '';
+    renderWorkspace();
+    try {
+      const {response, data} = await fetchFilePreview(ws.conversationId, filePath);
+      if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+      if (!ws.open || ws.previewSeq !== seq || !ws.preview) return;
+      const options = workspaceFileViewerOptions(data, filePath);
+      const view = buildViewerModel(options);
+      if (!view) throw new Error('无法渲染文件');
+      const meta = [splitPath(options.path).dir, options.meta].filter(Boolean).join(' · ');
+      ws.preview = {...ws.preview, loading: false, view, title: options.title, meta};
+    } catch (error) {
+      if (!ws.open || ws.previewSeq !== seq || !ws.preview) return;
+      ws.preview = {...ws.preview, loading: false, meta: '', errorText: `无法预览文件：${String(error?.message || error)}`};
+    }
+    if (ws.open && ws.previewSeq === seq) renderWsSide();
   }
 
   // ----- commits / commit detail / branches -----
@@ -14452,6 +14749,104 @@ ${session.projectName}` : ''}`;
     }
   }
 
+  // ---------- 移动端下拉手势：轻拉加载更早、拉远松开刷新 ----------
+  // 仅会话详情页（pane=detail）、已在页面顶部且无浮层时接管下拉：
+  // 轻拉达到 PULL_OLDER_PX 自动触发「加载更早」，拉到 PULL_RELOAD_PX 松开刷新整页；
+  // 浏览器原生下拉刷新由 CSS overscroll-behavior-y: contain 屏蔽，避免轻拉误刷新。
+  const PULL_OLDER_PX = 56;
+  const PULL_RELOAD_PX = 200;
+  const pullUi = {active: false, startX: 0, startY: 0, olderTriggered: false, reloadArmed: false};
+
+  function pullOlderAvailable() {
+    const id = state.activeUiId || state.activeConversationId || state.conversation;
+    const entry = id ? state.caches.conversations.get(id) : null;
+    return Boolean(entry && entry.trace && entry.window?.hasMore && !entry.olderLoading);
+  }
+
+  function showPullHint(text, tone = 'older') {
+    const hint = $('pullHint');
+    if (!hint) return;
+    if (hint.textContent !== text) hint.textContent = text;
+    if (hint.dataset.state !== tone) hint.dataset.state = tone;
+    if (hint.hidden) hint.hidden = false;
+  }
+
+  function hidePullHint() {
+    const hint = $('pullHint');
+    if (!hint || hint.hidden) return;
+    hint.hidden = true;
+    hint.textContent = '';
+    delete hint.dataset.state;
+  }
+
+  function resetPullGesture() {
+    pullUi.active = false;
+    pullUi.olderTriggered = false;
+    pullUi.reloadArmed = false;
+  }
+
+  function pullGestureAllowed(event) {
+    if (!isMobileView()) return false;
+    if (state.pane !== 'detail') return false;
+    if (overlays.length) return false;
+    const target = event.target;
+    if (target && typeof target.closest === 'function'
+      && target.closest('.cx-composer, .cx-modal, .cx-attach-sheet, .cx-fullscreen, input, textarea, select')) return false;
+    return scrollView().top() <= 0;
+  }
+
+  function setupPullGestures() {
+    document.addEventListener('touchstart', (event) => {
+      resetPullGesture();
+      if (!event.touches || event.touches.length !== 1) return;
+      if (!pullGestureAllowed(event)) return;
+      const touch = event.touches[0];
+      pullUi.active = true;
+      pullUi.startX = touch.clientX;
+      pullUi.startY = touch.clientY;
+    }, {passive: true, capture: true});
+
+    document.addEventListener('touchmove', (event) => {
+      if (!pullUi.active) return;
+      if (!event.touches || event.touches.length !== 1) { resetPullGesture(); hidePullHint(); return; }
+      const touch = event.touches[0];
+      const dx = touch.clientX - pullUi.startX;
+      const dy = touch.clientY - pullUi.startY;
+      if (dy <= 0) {
+        // 向上滑或横向滑：放弃本次下拉，交还正常滚动
+        if (dy < 0 || Math.abs(dx) > Math.abs(dy)) { resetPullGesture(); hidePullHint(); }
+        return;
+      }
+      if (Math.abs(dx) > Math.abs(dy) * 1.2) { resetPullGesture(); hidePullHint(); return; }
+      if (event.cancelable) event.preventDefault();
+      if (dy >= PULL_RELOAD_PX) {
+        pullUi.reloadArmed = true;
+        showPullHint('松开刷新页面', 'reload');
+        return;
+      }
+      pullUi.reloadArmed = false;
+      if (dy >= PULL_OLDER_PX) {
+        if (!pullUi.olderTriggered) {
+          pullUi.olderTriggered = true;
+          if (pullOlderAvailable()) loadOlder({auto: false});
+        }
+        showPullHint('继续下拉松开刷新页面', 'older');
+        return;
+      }
+      showPullHint(pullOlderAvailable() ? '下拉加载更早内容' : '继续下拉松开刷新页面', 'older');
+    }, {passive: false, capture: true});
+
+    const finishPull = (event) => {
+      if (!pullUi.active) return;
+      const shouldReload = pullUi.reloadArmed && event.type === 'touchend';
+      resetPullGesture();
+      hidePullHint();
+      if (shouldReload) location.reload();
+    };
+    document.addEventListener('touchend', finishPull, {passive: true, capture: true});
+    document.addEventListener('touchcancel', finishPull, {passive: true, capture: true});
+  }
+
   // ---------- wiring ----------
   function wire() {
     setupSelectPickers();
@@ -14654,6 +15049,7 @@ ${session.projectName}` : ''}`;
       button.addEventListener('click', () => setConversationDensity(button.dataset.density, {sync: true}));
     }
     setupPinchZoom();
+    setupPullGestures();
     $('sidebarLogout')?.addEventListener('click', logoutConnection);
     $('logoutBtn')?.addEventListener('click', logoutConnection);
     try { localStorage.removeItem(LEGACY_JUMP_POSITION_STORAGE); } catch { /* storage is optional */ }
@@ -15126,6 +15522,8 @@ ${session.projectName}` : ''}`;
       applyJumpPosition();
       syncComposerOffset();
       scheduleJump();
+      syncWorkspaceLayoutOnResize();
+      syncOverlayHistoryForViewport();
     });
   }
 
