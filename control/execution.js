@@ -1448,6 +1448,120 @@ export async function conversationExists(dbPath, conversationId) {
   return rows.length > 0;
 }
 
+// ---------- voice chat: cross-conversation message search ----------
+// Read-only LIKE scan over the written chat (user runtime queries + assistant
+// answers) used by the Voice Chat `search_conversations` tool. Keeps the
+// excerpt tight: hits say where/when/who plus the words around the match.
+function searchMessageTextExpr() {
+  return "CASE WHEN json_valid(m.payload_json) THEN COALESCE(json_extract(m.payload_json,'$.content.parts[0].text'), json_extract(m.payload_json,'$.content.text'), '') ELSE '' END";
+}
+
+function searchExcerptAround(text, terms, width = 160) {
+  const source = String(text || '').replace(/\r\n/g, '\n').trim();
+  const lower = source.toLowerCase();
+  let index = -1;
+  for (const term of terms) {
+    const at = lower.indexOf(String(term || '').toLowerCase());
+    if (at >= 0 && (index < 0 || at < index)) index = at;
+  }
+  if (index < 0) return source.length > width * 2 ? `${source.slice(0, width * 2)}…` : source;
+  const start = Math.max(0, index - width);
+  const end = Math.min(source.length, index + width * 2);
+  return `${start > 0 ? '…' : ''}${source.slice(start, end).trim()}${end < source.length ? '…' : ''}`;
+}
+
+function searchLocalStamp(ms) {
+  const value = Number(ms) || 0;
+  if (!value) return '';
+  const d = new Date(value);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export async function searchExecutionMessages(dbPath, {sessionId = '', query: rawQuery = '', scope = 'everything', id = '', from = '', to = ''} = {}) {
+  if (!fs.existsSync(dbPath)) return {hits: []};
+  const current = validConversationId(sessionId) ? String(sessionId) : '';
+  const q = String(rawQuery || '').trim();
+  const messageId = String(id || '').trim();
+  if (!q && !messageId) return {hits: []};
+  const scopeValue = ['this-chat', 'earlier', 'everything'].includes(scope) ? scope : 'everything';
+  const textExpr = searchMessageTextExpr();
+  const where = [
+    "m.role IN ('user','assistant')",
+    "COALESCE(m.origin,'') <> 'prompt'",
+    "json_valid(m.payload_json)",
+    `${textExpr} <> ''`
+  ];
+  const dayMs = (value, endOfDay) => {
+    const clean = String(value || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) return null;
+    const ms = Date.parse(`${clean}T00:00:00`);
+    if (!Number.isFinite(ms)) return null;
+    return endOfDay ? ms + 24 * 60 * 60 * 1000 - 1 : ms;
+  };
+  const fromMs = dayMs(from, false);
+  const toMs = dayMs(to, true);
+  if (fromMs !== null) where.push(`m.created_at_ms >= ${fromMs}`);
+  if (toMs !== null) where.push(`m.created_at_ms <= ${toMs}`);
+  if (scopeValue === 'this-chat') {
+    if (!current) return {hits: []};
+    where.push(`m.conversation_id = ${quoteText(current)}`);
+  } else if (scopeValue === 'earlier' && current) {
+    where.push(`m.conversation_id <> ${quoteText(current)}`);
+  }
+  const terms = q.split(/\s+/).filter(Boolean).slice(0, 5);
+  if (messageId) {
+    where.push(`m.message_id = ${quoteText(messageId)}`);
+  } else {
+    for (const term of terms) {
+      const escaped = term.replace(/[\\%_]/g, (char) => `\\${char}`);
+      where.push(`${textExpr} LIKE ${quoteText(`%${escaped}%`)} ESCAPE '\\'`);
+    }
+  }
+  let rows = [];
+  try {
+    rows = await query(dbPath, `SELECT m.conversation_id, m.message_id, m.role, m.created_at_ms,
+        substr(${textExpr}, 1, 2000) AS text_raw, length(${textExpr}) AS text_length
+      FROM messages m
+      WHERE ${where.join(' AND ')}
+      ORDER BY m.created_at_ms DESC, m.message_id DESC
+      LIMIT 200;`);
+  } catch {
+    return {hits: []};
+  }
+  const lowerTerms = terms.map((term) => term.toLowerCase());
+  const ranked = rows.map((row) => {
+    const text = String(row.text_raw || '');
+    const lower = text.toLowerCase();
+    let score = 0;
+    for (const term of lowerTerms) if (term && lower.includes(term)) score += 1;
+    return {row, text, score};
+  }).sort((a, b) => b.score - a.score || (Number(b.row.created_at_ms) || 0) - (Number(a.row.created_at_ms) || 0)).slice(0, 6);
+  const hits = [];
+  const titleCache = new Map();
+  for (const item of ranked) {
+    const conversationId = String(item.row.conversation_id || '');
+    let title = titleCache.get(conversationId);
+    if (title === undefined) {
+      try { title = await readConversationTitle(dbPath, conversationId); } catch { title = ''; }
+      titleCache.set(conversationId, title || '');
+    }
+    const at = Number(item.row.created_at_ms) || 0;
+    const excerpt = messageId ? searchExcerptAround(item.text, terms, 800) : searchExcerptAround(item.text, terms, 160);
+    hits.push({
+      id: String(item.row.message_id || ''),
+      conversationId,
+      title: title || '',
+      role: String(item.row.role || ''),
+      at,
+      when: searchLocalStamp(at),
+      text: excerpt,
+      truncated: (Number(item.row.text_length) || item.text.length) > excerpt.length
+    });
+  }
+  return {hits, query: q, scope: scopeValue};
+}
+
 // ---------- P1: lightweight trace, window slicing, on-demand call details ----------
 const LIGHT_TEXT_KEEP = 2048;
 const WINDOW_DEFAULT_ROUNDS = 24;
@@ -1506,7 +1620,7 @@ function lcsDiffRows(oldLines, newLines, oldOffset = 0, newOffset = 0) {
   return rows;
 }
 
-function computeDiffRows(oldText, newText) {
+export function computeDiffRows(oldText, newText) {
   const oldLines = splitDiffLines(oldText);
   const newLines = splitDiffLines(newText);
   let prefix = 0;

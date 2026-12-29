@@ -29,9 +29,12 @@ import {
   traceCallDetail,
   validStepId,
   executionEtag,
-  deleteExecutionConversations
+  deleteExecutionConversations,
+  searchExecutionMessages,
+  computeDiffRows
 } from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
+import {createExecutionVoice, VOICE_MAX_PCM_BYTES} from './execution-voice.js';
 import {createAgentHostControl, createAgentHostKeepalive, AGENT_MODES} from './agent-host.js';
 import {
   UPLOADS_DIR_NAME,
@@ -108,10 +111,11 @@ const ASSETS = new Map([
 ]);
 // System-bar / splash colors per page theme. Mirrored by THEME_BAR_COLORS /
 // THEME_NAV_COLORS in execution-ui.js so server-rendered HTML + manifest and
-// runtime meta updates always agree (light: white glass header, dark: dark glass).
+// runtime meta updates always agree — both match the page canvas (--bg) so the
+// system bars and every page share one seamless surface (#F5F5F5 / #101217).
 const PWA_THEME = Object.freeze({
-  light: {themeColor: '#FFFFFF', backgroundColor: '#F1F4F9', navColor: '#FFFFFF'},
-  dark: {themeColor: '#191C24', backgroundColor: '#101217', navColor: '#101217'}
+  light: {themeColor: '#F5F5F5', backgroundColor: '#F5F5F5', navColor: '#F5F5F5'},
+  dark: {themeColor: '#101217', backgroundColor: '#101217', navColor: '#101217'}
 });
 
 function normalizeHostname(value) {
@@ -591,6 +595,33 @@ function readJsonBody(req, limit = 512 * 1024) {
   });
 }
 
+function readRawBody(req, limit = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    // Reject over-sized uploads before reading: destroying the socket mid-body
+    // would surface as a network error ("Failed to fetch") instead of a 413.
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > limit) {
+      reject(new Error('请求体过大'));
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    req.on('data', (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        settled = true;
+        reject(new Error('请求体过大'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => { if (!settled) resolve(Buffer.concat(chunks)); });
+    req.on('error', (error) => { if (!settled) { settled = true; reject(error); } });
+  });
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -692,7 +723,8 @@ export function createExecutionServer({
   streamMaxPerClient = 6,
   streamMaxGlobal = 64,
   streamBacklogLimitBytes = 256 * 1024,
-  streamBacklogMaxMs = 10000
+  streamBacklogMaxMs = 10000,
+  voice = null
 } = {}) {
   const homeDir = home || process.env.CURSOR_BRIDGE_HOME || os.homedir();
   const root = platform.current.paths(homeDir).config;
@@ -701,6 +733,476 @@ export function createExecutionServer({
   const files = {database, databaseWal: `${database}-wal`, databaseShm: `${database}-shm`};
   const settingsStore = createExecutionUiSettingsStore({root, now});
   const control = agentHost || createAgentHostControl({home: homeDir, log});
+  // Voice Input / Voice Chat for the remote page (docs/remote-voice-design.md).
+  // Routes reuse the /api/ auth guard; credentials stay inside this service.
+  // 语音任务发送：已有会话直接发送；首页没有会话时按所选工作目录自动创建新会话，
+  // 后续同一通话的 send_task 复用这个新会话。
+  async function voiceSendTask(sessionId, request, workspace) {
+    let target = String(sessionId || '').trim();
+    const targetWorkspace = String(workspace || '').trim();
+    let modelId = '';
+    let parameters = [];
+    if (!target) {
+      if (!targetWorkspace || !path.isAbsolute(targetWorkspace)) throw new Error('未选择工作目录');
+      try {
+        if (!fs.statSync(targetWorkspace).isDirectory()) throw new Error('not a directory');
+      } catch {
+        throw new Error(`工作区目录不存在：${targetWorkspace}`);
+      }
+      let listed = null;
+      try { listed = await control.options({workspace: targetWorkspace}); } catch { listed = null; }
+      const models = listed?.models || [];
+      const model = models.find((item) => item.id === listed?.defaultModelId) || models[0] || null;
+      if (model) {
+        modelId = model.id;
+        parameters = resolveModelParameters(model, []);
+      }
+      const created = await control.createSession({workspace: targetWorkspace});
+      target = String(created?.sessionId || '').trim();
+      if (!target) throw new Error('创建新会话失败');
+    }
+    const sent = await control.sendUserMessage({
+      sessionId: target,
+      text: request,
+      mode: 'agent',
+      modelId,
+      parameters,
+      workspace: targetWorkspace,
+      voiceCall: true
+    });
+    return {...sent, sessionId: target};
+  }
+
+  // ---------- Voice Chat tools (docs/remote-voice-design.md §5.4 M3) ----------
+  // Read-only lookups bridged into the realtime voice model: recall_text_messages,
+  // search_conversations, peek_changes, peek_runs, peek_agents (send_task lives
+  // above; stay_silent / end_the_call are handled inside execution-voice.js).
+  // Also exposes the work_landed watcher that reports a dispatched task's final
+  // answer back to the live call.
+
+  function voiceClipText(value, max = 1200) {
+    const text = String(value ?? '').replace(/\r\n/g, '\n').trim();
+    if (text.length <= max) return text;
+    return `${text.slice(0, Math.max(1, max - 1))}…`;
+  }
+
+  function voiceLocalStamp(ms) {
+    const value = Number(ms) || 0;
+    if (!value) return '';
+    const d = new Date(value);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  async function voiceResolveWorkspace({sessionId = '', workspace = ''} = {}) {
+    const configured = String(workspace || '').trim();
+    if (configured && path.isAbsolute(configured)) {
+      try { if (fs.statSync(configured).isDirectory()) return configured; } catch { /* fall through */ }
+    }
+    const id = String(sessionId || '').trim();
+    if (id && CONVERSATION_ID.test(id)) {
+      try {
+        const found = await readExecutionWorkspace(database, id);
+        if (found) {
+          const real = fs.realpathSync(found);
+          if (fs.statSync(real).isDirectory()) return real;
+        }
+      } catch { /* ignore */ }
+    }
+    return '';
+  }
+
+  function voicePrSummary(data) {
+    if (!data) return null;
+    if (data.available === false) return {available: false, reason: String(data.reason || ''), message: String(data.message || '')};
+    const pr = data.pr;
+    if (!pr) return {available: true, pr: null};
+    const checks = pr.checks || {};
+    return {
+      available: true,
+      pr: {
+        number: Number(pr.number) || 0,
+        title: String(pr.title || '').slice(0, 160),
+        state: String(pr.state || ''),
+        isDraft: Boolean(pr.isDraft),
+        url: String(pr.url || ''),
+        checks: {
+          state: String(checks.state || 'none'),
+          failing: Array.isArray(checks.failing) ? checks.failing.length : 0,
+          pending: Array.isArray(checks.pending) ? checks.pending.length : 0,
+          passed: Array.isArray(checks.passed) ? checks.passed.length : 0
+        }
+      }
+    };
+  }
+
+  async function voiceRecallMessages({sessionId = ''} = {}) {
+    const id = String(sessionId || '').trim();
+    if (!id || !CONVERSATION_ID.test(id)) return {ok: true, messages: [], note: '当前还没有会话聊天记录。'};
+    let result = null;
+    try { result = await ensureTraceEntry(id); } catch { result = null; }
+    const steps = result?.entry?.light?.steps || result?.entry?.trace?.steps || [];
+    const messages = [];
+    for (const step of steps) {
+      if (step.kind !== 'user' && step.kind !== 'round') continue;
+      const text = voiceClipText(step.text?.text || '', 1000);
+      if (!text) continue;
+      messages.push({role: step.kind === 'user' ? 'user' : 'assistant', text, when: voiceLocalStamp(step.at), at: Number(step.at) || 0});
+    }
+    const recent = messages.slice(-40);
+    return {ok: true, messages: recent, total: messages.length, note: recent.length ? '' : '当前会话还没有可读的聊天文本。'};
+  }
+
+  async function voiceSearchConversations({sessionId = '', query = '', scope = 'everything', id = '', from = '', to = '', ifMissing = ''} = {}) {
+    try {
+      const result = await searchExecutionMessages(database, {sessionId, query, scope, id, from, to});
+      const hits = result.hits || [];
+      return {ok: true, hits, scope: result.scope || scope, ifMissing: ifMissing || '', note: hits.length ? '' : '没有找到匹配的聊天记录。'};
+    } catch (error) {
+      return {ok: false, error: String(error?.message || error)};
+    }
+  }
+
+  async function voicePeekChanges({sessionId = '', workspace = '', file = ''} = {}) {
+    const target = await voiceResolveWorkspace({sessionId, workspace});
+    if (!target) return {ok: false, error: 'no_workspace'};
+    let snapshot;
+    try { snapshot = await git.status(target); } catch (error) { return {ok: false, error: String(error?.message || error)}; }
+    const entries = [];
+    for (const [scope, list] of [
+      ['unstaged', snapshot.files?.unstaged || []],
+      ['staged', snapshot.files?.staged || []],
+      ['conflicted', snapshot.files?.conflicted || []]
+    ]) {
+      for (const entry of list) entries.push({...entry, scope});
+    }
+    const filter = String(file || '').trim().toLowerCase();
+    const matched = filter
+      ? entries.filter((entry) => String(entry.path || '').toLowerCase().includes(filter) || String(entry.origPath || '').toLowerCase().includes(filter))
+      : entries;
+    const files = matched.slice(0, 40).map((entry) => ({
+      path: String(entry.path || ''),
+      status: String(entry.status || ''),
+      scope: entry.scope,
+      additions: Number.isFinite(entry.additions) ? entry.additions : null,
+      deletions: Number.isFinite(entry.deletions) ? entry.deletions : null,
+      ...(entry.origPath ? {origPath: String(entry.origPath)} : {}),
+      ...(entry.binary ? {binary: true} : {})
+    }));
+    const hunks = [];
+    let budget = 4200;
+    for (const entry of matched.slice(0, 8)) {
+      if (budget <= 80) break;
+      const scope = entry.scope === 'conflicted' ? 'unstaged' : (entry.untracked ? 'untracked' : entry.scope);
+      try {
+        const diff = await git.diff(target, {path: entry.path, scope, origPath: entry.origPath || ''});
+        if (diff.binary) continue;
+        const rows = computeDiffRows(diff.before || '', diff.after || '');
+        const lines = [];
+        for (const row of rows) {
+          if (row.type === 'same') continue;
+          lines.push(`${row.type === 'add' ? '+' : '-'}${String(row.text ?? '')}`.slice(0, 240));
+          if (lines.length >= 20) break;
+        }
+        if (!lines.length) continue;
+        const text = voiceClipText(lines.join('\n'), Math.min(1100, budget));
+        if (!text) continue;
+        budget -= text.length;
+        hunks.push({path: entry.path, status: entry.status, scope: entry.scope, lines: text});
+      } catch { /* skip files that cannot be diffed */ }
+    }
+    return {
+      ok: true,
+      branch: snapshot.repo?.branch || '',
+      state: snapshot.repo?.state || '',
+      totals: snapshot.totals || null,
+      files,
+      hunks,
+      note: matched.length ? '' : '当前没有匹配的未提交变更。'
+    };
+  }
+
+  async function voicePeekRuns({sessionId = '', workspace = '', query = ''} = {}) {
+    const id = String(sessionId || '').trim();
+    const filter = String(query || '').trim().toLowerCase();
+    const runs = [];
+    if (id && CONVERSATION_ID.test(id)) {
+      let result = null;
+      try { result = await ensureTraceEntry(id); } catch { result = null; }
+      const steps = result?.entry?.trace?.steps || result?.entry?.light?.steps || [];
+      const callEntries = [];
+      for (const step of steps) {
+        if (step.kind !== 'round') continue;
+        for (const call of step.calls || []) {
+          const name = String(call.name || '');
+          if (!['Shell', 'Bash', 'run_terminal_cmd', 'Await', 'AwaitShell'].includes(name)) continue;
+          const command = String(call.fields?.command?.text || call.summary || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+          const output = String(call.result?.text || '');
+          const exitMatch = /(?:exit\s*(?:code|status)|退出码)[^\d-]*(-?\d+)/i.exec(output);
+          const exitValue = exitMatch ? Number(exitMatch[1]) : null;
+          callEntries.push({
+            name,
+            command,
+            status: String(call.status || ''),
+            exitCode: Number.isFinite(exitValue) ? exitValue : null,
+            isError: Boolean(call.result?.isError),
+            outputTail: voiceClipText(output.slice(-600), 420),
+            when: voiceLocalStamp(step.at),
+            at: Number(step.at) || 0
+          });
+        }
+      }
+      callEntries.sort((a, b) => a.at - b.at);
+      const filtered = filter
+        ? callEntries.filter((item) => item.command.toLowerCase().includes(filter) || item.outputTail.toLowerCase().includes(filter))
+        : callEntries;
+      for (const item of filtered.slice(-8)) runs.push(item);
+    }
+    let pr = null;
+    const target = await voiceResolveWorkspace({sessionId, workspace});
+    if (target) {
+      try { pr = voicePrSummary(await git.pr(target, {fresh: false})); } catch { pr = null; }
+    }
+    return {ok: true, runs, pr, note: runs.length || pr ? '' : '当前会话还没有记录到命令或测试运行。'};
+  }
+
+  async function voicePeekAgents({sessionId = '', workspace = ''} = {}) {
+    const id = String(sessionId || '').trim();
+    const target = await voiceResolveWorkspace({sessionId, workspace});
+    const agents = [];
+    let projectName = '';
+    try {
+      const snapshot = await overviewSnapshot();
+      const projects = snapshot?.data?.allProjects || snapshot?.data?.projects || [];
+      const project = (target && projects.find((item) => String(item.path || '') === target))
+        || projects.find((item) => (item.sessions || []).some((session) => session.id === id))
+        || null;
+      if (project) {
+        projectName = String(project.name || '');
+        for (const session of (project.sessions || []).slice(0, 8)) {
+          agents.push({
+            id: session.id,
+            title: String(session.title || ''),
+            running: Boolean(session.running),
+            status: String(session.status || ''),
+            updatedAt: Number(session.updatedAt) || 0
+          });
+        }
+      }
+    } catch { /* overview is optional */ }
+    let subagents = [];
+    let parent = null;
+    if (id && CONVERSATION_ID.test(id)) {
+      try {
+        const result = await ensureTraceEntry(id);
+        const nav = result?.entry?.light?.navigation || result?.entry?.trace?.navigation || null;
+        if (nav) {
+          parent = nav.parent || null;
+          subagents = (nav.subagents || []).map((item) => ({
+            id: String(item.conversationId || ''),
+            title: String(item.title || ''),
+            running: Boolean(item.running),
+            status: String(item.status || ''),
+            description: String(item.description || '').slice(0, 160)
+          }));
+        }
+      } catch { /* navigation is optional */ }
+    }
+    let pr = null;
+    if (target) {
+      try { pr = voicePrSummary(await git.pr(target, {fresh: false})); } catch { pr = null; }
+    }
+    return {ok: true, project: projectName, agents, subagents, parent, pr};
+  }
+
+  function voiceLatestAnswer(steps) {
+    let latest = null;
+    for (const step of steps || []) {
+      if (step.kind !== 'round') continue;
+      const text = String(step.text?.text || '').trim();
+      if (!text) continue;
+      const at = Number(step.updatedAt || step.at) || 0;
+      if (!latest || at >= latest.at) latest = {text, at};
+    }
+    return latest;
+  }
+
+  // Polls the dispatched conversation until its turn settles, then hands the
+  // final assistant text to the live voice call (work_landed). Stops when the
+  // reply is delivered, the call is cancelled, or 10 minutes pass.
+  function voiceWatchWork({sessionId = '', sentAt = now(), onWork = null} = {}) {
+    const target = String(sessionId || '').trim();
+    if (!target || !CONVERSATION_ID.test(target) || typeof onWork !== 'function') return () => {};
+    const startedAt = now();
+    const maxMs = 10 * 60 * 1000;
+    const pollMs = 2500;
+    const quietMs = 15000;
+    let cancelled = false;
+    let timer = null;
+    let sawRunning = false;
+    let polling = false;
+    const elapsedNow = () => now() - startedAt;
+    const cancel = () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
+    const failStatuses = new Set(['failed', 'error', 'cancelled', 'canceled', 'interrupted', 'stopped']);
+    const schedule = (delay = pollMs) => {
+      if (cancelled) return;
+      timer = setTimeout(() => { timer = null; void poll(); }, delay);
+      try { timer.unref?.(); } catch { /* optional */ }
+    };
+    async function poll() {
+      if (cancelled || polling) return;
+      polling = true;
+      try {
+        let result = null;
+        try { result = await ensureTraceEntry(target); } catch { result = null; }
+        const entry = result?.entry || null;
+        const conversation = entry?.trace?.conversation || entry?.light?.conversation || null;
+        const live = entry?.trace?.live || entry?.live || {state: 'idle'};
+        const running = conversation?.status === 'running' || Boolean(live?.state && live.state !== 'idle');
+        if (running) sawRunning = true;
+        const elapsed = elapsedNow();
+        if (!running && (sawRunning || elapsed >= 1500)) {
+          const steps = entry?.trace?.steps || entry?.light?.steps || [];
+          const answer = voiceLatestAnswer(steps);
+          if (answer && answer.at >= Number(sentAt) - 5000) {
+            onWork({kind: 'result', texts: [voiceClipText(answer.text, 1200)]});
+            cancel();
+            return;
+          }
+          const runs = conversation?.runs || [];
+          const lastRun = runs[runs.length - 1] || null;
+          const lastStatus = String(lastRun?.status || '').toLowerCase();
+          const recentRun = Boolean(lastRun) && Number(lastRun.updatedAt) >= Number(sentAt) - 5000;
+          if (failStatuses.has(lastStatus) && (sawRunning || recentRun)) {
+            const detail = String(lastRun.failure || '').trim();
+            const label = lastStatus === 'cancelled' || lastStatus === 'canceled' || lastStatus === 'stopped' || lastStatus === 'interrupted' ? '任务已取消' : '任务失败';
+            onWork({kind: 'result', texts: [detail ? `${label}：${voiceClipText(detail, 300)}` : `${label}。`]});
+            cancel();
+            return;
+          }
+          if (elapsed >= quietMs) { cancel(); return; }
+        }
+        if (elapsed >= maxMs) { cancel(); return; }
+        schedule(pollMs);
+      } catch {
+        if (elapsedNow() >= maxMs) cancel();
+        else schedule(pollMs);
+      } finally {
+        polling = false;
+      }
+    }
+    schedule(1200);
+    return cancel;
+  }
+
+  const voiceTools = {
+    recallTextMessages: voiceRecallMessages,
+    searchConversations: voiceSearchConversations,
+    peekChanges: voicePeekChanges,
+    peekRuns: voicePeekRuns,
+    peekAgents: voicePeekAgents
+  };
+  const voiceApi = voice || createExecutionVoice({
+    root,
+    homeDir,
+    log,
+    sendTask: voiceSendTask,
+    voiceTools,
+    watchWork: voiceWatchWork
+  });
+
+  // ---------- 流式语音输入会话（边录音边按 seq 并发上传 PCM 分块） ----------
+  // start 打开 StreamStt 会话；audio 乱序到达时按 seq 重排写入（缺口超时跳过）；
+  // stop 返回最终文本；120 秒 TTL 自动回收，避免异常断开泄漏。
+  const voiceSttSessions = new Map();
+  const VOICE_STT_SESSION_TTL_MS = 120 * 1000;
+  const VOICE_STT_CHUNK_LIMIT = 256 * 1024;
+  const VOICE_STT_PENDING_LIMIT = 256;
+  const VOICE_STT_GAP_MS = 1500;
+  // stop 等待在途分块补齐（客户端把尾部音频随 stop 一起发来，省掉一次 RTT）
+  const VOICE_STT_FINISH_WAIT_MS = 1500;
+
+  function voiceRouteError(statusCode, code, message) {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    error.code = code || '';
+    return error;
+  }
+
+  function cleanupVoiceSttSession(entry, {abort = false} = {}) {
+    if (!entry || entry.closed) return;
+    entry.closed = true;
+    clearTimeout(entry.ttlTimer);
+    clearTimeout(entry.gapTimer);
+    entry.gapTimer = null;
+    entry.pending?.clear?.();
+    voiceSttSessions.delete(entry.id);
+    if (abort) {
+      try { entry.stream?.abort?.(); } catch { /* ignore */ }
+    }
+  }
+
+  function armVoiceSttGap(entry) {
+    if (entry.gapTimer || entry.closed || !entry.pending?.size) return;
+    entry.gapTimer = setTimeout(() => {
+      entry.gapTimer = null;
+      if (entry.closed || !entry.pending.size) return;
+      let smallest = Infinity;
+      for (const key of entry.pending.keys()) if (key < smallest) smallest = key;
+      entry.nextSeq = smallest;
+      drainVoiceSttSession(entry);
+    }, VOICE_STT_GAP_MS);
+    try { entry.gapTimer.unref?.(); } catch { /* ignore */ }
+  }
+
+  function drainVoiceSttSession(entry) {
+    while (!entry.closed && entry.pending.has(entry.nextSeq)) {
+      const chunk = entry.pending.get(entry.nextSeq);
+      entry.pending.delete(entry.nextSeq);
+      entry.nextSeq += 1;
+      try {
+        entry.stream.write(chunk);
+      } catch (error) {
+        entry.writeError = error;
+        cleanupVoiceSttSession(entry, {abort: true});
+        return;
+      }
+    }
+    if (entry.closed || !entry.pending.size) {
+      if (entry.gapTimer) {
+        clearTimeout(entry.gapTimer);
+        entry.gapTimer = null;
+      }
+      return;
+    }
+    armVoiceSttGap(entry);
+  }
+
+  function applyVoiceSttChunk(entry, seq, bytes) {
+    if (seq === null || seq === undefined) {
+      entry.stream.write(bytes);
+      return {ok: true};
+    }
+    const index = Number(seq);
+    if (!Number.isInteger(index) || index < 0) throw voiceRouteError(400, 'invalid_request', '序号无效');
+    if (index < entry.nextSeq) return {ok: true, duplicate: true, ack: entry.nextSeq - 1};
+    if (index === entry.nextSeq) {
+      entry.stream.write(bytes);
+      entry.nextSeq += 1;
+      drainVoiceSttSession(entry);
+      return {ok: true, ack: entry.nextSeq - 1};
+    }
+    if (entry.pending.size >= VOICE_STT_PENDING_LIMIT) {
+      throw voiceRouteError(429, 'audio_backlog', '音频积压过多');
+    }
+    if (!entry.pending.has(index)) entry.pending.set(index, bytes);
+    drainVoiceSttSession(entry);
+    return {ok: true, ack: entry.nextSeq - 1};
+  }
   // While the remote control service runs, keep Cursor's Agent Host daemon
   // alive (it otherwise idle-exits 60 s after the IDE stops holding a surface
   // channel) and start it again if it is already gone. Tests and callers can
@@ -866,6 +1368,10 @@ export function createExecutionServer({
 
   // ---------- split endpoint caches (overview / trace / live) ----------
   const OVERVIEW_MEMO_TTL = 60 * 1000;
+  // 历史会话分页专用缓存：活跃会话会持续写库让 overview 文件签名变化，
+  // 按项目缓存 30 秒避免每次打开/翻页都全量扫描 loadMainProjects。
+  const SESSIONS_MEMO_TTL = 30 * 1000;
+  const sessionsMemo = new Map();
   const TRACE_CACHE_TTL = 30 * 1000;
   const TRACE_CACHE_UNSTABLE_TTL = 2500;
   const QUEUE_CACHE_TTL = 2000;
@@ -2193,14 +2699,14 @@ export function createExecutionServer({
       .replace('href="execution.css"', `href="/execution.css?v=${encodeURIComponent(assetStamp('execution.css'))}"`)
       .replace('src="execution-ui.js"', `src="/execution-ui.js?v=${encodeURIComponent(assetStamp('execution-ui.js'))}"`);
     if (xiaomi && theme !== 'dark') {
-      // 小米外壳会把浅色 theme-color 压暗成灰色：浅色不声明主题色，交给外壳默认白色兜底。
+      // 小米外壳会把浅色 theme-color 压暗成灰色：浅色不声明主题色，交给外壳默认浅灰底兜底（与首页同色）。
       return html
-        .replace(/<meta name="theme-color" content="#FFFFFF">\r?\n?/, '')
-        .replace(/<meta name="android-navigation-bar-color" content="#FFFFFF">\r?\n?/, '');
+        .replace(/<meta name="theme-color" content="#F5F5F5">\r?\n?/, '')
+        .replace(/<meta name="android-navigation-bar-color" content="#F5F5F5">\r?\n?/, '');
     }
     return html
-      .replace('<meta name="theme-color" content="#FFFFFF">', `<meta name="theme-color" content="${colors.themeColor}">`)
-      .replace('<meta name="android-navigation-bar-color" content="#FFFFFF">', `<meta name="android-navigation-bar-color" content="${colors.navColor}">`);
+      .replace('<meta name="theme-color" content="#F5F5F5">', `<meta name="theme-color" content="${colors.themeColor}">`)
+      .replace('<meta name="android-navigation-bar-color" content="#F5F5F5">', `<meta name="android-navigation-bar-color" content="${colors.navColor}">`);
   };
 
   const themedManifest = (theme = 'light', req = null, url = null) => {
@@ -3038,6 +3544,289 @@ export function createExecutionServer({
         }
       }
 
+      // ---------- voice (Voice Input / Voice Chat), docs/remote-voice-design.md ----------
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/voice/status') {
+        try {
+          const value = await voiceApi.status();
+          return sendJson(res, 200, {...value, ok: true});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/stt') {
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        let pcm;
+        let language = String(url.searchParams.get('language') || '').trim();
+        try {
+          const raw = await readRawBody(req, VOICE_MAX_PCM_BYTES + 512 * 1024);
+          if (contentType.includes('application/json')) {
+            let body;
+            try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch { return sendJson(res, 400, {ok: false, error: '请求格式无效'}); }
+            pcm = Buffer.from(String(body.pcmBase64 || body.audio || ''), 'base64');
+            if (!language) language = String(body.language || '').trim();
+          } else {
+            pcm = raw;
+          }
+        } catch (error) {
+          return sendJson(res, 413, {ok: false, code: 'too_large', error: '录音过长或请求体过大（最多 60 秒）'});
+        }
+        try {
+          const result = await voiceApi.transcribe({pcm, language: language || 'zh'});
+          return sendJson(res, 200, {ok: true, text: result.text});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      // 流式语音输入：start 打开 StreamStt 会话，audio 按 seq 并发增量上传（服务端重排
+      // 后写入引擎），stop 返回最终文本；录音期间即可完成识别，松开后只等尾部结果。
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/stt/start') {
+        if (typeof voiceApi.transcribeOpen !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前语音服务不支持流式转写'});
+        }
+        const language = String(url.searchParams.get('language') || 'zh').trim() || 'zh';
+        try {
+          if (voiceSttSessions.size >= 8) {
+            const oldest = voiceSttSessions.values().next().value;
+            cleanupVoiceSttSession(oldest, {abort: true});
+          }
+          const stream = await voiceApi.transcribeOpen({language});
+          const id = `stt-${randomBytes(9).toString('hex')}`;
+          const entry = {id, stream, nextSeq: 0, pending: new Map(), closed: false, gapTimer: null, ttlTimer: null, writeError: null};
+          entry.ttlTimer = setTimeout(() => cleanupVoiceSttSession(entry, {abort: true}), VOICE_STT_SESSION_TTL_MS);
+          try { entry.ttlTimer.unref?.(); } catch { /* ignore */ }
+          voiceSttSessions.set(id, entry);
+          return sendJson(res, 200, {ok: true, sessionId: id});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/stt/audio') {
+        const sessionId = String(url.searchParams.get('sessionId') || '').trim();
+        const entry = voiceSttSessions.get(sessionId);
+        if (!entry || entry.closed) {
+          return sendJson(res, 404, {ok: false, code: 'not_found', error: '语音输入会话不存在或已结束'});
+        }
+        let bytes;
+        try {
+          bytes = await readRawBody(req, VOICE_STT_CHUNK_LIMIT);
+        } catch {
+          return sendJson(res, 413, {ok: false, code: 'too_large', error: '音频块过大'});
+        }
+        if (!bytes.length) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '音频为空'});
+        try {
+          const seqRaw = url.searchParams.get('seq');
+          const result = applyVoiceSttChunk(entry, seqRaw === null || seqRaw === '' ? null : seqRaw, bytes);
+          if (entry.writeError) {
+            const error = entry.writeError;
+            return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+          }
+          // 顺带返回当前的中间转写文本，让输入区边录边显示（感知延迟更低）
+          const latest = typeof entry.stream?.text === 'function' ? entry.stream.text() : null;
+          return sendJson(res, 200, {
+            ...result,
+            ...(latest ? {text: String(latest.text || ''), final: Boolean(latest.final)} : {})
+          });
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/stt/stop') {
+        let body;
+        try { body = await readJsonBody(req, 256 * 1024); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const entry = voiceSttSessions.get(String(body.sessionId || '').trim());
+        if (!entry || entry.closed) {
+          return sendJson(res, 404, {ok: false, code: 'not_found', error: '语音输入会话不存在或已结束'});
+        }
+        if (body.discard === true) {
+          cleanupVoiceSttSession(entry, {abort: true});
+          return sendJson(res, 200, {ok: true, discarded: true});
+        }
+        let finalSeq = null;
+        if (body.finalSeq !== undefined && body.finalSeq !== null && body.finalSeq !== '') {
+          const parsed = Number(body.finalSeq);
+          if (Number.isInteger(parsed) && parsed >= 0) finalSeq = parsed;
+        }
+        // stop 可携带最后一段尚未发出的音频（seq + pcm16 base64），与停止信号同一趟到达
+        if (typeof body.pcm16 === 'string' && body.pcm16 && body.seq !== undefined && body.seq !== null && body.seq !== '') {
+          const decoded = Buffer.from(body.pcm16, 'base64');
+          if (decoded.length > VOICE_STT_CHUNK_LIMIT * 2) {
+            return sendJson(res, 413, {ok: false, code: 'too_large', error: '尾部音频过大'});
+          }
+          if (decoded.length) {
+            try {
+              applyVoiceSttChunk(entry, body.seq, decoded);
+              if (finalSeq === null) {
+                const parsed = Number(body.seq);
+                if (Number.isInteger(parsed) && parsed >= 0) finalSeq = parsed;
+              }
+            } catch (error) {
+              return sendJson(res, Number(error?.statusCode) || 400, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+            }
+            if (entry.writeError) {
+              const error = entry.writeError;
+              cleanupVoiceSttSession(entry, {abort: true});
+              return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+            }
+          }
+        }
+        // 等待仍在途的分块补齐到 finalSeq（重复 seq 幂等，缺口最多等 1.5 s）
+        if (finalSeq !== null) {
+          const deadline = Date.now() + VOICE_STT_FINISH_WAIT_MS;
+          while (!entry.closed && !entry.writeError && entry.nextSeq <= finalSeq && Date.now() < deadline) {
+            await sleep(20);
+          }
+        }
+        if (entry.writeError) {
+          const error = entry.writeError;
+          cleanupVoiceSttSession(entry, {abort: true});
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+        // 收尾时把乱序缓存中的分块按 seq 写入（忽略缺口），再结束识别拿到最终文本
+        for (const key of [...entry.pending.keys()].sort((a, b) => a - b)) {
+          try { entry.stream.write(entry.pending.get(key)); } catch { break; }
+        }
+        entry.pending.clear();
+        try {
+          const result = await entry.stream.finish();
+          cleanupVoiceSttSession(entry);
+          return sendJson(res, 200, {ok: true, text: String(result?.text || '')});
+        } catch (error) {
+          cleanupVoiceSttSession(entry, {abort: true});
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/call/start') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        try {
+          const started = await voiceApi.callStart({
+            sessionId: String(body.sessionId || '').trim(),
+            language: String(body.language || 'zh'),
+            speed: body.speed,
+            voiceId: String(body.voiceId || ''),
+            audioFormat: String(body.audioFormat || ''),
+            title: String(body.title || ''),
+            workspace: String(body.workspace || '')
+          });
+          return sendJson(res, 200, {ok: true, ...started});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/call/config') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        try {
+          if (typeof voiceApi.callConfigure !== 'function') {
+            return sendJson(res, 501, {ok: false, error: '当前语音服务不支持通话中配置'});
+          }
+          const result = voiceApi.callConfigure(body.callId, {
+            voiceId: body.voiceId,
+            speed: body.speed,
+            language: body.language,
+            audioFormat: body.audioFormat
+          });
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/call/audio') {
+        let body;
+        try { body = await readJsonBody(req, 256 * 1024); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        try {
+          const input = {callId: body.callId, pcmBase64: String(body.pcm16 || body.audio || '')};
+          if (body.seq !== undefined) input.seq = body.seq;
+          const result = voiceApi.callAudio(input);
+          return sendJson(res, 200, {ok: true, ...(result && typeof result === 'object' ? result : {})});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/call/cancel-response') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        try {
+          voiceApi.callCancelResponse(body.callId);
+          return sendJson(res, 200, {ok: true});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/voice/call/stop') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        try {
+          voiceApi.callStop(body.callId);
+          return sendJson(res, 200, {ok: true});
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/voice/call/events') {
+        const callId = String(url.searchParams.get('callId') || '').trim();
+        const send = (event) => {
+          try { res.write(`data: ${JSON.stringify(event)}\n\n`); } catch { /* client went away */ }
+        };
+        let unsubscribe;
+        try {
+          unsubscribe = voiceApi.callEvents(callId, send);
+        } catch (error) {
+          return sendJson(res, Number(error?.statusCode) || 404, {ok: false, code: error?.code || '', error: String(error?.message || error)});
+        }
+        try {
+          req.setTimeout(0);
+          req.socket?.setTimeout?.(0);
+        } catch { /* ignore */ }
+        try {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            'connection': 'keep-alive',
+            'x-accel-buffering': 'no',
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'no-referrer'
+          });
+          res.flushHeaders?.();
+        } catch (error) {
+          try { unsubscribe?.(); } catch { /* ignore */ }
+          return sendJson(res, 500, {ok: false, error: String(error?.message || error)});
+        }
+        send({type: 'state', state: 'live', callId});
+        const ping = setInterval(() => {
+          try {
+            const auth = authorizeStreamRequest(req);
+            if (!auth.ok) { try { res.end(); } catch { /* ignore */ } return; }
+            res.write(': ping\n\n');
+          } catch { try { res.end(); } catch { /* ignore */ } }
+        }, 20000);
+        ping.unref?.();
+        let sseCleaned = false;
+        const cleanup = () => {
+          if (sseCleaned) return;
+          sseCleaned = true;
+          clearInterval(ping);
+          try { unsubscribe?.(); } catch { /* ignore */ }
+          // 事件流断开（页面关闭/刷新/被替换）即结束该通话，释放并发额度
+          try { if (typeof voiceApi.callStop === 'function') voiceApi.callStop(callId); } catch { /* ignore */ }
+        };
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        res.on('error', cleanup);
+        return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/execution/file') {
         const conversation = String(url.searchParams.get('conversation') || '').trim();
         const requested = String(url.searchParams.get('path') || '').trim();
@@ -3259,6 +4048,7 @@ export function createExecutionServer({
           }
           traceMeta.delete(sessionId);
           queueCache.delete(sessionId);
+          sessionsMemo.clear();
           return sendJson(res, 200, {
             ok: true, conversationId: sessionId, turnId: sent.turnId, deliveredAs: sent.deliveredAs, ready, mode
           });
@@ -3508,6 +4298,7 @@ export function createExecutionServer({
           }
           const result = await control.setSessionTitle({sessionId: conversation, title});
           log(`execution session title ${title ? 'updated' : 'cleared'} conversation=${conversation}${title ? ` length=${title.length}` : ''}`);
+          sessionsMemo.clear();
           return sendJson(res, 200, {ok: true, synced: true, title: String(result?.title ?? title), previousTitle, captured});
         } catch (error) {
           const message = String(error?.message || error);
@@ -3555,6 +4346,7 @@ export function createExecutionServer({
           }
           memo = null;
           invalidateConversationCaches(ids);
+          sessionsMemo.clear();
           return sendJson(res, 200, {ok: true, deleted: deleted?.deleted || ids, agentHostWarning});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `删除会话失败：${error.message}`});
@@ -3563,14 +4355,24 @@ export function createExecutionServer({
 
       if (req.method === 'GET' && url.pathname === '/api/execution/sessions') {
         const project = String(url.searchParams.get('project') ?? '');
+        const fresh = url.searchParams.get('fresh') === '1';
         const rawOffset = Number(url.searchParams.get('offset'));
         const rawLimit = Number(url.searchParams.get('limit'));
         const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
         const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : undefined;
         try {
-          const snapshot = await overviewSnapshot();
-          const all = snapshot.data.allProjects || [];
-          const found = all.find((entry) => entry.key === String(project || ''));
+          const key = String(project || '');
+          let found = null;
+          const cached = sessionsMemo.get(key);
+          if (!fresh && cached && now() - cached.at < SESSIONS_MEMO_TTL) found = cached.found;
+          if (!found) {
+            // fresh 只绕过按项目缓存；是否重建仍由 overview 的文件签名 + TTL 决定
+            const snapshot = await overviewSnapshot();
+            const all = snapshot.data.allProjects || [];
+            found = all.find((entry) => entry.key === key) || null;
+            if (found) sessionsMemo.set(key, {at: now(), found});
+            else sessionsMemo.delete(key);
+          }
           const cap = Number.isFinite(Number(limit)) && Number(limit) >= 1 ? Math.min(100, Math.floor(Number(limit))) : 5;
           if (!found) return sendJson(res, 200, {ok: true, project: null, sessions: [], offset, limit: cap, hasMore: false});
           const sessions = found.sessions.slice(offset, offset + cap);
@@ -3603,6 +4405,8 @@ export function createExecutionServer({
     try { closeAllStreams('server-close'); } catch { /* ignore */ }
     try { clearInterval(uploadCleanupTimer); } catch { /* ignore */ }
     try { keepalive?.stop(); } catch { /* ignore */ }
+    for (const entry of [...voiceSttSessions.values()]) cleanupVoiceSttSession(entry, {abort: true});
+    try { voiceApi.close?.(); } catch { /* ignore */ }
     try { control.close?.(); } catch { /* best effort */ }
   });
 
@@ -3616,7 +4420,7 @@ export function createExecutionServer({
       log(`execution view: ${url}`);
       for (const lanUrl of lanUrls) log(`execution view (LAN): ${lanUrl}`);
       try { keepalive?.start(); } catch { /* keepalive must never block startup */ }
-      resolve({server, port: ownPort, token, url, lanUrls, database});
+      resolve({server, port: ownPort, token, url, lanUrls, database, voice: voiceApi});
     });
   });
 }

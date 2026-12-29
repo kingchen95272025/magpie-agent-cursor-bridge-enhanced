@@ -27,6 +27,10 @@
   const HIDDEN_POLL_MS = 5000;
   const LINE_CAP = 400;
   const PROJECT_PAGE_SIZE = 5;
+  // 历史会话弹层：分页大小与「边搜边补全」上限（最多拉 6 页，避免无限请求）
+  const HISTORY_PAGE_SIZE = 20;
+  const HISTORY_SEARCH_PAGE_SIZE = 100;
+  const HISTORY_SEARCH_FILL_LIMIT = 600;
   const USER_CLAMP = 900;
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
   const NEW_SESSION_STORAGE = 'bridge-execution-new-session';
@@ -44,7 +48,54 @@
   const DENSITY_DEFAULT = 'balanced';
   const DENSITY_MODES = ['compact', 'balanced', 'detailed'];
   const SIZE_STEP = 5;
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity'];
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'];
+  // 语音按钮（麦克风 Voice Input / 波形 Voice Chat）显示开关：各自独立、默认都不显示。
+  const VOICE_BUTTONS_STORAGE = 'cx-voice-buttons-v1';
+  const VOICE_BUTTONS_DEFAULT = Object.freeze({input: false, chat: false});
+  const VOICE_PCM_RATE = 24000;
+  const VOICE_PCMU_RATE = 8000;
+  // 语音输入（StreamStt）上传采样率：实测 12 kHz 识别准确且比 24 kHz 少一半流量（24 KB/s）
+  const VOICE_INPUT_RATE = 12000;
+  // 语音通话配置（对齐 Grok Build / Cursor 默认语音设置：Voice / Speed / Quality / Language / Microphone）
+  const VOICE_PREFS_STORAGE = 'cx-voice-prefs-v1';
+  const VOICE_RECORDS_STORAGE = 'cx-voice-records-v1';
+  const VOICE_RECORDS_LIMIT = 30;
+  const VOICE_WAVE_BARS = 28;
+  // 播放抖动缓冲：首块/欠载后提前排程的余量（秒）；语音通话默认省流 8 kHz μ-law
+  const VOICE_PLAYBACK_LEAD = 0.18;
+  const VOICE_PREFS_DEFAULT = Object.freeze({voiceId: 'ara', speed: 1, language: 'auto', microphone: '', audioFormat: 'pcmu'});
+  const VOICE_AUDIO_FORMAT_OPTIONS = [
+    {id: 'pcmu', label: 'Standard 8k'},
+    {id: 'pcm', label: 'High 24k'}
+  ];
+  const VOICE_VOICE_OPTIONS = [
+    {id: 'altair', label: 'Altair'}, {id: 'ara', label: 'Ara'}, {id: 'atlas', label: 'Atlas'},
+    {id: 'aurora', label: 'Aurora'}, {id: 'carina', label: 'Carina'}, {id: 'castor', label: 'Castor'},
+    {id: 'celeste', label: 'Celeste'}, {id: 'claudia', label: 'Claudia'}, {id: 'cosmo', label: 'Cosmo'},
+    {id: 'eve', label: 'Eve'}, {id: 'helios', label: 'Helios'}, {id: 'helix', label: 'Helix'},
+    {id: 'iris', label: 'Iris'}, {id: 'kepler', label: 'Kepler'}, {id: 'leo', label: 'Leo'},
+    {id: 'liora', label: 'Liora'}, {id: 'lumen', label: 'Lumen'}, {id: 'luna', label: 'Luna'},
+    {id: 'lux', label: 'Lux'}, {id: 'naksh', label: 'Naksh'}, {id: 'orion', label: 'Orion'},
+    {id: 'perseus', label: 'Perseus'}, {id: 'rex', label: 'Rex'}, {id: 'rigel', label: 'Rigel'},
+    {id: 'sal', label: 'Sal'}, {id: 'sirius', label: 'Sirius'}, {id: 'ursa', label: 'Ursa'},
+    {id: 'zagan', label: 'Zagan'}, {id: 'zenith', label: 'Zenith'}
+  ];
+  const VOICE_SPEED_OPTIONS = [
+    {value: 0.75, label: '0.75x'}, {value: 1, label: '1x'}, {value: 1.25, label: '1.25x'},
+    {value: 1.5, label: '1.5x'}, {value: 2, label: '2x'}
+  ];
+  const VOICE_LANGUAGE_OPTIONS = [
+    {id: 'auto', label: 'Auto-detect'}, {id: 'zh', label: 'Chinese (Simplified)'}, {id: 'en', label: 'English'},
+    {id: 'ja', label: 'Japanese'}, {id: 'ko', label: 'Korean'}, {id: 'fr', label: 'French'}, {id: 'de', label: 'German'},
+    {id: 'es-ES', label: 'Spanish (Spain)'}, {id: 'es-MX', label: 'Spanish (Mexico)'}, {id: 'pt-BR', label: 'Portuguese (Brazil)'},
+    {id: 'pt-PT', label: 'Portuguese (Portugal)'}, {id: 'it', label: 'Italian'}, {id: 'ru', label: 'Russian'},
+    {id: 'ar-EG', label: 'Arabic (Egypt)'}, {id: 'ar-SA', label: 'Arabic (Saudi Arabia)'}, {id: 'ar-AE', label: 'Arabic (UAE)'},
+    {id: 'bn', label: 'Bengali'}, {id: 'ca', label: 'Catalan'}, {id: 'da', label: 'Danish'}, {id: 'nl', label: 'Dutch'},
+    {id: 'fi', label: 'Finnish'}, {id: 'hi', label: 'Hindi'}, {id: 'hu', label: 'Hungarian'}, {id: 'id', label: 'Indonesian'},
+    {id: 'pl', label: 'Polish'}, {id: 'sv', label: 'Swedish'}, {id: 'th', label: 'Thai'}, {id: 'tr', label: 'Turkish'},
+    {id: 'vi', label: 'Vietnamese'}
+  ];
+  const VOICE_STATUS_TTL_MS = 30000;
   let composerSlash = null;
   let composerFullscreenSlash = null;
   let composerMention = null;
@@ -64,11 +115,11 @@
   // ---------- theme: ?theme=dark|light, saved choice, otherwise follow the OS ----------
   const THEME_STORAGE = 'bridge-execution-theme';
   // 系统状态栏/标题栏颜色（meta theme-color，PWA standalone 也读 manifest theme_color）：
-  // 与页面顶部玻璃顶栏（--glass 叠在 --bg 上）取同色系，浅色近白、暗黑近卡片深灰，
-  // 不再沿用高饱和 accent 蓝，避免安装为网页应用后顶部出现突兀色带。
-  const THEME_BAR_COLORS = { light: '#FFFFFF', dark: '#191C24' };
-  // 底部系统导航条（android-navigation-bar-color，支持的壳生效）：浅色白、暗黑跟随页面画布。
-  const THEME_NAV_COLORS = { light: '#FFFFFF', dark: '#101217' };
+  // 与所有页面底色（--bg）同色——浅色 #F5F5F5、暗黑 #101217，状态栏到页面无缝衔接，
+  // 不再沿用高饱和 accent 蓝与卡片深灰，避免安装为网页应用后顶部出现突兀色带。
+  const THEME_BAR_COLORS = { light: '#F5F5F5', dark: '#101217' };
+  // 底部系统导航条（android-navigation-bar-color，支持的壳生效）：同样与页面画布同色。
+  const THEME_NAV_COLORS = { light: '#F5F5F5', dark: '#101217' };
   // 小米浏览器外壳会把浅色 theme-color 压暗成灰色（#FFFFFF→#999999）、且不读底部导航条色：
   // 浅色时不声明 theme-color 走外壳默认白色兜底，并在 manifest 链接带 shell=xiaomi。
   const XIAOMI_SHELL = /XiaoMi\/MiuiBrowser|MiuiBrowser|MIBrowser/i.test(String(navigator.userAgent || ''));
@@ -92,14 +143,16 @@
   }
 
   function updateThemeToggle(dark) {
-    const label = dark ? '切换到浅色主题' : '切换到暗黑主题';
-    for (const button of document.querySelectorAll('.cx-theme-toggle')) {
-      button.setAttribute('aria-label', label);
-      button.title = label;
-      button.dataset.themeState = dark ? 'dark' : 'light';
-      button.textContent = '';
-      button.append(svgIcon(dark ? 'sun' : 'moon'));
+    const theme = dark ? 'dark' : 'light';
+    for (const button of document.querySelectorAll('#displayTheme [data-theme-choice]')) {
+      button.setAttribute('aria-pressed', button.dataset.themeChoice === theme ? 'true' : 'false');
     }
+  }
+
+  function setThemeChoice(mode) {
+    const wantDark = mode === 'dark';
+    if ((document.documentElement.dataset.theme === 'dark') === wantDark) return;
+    toggleTheme();
   }
 
   function applyThemeMeta(name, content) {
@@ -256,8 +309,10 @@
     if (fontValue) fontValue.textContent = `${state.fontSize}%`;
     const zoomValue = $('displayZoomValue');
     if (zoomValue) zoomValue.textContent = `${state.zoom}%`;
-    const summary = $('displayScaleSummary');
-    if (summary) summary.textContent = `当前总缩放：${Math.round(displayTotalZoom() * 100)}%（字体大小 × 缩放比例）`;
+    const scaleTip = $('displayScaleTip');
+    if (scaleTip) {
+      scaleTip.textContent = `字体大小与缩放比例均为整体界面缩放，两者叠加生效，当前总缩放 ${Math.round(displayTotalZoom() * 100)}%；手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。`;
+    }
     for (const button of document.querySelectorAll('#displayDensity .cx-seg-btn')) {
       const active = button.dataset.density === state.conversationDensity;
       button.setAttribute('aria-pressed', active ? 'true' : 'false');
@@ -266,6 +321,10 @@
     if (densityHint) {
       densityHint.textContent = `选择 Agent 工具调用在对话中显示的详细程度。${densityDescription(state.conversationDensity)}`;
     }
+    const displayVoiceInput = $('displayVoiceInput');
+    if (displayVoiceInput) displayVoiceInput.checked = state.voiceButtons.input === true;
+    const displayVoiceChat = $('displayVoiceChat');
+    if (displayVoiceChat) displayVoiceChat.checked = state.voiceButtons.chat === true;
   }
 
   let appliedDisplayZoom = 0;
@@ -290,6 +349,7 @@
     // 缩放改变后，依赖视口/视觉坐标的布局重新钳制与测量
     applySidebarWidth();
     applyJumpPosition();
+    syncComposerHeight();
     syncComposerOffset();
     updateCloseListButton();
     scheduleJump();
@@ -333,6 +393,36 @@
       app.dataset.compactSidebar = 'hidden';
       updateCloseListButton();
     }
+  }
+
+  // 手机端左侧栏抽屉（首页左上角打开，右→左滑动 / 遮罩 / 返回键关闭）
+  function sidebarDrawerOpen() {
+    return isMobileView() && $('app')?.dataset.drawer === 'shown';
+  }
+
+  function openSidebarDrawer() {
+    if (!isMobileView()) return;
+    const app = $('app');
+    if (!app || app.dataset.drawer === 'shown') return;
+    cancelSessionSwipe();
+    closeSwipedSessions();
+    app.dataset.drawer = 'shown';
+    const backdrop = $('sidebarBackdrop');
+    if (backdrop) backdrop.hidden = false;
+    document.body.classList.add('cx-drawer-open');
+    updateCloseListButton();
+    trackOverlayOpen('sidebarDrawer', closeSidebarDrawer);
+  }
+
+  function closeSidebarDrawer() {
+    const app = $('app');
+    if (!app || app.dataset.drawer !== 'shown') return;
+    delete app.dataset.drawer;
+    const backdrop = $('sidebarBackdrop');
+    if (backdrop) backdrop.hidden = true;
+    document.body.classList.remove('cx-drawer-open');
+    updateCloseListButton();
+    trackOverlayClosed('sidebarDrawer');
   }
 
   function saveDisplayLocal() {
@@ -396,6 +486,12 @@
       changed = true;
       if (state.data?.trace) render(state.data);
     }
+    if (state.voiceButtons.input || state.voiceButtons.chat) {
+      state.voiceButtons = {...VOICE_BUTTONS_DEFAULT};
+      saveVoiceButtonsLocal();
+      applyVoiceButtonsVisibility();
+      changed = true;
+    }
     if (changed) {
       saveDisplayLocal();
       applyDisplayScale();
@@ -404,21 +500,70 @@
     queueSettingSync('fontSize', state.fontSize);
     queueSettingSync('zoom', state.zoom);
     queueSettingSync('conversationDensity', state.conversationDensity);
+    queueSettingSync('voiceButtons', state.voiceButtons);
   }
+
+  let displaySettingsCloseTimer = null;
+  let displaySettingsClosing = false;
 
   function openDisplaySettings() {
     closeSelectPicker();
     const modal = $('displaySettingsModal');
     if (!modal) return;
+    if (displaySettingsCloseTimer) { clearTimeout(displaySettingsCloseTimer); displaySettingsCloseTimer = null; }
+    displaySettingsClosing = false;
+    modal.classList.remove('cx-modal-closing');
     updateDisplayControls();
     modal.hidden = false;
+    void modal.offsetWidth;
     trackOverlayOpen('displaySettingsModal', closeDisplaySettings);
   }
 
-  function closeDisplaySettings() {
+  function closeDisplaySettings(options = {}) {
     const modal = $('displaySettingsModal');
-    if (modal) modal.hidden = true;
+    const immediate = Boolean(options && options.immediate === true);
+    resetDisplayTips();
+    if (!modal || modal.hidden) {
+      trackOverlayClosed('displaySettingsModal');
+      return;
+    }
+    if (displaySettingsClosing && !immediate) return;
     trackOverlayClosed('displaySettingsModal');
+    const finish = () => {
+      if (displaySettingsCloseTimer) { clearTimeout(displaySettingsCloseTimer); displaySettingsCloseTimer = null; }
+      displaySettingsClosing = false;
+      modal.classList.remove('cx-modal-closing');
+      modal.hidden = true;
+    };
+    if (immediate) { finish(); return; }
+    displaySettingsClosing = true;
+    modal.classList.add('cx-modal-closing');
+    displaySettingsCloseTimer = setTimeout(finish, 230);
+  }
+
+  function resetDisplayTips() {
+    for (const note of document.querySelectorAll('#displaySettingsModal .cx-tip-note')) note.hidden = true;
+    for (const button of document.querySelectorAll('#displaySettingsModal .cx-tip-btn')) {
+      button.classList.remove('is-open');
+      button.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function setupDisplayTips() {
+    for (const button of document.querySelectorAll('#displaySettingsModal .cx-tip-btn[data-tip]')) {
+      if (!button.firstChild) button.append(svgIcon('question'));
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const note = $(button.dataset.tip || '');
+        if (!note) return;
+        const open = note.hidden;
+        resetDisplayTips();
+        note.hidden = !open;
+        button.classList.toggle('is-open', open);
+        button.setAttribute('aria-expanded', open ? 'true' : 'false');
+      });
+    }
   }
 
   // ---------- formatting ----------
@@ -557,6 +702,15 @@
       add('path', {d: 'M4 4l8 8M12 4l-8 8'});
     } else if (name === 'expand') {
       add('path', {d: 'M9.5 2.5h4v4M6.5 13.5h-4v-4M13.5 2.5L9 7M2.5 13.5L7 9'});
+    } else if (name === 'collapse') {
+      add('path', {d: 'M13.5 6.5h-4v-4M2.5 9.5h4v4M9.5 6.5l4-4M6.5 9.5l-4 4'});
+    } else if (name === 'mic') {
+      add('rect', {x: '6', y: '2.2', width: '4', height: '6.4', rx: '2'});
+      add('path', {d: 'M4.2 7.6a3.8 3.8 0 0 0 7.6 0M8 11.6v2.2M5.8 13.8h4.4'});
+    } else if (name === 'phone') {
+      add('path', {d: 'M5.3 2.5c.5-.1.9.2 1.1.6l.8 2.1c.1.4.1.8-.2 1.1l-1 .9c.7 1.6 2 2.9 3.6 3.6l.9-1c.3-.3.7-.4 1.1-.2l2.1.8c.4.2.7.6.6 1.1l-.4 2.1c-.1.5-.5.8-1 .8C7.2 14.6 1.5 8.9 1.8 3.4c0-.5.3-.9.8-1z'});
+    } else if (name === 'wave') {
+      add('path', {d: 'M2.4 6.2v3.6M4.6 4.2v7.6M6.8 2.6v10.8M9 4.8v6.4M11.2 3.6v8.8M13.4 5.8v4.4'});
     } else if (name === 'pin') {
       add('path', {d: 'M9.6 2.2l4.2 4.2-1.9 1.9-1.2-1.2-2.4 2.4.3 2.1-1 1-2-2-2.4 2.4-.9-.9 2.4-2.4-2-2 1-1 2.1.3 2.4-2.4-1.2-1.2z'});
     } else if (name === 'grip') {
@@ -1029,6 +1183,74 @@
     fontSize: FONT_SIZE_DEFAULT,
     zoom: ZOOM_DEFAULT,
     conversationDensity: DENSITY_DEFAULT,
+    voiceButtons: loadVoiceButtons(),
+    voicePrefs: loadVoicePrefs(),
+    voiceStatus: null,
+    voiceStatusAt: 0,
+    voiceStatusFetching: null,
+    voice: {
+      inputRecording: false,
+      inputBusy: false,
+      inputPhase: 'idle',
+      inputPartial: '',
+      inputChunks: [],
+      inputMaxTimer: null,
+      inputTimerId: null,
+      inputWaveTimerId: null,
+      inputStartedAt: 0,
+      inputSeq: 0,
+      inputStream: null,
+      capture: null,
+      callId: '',
+      callState: 'idle',
+      callMode: 'half',
+      callAbort: null,
+      muted: false,
+      playback: null,
+      playbackTimer: null,
+      speakingTimer: null,
+      uploadStream: null,
+      uploadTimer: null,
+      pcmQueue: null,
+      pcmQueueBytes: 0,
+      assistantLine: null,
+      captureContext: null,
+      callStartedAt: 0,
+      timerId: null,
+      waveTimerId: null,
+      level: 0,
+      activity: '',
+      speakingUntil: 0,
+      transcript: [],
+      assistantDraft: '',
+      recordId: '',
+      callTitle: '',
+      callSessionId: '',
+      callWorkspace: '',
+      audioFormat: 'pcmu',
+      audioRate: 8000,
+      pushAudio: null,
+      uploadFailures: 0,
+      recordView: '',
+      recordModalOpen: false,
+      micLabels: {}
+    },
+    sessionHistory: {
+      open: false,
+      projectKey: '',
+      projectName: '',
+      projectPath: '',
+      sessions: [],
+      hasMore: false,
+      total: 0,
+      loading: false,
+      loadingAll: false,
+      error: '',
+      search: '',
+      generation: 0,
+      underDetail: false,
+      cache: new Map()
+    },
     foldOverrides: new Map(),
     foldReset: false,
     mdPreview: new Set(),
@@ -2882,19 +3104,23 @@
   function selectConversation(conversationId, {source = 'user', focus = null, fromHistory = false} = {}) {
     const id = String(conversationId || '').trim();
     if (!id || !CONVERSATION_ID.test(id)) return;
+    if (state.sessionHistory.underDetail && state.sessionHistoryReturn && id !== state.sessionHistoryReturn.sessionId) {
+      cancelSessionHistoryUnderDetail();
+    }
     const wasDraft = Boolean(state.newSessionDraft);
-    if (wasDraft) clearNewSessionDraft();
-    if (state.pendingConversation && state.pendingConversation !== id) state.pendingConversation = '';
     const enteringDetail = state.pane !== 'detail';
     const previous = state.conversation;
     const displayed = state.data?.selected || '';
-    const keepListPane = source === 'follow' && state.pane === 'list';
+    const keepListPane = source === 'follow' && (state.pane === 'list' || state.pane === 'home');
+    if (wasDraft && !keepListPane) clearNewSessionDraft();
+    if (state.pendingConversation && state.pendingConversation !== id) state.pendingConversation = '';
     if (source === 'follow' && id === displayed) return;
     if (source === 'user' && id === displayed && !state.follow && !enteringDetail && !wasDraft) return;
     if (source !== 'follow') {
       state.follow = false;
       const follow = $('followToggle');
       if (follow) follow.checked = false;
+      if (sidebarDrawerOpen()) closeSidebarDrawer();
     }
     state.conversation = id;
     if (!keepListPane) state.pane = 'detail';
@@ -2935,11 +3161,11 @@
     }
     applyPane();
     if (!fromHistory && !keepListPane && isMobileView() && (enteringDetail || id !== previous)) pushPaneHistory();
-    else syncUrl();
+    else if (!keepListPane) syncUrl();
     if (state.caches.overview?.data) {
       const data = refreshView({render: false});
       if (data) {
-        if (hasCache) render(data);
+        if (hasCache || keepListPane) render(data);
         else renderNotice(data);
       }
     }
@@ -2966,18 +3192,16 @@
     const button = $('closeList');
     if (button) {
       const compactOpen = compactSidebarOpen();
-      const visible = compactOpen || (isMobileView() && state.pane === 'list' && Boolean(closeListTarget()));
+      const drawerOpen = sidebarDrawerOpen();
+      const visible = compactOpen || drawerOpen;
       button.hidden = !visible;
-      if (visible) {
-        const conv = state.data?.trace?.conversation;
-        const title = compactOpen || !conv ? '' : sessionDisplayName(conv.id, conv.title || '');
-        button.title = compactOpen ? '关闭侧栏' : title ? `关闭侧栏并返回会话：${title}` : '关闭侧栏并返回刚才查看的会话';
-      }
+      if (visible) button.title = '关闭左侧边栏';
     }
     const toggle = $('sidebarToggle');
     if (toggle) {
       const mobile = isMobileView();
-      const wanted = mobile ? 'back' : 'menu';
+      const detail = state.pane === 'detail';
+      const wanted = mobile && detail ? 'back' : 'menu';
       if (toggle.dataset.icon !== wanted) {
         toggle.textContent = '';
         toggle.append(svgIcon(wanted));
@@ -2985,7 +3209,12 @@
       }
       const compact = isCompactMode();
       const shown = compact ? compactSidebarOpen() : state.sidebarVisible;
-      const label = mobile ? '返回项目与会话列表' : (shown ? '隐藏项目会话栏' : '显示项目会话栏');
+      let label;
+      if (mobile) {
+        label = detail ? '返回首页' : (sidebarDrawerOpen() ? '关闭左侧边栏' : '打开左侧边栏');
+      } else {
+        label = shown ? '隐藏项目会话栏' : '显示项目会话栏';
+      }
       toggle.title = label;
       toggle.setAttribute('aria-label', label);
     }
@@ -3037,10 +3266,13 @@
     try {
       const histOverlayDepth = Math.max(0, Number(history.state?.cxOverlayDepth) || 0);
       const staleOverlay = histOverlayDepth > overlays.length;
-      const depth = (Number(history.state?.cxDepth) || 0) + (staleOverlay ? 0 : 1);
-      const next = paneHistoryState(depth);
-      // An overlay entry that was just closed (e.g. modal submitted) is reused
+      const baseDepth = Number(history.state?.cxDepth) || 0;
+      // An overlay entry that was just closed (e.g. drawer → session) is reused
       // for the new pane entry instead of pushing on top of a dead entry.
+      const depth = staleOverlay
+        ? (state.pane === 'detail' ? Math.max(1, baseDepth) : baseDepth)
+        : baseDepth + 1;
+      const next = paneHistoryState(depth);
       if (staleOverlay) history.replaceState(next, '', paneUrlFor());
       else history.pushState(next, '', paneUrlFor());
     } catch { /* history is optional */ }
@@ -3124,25 +3356,39 @@
     }
   }
 
-  function showListInternal() {
-    rememberDetailScroll();
-    state.pane = 'list';
+  function showHomeInternal({fromHistory = false} = {}) {
+    if (state.sessionHistory.underDetail) cancelSessionHistoryUnderDetail();
+    if (state.pane === 'detail') rememberDetailScroll();
+    state.pane = 'home';
+    if (sidebarDrawerOpen()) closeSidebarDrawer();
     applyPane();
-    syncUrl();
+    if (!fromHistory) syncUrl();
+    enterHomeDraft({workspace: defaultHomeWorkspace(), resetInput: true, preferSaved: true});
     try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
+    const data = state.caches.overview?.data ? refreshView({render: false}) : state.data;
+    if (data) {
+      state.data = data;
+      render(data);
+    } else {
+      updateComposer();
+    }
     scheduleJump();
   }
 
-  function showList() {
-    // Return all the way to the base list entry so one more back gesture from
-    // the list leaves the page (instead of stepping through stacked details).
+  function showHome() {
+    // 移动端从历史会话页进入的会话：按返回先回到历史会话页（保留列表/搜索/滚动）
+    if (isMobileView() && state.sessionHistoryReturn && state.sessionHistoryReturn.sessionId === String(state.conversation || '')) {
+      try { history.back(); return; } catch { /* fall through */ }
+    }
+    // Return all the way to the base home entry so one more back gesture from
+    // home leaves the page (instead of stepping through stacked details).
     if (isMobileView() && history.state?.cxPane === 'detail') {
       const depth = Number(history.state.cxDepth) || 0;
       if (depth > 0) {
         try { history.go(-depth); return; } catch { /* fall back to direct switch */ }
       }
     }
-    showListInternal();
+    showHomeInternal();
   }
 
   function resumeDetail() {
@@ -3162,7 +3408,7 @@
     if (!id || !CONVERSATION_ID.test(id)) {
       try { id = new URLSearchParams(location.search).get('conversation') || ''; } catch { id = ''; }
     }
-    if (!id || !CONVERSATION_ID.test(id)) { showListInternal(); return; }
+    if (!id || !CONVERSATION_ID.test(id)) { showHomeInternal({fromHistory: true}); return; }
     selectConversation(id, {source: 'history', fromHistory: true});
     applyPane();
   }
@@ -3199,9 +3445,13 @@
         } catch { /* ignore */ }
         return;
       }
-      const paneSame = (st.cxPane === 'list' && state.pane === 'list')
+      const paneSame = ((st.cxPane === 'home' || st.cxPane === 'list') && state.pane === 'home')
         || (st.cxPane === 'detail' && state.pane === 'detail' && String(st.cxConversation || '') === String(state.conversation || ''));
-      if (paneSame || !st.cxPane) return;
+      if (paneSame) return;
+      if (!st.cxPane) {
+        if (state.pane === 'detail') showHomeInternal({fromHistory: true});
+        return;
+      }
     } else if (wantOverlayDepth > overlays.length) {
       // Forward navigation into a stale overlay entry: normalize it to the real stack.
       try {
@@ -3209,8 +3459,17 @@
         history.replaceState({...st, cxOverlay: top ? top.id : '', cxOverlayDepth: overlays.length}, '', location.href);
       } catch { /* ignore */ }
     }
+    // 从会话页返回历史页浮层条目：重新显示历史会话页（保留搜索/滚动）
+    if (st.cxOverlay === 'sessionHistory' && state.sessionHistory.underDetail && overlays.some((entry) => entry.id === 'sessionHistory')) {
+      restoreSessionHistoryFromDetail();
+      return;
+    }
+    if (!st.cxPane) {
+      if (state.pane === 'detail') showHomeInternal({fromHistory: true});
+      return;
+    }
     if (st.cxPane === 'detail') { applyDetailFromHistory(String(st.cxConversation || '')); return; }
-    if (st.cxPane === 'list') showListInternal();
+    if (st.cxPane === 'home' || st.cxPane === 'list') showHomeInternal({fromHistory: true});
   }
 
   // From a subagent, returning to its main conversation should land on the
@@ -3233,9 +3492,9 @@
         state.conversation = value;
         state.pane = 'detail';
       } else {
-        state.pane = isMobileView() ? 'list' : 'detail';
+        state.pane = 'home';
       }
-    } catch { /* keep defaults */ }
+    } catch { state.pane = 'home'; }
     applyPane();
     initPaneHistory();
   }
@@ -3245,12 +3504,12 @@
     try {
       const base = history.state && typeof history.state === 'object' ? history.state : {};
       if (state.pane === 'detail' && state.conversation) {
-        // Deep link: keep the list as the base entry and push the detail on
-        // top, so the back gesture returns to the list instead of exiting.
-        history.replaceState({...base, cxPane: 'list', cxConversation: '', cxDepth: 0}, '', paneUrlFor('list', ''));
+        // Deep link: keep home as the base entry and push the detail on top,
+        // so the back gesture returns to home instead of exiting.
+        history.replaceState({...base, cxPane: 'home', cxConversation: '', cxDepth: 0}, '', paneUrlFor('home', ''));
         pushPaneHistory();
       } else {
-        history.replaceState({...base, cxPane: 'list', cxConversation: '', cxDepth: 0}, '', paneUrlFor());
+        history.replaceState({...base, cxPane: 'home', cxConversation: '', cxDepth: 0}, '', paneUrlFor());
       }
     } catch { /* history is optional */ }
   }
@@ -3390,6 +3649,8 @@
     if (composerSettingsClose && !composerSettingsClose.firstChild) composerSettingsClose.append(svgIcon('close'));
     const composerPlus = $('composerPlus');
     if (composerPlus && !composerPlus.firstChild) composerPlus.append(svgIcon('plus'));
+    const fullscreenAttach = $('composerFullscreenAttach');
+    if (fullscreenAttach && !fullscreenAttach.firstChild) fullscreenAttach.append(svgIcon('plus'));
     const imageViewerClose = $('imageViewerClose');
     if (imageViewerClose && !imageViewerClose.firstChild) imageViewerClose.append(svgIcon('close'));
     const imageViewerDownload = $('imageViewerDownload');
@@ -3405,6 +3666,10 @@
     if (composerExpand && !composerExpand.firstChild) composerExpand.append(svgIcon('expand'));
     const composerFold = $('composerFold');
     if (composerFold && !composerFold.firstChild) composerFold.append(svgIcon('chevron'));
+    const voiceInputButton = $('composerVoiceInput');
+    if (voiceInputButton && !voiceInputButton.firstChild) voiceInputButton.append(svgIcon('mic'));
+    const voiceChatButton = $('composerVoiceChat');
+    if (voiceChatButton && !voiceChatButton.firstChild) voiceChatButton.append(svgIcon('wave'));
     const composerUnfoldIcon = $('composerUnfoldIcon');
     if (composerUnfoldIcon && !composerUnfoldIcon.firstChild) composerUnfoldIcon.append(svgIcon('chevron'));
     const composerFullscreenClose = $('composerFullscreenClose');
@@ -3421,6 +3686,28 @@
     if (pwaOpenClose && !pwaOpenClose.firstChild) pwaOpenClose.append(svgIcon('close'));
     const displaySettingsClose = $('displaySettingsClose');
     if (displaySettingsClose && !displaySettingsClose.firstChild) displaySettingsClose.append(svgIcon('close'));
+    const sessionHistoryOpen = $('sessionHistoryOpen');
+    if (sessionHistoryOpen && !sessionHistoryOpen.firstChild) sessionHistoryOpen.append(svgIcon('clock'));
+    const sessionHistoryBack = $('sessionHistoryBack');
+    if (sessionHistoryBack && !sessionHistoryBack.firstChild) sessionHistoryBack.append(svgIcon('back'));
+    const sessionHistoryRefresh = $('sessionHistoryRefresh');
+    if (sessionHistoryRefresh && !sessionHistoryRefresh.firstChild) sessionHistoryRefresh.append(svgIcon('refresh'));
+    const sessionHistorySearchIcon = $('sessionHistorySearchIcon');
+    if (sessionHistorySearchIcon && !sessionHistorySearchIcon.firstChild) sessionHistorySearchIcon.append(svgIcon('search'));
+    const voiceCallMute = $('voiceCallMute');
+    if (voiceCallMute && !voiceCallMute.firstChild) voiceCallMute.append(svgIcon('mic'));
+    const voiceCallMode = $('voiceCallMode');
+    if (voiceCallMode && !voiceCallMode.firstChild) voiceCallMode.append(svgIcon('expand'));
+    const voiceCallSettings = $('voiceCallSettings');
+    if (voiceCallSettings && !voiceCallSettings.firstChild) voiceCallSettings.append(svgIcon('gear'));
+    const voiceCallHistory = $('voiceCallHistory');
+    if (voiceCallHistory && !voiceCallHistory.firstChild) voiceCallHistory.append(svgIcon('list'));
+    const voiceCallStop = $('voiceCallStop');
+    if (voiceCallStop && !voiceCallStop.firstChild) voiceCallStop.append(svgIcon('phone'));
+    const voiceRecordBack = $('voiceRecordBack');
+    if (voiceRecordBack && !voiceRecordBack.firstChild) voiceRecordBack.append(svgIcon('back'));
+    const voiceRecordsClose = $('voiceRecordsClose');
+    if (voiceRecordsClose && !voiceRecordsClose.firstChild) voiceRecordsClose.append(svgIcon('close'));
     setupSidebarResize();
     applySidebarWidth();
     applySidebar();
@@ -3428,8 +3715,9 @@
 
   function handleSidebarToggle() {
     if (isMobileView()) {
-      if (state.pane === 'list') resumeDetail();
-      else showList();
+      if (state.pane === 'detail') { showHome(); return; }
+      if (sidebarDrawerOpen()) closeSidebarDrawer();
+      else openSidebarDrawer();
       return;
     }
     if (isCompactMode()) {
@@ -3601,6 +3889,11 @@
         const map = normalizeConversationModes(JSON.parse(raw));
         return Object.keys(map).length ? map : undefined;
       }
+      if (key === 'voiceButtons') {
+        const raw = localStorage.getItem(VOICE_BUTTONS_STORAGE);
+        if (!raw) return undefined;
+        return normalizeVoiceButtons(JSON.parse(raw));
+      }
     } catch { return undefined; }
     return undefined;
   }
@@ -3621,6 +3914,12 @@
   }
 
   function applyRemoteSetting(key, value) {
+    if (key === 'voiceButtons') {
+      const changed = applyVoiceButtonsRemote(value);
+      applyVoiceButtonsVisibility();
+      updateDisplayControls();
+      return changed;
+    }
     if (key === 'conversationDensity') {
       const next = normalizeDensity(value);
       if (!next) return false;
@@ -4772,13 +5071,6 @@
     return '—';
   }
 
-  function composerUsageSummary(trace = null) {
-    const info = composerUsageInfo(trace);
-    if (!info.hasTrace) return '上下文 —';
-    if (!info.limit) return info.used ? `上下文 ${tokenText(info.used)}` : '上下文 —';
-    return `上下文 ${tokenText(info.used)} / ${info.label} · ${contextPctText(info.pct)}`;
-  }
-
   function renderContextRing(button, info) {
     if (!button) return;
     button.textContent = '';
@@ -4836,10 +5128,110 @@
       ring.title = '点击查看上下文详情';
     }
     updateContextPopover(info);
-    const settingsUsage = $('composerSettingsUsage');
-    if (settingsUsage) settingsUsage.textContent = composerUsageSummary(trace);
     updateMobileComposerSummary();
     updateFullscreenMeta();
+  }
+
+  // ---------- 首页工作目录快速切换 ----------
+  function draftWorkspaceLabel(workspace) {
+    const value = String(workspace || '').trim();
+    if (!value) return '选择工作目录';
+    return value.replace(/^\/(?:Users|home)\/[^/]+\//, '~/') || value;
+  }
+
+  function updateComposerWorkspace(context = composerContext()) {
+    const button = $('composerWorkspace');
+    if (!button) return;
+    const bar = $('homeWorkspaceBar');
+    const isHome = state.pane === 'home' && Boolean(state.newSessionDraft);
+    if (!isHome) {
+      button.hidden = true;
+      if (bar) bar.hidden = true;
+      closeComposerWorkspacePop();
+      return;
+    }
+    button.hidden = false;
+    if (bar) bar.hidden = false;
+    const workspace = String(context?.workspace || state.newSessionDraft?.workspace || '').trim();
+    const label = $('composerWorkspaceLabel');
+    if (label) label.textContent = draftWorkspaceLabel(workspace);
+    const title = workspace ? `工作目录：${workspace}（点击切换）` : '选择工作目录';
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    button.dataset.workspace = workspace;
+    if (!$('composerWorkspacePop')?.hidden) renderComposerWorkspaceList();
+  }
+
+  function draftWorkspaceChoices() {
+    const list = workspaceChoices().slice();
+    const current = String(state.newSessionDraft?.workspace || '').trim();
+    if (current && !list.some((item) => item.workspace === current)) {
+      list.unshift({workspace: current, label: workspaceBaseName(current) || shortWorkspaceName(current) || current});
+    }
+    return list;
+  }
+
+  function renderComposerWorkspaceList() {
+    const list = $('composerWorkspaceList');
+    if (!list) return;
+    const query = String($('composerWorkspaceQuery')?.value || '').trim();
+    const lower = query.toLowerCase();
+    const current = String(state.newSessionDraft?.workspace || '').trim();
+    const choices = draftWorkspaceChoices();
+    const filtered = choices.filter((item) => !lower
+      || item.workspace.toLowerCase().includes(lower)
+      || item.label.toLowerCase().includes(lower));
+    list.textContent = '';
+    const addItem = (workspace, name, pathText) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'cx-workspace-pop-item';
+      button.dataset.workspace = workspace;
+      if (workspace === current) button.dataset.active = '1';
+      button.append(el('span', 'cx-workspace-pop-item-name', name || workspaceBaseName(workspace) || workspace));
+      button.append(el('span', 'cx-workspace-pop-item-path', pathText || workspace));
+      button.addEventListener('click', () => { void switchHomeWorkspace(workspace); });
+      list.append(button);
+    };
+    for (const item of filtered) addItem(item.workspace, item.label, item.workspace);
+    const looksAbsolute = /^\//.test(query) || /^[A-Za-z]:[\\/]/.test(query);
+    if (looksAbsolute && !choices.some((item) => item.workspace === query)) {
+      addItem(query, workspaceBaseName(query) || query, '使用该目录');
+    }
+    if (!filtered.length && !looksAbsolute) {
+      list.append(el('div', 'cx-workspace-pop-empty', choices.length ? '没有匹配的工作目录' : '暂无已有工作区，可输入绝对路径'));
+    }
+  }
+
+  function openComposerWorkspacePop() {
+    const pop = $('composerWorkspacePop');
+    if (!pop || pop.hidden === false) return;
+    const input = $('composerWorkspaceQuery');
+    if (input) input.value = '';
+    renderComposerWorkspaceList();
+    pop.hidden = false;
+    trackOverlayOpen('composerWorkspacePop', closeComposerWorkspacePop);
+  }
+
+  function closeComposerWorkspacePop() {
+    const pop = $('composerWorkspacePop');
+    if (!pop || pop.hidden) return;
+    pop.hidden = true;
+    trackOverlayClosed('composerWorkspacePop');
+  }
+
+  async function switchHomeWorkspace(workspace) {
+    const target = String(workspace || '').trim();
+    if (!target || !state.newSessionDraft) return;
+    closeComposerWorkspacePop();
+    if (target === String(state.newSessionDraft.workspace || '').trim()) return;
+    state.newSessionDraft.workspace = target;
+    state.newSessionWorkspace = target;
+    saveNewSessionPrefs();
+    state.composerOptions = null;
+    setDraftComposerLoading();
+    updateComposerWorkspace();
+    await loadDraftComposerOptions(target, {preferSaved: false});
   }
 
   function updateMobileComposerSummary() {
@@ -4913,8 +5305,6 @@
     for (const [fieldId, paramId] of COMPOSER_SETTINGS_PARAM_FIELDS) {
       fillParameterSelect($(fieldId), model, paramId, state.composerParameters[paramId]);
     }
-    const usage = $('composerSettingsUsage');
-    if (usage) usage.textContent = composerUsageSummary();
   }
 
   function openComposerSettings() {
@@ -4945,6 +5335,7 @@
       const turns = queueTurns();
       const index = turns.findIndex((turn) => turn.turnId === state.fullscreenQueueTurnId);
       meta.textContent = index >= 0 ? `排队消息 ${index + 1} / ${turns.length} · 当前回合结束后依次发送` : '排队消息已开始执行或不存在';
+      meta.title = meta.textContent;
       return;
     }
     const selectedText = (id, fallback) => {
@@ -4964,7 +5355,10 @@
       id: 'composerFast',
       fallback: state.composerParameters.fast === 'true' ? '开启' : state.composerParameters.fast === 'false' ? '关闭' : ''
     });
-    meta.textContent = `${modeLabel} · ${model} · 上下文 ${context} · 推理 ${effort} · Fast ${fast}`;
+    const fastText = fast === '开' ? 'Fast 开' : fast === '关' ? 'Fast 关' : (fast !== '—' ? `Fast ${fast}` : '');
+    const parts = [modeLabel, model, context, effort, fastText].filter((item) => item && item !== '—');
+    meta.textContent = parts.join(' · ');
+    meta.title = `${modeLabel} · ${model} · 上下文 ${context} · 推理 ${effort} · Fast ${fast}`;
   }
 
   function updateFullscreenAction() {
@@ -5255,9 +5649,2178 @@
     }
   }
 
+  // ---------- 语音按钮显示开关 / Voice Input / Voice Chat（docs/remote-voice-design.md） ----------
+
+  function normalizeVoiceButtons(value) {
+    const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    return {input: source.input === true, chat: source.chat === true};
+  }
+
+  function loadVoiceButtons() {
+    try {
+      const raw = localStorage.getItem(VOICE_BUTTONS_STORAGE);
+      if (raw) return normalizeVoiceButtons(JSON.parse(raw));
+    } catch { /* storage is optional */ }
+    return {...VOICE_BUTTONS_DEFAULT};
+  }
+
+  function saveVoiceButtonsLocal() {
+    try { localStorage.setItem(VOICE_BUTTONS_STORAGE, JSON.stringify(state.voiceButtons)); } catch { /* optional */ }
+  }
+
+  function applyVoiceButtonsRemote(value) {
+    const next = normalizeVoiceButtons(value);
+    const changed = next.input !== state.voiceButtons.input || next.chat !== state.voiceButtons.chat;
+    state.voiceButtons = next;
+    if (changed) saveVoiceButtonsLocal();
+    return changed;
+  }
+
+  function setVoiceButtonSetting(kind, enabled, {sync = false} = {}) {
+    if (kind !== 'input' && kind !== 'chat') return;
+    const next = {...state.voiceButtons, [kind]: enabled === true};
+    if (next.input === state.voiceButtons.input && next.chat === state.voiceButtons.chat) return;
+    const wasInput = state.voiceButtons.input === true;
+    state.voiceButtons = next;
+    saveVoiceButtonsLocal();
+    if (!wasInput && next.input === true) void refreshVoiceStatus();
+    if (kind === 'input' && wasInput && next.input !== true) {
+      if (state.voice.inputPhase === 'listening') void stopVoiceInput();
+      else if (state.voice.inputPhase === 'preparing') cancelVoiceInput({silent: true});
+    }
+    if (kind === 'chat' && state.voiceButtons && next.chat !== true && state.voice.callState !== 'idle') stopVoiceCall();
+    applyVoiceButtonsVisibility();
+    updateDisplayControls();
+    if (sync) queueSettingSync('voiceButtons', state.voiceButtons);
+  }
+
+  function voiceSecureContext() {
+    try {
+      if (window.isSecureContext === true) return true;
+      const host = location.hostname;
+      return location.protocol === 'https:' || host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    } catch {
+      return false;
+    }
+  }
+
+  function voiceAvailabilityText(status) {
+    switch (status?.reason) {
+      case 'engine_offline': return '桥接引擎未连接';
+      case 'no_credentials':
+      case 'no_keychain': return '未找到 Cursor 登录凭据';
+      case 'virtual_account': return '虚拟账号模式下不支持语音';
+      case 'unsupported_platform': return '当前平台暂不支持语音';
+      case 'upstream':
+      case 'timeout': return '语音服务暂不可用';
+      case 'request-failed': return '读取语音状态失败';
+      default: return status?.detail || (status ? '语音暂不可用' : '正在检测语音可用性…');
+    }
+  }
+
+  function maybeRefreshVoiceStatus() {
+    if (!TOKEN || state.voiceStatusFetching) return;
+    const stamp = Date.now();
+    const ttl = state.voiceStatus && !state.voiceStatus.available ? 5000 : VOICE_STATUS_TTL_MS;
+    if (state.voiceStatus && stamp - state.voiceStatusAt < ttl) return;
+    void refreshVoiceStatus();
+  }
+
+  async function refreshVoiceStatus({force = false} = {}) {
+    if (!TOKEN) return state.voiceStatus;
+    const stamp = Date.now();
+    const ttl = state.voiceStatus && !state.voiceStatus.available ? 5000 : VOICE_STATUS_TTL_MS;
+    if (!force && state.voiceStatus && stamp - state.voiceStatusAt < ttl) return state.voiceStatus;
+    if (state.voiceStatusFetching) return state.voiceStatusFetching;
+    state.voiceStatusFetching = (async () => {
+      try {
+        const data = await apiJson('api/execution/voice/status');
+        state.voiceStatus = {
+          available: data?.available === true,
+          voiceChat: data?.voiceChat === true,
+          voiceId: String(data?.voiceId || ''),
+          reason: String(data?.reason || ''),
+          detail: String(data?.detail || '')
+        };
+      } catch (error) {
+        state.voiceStatus = {available: false, voiceChat: false, voiceId: '', reason: 'request-failed', detail: String(error?.message || error)};
+      } finally {
+        state.voiceStatusAt = Date.now();
+        state.voiceStatusFetching = null;
+        applyVoiceButtonsVisibility();
+      }
+      return state.voiceStatus;
+    })();
+    return state.voiceStatusFetching;
+  }
+
+  function applyVoiceButtonsVisibility() {
+    const inputButton = $('composerVoiceInput');
+    const chatButton = $('composerVoiceChat');
+    const status = state.voiceStatus;
+    const available = Boolean(status && status.available === true);
+    const chatAvailable = available && status?.voiceChat !== false;
+    const secure = voiceSecureContext();
+    const context = state.pendingConversation ? null : composerContext();
+    const hasMainComposer = Boolean(context && !context.subagent && !context.draft);
+    const homeComposer = Boolean(context && context.draft && state.pane === 'home');
+    const configure = (button, enabled, usable, label, active, visibleOverride) => {
+      if (!button) return;
+      const visible = visibleOverride === undefined ? enabled === true : enabled === true && visibleOverride === true;
+      button.hidden = !visible;
+      if (!visible) {
+        button.disabled = false;
+        button.classList.remove('is-recording', 'is-calling', 'is-preparing', 'is-transcribing');
+        return;
+      }
+      button.disabled = !usable;
+      button.classList.toggle('is-recording', active === 'recording');
+      button.classList.toggle('is-calling', active === 'calling');
+      button.classList.toggle('is-preparing', active === 'preparing');
+      button.classList.toggle('is-transcribing', active === 'transcribing');
+      let title = label;
+      if (!usable) {
+        title = !secure
+          ? `${label}：需通过 HTTPS 或本机地址打开（当前页面无法使用麦克风）`
+          : `${label}：${voiceAvailabilityText(status)}`;
+      } else if (active === 'preparing') {
+        title = '正在准备麦克风…';
+      } else if (active === 'recording') {
+        title = '正在聆听，点击结束并转写';
+      } else if (active === 'transcribing') {
+        title = '正在转写…';
+      } else if (active === 'calling') {
+        title = '语音对话进行中，点击结束';
+      }
+      button.title = title;
+      button.setAttribute('aria-label', title);
+    };
+    const inputPhase = state.voice.inputPhase || (state.voice.inputRecording ? 'listening' : 'idle');
+    const inputActive = inputPhase === 'preparing' ? 'preparing' : inputPhase === 'listening' ? 'recording' : inputPhase === 'transcribing' ? 'transcribing' : '';
+    configure(inputButton, state.voiceButtons.input, available && secure, '语音输入（麦克风）', inputActive);
+    configure(
+      chatButton,
+      state.voiceButtons.chat,
+      chatAvailable && secure,
+      '语音对话（波形）',
+      state.voice.callState !== 'idle' ? 'calling' : '',
+      hasMainComposer || homeComposer || state.voice.callState !== 'idle'
+    );
+    const input = $('composerInput');
+    if (input) {
+      const baseTitle = 'Enter 发送，Shift+Enter 换行；输入 / 选择命令或技能，输入 @ 引用文件或文件夹';
+      input.title = state.voiceButtons.input === true ? `${baseTitle}；长按输入框语音输入` : baseTitle;
+    }
+  }
+
+  // 长按输入框触发语音输入（语音输入按钮开启时生效；移动端长按不触发文本选择菜单）
+  function setupComposerVoiceLongPress(input) {
+    if (!input) return;
+    let timer = null;
+    let origin = null;
+    let pointerDown = false;
+    let triggered = false;
+    let suppressMenuUntil = 0;
+    const cancelTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      origin = null;
+    };
+    const releaseStop = () => {
+      cancelTimer();
+      pointerDown = false;
+      if (!triggered) return;
+      triggered = false;
+      if (state.voice.inputPhase === 'listening') void stopVoiceInput();
+      else if (state.voice.inputPhase === 'preparing') cancelVoiceInput({silent: true});
+    };
+    input.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (state.voice.inputPhase !== 'idle' || state.voice.inputBusy) return;
+      if (state.voiceButtons.input !== true) return;
+      cancelTimer();
+      pointerDown = true;
+      triggered = false;
+      origin = {x: Number(event.clientX) || 0, y: Number(event.clientY) || 0};
+      timer = setTimeout(() => {
+        timer = null;
+        origin = null;
+        if (!pointerDown) return;
+        triggered = true;
+        suppressMenuUntil = Date.now() + 900;
+        try { input.blur(); } catch { /* ignore */ }
+        void toggleVoiceInput({hold: true}).then(() => {
+          // 松开可能早于麦克风授权完成：真正就绪后立即收尾
+          if (pointerDown) return;
+          if (state.voice.inputPhase === 'listening') void stopVoiceInput();
+          else if (state.voice.inputPhase === 'preparing') cancelVoiceInput({silent: true});
+        });
+      }, 480);
+    });
+    input.addEventListener('pointermove', (event) => {
+      if (!timer || !origin) return;
+      const dx = (Number(event.clientX) || 0) - origin.x;
+      const dy = (Number(event.clientY) || 0) - origin.y;
+      if (dx * dx + dy * dy > 100) {
+        cancelTimer();
+        pointerDown = false;
+        triggered = false;
+      }
+    });
+    input.addEventListener('pointerup', releaseStop);
+    input.addEventListener('pointercancel', releaseStop);
+    input.addEventListener('pointerleave', releaseStop);
+    input.addEventListener('contextmenu', (event) => {
+      if (timer || triggered || state.voice.inputPhase !== 'idle' || Date.now() < suppressMenuUntil) event.preventDefault();
+    });
+  }
+
+  function resampleFloat32(input, fromRate, toRate) {
+    if (!input || !input.length) return new Float32Array(0);
+    if (!fromRate || !toRate || fromRate === toRate) return input;
+    const ratio = fromRate / toRate;
+    const length = Math.max(1, Math.floor(input.length / ratio));
+    const out = new Float32Array(length);
+    for (let index = 0; index < length; index += 1) {
+      const position = index * ratio;
+      const base = Math.floor(position);
+      const next = Math.min(input.length - 1, base + 1);
+      const fraction = position - base;
+      out[index] = input[base] * (1 - fraction) + input[next] * fraction;
+    }
+    return out;
+  }
+
+  function float32ToInt16Bytes(samples) {
+    const out = new Uint8Array(samples.length * 2);
+    const view = new DataView(out.buffer);
+    for (let index = 0; index < samples.length; index += 1) {
+      const sample = Math.max(-1, Math.min(1, samples[index]));
+      view.setInt16(index * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+    }
+    return out;
+  }
+
+  function bytesToBase64(bytes) {
+    let binary = '';
+    const step = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += step) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(offset, Math.min(bytes.length, offset + step)));
+    }
+    return btoa(binary);
+  }
+
+  function decodeBase64Bytes(value) {
+    const binary = atob(String(value || ''));
+    const out = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) out[index] = binary.charCodeAt(index);
+    return out;
+  }
+
+  // ---------- G.711 μ-law 编解码（Voice Chat 默认省流格式 8 kHz） ----------
+  function pcm16ToUlawByte(sample) {
+    let sign = (sample >> 8) & 0x80;
+    let value = sign ? -sample : sample;
+    if (value > 32635) value = 32635;
+    value += 0x84;
+    let exponent = 7;
+    for (let mask = 0x4000; (value & mask) === 0 && exponent > 0; exponent -= 1, mask >>= 1);
+    const mantissa = (value >> (exponent + 3)) & 0x0f;
+    return (~(sign | (exponent << 4) | mantissa)) & 0xff;
+  }
+
+  const ULAW_DECODE_TABLE = (() => {
+    const table = new Float32Array(256);
+    for (let byte = 0; byte < 256; byte += 1) {
+      const u = (~byte) & 0xff;
+      const sign = u & 0x80;
+      const exponent = (u >> 4) & 0x07;
+      const mantissa = u & 0x0f;
+      let sample = ((mantissa << 3) + 0x84) << exponent;
+      sample -= 0x84;
+      if (sign) sample = -sample;
+      table[byte] = Math.max(-1, Math.min(1, sample / 32768));
+    }
+    return table;
+  })();
+
+  function float32ToUlawBytes(samples) {
+    const out = new Uint8Array(samples.length);
+    for (let index = 0; index < samples.length; index += 1) {
+      let sample = samples[index];
+      if (sample > 1) sample = 1;
+      else if (sample < -1) sample = -1;
+      out[index] = pcm16ToUlawByte(sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767));
+    }
+    return out;
+  }
+
+  // 通用有序分块上传器：边采集边按 RTT 自适应批大小并发 POST（默认最多 3 个在途），
+  // 每块带递增 seq（服务端按 seq 重排、重复 seq 幂等）；单块失败自动重试一次。
+  function createOrderedUploader({flushBytes, maxPacketBytes, maxQueueBytes = 0, maxConcurrency = 3, requestTimeoutMs = 10000, send, onError = null, onDrop = null}) {
+    const queue = [];
+    let queued = 0;
+    let seq = 0;
+    let closed = false;
+    let aborted = false;
+    let failStreak = 0;
+    const inflight = new Set();
+    const controllers = new Set();
+    let idleWaiters = [];
+    const take = (maxBytes) => {
+      if (!queue.length) return null;
+      const out = new Uint8Array(maxBytes);
+      let written = 0;
+      while (written < maxBytes && queue.length) {
+        const chunk = queue[0];
+        const need = maxBytes - written;
+        if (chunk.length <= need) {
+          out.set(chunk, written);
+          written += chunk.length;
+          queue.shift();
+          queued -= chunk.length;
+          continue;
+        }
+        out.set(chunk.subarray(0, need), written);
+        queue[0] = chunk.subarray(need);
+        queued -= need;
+        written += need;
+      }
+      return written ? out.subarray(0, written) : null;
+    };
+    const dropOldest = (bytes) => {
+      let remaining = Math.max(0, bytes);
+      // 保持 16bit PCM 对齐：多丢 1 字节而不是留下半个样本
+      if (remaining % 2 !== 0) remaining += 1;
+      while (remaining > 0 && queue.length) {
+        const head = queue[0];
+        if (head.length <= remaining) {
+          queue.shift();
+          queued -= head.length;
+          remaining -= head.length;
+          continue;
+        }
+        queue[0] = head.subarray(remaining);
+        queued -= remaining;
+        remaining = 0;
+      }
+    };
+    const settleIdle = () => {
+      if (queued > 0 || inflight.size > 0) return;
+      const waiters = idleWaiters;
+      idleWaiters = [];
+      for (const resolve of waiters) resolve();
+    };
+    const dispatchOne = (force) => {
+      if (closed || aborted) return false;
+      if (!force && queued < flushBytes) return false;
+      const aligned = Math.min(maxPacketBytes, queued - (queued % 2));
+      if (aligned < 2) return false;
+      const bytes = take(aligned);
+      if (!bytes || !bytes.length) return false;
+      const index = seq;
+      seq += 1;
+      const task = (async () => {
+        let lastError = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (closed || aborted) return;
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          if (controller) controllers.add(controller);
+          const timer = controller ? setTimeout(() => {
+            try { controller.abort(); } catch { /* ignore */ }
+          }, requestTimeoutMs) : null;
+          try {
+            await send(index, bytes, controller?.signal);
+            failStreak = 0;
+            return;
+          } catch (error) {
+            lastError = error;
+          } finally {
+            if (timer) clearTimeout(timer);
+            if (controller) controllers.delete(controller);
+          }
+          if (aborted || closed) return;
+          if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 350));
+        }
+        failStreak += 1;
+        try { onError?.(lastError, failStreak); } catch { /* ignore */ }
+      })().finally(() => {
+        inflight.delete(task);
+        if (!closed && !aborted) {
+          pump();
+          settleIdle();
+        }
+      });
+      inflight.add(task);
+      return true;
+    };
+    const pump = () => {
+      if (closed || aborted) return;
+      while (inflight.size < maxConcurrency && queued >= flushBytes) {
+        if (!dispatchOne(false)) break;
+      }
+    };
+    return {
+      push(bytes) {
+        if (closed || aborted || !bytes || !bytes.length) return;
+        queue.push(bytes);
+        queued += bytes.length;
+        if (maxQueueBytes > 0 && queued > maxQueueBytes) {
+          const drop = queued - maxQueueBytes;
+          dropOldest(drop);
+          try { onDrop?.(drop); } catch { /* ignore */ }
+        }
+        pump();
+      },
+      discardPending() {
+        queue.length = 0;
+        queued = 0;
+        settleIdle();
+      },
+      // 取出尚未发出的队列（合并为一块）并清空：用于把尾部音频并入 stop 请求
+      detachPending() {
+        if (!queued) return new Uint8Array(0);
+        const out = take(queued);
+        queued = 0;
+        settleIdle();
+        return out || new Uint8Array(0);
+      },
+      flush() {
+        if (closed || aborted) return;
+        while (inflight.size < maxConcurrency && queued > 0) {
+          if (!dispatchOne(true)) break;
+        }
+        settleIdle();
+      },
+      idle() {
+        if (queued === 0 && inflight.size === 0) return Promise.resolve();
+        return new Promise((resolve) => idleWaiters.push(resolve));
+      },
+      close({abort = false} = {}) {
+        if (closed) return;
+        closed = true;
+        if (abort) aborted = true;
+        queue.length = 0;
+        queued = 0;
+        if (abort) {
+          for (const controller of [...controllers]) {
+            try { controller.abort(); } catch { /* ignore */ }
+          }
+          controllers.clear();
+        }
+        settleIdle();
+      },
+      get pendingBytes() { return queued; },
+      get lastSeq() { return seq - 1; }
+    };
+  }
+
+  async function startVoiceCapture(onPcm, contextOverride = null, options = {}) {
+    const {rate = VOICE_PCM_RATE, format = 'pcm16', bufferSize = 2048, onFirstChunk = null} = options || {};
+    const media = navigator.mediaDevices;
+    if (!media || typeof media.getUserMedia !== 'function') throw new Error('当前浏览器不支持麦克风采集');
+    const prefs = state.voicePrefs || VOICE_PREFS_DEFAULT;
+    const baseConstraints = {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true};
+    let stream;
+    try {
+      stream = await media.getUserMedia({audio: prefs.microphone ? {...baseConstraints, deviceId: {exact: prefs.microphone}} : baseConstraints});
+    } catch (error) {
+      if (!prefs.microphone) throw error;
+      // 已保存的麦克风不可用（拔出/换设备）：回退系统默认设备
+      stream = await media.getUserMedia({audio: baseConstraints});
+    }
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (typeof AudioCtor !== 'function') {
+      try { stream.getTracks().forEach((track) => track.stop()); } catch { /* ignore */ }
+      throw new Error('当前浏览器不支持音频采集');
+    }
+    const provided = Boolean(contextOverride);
+    const context = provided && contextOverride.state !== 'closed' ? contextOverride : new AudioCtor();
+    // 非阻塞恢复：无用户手势时 resume() 可能一直 pending，await 会把整个采集卡死
+    try { if (context.state === 'suspended') context.resume?.(); } catch { /* ignore */ }
+    const source = context.createMediaStreamSource(stream);
+    const processor = context.createScriptProcessor(bufferSize, 1, 1);
+    const sink = context.createGain();
+    sink.gain.value = 0;
+    source.connect(processor);
+    processor.connect(sink);
+    sink.connect(context.destination);
+    const inputRate = context.sampleRate || 48000;
+    let firstChunkSent = false;
+    processor.onaudioprocess = (event) => {
+      try {
+        const channel = event.inputBuffer.getChannelData(0);
+        let sum = 0;
+        let count = 0;
+        for (let index = 0; index < channel.length; index += 16) {
+          const value = channel[index];
+          sum += value * value;
+          count += 1;
+        }
+        const rms = count ? Math.sqrt(sum / count) : 0;
+        state.voice.level = Math.min(1, rms * 6);
+        const resampled = resampleFloat32(channel, inputRate, rate);
+        if (!resampled.length) return;
+        if (!firstChunkSent) {
+          firstChunkSent = true;
+          if (typeof onFirstChunk === 'function') {
+            try { onFirstChunk(); } catch { /* ignore callback errors */ }
+          }
+        }
+        onPcm(format === 'pcmu' ? float32ToUlawBytes(resampled) : float32ToInt16Bytes(resampled));
+      } catch { /* ignore per-frame errors */ }
+    };
+    let stopped = false;
+    return {
+      stop() {
+        if (stopped) return;
+        stopped = true;
+        try { processor.onaudioprocess = null; processor.disconnect(); source.disconnect(); sink.disconnect(); } catch { /* ignore */ }
+        try { stream.getTracks().forEach((track) => track.stop()); } catch { /* ignore */ }
+        if (!provided) {
+          try { context.close?.(); } catch { /* ignore */ }
+        }
+      }
+    };
+  }
+
+  function insertComposerText(text, {focus = true} = {}) {
+    const value = String(text || '').trim();
+    if (!value) return false;
+    const input = $('composerInput');
+    if (!input) return false;
+    const start = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
+    const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : input.value.length;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(end);
+    const spacer = before && !/\s$/.test(before) ? ' ' : '';
+    input.value = `${before}${spacer}${value}${after}`;
+    const position = before.length + spacer.length + value.length;
+    if (focus) {
+      try { input.focus(); input.setSelectionRange(position, position); } catch { /* ignore */ }
+    }
+    try { input.dispatchEvent(new Event('input', {bubbles: true})); } catch { /* ignore */ }
+    return true;
+  }
+
+  // 语音输入中途插入的中间文本：最终结果到达后原位替换（若用户改过输入框则按内容寻找）
+  function replaceComposerText(inserted, replacement) {
+    const from = String(inserted || '');
+    const to = String(replacement || '').trim();
+    const input = $('composerInput');
+    if (!input || !from) return false;
+    if (!to) return removeComposerText(from);
+    const index = input.value.indexOf(from);
+    if (index < 0) return false;
+    const startSel = typeof input.selectionStart === 'number' ? input.selectionStart : null;
+    const endSel = typeof input.selectionEnd === 'number' ? input.selectionEnd : null;
+    input.value = input.value.slice(0, index) + to + input.value.slice(index + from.length);
+    const delta = to.length - from.length;
+    const adjust = (pos) => {
+      if (pos <= index) return pos;
+      if (pos >= index + from.length) return Math.max(index + to.length, pos + delta);
+      return index + to.length;
+    };
+    if (startSel !== null && endSel !== null) {
+      try { input.setSelectionRange(adjust(startSel), adjust(endSel)); } catch { /* ignore */ }
+    }
+    try { input.dispatchEvent(new Event('input', {bubbles: true})); } catch { /* ignore */ }
+    return true;
+  }
+
+  function removeComposerText(inserted) {
+    const from = String(inserted || '');
+    const input = $('composerInput');
+    if (!input || !from) return false;
+    const index = input.value.indexOf(from);
+    if (index < 0) return false;
+    const startSel = typeof input.selectionStart === 'number' ? input.selectionStart : null;
+    const endSel = typeof input.selectionEnd === 'number' ? input.selectionEnd : null;
+    const endIndex = index + from.length;
+    let start = index;
+    if (start > 0 && /\s/.test(input.value[start - 1]) && (endIndex === input.value.length || /\s/.test(input.value[endIndex]))) start -= 1;
+    input.value = input.value.slice(0, start) + input.value.slice(endIndex);
+    const removed = endIndex - start;
+    const adjust = (pos) => (pos <= start ? pos : pos >= endIndex ? pos - removed : start);
+    if (startSel !== null && endSel !== null) {
+      try { input.setSelectionRange(adjust(startSel), adjust(endSel)); } catch { /* ignore */ }
+    }
+    try { input.dispatchEvent(new Event('input', {bubbles: true})); } catch { /* ignore */ }
+    return true;
+  }
+
+  // ---------- 语音输入状态机：idle → preparing（准备麦克风）→ listening（可以说话）→ transcribing ----------
+  function ensureVoiceInputWaveBars() {
+    const wave = $('voiceInputWave');
+    if (!wave || wave.children.length === 5) return;
+    wave.textContent = '';
+    for (let index = 0; index < 5; index += 1) wave.append(el('span'));
+  }
+
+  function stopVoiceInputMeters() {
+    if (state.voice.inputTimerId) {
+      clearInterval(state.voice.inputTimerId);
+      state.voice.inputTimerId = null;
+    }
+  }
+
+  function startVoiceInputMeters() {
+    stopVoiceInputMeters();
+    const tick = () => {
+      if (state.voice.inputPhase !== 'listening') return;
+      const time = $('voiceInputTime');
+      if (time) time.textContent = formatVoiceDuration(Date.now() - (state.voice.inputStartedAt || Date.now()));
+      const wave = $('voiceInputWave');
+      if (!wave) return;
+      const now = Date.now();
+      const level = Math.max(0.14, state.voice.level || 0);
+      for (let index = 0; index < wave.children.length; index += 1) {
+        const wobble = 0.4 + 0.6 * Math.abs(Math.sin(now / 120 + index * 0.9));
+        const scale = Math.max(0.14, Math.min(1, level * 1.35 * wobble));
+        wave.children[index].style.transform = `scaleY(${scale.toFixed(3)})`;
+      }
+    };
+    tick();
+    state.voice.inputTimerId = setInterval(tick, 120);
+  }
+
+  function setVoiceInputPartial(text) {
+    const value = String(text || '').trim();
+    if (value === state.voice.inputPartial) return;
+    state.voice.inputPartial = value;
+    const preview = $('voiceInputPreview');
+    if (!preview) return;
+    const show = Boolean(value) && state.voice.inputPhase === 'listening';
+    preview.textContent = show ? value : '';
+    preview.hidden = !show;
+  }
+
+  function setVoiceInputPhaseUi() {
+    const phase = state.voice.inputPhase || 'idle';
+    const labels = {
+      preparing: '正在准备麦克风…',
+      listening: '正在聆听，可以说话了',
+      transcribing: '正在转写…'
+    };
+    const panel = $('voiceInputPanel');
+    if (panel) {
+      panel.hidden = phase === 'idle';
+      if (phase !== 'idle') panel.dataset.phase = phase;
+      else delete panel.dataset.phase;
+    }
+    const stateNode = $('voiceInputState');
+    if (stateNode && labels[phase]) stateNode.textContent = labels[phase];
+    const cancel = $('voiceInputCancel');
+    if (cancel) cancel.hidden = !(phase === 'preparing' || phase === 'listening');
+    const time = $('voiceInputTime');
+    if (time && phase !== 'listening') time.textContent = '';
+    const wave = $('voiceInputWave');
+    if (wave) {
+      ensureVoiceInputWaveBars();
+      wave.hidden = phase !== 'listening';
+    }
+    const preview = $('voiceInputPreview');
+    if (preview) {
+      const show = phase === 'listening' && Boolean(state.voice.inputPartial);
+      preview.textContent = show ? state.voice.inputPartial : '';
+      preview.hidden = !show;
+    }
+    applyVoiceButtonsVisibility();
+  }
+
+  // 语音输入流式转写会话：start 打开服务端 StreamStt 会话，录音期间按 seq 并发上传
+  // PCM 分块（12 kHz）并回传中间识别文本；停止时把尾部音频并入 stop 请求（省一次 RTT），
+  // 任一步失败由调用方回退一次性上传。
+  function openVoiceInputStream(language, {onPartial = null} = {}) {
+    const session = {sessionId: '', failed: false, closed: false, startPromise: null, uploader: null};
+    session.startPromise = apiFetch(`api/execution/voice/stt/start?language=${encodeURIComponent(language || 'zh')}`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: '{}'
+    }).then(async (response) => {
+      let data = null;
+      try { data = await response.json(); } catch { data = null; }
+      if (!response.ok || !data || data.ok === false || !data.sessionId) {
+        throw new Error(data?.error || `HTTP ${response.status}`);
+      }
+      session.sessionId = String(data.sessionId);
+      if (session.closed) {
+        // 启动期间已被取消：立即丢弃服务端会话，避免占用资源
+        const sessionId = session.sessionId;
+        session.sessionId = '';
+        try {
+          apiFetch('api/execution/voice/stt/stop', {method: 'POST', headers: authHeaders(), body: JSON.stringify({sessionId, discard: true})}).catch(() => {});
+        } catch { /* ignore */ }
+        throw new Error('语音输入已结束');
+      }
+      return session.sessionId;
+    });
+    session.startPromise.catch(() => { session.failed = true; });
+    session.uploader = createOrderedUploader({
+      flushBytes: Math.round((VOICE_INPUT_RATE * 2) / 5),
+      maxPacketBytes: VOICE_INPUT_RATE * 2,
+      maxQueueBytes: VOICE_INPUT_RATE * 2 * 60,
+      maxConcurrency: 3,
+      requestTimeoutMs: 8000,
+      send: async (index, bytes, signal) => {
+        const sessionId = await session.startPromise;
+        const response = await fetch(apiPath(`api/execution/voice/stt/audio?sessionId=${encodeURIComponent(sessionId)}&seq=${index}`), {
+          method: 'POST',
+          headers: {...authHeaders(), 'content-type': 'application/octet-stream'},
+          credentials: 'same-origin',
+          cache: 'no-store',
+          body: bytes,
+          ...(signal ? {signal} : {})
+        });
+        let data = null;
+        try { data = await response.json(); } catch { data = null; }
+        if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+        if (!session.closed && typeof data.text === 'string' && data.text && typeof onPartial === 'function') {
+          try { onPartial(data.text); } catch { /* ignore callback errors */ }
+        }
+      },
+      onError: () => { session.failed = true; }
+    });
+    const discardSession = () => {
+      if (!session.sessionId) return;
+      const sessionId = session.sessionId;
+      session.sessionId = '';
+      try {
+        apiFetch('api/execution/voice/stt/stop', {method: 'POST', headers: authHeaders(), body: JSON.stringify({sessionId, discard: true})}).catch(() => {});
+      } catch { /* ignore */ }
+    };
+    return {
+      write(bytes) {
+        if (session.closed || session.failed) return;
+        session.uploader.push(bytes);
+      },
+      async finish() {
+        if (session.closed) throw new Error('语音输入已结束');
+        session.closed = true;
+        try {
+          const sessionId = await session.startPromise;
+          if (session.failed) throw new Error('音频上传失败');
+          const body = {sessionId};
+          if (session.uploader.pendingBytes > 160 * 1024) {
+            // 极端积压（尾部 > 160KB）：先分块冲完队列再 stop
+            session.uploader.flush();
+            await session.uploader.idle();
+            if (session.failed) throw new Error('音频上传失败');
+            if (session.uploader.lastSeq >= 0) body.finalSeq = session.uploader.lastSeq;
+            session.uploader.close({abort: false});
+          } else {
+            // 尚未发出的尾部音频并入 stop 请求，与停止信号一趟到达，不再等待在途请求
+            let tail = session.uploader.detachPending();
+            const lastSeq = session.uploader.lastSeq;
+            session.uploader.close({abort: false});
+            if (tail.length % 2 !== 0) tail = tail.subarray(0, tail.length - 1);
+            if (tail.length) {
+              body.seq = lastSeq + 1;
+              body.finalSeq = lastSeq + 1;
+              body.pcm16 = bytesToBase64(tail);
+            } else if (lastSeq >= 0) {
+              body.finalSeq = lastSeq;
+            }
+          }
+          const response = await apiFetch('api/execution/voice/stt/stop', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify(body)
+          });
+          let data = null;
+          try { data = await response.json(); } catch { data = null; }
+          if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+          session.sessionId = '';
+          return {text: String(data.text || '')};
+        } catch (error) {
+          session.uploader.close({abort: true});
+          discardSession();
+          throw error;
+        }
+      },
+      abort() {
+        if (session.closed && !session.sessionId) return;
+        session.closed = true;
+        session.uploader.close({abort: true});
+        if (session.sessionId) discardSession();
+      }
+    };
+  }
+
+  function cancelVoiceInput({silent = false} = {}) {
+    const phase = state.voice.inputPhase || 'idle';
+    if (phase === 'idle' || phase === 'transcribing') return;
+    state.voice.inputSeq = (state.voice.inputSeq || 0) + 1;
+    clearTimeout(state.voice.inputMaxTimer);
+    state.voice.inputMaxTimer = null;
+    stopVoiceInputMeters();
+    try { state.voice.capture?.stop?.(); } catch { /* ignore */ }
+    state.voice.capture = null;
+    try { state.voice.inputStream?.abort?.(); } catch { /* ignore */ }
+    state.voice.inputStream = null;
+    state.voice.inputChunks = [];
+    state.voice.inputPartial = '';
+    state.voice.inputRecording = false;
+    state.voice.inputBusy = false;
+    state.voice.inputPhase = 'idle';
+    setVoiceInputPhaseUi();
+    if (!silent) setComposerNote('已取消语音输入', 'info');
+  }
+
+  async function toggleVoiceInput({hold = false} = {}) {
+    const phase = state.voice.inputPhase || 'idle';
+    if (phase === 'preparing') { cancelVoiceInput(); return; }
+    if (phase === 'listening') { await stopVoiceInput(); return; }
+    if (phase === 'transcribing' || state.voice.inputBusy) return;
+    if (!state.voiceButtons.input) return;
+    if (!voiceSecureContext()) {
+      setComposerNote('语音输入需要 HTTPS 或本机地址访问（当前页面无法使用麦克风）', 'error');
+      return;
+    }
+    // 已有缓存状态直接判断；状态未知时后台刷新，不阻塞打开麦克风
+    if (state.voiceStatus && !state.voiceStatus.available) {
+      setComposerNote(`语音输入不可用：${voiceAvailabilityText(state.voiceStatus)}`, 'error');
+      applyVoiceButtonsVisibility();
+      return;
+    }
+    if (!state.voiceStatus) void refreshVoiceStatus();
+    if (state.voice.callState !== 'idle') {
+      setComposerNote('语音对话进行中，暂不能开始语音输入', 'error');
+      return;
+    }
+    // 在用户手势内同步解锁采集 AudioContext，避免后续 await 后 resume 挂起
+    unlockVoiceAudio();
+    const seq = (state.voice.inputSeq || 0) + 1;
+    state.voice.inputSeq = seq;
+    state.voice.inputChunks = [];
+    state.voice.inputPartial = '';
+    state.voice.inputStream = null;
+    state.voice.inputBusy = false;
+    state.voice.inputRecording = false;
+    state.voice.inputStartedAt = 0;
+    state.voice.inputPhase = 'preparing';
+    setVoiceInputPhaseUi();
+    const prefs = state.voicePrefs || VOICE_PREFS_DEFAULT;
+    const language = prefs.language && prefs.language !== 'auto' ? prefs.language : 'zh';
+    const onPartial = (text) => {
+      if (state.voice.inputSeq !== seq) return;
+      if (state.voice.inputPhase !== 'listening') return;
+      setVoiceInputPartial(text);
+    };
+    // 提前建立流式转写会话：与麦克风启动并行，省掉首块音频前的建连延迟
+    state.voice.inputStream = openVoiceInputStream(language, {onPartial});
+    try {
+      const capture = await startVoiceCapture((bytes) => {
+        if (state.voice.inputSeq !== seq) return;
+        if (state.voice.inputPhase !== 'preparing' && state.voice.inputPhase !== 'listening') return;
+        state.voice.inputChunks.push(bytes);
+        state.voice.inputStream?.write(bytes);
+      }, state.voice.captureContext, {
+        rate: VOICE_INPUT_RATE,
+        format: 'pcm16',
+        onFirstChunk: () => {
+          if (state.voice.inputSeq !== seq || state.voice.inputPhase !== 'preparing') return;
+          state.voice.inputPhase = 'listening';
+          state.voice.inputRecording = true;
+          state.voice.inputStartedAt = Date.now();
+          if (!state.voice.inputStream) state.voice.inputStream = openVoiceInputStream(language, {onPartial});
+          // 录音上限 60 秒（与服务端 VOICE_MAX_PCM_BYTES 对齐），到点自动结束。
+          clearTimeout(state.voice.inputMaxTimer);
+          state.voice.inputMaxTimer = setTimeout(() => {
+            state.voice.inputMaxTimer = null;
+            if (state.voice.inputPhase === 'listening') void stopVoiceInput({auto: true});
+          }, 60000);
+          setVoiceInputPhaseUi();
+          startVoiceInputMeters();
+        }
+      });
+      if (state.voice.inputSeq !== seq || state.voice.inputPhase === 'idle') {
+        try { capture?.stop?.(); } catch { /* ignore */ }
+        return;
+      }
+      state.voice.capture = capture;
+      // 保证麦克风已就绪时即便首帧回调被节流也能进入可说话状态
+      if (state.voice.inputPhase === 'preparing') {
+        state.voice.inputPhase = 'listening';
+        state.voice.inputRecording = true;
+        state.voice.inputStartedAt = Date.now();
+        if (!state.voice.inputStream) state.voice.inputStream = openVoiceInputStream(language, {onPartial});
+        setVoiceInputPhaseUi();
+        startVoiceInputMeters();
+      }
+    } catch (error) {
+      if (state.voice.inputSeq !== seq) return;
+      try { state.voice.inputStream?.abort?.(); } catch { /* ignore */ }
+      state.voice.inputStream = null;
+      state.voice.inputChunks = [];
+      state.voice.inputPartial = '';
+      state.voice.inputPhase = 'idle';
+      state.voice.inputRecording = false;
+      setVoiceInputPhaseUi();
+      setComposerNote(`无法开始录音：${String(error?.message || error)}`, 'error');
+    }
+  }
+
+  async function stopVoiceInput({auto = false} = {}) {
+    const phase = state.voice.inputPhase || 'idle';
+    if (phase === 'preparing') { cancelVoiceInput({silent: true}); return; }
+    if (phase !== 'listening' || state.voice.inputBusy) return;
+    const seq = state.voice.inputSeq;
+    state.voice.inputPhase = 'transcribing';
+    state.voice.inputBusy = true;
+    state.voice.inputRecording = false;
+    clearTimeout(state.voice.inputMaxTimer);
+    state.voice.inputMaxTimer = null;
+    stopVoiceInputMeters();
+    try { state.voice.capture?.stop?.(); } catch { /* ignore */ }
+    state.voice.capture = null;
+    const stream = state.voice.inputStream;
+    state.voice.inputStream = null;
+    const chunks = state.voice.inputChunks || [];
+    state.voice.inputChunks = [];
+    // 停止瞬间先把已识别到的中间文本填入输入框（不等云端收尾），最终结果到达后再原位替换
+    const partial = String(state.voice.inputPartial || '').trim();
+    let insertedPartial = '';
+    if (partial) {
+      insertedPartial = partial;
+      state.voice.inputPartial = '';
+      insertComposerText(partial, {focus: false});
+    }
+    setVoiceInputPhaseUi();
+    if (auto) setComposerNote('已到最长录音时长（60 秒），正在转写…', 'info');
+    const finish = (text) => {
+      if (state.voice.inputSeq !== seq) return;
+      state.voice.inputBusy = false;
+      state.voice.inputPhase = 'idle';
+      state.voice.inputRecording = false;
+      state.voice.inputPartial = '';
+      setVoiceInputPhaseUi();
+      if (text) {
+        if (insertedPartial && insertedPartial !== text) {
+          if (!replaceComposerText(insertedPartial, text)) insertComposerText(text);
+          try { $('composerInput')?.focus(); } catch { /* ignore */ }
+        } else if (!insertedPartial) {
+          insertComposerText(text);
+        }
+        setComposerNote('已转写并填入输入框', 'info');
+      } else if (insertedPartial) {
+        setComposerNote('已转写并填入输入框', 'info');
+      } else {
+        setComposerNote('没有识别到语音内容', 'info');
+      }
+    };
+    const fail = (error) => {
+      if (state.voice.inputSeq !== seq) return;
+      if (insertedPartial) removeComposerText(insertedPartial);
+      state.voice.inputBusy = false;
+      state.voice.inputPhase = 'idle';
+      state.voice.inputRecording = false;
+      state.voice.inputPartial = '';
+      setVoiceInputPhaseUi();
+      const reason = String(error?.message || error);
+      const friendly = reason === 'Failed to fetch' ? '网络请求失败，请确认执行服务可用' : reason;
+      setComposerNote(`语音转写失败：${friendly}`, 'error');
+    };
+    try {
+      let text = '';
+      let streamError = null;
+      if (stream) {
+        try {
+          const data = await stream.finish();
+          text = String(data?.text || '').trim();
+        } catch (error) {
+          streamError = error;
+        }
+      }
+      if (!stream || streamError) {
+        // 回退：一次性上传整段 PCM（流式转写不可用或失败时）
+        let total = 0;
+        for (const chunk of chunks) total += chunk.length;
+        if (!total) throw new Error('没有录到音频，请重试');
+        const pcm = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) { pcm.set(chunk, offset); offset += chunk.length; }
+        const response = await apiFetch(`api/execution/voice/stt?language=${encodeURIComponent(state.voicePrefs?.language && state.voicePrefs.language !== 'auto' ? state.voicePrefs.language : 'zh')}`, {
+          method: 'POST',
+          headers: {...authHeaders(), 'content-type': 'application/octet-stream'},
+          body: pcm
+        });
+        let data = null;
+        try { data = await response.json(); } catch { /* handled below */ }
+        if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+        text = String(data?.text || '').trim();
+      }
+      finish(text);
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  function voiceConversationContext() {
+    if (state.pane === 'home' && state.newSessionDraft) {
+      return {sessionId: '', title: '', workspace: String(state.newSessionDraft.workspace || '').trim()};
+    }
+    let id = String(state.activeUiId || state.activeConversationId || state.conversation || '').trim();
+    if (state.pendingConversation) id = '';
+    const sessionId = /^[A-Za-z0-9_.:-]{1,160}$/.test(id) ? id : '';
+    let trace = null;
+    if (sessionId) {
+      const entry = state.caches.conversations.get(sessionId);
+      trace = entry?.trace || null;
+    }
+    if (!trace && state.data?.trace) trace = state.data.trace;
+    const title = String(trace?.conversation?.title || trace?.title || '').trim();
+    const workspace = String(trace?.conversation?.workspace || trace?.workspace || trace?.project?.workspace || '').trim();
+    return {sessionId, title, workspace};
+  }
+
+  function updateVoiceCallModeButton() {
+    const button = $('voiceCallMode');
+    if (!button) return;
+    const full = state.voice.callMode === 'full';
+    button.textContent = '';
+    button.append(svgIcon(full ? 'collapse' : 'expand'));
+    const label = full ? '收起为半屏' : '全屏显示';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.dataset.label = full ? '收起' : '全屏';
+  }
+
+  // 全屏（沉浸式，默认）↔ 半屏（输入框上方的语音条）：全屏时把面板挂到 body，
+  // 避免被 composer / 工作区层级遮挡；移动端全屏是 overlay 栈条目，系统返回只收起为半屏。
+  function setVoiceCallMode(mode) {
+    const next = mode === 'half' ? 'half' : 'full';
+    const panel = $('voiceCallPanel');
+    const dock = $('voiceCallDock');
+    if (!panel) return;
+    state.voice.callMode = next;
+    panel.dataset.mode = next;
+    if (next === 'full') {
+      if (panel.parentNode !== document.body) document.body.append(panel);
+      document.body.classList.add('cx-voice-full');
+      if (!panel.hidden && state.voice.callState !== 'idle') {
+        trackOverlayOpen('voiceCallFull', () => setVoiceCallMode('half'));
+      }
+    } else {
+      if (dock && panel.parentNode !== dock) dock.append(panel);
+      document.body.classList.remove('cx-voice-full');
+      trackOverlayClosed('voiceCallFull');
+    }
+    closeVoiceConfigMenu();
+    updateVoiceCallModeButton();
+    ensureVoiceWaveBars();
+  }
+
+  function showVoiceCallPanel(stateText) {
+    const panel = $('voiceCallPanel');
+    if (!panel) return;
+    panel.hidden = false;
+    state.voice.callMode = 'half';
+    setVoiceCallMode('full');
+    const log = $('voiceCallLog');
+    if (log) log.textContent = '';
+    const timer = $('voiceCallTime');
+    if (timer) timer.textContent = '0:00';
+    state.voice.assistantLine = null;
+    state.voice.responseComplete = false;
+    ensureVoiceWaveBars();
+    setVoiceCallActivity('');
+    closeVoiceConfigMenu();
+    updateVoiceCallState(stateText);
+    appendVoiceCallLine('note', '正在连接语音服务…');
+  }
+
+  function hideVoiceCallPanel() {
+    const panel = $('voiceCallPanel');
+    setVoiceCallMode('half');
+    if (panel) panel.hidden = true;
+    setVoiceCallActivity('');
+    closeVoiceConfigMenu();
+  }
+
+  function updateVoiceCallState(text) {
+    const element = $('voiceCallState');
+    if (element) element.textContent = String(text || '');
+  }
+
+  function appendVoiceCallLine(role, text) {
+    const log = $('voiceCallLog');
+    if (!log) return null;
+    const line = document.createElement('div');
+    line.className = 'cx-voice-call-line';
+    line.dataset.role = role;
+    line.textContent = text;
+    log.append(line);
+    log.scrollTop = log.scrollHeight;
+    return line;
+  }
+
+  function ensureVoicePlayback() {
+    if (state.voice.playback) return state.voice.playback;
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (typeof AudioCtor !== 'function') return null;
+    const context = new AudioCtor();
+    try { context.resume?.(); } catch { /* ignore */ }
+    state.voice.playback = {context, nextTime: 0, sources: new Set()};
+    return state.voice.playback;
+  }
+
+  // 停止已排程的助手音频并清空时间轴（打断 / barge-in / 切音质 / 挂断共用）
+  function flushVoicePlayback() {
+    const playback = state.voice.playback;
+    if (playback) {
+      for (const source of [...(playback.sources || [])]) {
+        try { source.onended = null; source.stop(); } catch { /* ignore */ }
+        try { source.disconnect(); } catch { /* ignore */ }
+      }
+      playback.sources?.clear?.();
+      playback.nextTime = 0;
+    }
+    if (state.voice.speakingTimer) {
+      clearTimeout(state.voice.speakingTimer);
+      state.voice.speakingTimer = null;
+    }
+    if (state.voice.playbackTimer) {
+      clearTimeout(state.voice.playbackTimer);
+      state.voice.playbackTimer = null;
+    }
+    state.voice.speakingUntil = 0;
+  }
+
+  // 移动端浏览器要求 AudioContext 在用户手势的同步调用里创建/恢复；
+  // 点击语音按钮时先解锁采集与播放上下文，再 await 网络请求。
+  function unlockVoiceAudio() {
+    try { ensureVoicePlayback(); } catch { /* ignore */ }
+    try {
+      const AudioCtor = window.AudioContext || window.webkitAudioContext;
+      if (typeof AudioCtor !== 'function') return;
+      const existing = state.voice.captureContext;
+      if (!existing || existing.state === 'closed') {
+        const context = new AudioCtor();
+        try { context.resume?.(); } catch { /* ignore */ }
+        state.voice.captureContext = context;
+      } else if (existing.state === 'suspended') {
+        try { existing.resume?.(); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  }
+
+  function releaseVoiceAudio() {
+    flushVoicePlayback();
+    try { state.voice.playback?.context?.close?.(); } catch { /* ignore */ }
+    state.voice.playback = null;
+    try { state.voice.captureContext?.close?.(); } catch { /* ignore */ }
+    state.voice.captureContext = null;
+  }
+
+  // 助手音频是否仍在播放（含排程缓冲）：为真时暂停上传麦克风，避免外放回声自我打断
+  function isVoiceAssistantSpeaking() {
+    return (state.voice.speakingUntil || 0) > Date.now() + 60;
+  }
+
+  function syncVoiceSpeakingEnd() {
+    if ((state.voice.speakingUntil || 0) > Date.now() + 30) return;
+    state.voice.speakingUntil = 0;
+    if (state.voice.callState === 'idle') return;
+    if (state.voice.activity === 'assistant') setVoiceCallActivity('');
+    if (state.voice.responseComplete) {
+      state.voice.responseComplete = false;
+      setVoiceCallStatus(state.voice.muted ? '已静音' : '聆听中');
+    }
+  }
+
+  function scheduleVoiceSpeakingEnd() {
+    if (state.voice.speakingTimer) clearTimeout(state.voice.speakingTimer);
+    const remaining = Math.max(0, (state.voice.speakingUntil || 0) - Date.now());
+    state.voice.speakingTimer = setTimeout(() => {
+      state.voice.speakingTimer = null;
+      syncVoiceSpeakingEnd();
+    }, remaining + 40);
+  }
+
+  function queueVoicePlayback(base64) {
+    try {
+      const playback = ensureVoicePlayback();
+      if (!playback) return;
+      const context = playback.context;
+      if (context.state === 'suspended') context.resume?.();
+      const bytes = decodeBase64Bytes(base64);
+      if (!bytes.length) return;
+      const usePcm = state.voice.audioFormat === 'pcm';
+      const rate = usePcm ? VOICE_PCM_RATE : VOICE_PCMU_RATE;
+      let buffer;
+      if (usePcm) {
+        const sampleCount = Math.floor(bytes.length / 2);
+        if (!sampleCount) return;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        buffer = context.createBuffer(1, sampleCount, rate);
+        const channel = buffer.getChannelData(0);
+        for (let index = 0; index < sampleCount; index += 1) {
+          channel[index] = view.getInt16(index * 2, true) / 32768;
+        }
+      } else {
+        buffer = context.createBuffer(1, bytes.length, rate);
+        const channel = buffer.getChannelData(0);
+        for (let index = 0; index < bytes.length; index += 1) {
+          channel[index] = ULAW_DECODE_TABLE[bytes[index]];
+        }
+      }
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(context.destination);
+      const now = context.currentTime;
+      if (!playback.sources.size || playback.nextTime < now + 0.02) {
+        // 新回复或欠载后重新起播：预留抖动缓冲，吸收网络抖动造成的断续
+        playback.nextTime = now + VOICE_PLAYBACK_LEAD;
+      }
+      source.start(playback.nextTime);
+      playback.nextTime += buffer.duration;
+      playback.sources.add(source);
+      source.onended = () => {
+        playback.sources.delete(source);
+        try { source.disconnect(); } catch { /* ignore */ }
+        syncVoiceSpeakingEnd();
+      };
+      const remainingMs = Math.max(0, (playback.nextTime - now) * 1000);
+      state.voice.speakingUntil = Math.max(state.voice.speakingUntil || 0, Date.now() + remainingMs);
+      state.voice.responseComplete = false;
+      scheduleVoiceSpeakingEnd();
+    } catch { /* ignore playback errors */ }
+  }
+
+  function setVoiceCallStatus(text) {
+    if (state.voice.callState === 'idle') return;
+    updateVoiceCallState(text);
+  }
+
+  function setVoiceCallActivity(activity) {
+    state.voice.activity = activity || '';
+    const panel = $('voiceCallPanel');
+    if (!panel) return;
+    if (activity) panel.dataset.activity = activity;
+    else delete panel.dataset.activity;
+    const hint = panel.querySelector('.cx-voice-call-hint');
+    if (hint) hint.textContent = activity === 'assistant' ? '点击波形可打断' : '';
+  }
+
+  function recordVoiceTranscriptMessage(role, text) {
+    const value = String(text || '').trim();
+    if (!value) return;
+    const transcript = state.voice.transcript;
+    const last = transcript[transcript.length - 1];
+    if (last && last.role === role && last.text === value) return;
+    transcript.push({role, text: value, at: Date.now()});
+    refreshOpenVoiceRecord();
+  }
+
+  function handleVoiceCallEvent(event) {
+    if (!event || typeof event !== 'object') return;
+    if (event.type === 'state' && event.state === 'closed') {
+      if (state.voice.callState !== 'idle') {
+        appendVoiceCallLine('note', event.reason === 'remote-close' ? '语音连接已断开' : '语音对话已结束');
+        cleanupVoiceCall({remote: true});
+      }
+      return;
+    }
+    if (event.type === 'state' && event.state === 'configured') {
+      if (event.audioFormat === 'pcm' || event.audioFormat === 'pcmu') {
+        state.voice.audioFormat = event.audioFormat;
+        state.voice.audioRate = event.audioFormat === 'pcm' ? VOICE_PCM_RATE : VOICE_PCMU_RATE;
+      }
+      return;
+    }
+    if (event.type === 'response-cancelled') {
+      flushVoicePlayback();
+      state.voice.responseComplete = false;
+      setVoiceCallActivity('');
+      setVoiceCallStatus(state.voice.muted ? '已静音' : '聆听中');
+      return;
+    }
+    if (event.type === 'speech-started') {
+      // 用户开口打断：清掉尚未播完的旧回复音频，避免与新回复混叠
+      if (state.voice.playback?.sources?.size || state.voice.speakingUntil > Date.now()) {
+        flushVoicePlayback();
+        state.voice.responseComplete = false;
+      }
+      setVoiceCallActivity('user');
+      setVoiceCallStatus(state.voice.muted ? '已静音' : '聆听中');
+      return;
+    }
+    if (event.type === 'speech-stopped') {
+      setVoiceCallActivity('');
+      setVoiceCallStatus('思考中…');
+      return;
+    }
+    if (event.type === 'user-transcript') {
+      if (event.final && event.text) {
+        appendVoiceCallLine('user', `你：${event.text}`);
+        recordVoiceTranscriptMessage('user', event.text);
+        setVoiceCallActivity('');
+        setVoiceCallStatus('思考中…');
+      }
+      return;
+    }
+    if (event.type === 'assistant-transcript') {
+      const log = $('voiceCallLog');
+      if (event.final) {
+        const line = state.voice.assistantLine;
+        const text = String(event.transcript || state.voice.assistantDraft || '');
+        if (line && line.isConnected) {
+          line.textContent = `助手：${text}`;
+          state.voice.assistantLine = null;
+        } else if (text) {
+          appendVoiceCallLine('assistant', `助手：${text}`);
+        }
+        state.voice.assistantDraft = '';
+        recordVoiceTranscriptMessage('assistant', text);
+        return;
+      }
+      if (!event.delta) return;
+      state.voice.assistantDraft += event.delta;
+      setVoiceCallActivity('assistant');
+      setVoiceCallStatus('说话中…');
+      if (!state.voice.assistantLine || !state.voice.assistantLine.isConnected) {
+        state.voice.assistantLine = appendVoiceCallLine('assistant', '助手：');
+      }
+      state.voice.assistantLine.textContent += event.delta;
+      if (log) log.scrollTop = log.scrollHeight;
+      return;
+    }
+    if (event.type === 'audio' && typeof event.delta === 'string') {
+      queueVoicePlayback(event.delta);
+      setVoiceCallActivity('assistant');
+      setVoiceCallStatus('说话中…');
+      return;
+    }
+    if (event.type === 'response-done') {
+      if (state.voice.assistantDraft) {
+        recordVoiceTranscriptMessage('assistant', state.voice.assistantDraft);
+        state.voice.assistantDraft = '';
+      }
+      state.voice.responseComplete = true;
+      if (state.voice.speakingUntil > Date.now() + 30) {
+        // 音频仍在播放：等实际播完再切回「聆听中」（xAI 可能提前把整段音频推完）
+        scheduleVoiceSpeakingEnd();
+        return;
+      }
+      state.voice.responseComplete = false;
+      setVoiceCallActivity('');
+      setVoiceCallStatus(state.voice.muted ? '已静音' : '聆听中');
+      return;
+    }
+    if (event.type === 'tool') {
+      const labels = {
+        send_task: '发送任务',
+        recall_text_messages: '读取聊天记录',
+        search_conversations: '搜索历史会话',
+        peek_changes: '查看未提交变更',
+        peek_runs: '查看命令与 CI',
+        peek_agents: '查看协作代理',
+        stay_silent: '保持安静',
+        end_the_call: '挂断通话'
+      };
+      appendVoiceCallLine('note', `工具：${labels[event.name] || event.name || 'tool'}`);
+      return;
+    }
+    if (event.type === 'task-sent') {
+      appendVoiceCallLine('note', `已发送任务：${event.request || ''}`);
+      return;
+    }
+    if (event.type === 'error') {
+      appendVoiceCallLine('error', `语音服务：${event.message || event.code || '错误'}`);
+      setVoiceCallActivity('');
+      return;
+    }
+  }
+
+  async function connectVoiceCallEvents(callId) {
+    const controller = new AbortController();
+    state.voice.callAbort = controller;
+    const response = await fetch(apiPath(`api/execution/voice/call/events?callId=${encodeURIComponent(callId)}`), {
+      method: 'GET',
+      headers: {[TOKEN_HEADER]: TOKEN, accept: 'text/event-stream'},
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: controller.signal
+    });
+    if (!response.ok || !response.body || typeof response.body.getReader !== 'function') {
+      throw new Error(`语音事件流连接失败（HTTP ${response.status}）`);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    (async () => {
+      try {
+        for (;;) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, {stream: true});
+          let separator = buffer.indexOf('\n\n');
+          while (separator !== -1) {
+            const block = buffer.slice(0, separator);
+            buffer = buffer.slice(separator + 2);
+            const payload = block.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).join('');
+            if (payload) {
+              try { handleVoiceCallEvent(JSON.parse(payload)); } catch { /* ignore malformed event */ }
+            }
+            separator = buffer.indexOf('\n\n');
+          }
+        }
+      } catch (error) {
+        if (error?.name !== 'AbortError' && state.voice.callState !== 'idle' && state.voice.callId === callId) {
+          appendVoiceCallLine('error', `语音事件流中断：${String(error?.message || error)}`);
+        }
+      }
+    })();
+  }
+
+  // 语音上传：有序流水线分块 POST（最多 3 个并发在途、按 RTT 自适应批大小，服务端按 seq 重排）。
+  // 助手说话期间丢弃麦克风音频（半双工，点波形可打断）。
+  function startCallAudio(callId) {
+    const format = state.voice.audioFormat === 'pcm' ? 'pcm' : 'pcmu';
+    const bytesPerSecond = format === 'pcm' ? VOICE_PCM_RATE * 2 : VOICE_PCMU_RATE;
+    let dropWarned = false;
+    let errorCount = 0;
+    const uploader = createOrderedUploader({
+      flushBytes: Math.round(bytesPerSecond / 10),
+      maxPacketBytes: Math.min(180 * 1024, Math.round(bytesPerSecond * 2)),
+      maxQueueBytes: bytesPerSecond * 30,
+      maxConcurrency: 3,
+      requestTimeoutMs: 10000,
+      send: async (index, bytes, signal) => {
+        const response = await fetch(apiPath('api/execution/voice/call/audio'), {
+          method: 'POST',
+          headers: {...authHeaders(), 'content-type': 'application/json'},
+          credentials: 'same-origin',
+          cache: 'no-store',
+          body: JSON.stringify({callId, seq: index, pcm16: bytesToBase64(bytes)}),
+          ...(signal ? {signal} : {})
+        });
+        let data = null;
+        try { data = await response.json(); } catch { data = null; }
+        if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+        state.voice.uploadFailures = 0;
+      },
+      onError: (error, streak) => {
+        errorCount += 1;
+        state.voice.uploadFailures = errorCount;
+        if (streak === 1 || errorCount === 4) appendVoiceCallLine('error', `音频上传失败：${String(error?.message || error)}`);
+      },
+      onDrop: () => {
+        if (dropWarned) return;
+        dropWarned = true;
+        appendVoiceCallLine('error', '音频上传积压，已丢弃较早的一段语音');
+      }
+    });
+    state.voice.pcmQueue = null;
+    state.voice.pcmQueueBytes = 0;
+    return {
+      push(bytes) {
+        if (!bytes || !bytes.length) return;
+        if (state.voice.callState !== 'live') return;
+        if (state.voice.muted || isVoiceAssistantSpeaking()) {
+          uploader.discardPending();
+          return;
+        }
+        uploader.push(bytes);
+      },
+      close() {
+        uploader.close({abort: true});
+      }
+    };
+  }
+
+  async function toggleVoiceChat() {
+    if (state.voice.callState !== 'idle') {
+      stopVoiceCall('user');
+      return;
+    }
+    if (!state.voiceButtons.chat) return;
+    if (state.pane === 'home' && !String(state.newSessionDraft?.workspace || '').trim()) {
+      setComposerNote('请先选择工作目录', 'error');
+      return;
+    }
+    if (!voiceSecureContext()) {
+      setComposerNote('语音对话需要 HTTPS 或本机地址访问（当前页面无法使用麦克风）', 'error');
+      return;
+    }
+    if (state.voice.inputPhase === 'preparing' || state.voice.inputPhase === 'listening' || state.voice.inputRecording) {
+      setComposerNote('语音输入进行中，请先结束录音', 'error');
+      return;
+    }
+    // 已有缓存状态直接判断；状态未知时后台刷新，不再阻塞建连（公网隧道下省掉一次整 RTT）
+    const status = state.voiceStatus;
+    if (status && (!status.available || status.voiceChat === false)) {
+      setComposerNote(`语音对话不可用：${voiceAvailabilityText(status)}`, 'error');
+      applyVoiceButtonsVisibility();
+      return;
+    }
+    if (!status) void refreshVoiceStatus();
+    // 移动端浏览器要求 AudioContext 在用户手势的同步调用里解锁，必须放在 await 之前
+    unlockVoiceAudio();
+    await startVoiceCall();
+  }
+
+  async function startVoiceCall() {
+    const context = voiceConversationContext();
+    const prefs = state.voicePrefs || VOICE_PREFS_DEFAULT;
+    const format = prefs.audioFormat === 'pcm' ? 'pcm' : 'pcmu';
+    const button = $('composerVoiceChat');
+    state.voice.callState = 'connecting';
+    state.voice.audioFormat = format;
+    state.voice.audioRate = format === 'pcm' ? VOICE_PCM_RATE : VOICE_PCMU_RATE;
+    state.voice.responseComplete = false;
+    button?.classList.add('is-calling');
+    showVoiceCallPanel('连接中…');
+    applyVoiceButtonsVisibility();
+    // 采集与建连并行：点击后立即打开麦克风，连接完成前的 PCM 先缓冲再送入上传通道
+    const earlyChunks = [];
+    let earlyBytes = 0;
+    let capture = null;
+    let captureError = null;
+    const capturePromise = startVoiceCapture((bytes) => {
+      const push = state.voice.pushAudio;
+      if (state.voice.callState === 'live' && push) { push(bytes); return; }
+      if (state.voice.callState !== 'connecting') return;
+      earlyChunks.push(bytes);
+      earlyBytes += bytes.length;
+      const cap = (format === 'pcm' ? VOICE_PCM_RATE * 2 : VOICE_PCMU_RATE) * 10;
+      while (earlyBytes > cap && earlyChunks.length) {
+        const dropped = earlyChunks.shift();
+        earlyBytes -= dropped.length;
+      }
+    }, state.voice.captureContext, {
+      rate: state.voice.audioRate,
+      format: format === 'pcm' ? 'pcm16' : 'pcmu'
+    }).then((result) => { capture = result; return result; }).catch((error) => { captureError = error; return null; });
+    try {
+      const data = await apiJson('api/execution/voice/call/start', {
+        method: 'POST',
+        body: {
+          sessionId: context.sessionId,
+          language: prefs.language || 'auto',
+          speed: prefs.speed,
+          voiceId: prefs.voiceId || 'ara',
+          audioFormat: format,
+          title: context.title,
+          workspace: context.workspace
+        }
+      });
+      state.voice.callId = String(data.callId || '');
+      state.voice.callState = 'live';
+      state.voice.audioFormat = data.audioFormat === 'pcm' || data.audioFormat === 'pcmu' ? data.audioFormat : format;
+      state.voice.audioRate = state.voice.audioFormat === 'pcm' ? VOICE_PCM_RATE : VOICE_PCMU_RATE;
+      state.voice.muted = false;
+      state.voice.callStartedAt = Date.now();
+      state.voice.recordId = `vc-${state.voice.callStartedAt}`;
+      state.voice.callTitle = String(context.title || '');
+      state.voice.callSessionId = String(context.sessionId || '');
+      state.voice.callWorkspace = String(context.workspace || '');
+      state.voice.transcript = [];
+      state.voice.assistantDraft = '';
+      state.voice.level = 0;
+      state.voice.speakingUntil = 0;
+      state.voice.responseComplete = false;
+      updateVoiceCallState('聆听中');
+      appendVoiceCallLine('note', '已连接，可以直接说话');
+      startVoiceCallTimer();
+      startVoiceWaveLoop();
+      const callId = state.voice.callId;
+      void connectVoiceCallEvents(callId).catch((error) => {
+        if (error?.name === 'AbortError' || state.voice.callId !== callId) return;
+        appendVoiceCallLine('error', `语音事件流连接失败：${String(error?.message || error)}`);
+      });
+      const uploader = startCallAudio(state.voice.callId);
+      state.voice.uploadStream = uploader;
+      state.voice.pushAudio = (bytes) => uploader.push(bytes);
+      if (earlyChunks.length) {
+        for (const chunk of earlyChunks) uploader.push(chunk);
+        earlyChunks.length = 0;
+      }
+      const captureResult = await capturePromise;
+      if (captureError || !captureResult) throw captureError || new Error('无法开启麦克风');
+      if (state.voice.callState !== 'live' || state.voice.callId !== callId) {
+        try { captureResult.stop?.(); } catch { /* ignore */ }
+        return;
+      }
+      state.voice.capture = captureResult;
+      applyVoiceButtonsVisibility();
+    } catch (error) {
+      try { capture?.stop?.(); } catch { /* ignore */ }
+      void capturePromise.then((late) => { try { late?.stop?.(); } catch { /* ignore */ } });
+      cleanupVoiceCall({remote: false});
+      setComposerNote(`语音对话连接失败：${String(error?.message || error)}`, 'error');
+    }
+  }
+
+  function cleanupVoiceCall({remote = false} = {}) {
+    try { saveVoiceRecord(); } catch { /* ignore record errors */ }
+    try { state.voice.callAbort?.abort?.(); } catch { /* ignore */ }
+    state.voice.callAbort = null;
+    try { state.voice.uploadStream?.close?.(); } catch { /* ignore */ }
+    state.voice.uploadStream = null;
+    if (state.voice.uploadTimer) {
+      clearInterval(state.voice.uploadTimer);
+      state.voice.uploadTimer = null;
+    }
+    if (state.voice.timerId) {
+      clearInterval(state.voice.timerId);
+      state.voice.timerId = null;
+    }
+    if (state.voice.waveTimerId) {
+      clearInterval(state.voice.waveTimerId);
+      state.voice.waveTimerId = null;
+    }
+    state.voice.pcmQueue = null;
+    state.voice.pcmQueueBytes = 0;
+    state.voice.pushAudio = null;
+    try { state.voice.capture?.stop?.(); } catch { /* ignore */ }
+    state.voice.capture = null;
+    releaseVoiceAudio();
+    state.voice.callId = '';
+    state.voice.callState = 'idle';
+    state.voice.muted = false;
+    state.voice.assistantLine = null;
+    state.voice.callStartedAt = 0;
+    state.voice.level = 0;
+    state.voice.speakingUntil = 0;
+    state.voice.responseComplete = false;
+    state.voice.transcript = [];
+    state.voice.assistantDraft = '';
+    state.voice.recordId = '';
+    state.voice.callTitle = '';
+    state.voice.callSessionId = '';
+    state.voice.callWorkspace = '';
+    setVoiceCallActivity('');
+    closeVoiceConfigMenu();
+    $('composerVoiceChat')?.classList.remove('is-calling');
+    const mute = $('voiceCallMute');
+    if (mute) {
+      mute.setAttribute('aria-pressed', 'false');
+      mute.classList.remove('is-muted');
+      mute.title = '静音';
+      mute.setAttribute('aria-label', '静音');
+    }
+    if (remote) {
+      updateVoiceCallState('已断开');
+      setTimeout(() => { if (state.voice.callState === 'idle') hideVoiceCallPanel(); }, 1500);
+    } else {
+      hideVoiceCallPanel();
+    }
+    refreshOpenVoiceRecord();
+    applyVoiceButtonsVisibility();
+  }
+
+  function stopVoiceCall() {
+    const callId = state.voice.callId;
+    if (callId) {
+      try { apiJson('api/execution/voice/call/stop', {method: 'POST', body: {callId}}).catch(() => {}); } catch { /* ignore */ }
+    }
+    cleanupVoiceCall({remote: false});
+  }
+
+  function cancelVoiceResponse() {
+    const callId = state.voice.callId;
+    if (!callId) return;
+    try { apiJson('api/execution/voice/call/cancel-response', {method: 'POST', body: {callId}}).catch(() => {}); } catch { /* ignore */ }
+    flushVoicePlayback();
+    state.voice.responseComplete = false;
+    setVoiceCallActivity('');
+    if (state.voice.callState === 'live') setVoiceCallStatus(state.voice.muted ? '已静音' : '聆听中');
+    appendVoiceCallLine('note', '已打断');
+  }
+
+  // 点击波形打断（半双工期间想插话时使用）
+  function interruptVoiceCall() {
+    if (state.voice.callState === 'idle') return;
+    if (!isVoiceAssistantSpeaking() && state.voice.activity !== 'assistant') return;
+    cancelVoiceResponse();
+  }
+
+  function toggleVoiceCallMute() {
+    if (state.voice.callState === 'idle') return;
+    state.voice.muted = !state.voice.muted;
+    const button = $('voiceCallMute');
+    if (button) {
+      button.setAttribute('aria-pressed', state.voice.muted ? 'true' : 'false');
+      button.classList.toggle('is-muted', state.voice.muted);
+      const label = state.voice.muted ? '取消静音' : '静音';
+      button.title = label;
+      button.setAttribute('aria-label', label);
+    }
+    if (state.voice.muted) updateVoiceCallState('已静音');
+    else updateVoiceCallState(isVoiceAssistantSpeaking() ? '说话中…' : '聆听中');
+  }
+
+  // ---------- 语音配置 / 记录 / 波形（对齐 Grok Build 语音功能） ----------
+  function loadVoicePrefs() {
+    let raw = null;
+    try { raw = JSON.parse(localStorage.getItem(VOICE_PREFS_STORAGE) || 'null'); } catch { raw = null; }
+    const stored = raw && typeof raw === 'object' ? raw : {};
+    const voiceId = VOICE_VOICE_OPTIONS.some((item) => item.id === stored.voiceId) ? stored.voiceId : VOICE_PREFS_DEFAULT.voiceId;
+    const speed = VOICE_SPEED_OPTIONS.some((item) => Number(item.value) === Number(stored.speed)) ? Number(stored.speed) : VOICE_PREFS_DEFAULT.speed;
+    const language = VOICE_LANGUAGE_OPTIONS.some((item) => item.id === stored.language) ? stored.language : VOICE_PREFS_DEFAULT.language;
+    const audioFormat = VOICE_AUDIO_FORMAT_OPTIONS.some((item) => item.id === stored.audioFormat) ? stored.audioFormat : VOICE_PREFS_DEFAULT.audioFormat;
+    const microphone = typeof stored.microphone === 'string' ? stored.microphone : '';
+    return {voiceId, speed, language, microphone, audioFormat};
+  }
+
+  function saveVoicePrefs() {
+    try { localStorage.setItem(VOICE_PREFS_STORAGE, JSON.stringify(state.voicePrefs)); } catch { /* ignore */ }
+  }
+
+  function formatVoiceDuration(ms) {
+    const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
+  }
+
+  function formatVoiceStamp(ms) {
+    const value = Number(ms) || 0;
+    if (!value) return '';
+    const date = new Date(value);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function startVoiceCallTimer() {
+    if (state.voice.timerId) clearInterval(state.voice.timerId);
+    const tick = () => {
+      const node = $('voiceCallTime');
+      if (!node) return;
+      if (!state.voice.callStartedAt) { node.textContent = '0:00'; return; }
+      node.textContent = formatVoiceDuration(Date.now() - state.voice.callStartedAt);
+    };
+    tick();
+    state.voice.timerId = setInterval(tick, 1000);
+  }
+
+  function ensureVoiceWaveBars() {
+    const wave = $('voiceCallWave');
+    if (!wave) return;
+    if (wave.children.length === VOICE_WAVE_BARS) return;
+    wave.textContent = '';
+    for (let i = 0; i < VOICE_WAVE_BARS; i += 1) wave.append(el('span'));
+  }
+
+  function startVoiceWaveLoop() {
+    if (state.voice.waveTimerId) clearInterval(state.voice.waveTimerId);
+    const update = () => {
+      const wave = $('voiceCallWave');
+      if (!wave) return;
+      if (state.voice.callState === 'idle') return;
+      const bars = wave.children;
+      const now = Date.now();
+      const speaking = state.voice.speakingUntil > now;
+      const userActive = state.voice.activity === 'user' && !state.voice.muted;
+      const level = userActive ? Math.max(0.06, state.voice.level || 0) : (speaking ? 0.55 : 0.07);
+      for (let i = 0; i < bars.length; i += 1) {
+        const phase = Math.abs(Math.sin(now / 130 + i * 0.62));
+        const wobble = 0.55 + 0.45 * phase;
+        let scale = level * wobble;
+        if (speaking && !userActive) scale = (0.35 + 0.5 * phase) * 0.9 + 0.1 * Math.abs(Math.sin(now / 61 + i * 1.3));
+        if (state.voice.muted && !speaking) scale = 0.06;
+        bars[i].style.transform = `scaleY(${Math.max(0.06, Math.min(1, scale)).toFixed(3)})`;
+      }
+    };
+    update();
+    state.voice.waveTimerId = setInterval(update, 110);
+  }
+
+  function voiceRecordSummary(record) {
+    const firstUser = (record.messages || []).find((item) => item.role === 'user');
+    const firstAssistant = (record.messages || []).find((item) => item.role === 'assistant');
+    const base = String(firstUser?.text || firstAssistant?.text || record.title || '语音对话').trim();
+    return base.length > 60 ? `${base.slice(0, 60)}…` : base;
+  }
+
+  function loadVoiceRecords() {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(VOICE_RECORDS_STORAGE) || '[]');
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((item) => item && Array.isArray(item.messages)).slice(0, VOICE_RECORDS_LIMIT);
+    } catch { return []; }
+  }
+
+  function saveVoiceRecord() {
+    const voice = state.voice;
+    const messages = (voice.transcript || []).filter((item) => item && String(item.text || '').trim());
+    if (!messages.length) return null;
+    const startedAt = Number(voice.callStartedAt) || Date.now();
+    const endedAt = Date.now();
+    const record = {
+      id: voice.recordId || `vc-${startedAt}`,
+      startedAt,
+      endedAt,
+      durationMs: Math.max(0, endedAt - startedAt),
+      title: String(voice.callTitle || ''),
+      sessionId: String(voice.callSessionId || ''),
+      messages: messages.map((item) => ({role: item.role === 'user' ? 'user' : 'assistant', text: String(item.text || '').trim(), at: Number(item.at) || 0}))
+    };
+    const existing = loadVoiceRecords().filter((item) => item.id !== record.id);
+    existing.unshift(record);
+    try { localStorage.setItem(VOICE_RECORDS_STORAGE, JSON.stringify(existing.slice(0, VOICE_RECORDS_LIMIT))); } catch { /* ignore */ }
+    return record;
+  }
+
+  function currentVoiceRecord() {
+    if (state.voice.callState === 'idle') return null;
+    const startedAt = Number(state.voice.callStartedAt) || Date.now();
+    return {
+      id: state.voice.recordId || `vc-${startedAt}`,
+      startedAt,
+      endedAt: 0,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      title: String(state.voice.callTitle || ''),
+      sessionId: String(state.voice.callSessionId || ''),
+      live: true,
+      messages: (state.voice.transcript || []).map((item) => ({...item}))
+    };
+  }
+
+  function renderVoiceRecordMessages(record) {
+    const container = $('voiceRecordMessages');
+    if (!container) return;
+    container.textContent = '';
+    const messages = (record?.messages || []).filter((item) => String(item?.text || '').trim());
+    if (!messages.length) {
+      container.append(el('div', 'cx-voice-records-empty', '暂无对话内容'));
+      return;
+    }
+    for (const message of messages) {
+      const bubble = el('div', 'cx-voice-msg', String(message.text || ''));
+      bubble.dataset.role = message.role === 'user' ? 'user' : 'assistant';
+      container.append(bubble);
+    }
+    container.scrollTop = container.scrollHeight;
+  }
+
+  function showVoiceRecordDetail(record) {
+    const modal = $('voiceRecordsModal');
+    if (!modal) return;
+    const list = $('voiceRecordsList');
+    const detail = $('voiceRecordDetail');
+    const back = $('voiceRecordBack');
+    const title = $('voiceRecordsTitle');
+    const meta = $('voiceRecordMeta');
+    if (list) list.hidden = true;
+    if (detail) detail.hidden = false;
+    if (back) back.hidden = false;
+    if (title) title.textContent = '语音对话';
+    const live = Boolean(record?.live);
+    const duration = live ? Math.max(0, Date.now() - (Number(record.startedAt) || Date.now())) : (Number(record.durationMs) || 0);
+    if (meta) meta.textContent = `${formatVoiceStamp(record?.startedAt)} · ${formatVoiceDuration(duration)}${live ? ' · 进行中' : ''}`;
+    renderVoiceRecordMessages(record);
+    state.voice.recordView = live ? 'live' : String(record?.id || '');
+    state.voice.recordModalOpen = true;
+  }
+
+  function showVoiceRecordsList() {
+    const modal = $('voiceRecordsModal');
+    if (!modal) return;
+    const list = $('voiceRecordsList');
+    const detail = $('voiceRecordDetail');
+    const back = $('voiceRecordBack');
+    const title = $('voiceRecordsTitle');
+    if (list) list.hidden = false;
+    if (detail) detail.hidden = true;
+    if (back) back.hidden = true;
+    if (title) title.textContent = '语音记录';
+    state.voice.recordView = '';
+    if (!list) return;
+    list.textContent = '';
+    const records = loadVoiceRecords();
+    const live = currentVoiceRecord();
+    const liveHasMessages = Boolean(live && live.messages.some((item) => String(item.text || '').trim()));
+    if (!records.length && !liveHasMessages) {
+      list.append(el('div', 'cx-voice-records-empty', '还没有语音对话记录'));
+      return;
+    }
+    const addRow = (record, isLive = false) => {
+      const row = el('button', 'cx-voice-record-row');
+      row.type = 'button';
+      const main = el('span', 'cx-voice-record-row-main');
+      main.append(el('span', 'cx-voice-record-row-title', voiceRecordSummary(record)));
+      const duration = isLive ? Math.max(0, Date.now() - (Number(record.startedAt) || Date.now())) : (Number(record.durationMs) || 0);
+      main.append(el('span', 'cx-voice-record-row-meta', `${formatVoiceStamp(record.startedAt)} · ${formatVoiceDuration(duration)}${isLive ? ' · 进行中' : ''} · ${Math.max(1, (record.messages || []).length)} 句`));
+      row.append(main, el('span', 'cx-voice-record-row-chevron', '›'));
+      row.addEventListener('click', () => showVoiceRecordDetail(record));
+      list.append(row);
+    };
+    if (liveHasMessages) addRow(live, true);
+    for (const record of records) addRow(record, false);
+  }
+
+  function refreshOpenVoiceRecord() {
+    const modal = $('voiceRecordsModal');
+    if (!modal || modal.hidden) return;
+    if (state.voice.recordView !== 'live') return;
+    const live = currentVoiceRecord();
+    if (!live) { showVoiceRecordsList(); return; }
+    const meta = $('voiceRecordMeta');
+    if (meta) meta.textContent = `${formatVoiceStamp(live.startedAt)} · ${formatVoiceDuration(Date.now() - live.startedAt)} · 进行中`;
+    renderVoiceRecordMessages(live);
+  }
+
+  function openVoiceRecords() {
+    const modal = $('voiceRecordsModal');
+    if (!modal) return;
+    closeSelectPicker();
+    modal.hidden = false;
+    void modal.offsetWidth;
+    trackOverlayOpen('voiceRecordsModal', closeVoiceRecords);
+    state.voice.recordModalOpen = true;
+    const live = currentVoiceRecord();
+    if (live && live.messages.some((item) => String(item.text || '').trim())) {
+      showVoiceRecordDetail(live);
+    } else {
+      showVoiceRecordsList();
+    }
+  }
+
+  function closeVoiceRecords() {
+    const modal = $('voiceRecordsModal');
+    state.voice.recordModalOpen = false;
+    state.voice.recordView = '';
+    if (!modal || modal.hidden) {
+      trackOverlayClosed('voiceRecordsModal');
+      return;
+    }
+    modal.hidden = true;
+    trackOverlayClosed('voiceRecordsModal');
+  }
+
+  // ---------- 语音配置菜单（Voice / Speed / Language / Microphone） ----------
+  function refreshVoiceConfigMenu() {
+    const prefs = state.voicePrefs || VOICE_PREFS_DEFAULT;
+    const voice = VOICE_VOICE_OPTIONS.find((item) => item.id === prefs.voiceId) || VOICE_VOICE_OPTIONS[0];
+    const speed = VOICE_SPEED_OPTIONS.find((item) => Number(item.value) === Number(prefs.speed)) || VOICE_SPEED_OPTIONS[1];
+    const quality = VOICE_AUDIO_FORMAT_OPTIONS.find((item) => item.id === prefs.audioFormat) || VOICE_AUDIO_FORMAT_OPTIONS[0];
+    const language = VOICE_LANGUAGE_OPTIONS.find((item) => item.id === prefs.language) || VOICE_LANGUAGE_OPTIONS[0];
+    const setText = (id, text) => { const node = $(id); if (node) node.textContent = text; };
+    setText('voiceConfigVoiceValue', voice?.label || 'Ara');
+    setText('voiceConfigSpeedValue', speed?.label || '1x');
+    setText('voiceConfigQualityValue', quality?.label || 'Standard 8k');
+    setText('voiceConfigLanguageValue', language?.label || 'Auto-detect');
+    setText('voiceConfigMicrophoneValue', prefs.microphone ? (state.voice.micLabels?.[prefs.microphone] || '已选择麦克风') : 'System Default');
+  }
+
+  // 配置菜单锚定设置按钮：fixed 浮层 + 自动选择向上/向下，并限制在视口内（复用输入框浮层逻辑的缩放换算）
+  function positionVoiceConfigMenu() {
+    const menu = $('voiceConfigMenu');
+    const anchor = $('voiceCallSettings');
+    if (!menu || menu.hidden || !anchor) return;
+    positionFloatingMenu(menu, anchor);
+    const z = displayTotalZoom();
+    const viewWidth = Math.max(240, window.innerWidth / z);
+    const width = Math.min(280, viewWidth - 16);
+    const rect = anchor.getBoundingClientRect();
+    const anchorRight = rect.right / z;
+    const left = Math.max(8, Math.min(anchorRight - width, viewWidth - width - 8));
+    menu.style.width = `${Math.round(width)}px`;
+    menu.style.left = `${Math.round(left)}px`;
+  }
+
+  function closeVoiceConfigMenu() {
+    const menu = $('voiceConfigMenu');
+    if (menu) menu.hidden = true;
+    const root = $('voiceConfigRoot');
+    if (root) root.hidden = false;
+    const options = $('voiceConfigOptions');
+    if (options) options.hidden = true;
+  }
+
+  function openVoiceConfigMenu() {
+    refreshVoiceConfigMenu();
+    const menu = $('voiceConfigMenu');
+    if (menu) menu.hidden = false;
+    const root = $('voiceConfigRoot');
+    if (root) root.hidden = false;
+    const options = $('voiceConfigOptions');
+    if (options) options.hidden = true;
+    positionVoiceConfigMenu();
+  }
+
+  async function listVoiceMicrophones() {
+    try {
+      const media = navigator.mediaDevices;
+      if (!media || typeof media.enumerateDevices !== 'function') return [];
+      const devices = await media.enumerateDevices();
+      const labels = {};
+      const microphones = [];
+      let index = 0;
+      for (const device of devices) {
+        if (!device || device.kind !== 'audioinput') continue;
+        index += 1;
+        const id = String(device.deviceId || '');
+        const label = String(device.label || `麦克风 ${index}`);
+        if (id) labels[id] = label;
+        microphones.push({id, label});
+      }
+      state.voice.micLabels = labels;
+      return microphones.filter((item) => item.id);
+    } catch { return []; }
+  }
+
+  async function showVoiceConfigOptions(kind) {
+    const root = $('voiceConfigRoot');
+    const options = $('voiceConfigOptions');
+    if (!root || !options) return;
+    root.hidden = true;
+    options.hidden = false;
+    options.textContent = '';
+    const titles = {voice: 'Voice', speed: 'Speed', quality: 'Quality', language: 'Language', microphone: 'Microphone'};
+    const back = el('button', 'cx-voice-config-back', '‹ 返回');
+    back.type = 'button';
+    back.addEventListener('click', () => {
+      options.hidden = true;
+      root.hidden = false;
+    });
+    options.append(back, el('div', 'cx-voice-config-title', titles[kind] || kind));
+    let items = [];
+    if (kind === 'voice') items = VOICE_VOICE_OPTIONS.map((item) => ({id: item.id, label: item.label}));
+    else if (kind === 'speed') items = VOICE_SPEED_OPTIONS.map((item) => ({id: String(item.value), label: item.label}));
+    else if (kind === 'quality') items = VOICE_AUDIO_FORMAT_OPTIONS.map((item) => ({id: item.id, label: item.label}));
+    else if (kind === 'language') items = VOICE_LANGUAGE_OPTIONS.map((item) => ({id: item.id, label: item.label}));
+    else if (kind === 'microphone') {
+      const loading = el('div', 'cx-voice-config-title', '正在读取麦克风…');
+      options.append(loading);
+      const microphones = await listVoiceMicrophones();
+      loading.remove();
+      items = [{id: '', label: 'System Default'}, ...microphones];
+    }
+    const prefs = state.voicePrefs || VOICE_PREFS_DEFAULT;
+    const current = kind === 'voice' ? prefs.voiceId
+      : kind === 'speed' ? String(prefs.speed)
+        : kind === 'quality' ? (prefs.audioFormat || VOICE_PREFS_DEFAULT.audioFormat)
+          : kind === 'language' ? prefs.language
+            : String(prefs.microphone || '');
+    const wrap = el('div', 'cx-voice-config-options');
+    for (const item of items) {
+      const button = el('button', 'cx-voice-config-option');
+      button.type = 'button';
+      button.dataset.selected = item.id === current ? '1' : '0';
+      button.append(el('span', '', item.label), el('span', 'cx-voice-config-option-check', item.id === current ? '✓' : ''));
+      button.addEventListener('click', () => applyVoicePref(kind, item.id, options, root));
+      wrap.append(button);
+    }
+    options.append(wrap);
+  }
+
+  function applyVoicePref(kind, value, options = null, root = null) {
+    const prefs = state.voicePrefs || (state.voicePrefs = {...VOICE_PREFS_DEFAULT});
+    if (kind === 'voice') prefs.voiceId = VOICE_VOICE_OPTIONS.some((item) => item.id === value) ? value : prefs.voiceId;
+    else if (kind === 'speed') prefs.speed = VOICE_SPEED_OPTIONS.some((item) => Number(item.value) === Number(value)) ? Number(value) : prefs.speed;
+    else if (kind === 'quality') prefs.audioFormat = VOICE_AUDIO_FORMAT_OPTIONS.some((item) => item.id === value) ? value : (prefs.audioFormat || VOICE_PREFS_DEFAULT.audioFormat);
+    else if (kind === 'language') prefs.language = VOICE_LANGUAGE_OPTIONS.some((item) => item.id === value) ? value : prefs.language;
+    else if (kind === 'microphone') prefs.microphone = String(value || '');
+    saveVoicePrefs();
+    if (options) options.hidden = true;
+    if (root) root.hidden = false;
+    refreshVoiceConfigMenu();
+    closeVoiceConfigMenu();
+    if (state.voice.callState !== 'live' || !state.voice.callId) return;
+    if (kind === 'microphone') {
+      void restartVoiceCapture();
+      return;
+    }
+    if (kind === 'quality') {
+      void applyVoiceCallQuality();
+      return;
+    }
+    void apiJson('api/execution/voice/call/config', {
+      method: 'POST',
+      body: {
+        callId: state.voice.callId,
+        voiceId: prefs.voiceId,
+        speed: prefs.speed,
+        language: prefs.language,
+        audioFormat: prefs.audioFormat || VOICE_PREFS_DEFAULT.audioFormat
+      }
+    }).catch(() => { /* 配置同步失败下次通话仍生效 */ });
+  }
+
+  // 通话中切换音质：服务端重发 session.update，客户端切换采样率解码/编码并重启采集
+  async function applyVoiceCallQuality() {
+    if (state.voice.callState !== 'live' || !state.voice.callId) return;
+    const prefs = state.voicePrefs || VOICE_PREFS_DEFAULT;
+    const callId = state.voice.callId;
+    const requested = prefs.audioFormat === 'pcm' ? 'pcm' : 'pcmu';
+    const previous = state.voice.audioFormat;
+    try {
+      const data = await apiJson('api/execution/voice/call/config', {
+        method: 'POST',
+        body: {
+          callId,
+          voiceId: prefs.voiceId,
+          speed: prefs.speed,
+          language: prefs.language,
+          audioFormat: requested
+        }
+      });
+      if (state.voice.callState !== 'live' || state.voice.callId !== callId) return;
+      const next = data?.audioFormat === 'pcm' || data?.audioFormat === 'pcmu' ? data.audioFormat : requested;
+      state.voice.audioFormat = next;
+      state.voice.audioRate = next === 'pcm' ? VOICE_PCM_RATE : VOICE_PCMU_RATE;
+      if (previous === next) return;
+      flushVoicePlayback();
+      appendVoiceCallLine('note', next === 'pcm' ? '已切换到高清音质（24 kHz）' : '已切换到标准音质（8 kHz 省流）');
+      await restartVoiceCapture({silent: true});
+    } catch (error) {
+      appendVoiceCallLine('error', `音质切换失败：${String(error?.message || error)}`);
+    }
+  }
+
+  async function restartVoiceCapture({silent = false} = {}) {
+    if (state.voice.callState !== 'live') return;
+    try { state.voice.capture?.stop?.(); } catch { /* ignore */ }
+    state.voice.capture = null;
+    const format = state.voice.audioFormat === 'pcm' ? 'pcm16' : 'pcmu';
+    const rate = state.voice.audioFormat === 'pcm' ? VOICE_PCM_RATE : VOICE_PCMU_RATE;
+    try {
+      state.voice.capture = await startVoiceCapture((bytes) => state.voice.pushAudio?.(bytes), state.voice.captureContext, {rate, format});
+      if (!silent) appendVoiceCallLine('note', '已切换麦克风');
+    } catch (error) {
+      appendVoiceCallLine('error', `麦克风切换失败：${String(error?.message || error)}`);
+    }
+  }
+
+  let centerTipTimer = null;
+  let centerTipHideTimer = null;
+  function showCenterTip(text, kind = 'info') {
+    const node = $('toast');
+    const message = String(text || '').trim();
+    if (!node || !message) return;
+    clearTimeout(centerTipTimer);
+    clearTimeout(centerTipHideTimer);
+    centerTipTimer = null;
+    centerTipHideTimer = null;
+    node.textContent = message;
+    node.dataset.kind = kind === 'error' ? 'error' : 'info';
+    node.hidden = false;
+    node.classList.remove('is-shown');
+    void node.offsetWidth;
+    node.classList.add('is-shown');
+    const duration = message.startsWith('正在') ? 6000 : Math.min(4200, Math.max(2200, message.length * 60));
+    centerTipTimer = setTimeout(() => {
+      centerTipTimer = null;
+      node.classList.remove('is-shown');
+      centerTipHideTimer = setTimeout(() => {
+        centerTipHideTimer = null;
+        if (!node.classList.contains('is-shown')) node.hidden = true;
+      }, 190);
+    }, duration);
+  }
+
   function setComposerNote(text, kind = 'info') {
-    state.composerNote = String(text || '');
+    state.composerNote = '';
     state.composerNoteKind = kind;
+    const note = $('composerNote');
+    if (note) {
+      note.hidden = true;
+      note.textContent = '';
+    }
+    const message = String(text || '').trim();
+    if (message) showCenterTip(message, kind);
     updateComposer();
   }
 
@@ -5265,7 +7828,7 @@
     const input = $('composerInput');
     if (!input) return;
     if (state.newSessionDraft) {
-      input.placeholder = isMobileView() ? '输入首条消息开始新会话…' : '输入首条消息开始新会话；/ 选择命令或技能，@ 引用文件';
+      input.placeholder = isMobileView() ? '输入消息…' : '输入首条消息开始新会话；/ 选择命令或技能，@ 引用文件';
     } else {
       input.placeholder = isMobileView() ? '输入消息…' : '输入消息；/ 选择命令或技能，@ 引用文件或文件夹';
     }
@@ -5433,9 +7996,14 @@
       renderAttachments();
       // composer 隐藏后同步把 --cx-composer-h 归零，避免底部留白沿用旧高度
       syncComposerOffset();
+      applyVoiceButtonsVisibility();
+      updateComposerWorkspace(context);
       return;
     }
     ensureComposerControls(context);
+    maybeRefreshVoiceStatus();
+    applyVoiceButtonsVisibility();
+    updateComposerWorkspace(context);
     renderAttachments();
     updateComposerPrimaryAction();
     updateFullscreenAction();
@@ -5486,8 +8054,12 @@
     let draftCreated = false;
     try {
       if (context.draft) {
+        if (!String(context.workspace || '').trim()) {
+          showSendError('请选择工作目录');
+          return;
+        }
         let options = state.composerOptions;
-        if (!options) {
+        if (!options || !(options.models || []).length) {
           try { options = await loadOptions({workspace: context.workspace}); } catch { options = null; }
         }
         const names = slashNamesFromText(text, options);
@@ -5524,8 +8096,9 @@
         syncComposerHeight();
         composerSlash?.close();
         composerMention?.close();
-        state.composerNote = /QUEUE/i.test(String(result.deliveredAs || '')) ? '新会话已开始（首条消息已加入队列）' : '新会话已开始';
+        state.composerNote = '';
         state.composerNoteKind = 'info';
+        showCenterTip(/QUEUE/i.test(String(result.deliveredAs || '')) ? '新会话已开始（首条消息已加入队列）' : '新会话已开始', 'info');
         draftCreated = true;
         if (result.ready === false) openPendingConversation(result.conversationId);
         else navigateTo(result.conversationId);
@@ -5916,6 +8489,7 @@
 
   function clearNewSessionDraft() {
     if (!state.newSessionDraft) return;
+    homeDraftOptionsSeq += 1;
     const draftId = NEW_SESSION_DRAFT_ID;
     state.newSessionDraft = null;
     if (state.composerConversation === draftId) state.composerConversation = '';
@@ -5927,19 +8501,68 @@
     syncComposerHeight();
   }
 
-  // 「新建会话」弹窗只负责会话设置：确认后进入新会话草稿态，把设置带入底部
-  // 会话输入栏；真正的创建请求等用户在主输入栏发送首条消息时再发起。
-  function startNewSessionDraft({workspace, mode, modelId, parameters, options}) {
-    state.newSessionDraft = {workspace: String(workspace || '').trim()};
-    state.composerConversation = NEW_SESSION_DRAFT_ID;
-    state.composerOptions = options || {available: true, modes: FALLBACK_MODES, models: [], skills: [], commands: []};
-    state.composerMode = FALLBACK_MODES.some((item) => item.id === mode)
-      ? mode
-      : (state.composerOptions.modes || []).some((item) => item.id === mode)
-        ? mode
-        : 'agent';
-    populateComposerModes(state.composerOptions.modes?.length ? state.composerOptions.modes : FALLBACK_MODES);
-    const models = state.composerOptions.models || [];
+  // ---------- 首页启动页 / 新会话草稿 ----------
+  let homeDraftOptionsSeq = 0;
+
+  function latestSessionWorkspace() {
+    const overview = state.caches.overview?.data;
+    const projects = overview?.projects?.length ? overview.projects : (state.data?.projects || []);
+    let best = null;
+    const consider = (session, fallback) => {
+      const workspace = String(session?.workspace || fallback || '').trim();
+      if (!workspace) return;
+      const updatedAt = Number(session?.updatedAt) || 0;
+      if (!best || updatedAt > best.updatedAt) best = {workspace, updatedAt};
+    };
+    for (const project of projects) {
+      for (const session of project?.sessions || []) consider(session, project?.path);
+    }
+    for (const session of overview?.active || []) consider(session, '');
+    return best?.workspace || '';
+  }
+
+  function defaultHomeWorkspace() {
+    return latestSessionWorkspace() || String(state.newSessionWorkspace || '').trim() || workspaceChoices()[0]?.workspace || '';
+  }
+
+  function setDraftComposerLoading() {
+    state.composerOptions = null;
+    populateComposerModes(FALLBACK_MODES);
+    const modelSelect = $('composerModel');
+    if (modelSelect) {
+      modelSelect.textContent = '';
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = '读取模型…';
+      modelSelect.append(option);
+      modelSelect.disabled = true;
+    }
+    for (const [fieldId] of COMPOSER_PARAM_FIELDS) {
+      const select = $(fieldId);
+      if (!select) continue;
+      select.textContent = '';
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = '—';
+      select.append(option);
+      select.disabled = true;
+    }
+    updateComposerUsage();
+  }
+
+  function applyDraftComposerOptions(options, {preferSaved = false, mode = '', modelId = '', parameters = null} = {}) {
+    const next = options && typeof options === 'object'
+      ? options
+      : {available: false, modes: FALLBACK_MODES, models: [], skills: [], commands: [], error: '读取模型失败'};
+    state.composerOptions = next;
+    const modes = next.modes?.length ? next.modes : FALLBACK_MODES;
+    let wantedMode = mode || (preferSaved ? state.newSessionMode : '') || state.composerMode;
+    if (!modes.some((item) => item.id === wantedMode)) {
+      wantedMode = modes.some((item) => item.id === 'agent') ? 'agent' : (modes[0]?.id || 'agent');
+    }
+    state.composerMode = wantedMode;
+    populateComposerModes(modes);
+    const models = next.models || [];
     const modelSelect = $('composerModel');
     let chosen = null;
     if (modelSelect) {
@@ -5947,9 +8570,10 @@
       if (!models.length) {
         const option = document.createElement('option');
         option.value = '';
-        option.textContent = state.composerOptions.error || '未读取到模型';
+        option.textContent = next.error || '未读取到模型';
         modelSelect.append(option);
         modelSelect.disabled = true;
+        state.composerModel = '';
       } else {
         modelSelect.disabled = false;
         for (const model of models) {
@@ -5959,28 +8583,102 @@
           option.title = model.tagline ? `${model.name} · ${model.tagline}` : model.name;
           modelSelect.append(option);
         }
-        chosen = models.find((item) => item.id === modelId) || models[0] || null;
+        const preferredIds = [modelId, preferSaved ? state.newSessionModel : '', state.composerModel].filter(Boolean);
+        chosen = preferredIds.map((id) => models.find((item) => item.id === id)).find(Boolean)
+          || models.find((item) => item.id === next.defaultModelId)
+          || models[0];
         state.composerModel = chosen?.id || '';
         modelSelect.value = state.composerModel;
       }
+    } else {
+      chosen = models.find((item) => item.id === state.composerModel) || models[0] || null;
+      state.composerModel = chosen?.id || '';
     }
-    state.composerParameters = {};
-    const values = Object.keys(parameters || {}).length ? {...parameters} : parameterMap(chosen?.defaults || []);
-    applyComposerModel(chosen, values);
+    if (!chosen) {
+      state.composerModel = '';
+      applyComposerModel(null, {});
+    } else {
+      const savedParams = preferSaved ? state.newSessionParameters : null;
+      const source = parameters
+        || (savedParams && Object.keys(savedParams).length ? savedParams : null)
+        || (Object.keys(state.composerParameters || {}).length ? state.composerParameters : null)
+        || parameterMap(chosen.defaults || []);
+      applyComposerModel(chosen, source);
+    }
+    renderComposerSettings();
+    updateComposerUsage();
+    updateComposerWorkspace();
+  }
+
+  async function loadDraftComposerOptions(workspace, {preferSaved = false} = {}) {
+    const seq = ++homeDraftOptionsSeq;
+    const target = String(workspace || '').trim();
+    let options;
+    try {
+      options = await loadOptions({workspace: target});
+    } catch (error) {
+      options = {available: false, modes: FALLBACK_MODES, models: [], skills: [], commands: [], error: String(error?.message || error)};
+    }
+    if (seq !== homeDraftOptionsSeq) return;
+    if (!state.newSessionDraft || String(state.newSessionDraft.workspace || '') !== target) return;
+    applyDraftComposerOptions(options, {preferSaved});
+  }
+
+  function enterHomeDraft({workspace = '', resetInput = false, preferSaved = false, options = null, mode = '', modelId = '', parameters = null} = {}) {
+    const target = String(workspace || state.newSessionDraft?.workspace || defaultHomeWorkspace()).trim();
+    const existing = state.newSessionDraft;
+    const changedWorkspace = !existing || String(existing.workspace || '') !== target;
     const input = $('composerInput');
-    if (input) input.value = '';
-    state.composerNote = '新会话设置已就绪，请在下方输入首条消息';
-    state.composerNoteKind = 'info';
-    syncComposerHeight();
-    if (state.pane !== 'detail') {
-      state.pane = 'detail';
-      if (isMobileView()) pushPaneHistory();
-      else syncUrl();
+    if (resetInput && input) input.value = '';
+    if (!existing || resetInput) {
+      clearAttachments(NEW_SESSION_DRAFT_ID);
+      state.composerNote = '';
+      state.composerNoteKind = 'info';
     }
-    // 无论从列表页还是详情页进入草稿态都要把 data-pane 同步到 DOM：移动端
-    // CSS 以 .cx-app[data-pane="list"] 隐藏 .cx-main，漏掉会停在列表页、
-    // 看不到草稿输入栏（表现为「第一次新建会话没反应，第二次才成功」）。
+    state.newSessionDraft = {workspace: target};
+    state.composerConversation = NEW_SESSION_DRAFT_ID;
+    state.newSessionWorkspace = target;
+    if (mode) state.composerMode = FALLBACK_MODES.some((item) => item.id === mode) ? mode : state.composerMode;
+    if (modelId) state.composerModel = modelId;
+    if (parameters && typeof parameters === 'object') state.composerParameters = {...parameters};
+    if (options) {
+      applyDraftComposerOptions(options, {preferSaved, mode, modelId, parameters});
+    } else if (changedWorkspace || !state.composerOptions) {
+      setDraftComposerLoading();
+      void loadDraftComposerOptions(target, {preferSaved});
+    }
+    syncComposerHeight();
+    updateComposer();
+  }
+
+  function openHome({workspace = '', resetInput = true} = {}) {
+    if (state.sessionHistory.underDetail) cancelSessionHistoryUnderDetail();
+    const hadDrawer = sidebarDrawerOpen();
+    if (hadDrawer) closeSidebarDrawer();
+    const wasHome = state.pane === 'home';
+    const target = String(workspace || (wasHome && state.newSessionDraft ? state.newSessionDraft.workspace : '') || defaultHomeWorkspace()).trim();
+    if (state.pane !== 'home') state.pane = 'home';
     applyPane();
+    if (!wasHome || !hadDrawer) syncUrl();
+    const needReset = !wasHome || !state.newSessionDraft || resetInput || target !== String(state.newSessionDraft.workspace || '');
+    if (needReset) enterHomeDraft({workspace: target, resetInput, preferSaved: true});
+    closeUsagePop();
+    const data = state.caches.overview?.data ? refreshView({render: false}) : state.data;
+    if (data) {
+      state.data = data;
+      render(data);
+    } else {
+      updateComposer();
+    }
+    try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
+    requestAnimationFrame(() => { try { if (!isMobileView()) $('composerInput')?.focus(); } catch { /* ignore */ } scheduleJump(); });
+  }
+
+  // 「新建会话」入口直接进入首页即新会话页：首条消息在输入框发送时创建会话。
+  function startNewSessionDraft({workspace, mode, modelId, parameters, options}) {
+    state.pane = 'home';
+    applyPane();
+    enterHomeDraft({workspace: String(workspace || '').trim(), resetInput: true, options, mode, modelId, parameters});
     if (state.caches.overview?.data) {
       const data = refreshView({render: false});
       state.data = data;
@@ -6036,7 +8734,7 @@
 
   function openPendingConversation(conversationId) {
     if (!conversationId) return;
-    const fromList = state.pane === 'list';
+    const fromList = state.pane === 'list' || state.pane === 'home';
     const previous = state.conversation;
     state.follow = false;
     const follow = $('followToggle');
@@ -6075,8 +8773,7 @@
     try { window.scrollTo({top: 0, behavior: 'auto'}); } catch { window.scrollTo(0, 0); }
   }
 
-  function renderNewSessionDraftState(data) {
-    if (!state.newSessionDraft) return false;
+  function renderHomeState(data) {
     renderNotice(data);
     renderSessions(data);
     updateCloseListButton();
@@ -6085,28 +8782,22 @@
     const switchMain = $('switchMain');
     if (switchMain) switchMain.hidden = true;
     const crumb = $('crumb');
-    if (crumb) {
-      crumb.textContent = '';
-      crumb.append(el('span', 'cx-crumb-label', '新建会话'));
-    }
+    if (crumb) crumb.textContent = '';
     const fixed = $('fixedTitle');
     if (fixed) {
-      fixed.hidden = false;
-      fixed.textContent = '新建会话';
+      fixed.hidden = true;
+      fixed.textContent = '';
       fixed.title = '';
     }
     hideTrace();
-    const workspace = state.newSessionDraft.workspace || '';
-    showEmpty(workspace
-      ? `新会话已就绪：请在下方输入栏输入首条消息（工作区：${shortWorkspaceName(workspace)}）`
-      : '新会话已就绪：请在下方输入栏输入首条消息');
-    const liveText = $('liveText');
-    if (liveText) liveText.textContent = '新会话';
-    const liveDot = $('liveDot');
-    if (liveDot) liveDot.dataset.state = 'idle';
+    const emptyBox = $('empty');
+    if (emptyBox) {
+      emptyBox.hidden = true;
+      emptyBox.removeAttribute('data-loading');
+    }
+    if (!state.newSessionDraft) enterHomeDraft({workspace: defaultHomeWorkspace(), resetInput: true});
     updateComposer();
     scheduleJump();
-    return true;
   }
 
   function renderPendingState(data) {
@@ -7201,6 +9892,468 @@
     renderSessions(state.data);
   }
 
+  // ---------- 历史会话整页（顶栏最右入口；对齐工作区 / git 管理） ----------
+  // 当前项目的会话平铺列表：钉住 → 活跃 → 最近更新；整页滚动分页加载；
+  // 搜索时边加载边过滤（最多补全 HISTORY_SEARCH_FILL_LIMIT 条）。
+  // 每个项目在内存里缓存已加载列表（state.sessionHistory.cache）：
+  // 再次打开同项目立即渲染、不重复请求；超过 15 秒后台静默刷新。
+  let sessionHistorySearchTimer = null;
+
+  function normalizeHistoryDir(value) {
+    const text = String(value || '').trim();
+    if (!text) return '';
+    return text.replace(/[\\/]+$/, '') || '/';
+  }
+
+  function sessionHistoryProject() {
+    const projects = state.data?.projects || [];
+    if (!projects.length) return null;
+    const homeWorkspace = normalizeHistoryDir(state.pane === 'home'
+      ? (state.newSessionDraft?.workspace || defaultHomeWorkspace())
+      : (state.data?.trace?.conversation?.workspace || ''));
+    if (homeWorkspace) {
+      const byPath = projects.find((project) => normalizeHistoryDir(project.path) === homeWorkspace);
+      if (byPath) return byPath;
+    }
+    const currentId = state.pane === 'detail' ? String(state.conversation || state.data?.selected || '') : '';
+    if (currentId) {
+      const bySession = projects.find((project) => (project.sessions || []).some((session) => session.id === currentId));
+      if (bySession) return bySession;
+      const byActive = projects.find((project) => (state.data?.active || []).some((session) => session.id === currentId && session.projectKey === project.key));
+      if (byActive) return byActive;
+    }
+    if (state.pane === 'home' && !homeWorkspace) {
+      const selectedId = String(state.data?.selected || '');
+      const bySelected = selectedId
+        ? projects.find((project) => (project.sessions || []).some((session) => session.id === selectedId))
+        : null;
+      if (bySelected) return bySelected;
+    }
+    return null;
+  }
+
+  function cacheSessionHistory() {
+    const h = state.sessionHistory;
+    if (!h.projectKey) return;
+    h.cache.set(h.projectKey, {
+      sessions: h.sessions,
+      hasMore: Boolean(h.hasMore),
+      total: Number(h.total) || h.sessions.length,
+      at: Date.now(),
+      projectName: h.projectName,
+      projectPath: h.projectPath
+    });
+  }
+
+  function sessionHistoryEntries() {
+    const h = state.sessionHistory;
+    const pinned = state.projectLayout?.pinnedSessions || {};
+    const live = new Map();
+    for (const session of h.sessions || []) {
+      if (session?.id) live.set(session.id, session);
+    }
+    const entries = [];
+    const seen = new Set();
+    for (const [id, saved] of Object.entries(pinned)) {
+      if (!saved || saved.projectKey !== h.projectKey) continue;
+      const current = live.get(id);
+      entries.push({
+        id,
+        title: String(current?.title ?? saved.title ?? ''),
+        updatedAt: Number(current?.updatedAt ?? saved.updatedAt) || 0,
+        status: String(current?.status ?? saved.status ?? ''),
+        running: current ? Boolean(current.running) : Boolean(saved.running),
+        pinned: true
+      });
+      seen.add(id);
+    }
+    for (const session of live.values()) {
+      if (seen.has(session.id)) continue;
+      entries.push({
+        id: session.id,
+        title: String(session.title || ''),
+        updatedAt: Number(session.updatedAt) || 0,
+        status: String(session.status || ''),
+        running: Boolean(session.running),
+        pinned: false
+      });
+    }
+    const q = String(h.search || '').trim().toLowerCase();
+    const filtered = q
+      ? entries.filter((entry) => entry.title.toLowerCase().includes(q) || entry.id.toLowerCase().includes(q))
+      : entries;
+    const rank = (entry) => (entry.pinned ? 0 : (entry.running ? 1 : 2));
+    filtered.sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    return filtered;
+  }
+
+  function renderSessionHistory({resetScroll = false} = {}) {
+    const h = state.sessionHistory;
+    const list = $('sessionHistoryList');
+    const status = $('sessionHistoryStatus');
+    const body = $('sessionHistoryBody');
+    if (!h.open || !list || !status) return;
+    const subtitle = $('sessionHistorySubtitle');
+    if (subtitle) {
+      if (h.projectName) {
+        const count = h.total || h.sessions.length;
+        subtitle.textContent = `${h.projectName}${count ? ` · ${count} 个会话` : ''}`;
+      } else {
+        subtitle.textContent = h.projectPath ? `当前目录：${h.projectPath}` : '';
+      }
+    }
+    const entries = sessionHistoryEntries();
+    const currentId = state.pane === 'detail' ? String(state.conversation || state.data?.selected || '') : '';
+    const nowMs = Date.now();
+    const keepTop = resetScroll ? 0 : (body ? body.scrollTop : 0);
+    list.textContent = '';
+    const fragment = document.createDocumentFragment();
+    if (h.loading && !h.sessions.length) {
+      fragment.append(el('div', 'cx-history-empty', '加载中…'));
+    } else if (!h.projectKey) {
+      fragment.append(el('div', 'cx-history-empty', '当前目录暂无历史会话'));
+    } else if (h.error && !entries.length) {
+      fragment.append(el('div', 'cx-history-empty', `加载失败：${h.error}`));
+    } else if (!entries.length) {
+      fragment.append(el('div', 'cx-history-empty', h.search ? '没有匹配的会话' : '当前项目暂无历史会话'));
+    } else {
+      for (const entry of entries) {
+        const row = el('button', 'cx-history-row');
+        row.type = 'button';
+        row.dataset.id = entry.id;
+        row.dataset.selected = entry.id === currentId ? '1' : '0';
+        row.dataset.pinned = entry.pinned ? '1' : '0';
+        const main = el('span', 'cx-history-row-main');
+        main.append(el('span', 'cx-history-row-title', entry.title || '（无标题）'));
+        const meta = el('span', 'cx-history-row-meta');
+        const dot = el('span', 'cx-dot');
+        dot.dataset.state = sessionDotState(entry);
+        meta.append(dot, el('span', '', `${statusLabel(entry.status, entry.running)} · ${relativeText(Math.max(0, nowMs - entry.updatedAt))}`));
+        main.append(meta);
+        row.append(main);
+        if (entry.pinned) {
+          const tag = el('span', 'cx-history-tag', '钉住');
+          tag.dataset.kind = 'pinned';
+          row.append(tag);
+        } else if (entry.running) {
+          const tag = el('span', 'cx-history-tag', '活跃');
+          tag.dataset.kind = 'running';
+          row.append(tag);
+        }
+        const chevron = el('span', 'cx-history-row-chevron');
+        chevron.append(svgIcon('chevron'));
+        row.append(chevron);
+        row.addEventListener('click', () => {
+          if (!isMobileView()) {
+            closeSessionHistory();
+            navigateTo(entry.id);
+            return;
+          }
+          // 点击当前会话：直接收起历史页（保持当前会话页）
+          if (state.pane === 'detail' && String(state.conversation || '') === entry.id) {
+            state.sessionHistoryReturn = null;
+            state.sessionHistory.underDetail = false;
+            closeSessionHistory();
+            return;
+          }
+          // 移动端：保留历史页浮层与 history 条目，只隐藏页面并压入会话条目；
+          // 详情页按返回（返回按钮 / 系统返回手势）即可回到历史会话页。
+          const body = $('sessionHistoryBody');
+          state.sessionHistoryReturn = {
+            sessionId: entry.id,
+            search: state.sessionHistory.search || '',
+            scrollTop: body ? body.scrollTop : 0
+          };
+          state.sessionHistory.underDetail = true;
+          const page = $('sessionHistoryPage');
+          if (page) page.hidden = true;
+          navigateTo(entry.id);
+        });
+        fragment.append(row);
+      }
+    }
+    list.append(fragment);
+    if (body) body.scrollTop = keepTop;
+    if (h.error) {
+      status.hidden = false;
+      status.textContent = '';
+      status.append(el('span', '', `加载失败：${h.error} `));
+      const retry = el('button', '', '重试');
+      retry.type = 'button';
+      retry.addEventListener('click', () => {
+        if (h.search && h.hasMore) void fillSessionHistoryForSearch();
+        else void loadSessionHistoryPage({fresh: true});
+      });
+      status.append(retry);
+    } else if (h.loading || h.loadingAll) {
+      status.hidden = false;
+      status.textContent = h.loadingAll ? '正在加载更多会话以搜索…' : '加载中…';
+    } else if (h.search) {
+      status.hidden = false;
+      const matched = entries.length;
+      if (h.hasMore) status.textContent = `已显示 ${matched} 个匹配（还有更多未加载）`;
+      else status.textContent = matched ? `找到 ${matched} 个会话` : '没有匹配的会话';
+    } else if (h.hasMore) {
+      status.hidden = false;
+      status.textContent = '继续下滑加载更多';
+    } else {
+      const hasRows = entries.length > 0;
+      status.hidden = !hasRows;
+      status.textContent = hasRows ? `已加载全部 ${entries.length} 个会话` : '';
+    }
+    if (!h.search && h.hasMore && !h.loading && !h.error) setTimeout(maybeFillSessionHistory, 30);
+  }
+
+  function maybeFillSessionHistory() {
+    const h = state.sessionHistory;
+    if (!h.open || h.loading || h.loadingAll || h.search || !h.hasMore || h.error) return;
+    const body = $('sessionHistoryBody');
+    if (!body || !body.clientHeight) return;
+    if (body.scrollHeight <= body.clientHeight + 12) void loadSessionHistoryPage();
+  }
+
+  async function loadSessionHistoryPage({reset = false, silent = false, fresh = false} = {}) {
+    const h = state.sessionHistory;
+    if (!h.open || !h.projectKey || h.loading) return;
+    if (!reset && !h.hasMore) return;
+    const generation = h.generation;
+    const offset = reset ? 0 : h.sessions.length;
+    if (reset && !silent) {
+      // 保留旧列表（首次为空 / 手动刷新沿用），成功后直接替换，避免空白闪烁
+      h.hasMore = false;
+    }
+    h.loading = true;
+    if (!silent) {
+      h.error = '';
+      renderSessionHistory({resetScroll: reset});
+    }
+    try {
+      const response = await apiFetch(`api/execution/sessions?project=${encodeURIComponent(h.projectKey)}&offset=${offset}&limit=${HISTORY_PAGE_SIZE}${fresh ? '&fresh=1' : ''}`, {
+        headers: authHeaders()
+      });
+      let result = null;
+      try { result = await response.json(); } catch { /* handled below */ }
+      if (response.status === 401) { noteAccessRequired(); throw new Error('需要连接密钥'); }
+      if (response.status === 403) throw new Error('控制口令已过期：请重新加载页面');
+      if (!response.ok || !result || result.ok === false) throw new Error(result?.error || `HTTP ${response.status}`);
+      if (h.generation !== generation) return;
+      const serverSessions = result.sessions || [];
+      if (reset && !silent) {
+        h.sessions = serverSessions;
+        h.hasMore = Boolean(result.hasMore);
+        h.total = Math.max(Number(result.project?.total) || 0, h.sessions.length);
+      } else if (reset && silent) {
+        // 静默刷新：还在顶部时替换为最新第一页；已加载更多页时只更新已有条目
+        if (h.sessions.length <= serverSessions.length) {
+          h.sessions = serverSessions;
+          h.hasMore = Boolean(result.hasMore);
+        } else {
+          const byId = new Map(serverSessions.map((session) => [session.id, session]));
+          for (let index = 0; index < h.sessions.length; index += 1) {
+            const updated = byId.get(h.sessions[index]?.id);
+            if (updated) h.sessions[index] = {...h.sessions[index], ...updated};
+          }
+        }
+        h.total = Math.max(Number(result.project?.total) || 0, h.sessions.length);
+      } else {
+        const known = new Set(h.sessions.map((session) => session.id));
+        let added = 0;
+        for (const session of serverSessions) {
+          if (session?.id && !known.has(session.id)) {
+            h.sessions.push(session);
+            known.add(session.id);
+            added += 1;
+          }
+        }
+        h.hasMore = Boolean(result.hasMore) && added > 0;
+        h.total = Math.max(Number(result.project?.total) || 0, h.sessions.length);
+      }
+      if (result.project?.name) h.projectName = result.project.name;
+      if (result.project?.path) h.projectPath = result.project.path;
+      h.loading = false;
+      cacheSessionHistory();
+      renderSessionHistory();
+      if (h.search && h.hasMore && !h.loadingAll) void fillSessionHistoryForSearch();
+    } catch (error) {
+      if (h.generation !== generation) return;
+      h.loading = false;
+      if (!silent) {
+        h.error = String(error?.message || error);
+        renderSessionHistory();
+      }
+    }
+  }
+
+  async function fillSessionHistoryForSearch() {
+    const h = state.sessionHistory;
+    if (!h.open || !h.projectKey || !h.hasMore || h.loadingAll) return;
+    const generation = h.generation;
+    h.loadingAll = true;
+    h.error = '';
+    renderSessionHistory();
+    try {
+      while (h.open && h.generation === generation && h.search && h.hasMore && h.sessions.length < HISTORY_SEARCH_FILL_LIMIT) {
+        const response = await apiFetch(`api/execution/sessions?project=${encodeURIComponent(h.projectKey)}&offset=${h.sessions.length}&limit=${HISTORY_SEARCH_PAGE_SIZE}`, {
+          headers: authHeaders()
+        });
+        let result = null;
+        try { result = await response.json(); } catch { /* handled below */ }
+        if (h.generation !== generation) return;
+        if (response.status === 401) { noteAccessRequired(); throw new Error('需要连接密钥'); }
+        if (response.status === 403) throw new Error('控制口令已过期：请重新加载页面');
+        if (!response.ok || !result || result.ok === false) throw new Error(result?.error || `HTTP ${response.status}`);
+        const known = new Set(h.sessions.map((session) => session.id));
+        let added = 0;
+        for (const session of result.sessions || []) {
+          if (session?.id && !known.has(session.id)) {
+            h.sessions.push(session);
+            known.add(session.id);
+            added += 1;
+          }
+        }
+        h.hasMore = Boolean(result.hasMore) && added > 0;
+        h.total = Math.max(Number(result.project?.total) || 0, h.sessions.length);
+        cacheSessionHistory();
+        renderSessionHistory();
+        if (!added) break;
+      }
+    } catch (error) {
+      if (h.generation === generation) h.error = String(error?.message || error);
+    } finally {
+      if (h.generation === generation) {
+        h.loadingAll = false;
+        renderSessionHistory();
+      }
+    }
+  }
+
+  function refreshSessionHistory() {
+    const h = state.sessionHistory;
+    if (!h.open || !h.projectKey) return;
+    // 重置为第一页并强制服务端绕过缓存
+    h.sessions = [];
+    h.hasMore = false;
+    h.total = 0;
+    h.search = '';
+    const search = $('sessionHistorySearch');
+    if (search) search.value = '';
+    const clear = $('sessionHistorySearchClear');
+    if (clear) clear.hidden = true;
+    const body = $('sessionHistoryBody');
+    if (body) body.scrollTop = 0;
+    void loadSessionHistoryPage({reset: true, fresh: true});
+  }
+
+  function openSessionHistory() {
+    const page = $('sessionHistoryPage');
+    if (!page) return;
+    closeSelectPicker();
+    const project = sessionHistoryProject();
+    const h = state.sessionHistory;
+    h.generation += 1;
+    h.open = true;
+    h.underDetail = false;
+    state.sessionHistoryReturn = null;
+    h.projectKey = project?.key || '';
+    h.projectName = project?.name || '';
+    h.projectPath = project?.path
+      || (state.pane === 'home'
+        ? String(state.newSessionDraft?.workspace || defaultHomeWorkspace() || '').trim()
+        : String(state.data?.trace?.conversation?.workspace || '').trim());
+    h.search = '';
+    h.error = '';
+    h.loading = false;
+    h.loadingAll = false;
+    const search = $('sessionHistorySearch');
+    if (search) search.value = '';
+    const clear = $('sessionHistorySearchClear');
+    if (clear) clear.hidden = true;
+    const cached = h.projectKey ? h.cache.get(h.projectKey) : null;
+    let stale = false;
+    if (cached) {
+      h.sessions = cached.sessions || [];
+      h.hasMore = Boolean(cached.hasMore);
+      h.total = Number(cached.total) || h.sessions.length;
+      if (cached.projectName) h.projectName = cached.projectName;
+      if (cached.projectPath) h.projectPath = cached.projectPath;
+      stale = Date.now() - (Number(cached.at) || 0) > 15000;
+    } else {
+      h.sessions = [];
+      h.hasMore = false;
+      h.total = project?.total || 0;
+    }
+    page.hidden = false;
+    void page.offsetWidth;
+    trackOverlayOpen('sessionHistory', closeSessionHistory);
+    renderSessionHistory({resetScroll: true});
+    if (!h.projectKey) return;
+    if (cached) {
+      if (stale) void loadSessionHistoryPage({reset: true, silent: true});
+    } else {
+      void loadSessionHistoryPage({reset: true});
+    }
+  }
+
+  function closeSessionHistory() {
+    const page = $('sessionHistoryPage');
+    const h = state.sessionHistory;
+    if (sessionHistorySearchTimer) { clearTimeout(sessionHistorySearchTimer); sessionHistorySearchTimer = null; }
+    if (!page || page.hidden) {
+      h.open = false;
+      trackOverlayClosed('sessionHistory');
+      return;
+    }
+    h.generation += 1;
+    h.open = false;
+    h.loading = false;
+    h.loadingAll = false;
+    page.hidden = true;
+    trackOverlayClosed('sessionHistory');
+  }
+
+  // 移动端从历史页进入会话后，返回按钮/系统返回手势回到历史页并恢复搜索与滚动位置
+  function restoreSessionHistoryFromDetail() {
+    const page = $('sessionHistoryPage');
+    const h = state.sessionHistory;
+    if (!page) return;
+    const restore = state.sessionHistoryReturn || {};
+    state.sessionHistoryReturn = null;
+    h.underDetail = false;
+    h.open = true;
+    h.loading = false;
+    h.loadingAll = false;
+    h.search = typeof restore.search === 'string' ? restore.search : (h.search || '');
+    const input = $('sessionHistorySearch');
+    if (input) input.value = h.search;
+    const clear = $('sessionHistorySearchClear');
+    if (clear) clear.hidden = !h.search;
+    page.hidden = false;
+    renderSessionHistory({resetScroll: true});
+    const body = $('sessionHistoryBody');
+    if (body) body.scrollTop = Number(restore.scrollTop) || 0;
+  }
+
+  // 若用户没走「返回」而是切换到其它会话/首页：丢弃暂存的历史页状态
+  function cancelSessionHistoryUnderDetail() {
+    const h = state.sessionHistory;
+    if (!h.underDetail) return;
+    h.underDetail = false;
+    state.sessionHistoryReturn = null;
+    const page = $('sessionHistoryPage');
+    if (page) page.hidden = true;
+    h.open = false;
+    h.loading = false;
+    h.loadingAll = false;
+    trackOverlayClosed('sessionHistory');
+  }
+
+  function handleSessionHistoryBack() {
+    if (isMobileView() && history.state?.cxOverlay === 'sessionHistory') {
+      try { history.back(); return; } catch { /* fall through */ }
+    }
+    closeSessionHistory();
+  }
+
   function isSessionFiltering() {
     return Boolean(String(state.sessionSearch || '').trim());
   }
@@ -8205,6 +11358,8 @@ ${session.projectName}` : ''}`;
     if (!list) return;
     list.addEventListener('pointerdown', (event) => {
       if (!isMobileView() || (event.pointerType === 'mouse' && event.button !== 0)) return;
+      // 手机端侧栏是整屏抽屉：右→左滑动统一用于关闭侧栏（行内钉住/删除按钮已常显）
+      if (sidebarDrawerOpen()) return;
       if (event.isPrimary === false) {
         cancelSessionSwipe();
         return;
@@ -8618,7 +11773,7 @@ ${session.projectName}` : ''}`;
       add.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        openNewSession(project.path);
+        openHome({workspace: project.path, resetInput: true});
       });
       summary.append(add);
     }
@@ -11624,7 +14779,30 @@ ${session.projectName}` : ''}`;
     return state.workspace;
   }
 
+  function conversationIdForWorkspace(workspace) {
+    const target = String(workspace || '').trim();
+    if (!target) return '';
+    const overview = state.caches.overview?.data;
+    const projects = overview?.projects?.length ? overview.projects : (state.data?.projects || []);
+    let best = null;
+    const consider = (session, fallback) => {
+      if (!session?.id) return;
+      const ws = String(session.workspace || fallback || '').trim();
+      if (ws !== target) return;
+      const updatedAt = Number(session.updatedAt) || 0;
+      if (!best || updatedAt > best.updatedAt) best = {id: session.id, updatedAt};
+    };
+    for (const project of projects) {
+      for (const session of project?.sessions || []) consider(session, project?.path);
+    }
+    for (const session of overview?.active || []) consider(session, '');
+    return best?.id || '';
+  }
+
   function wsConversationId() {
+    if (state.pane === 'home' && state.newSessionDraft) {
+      return conversationIdForWorkspace(state.newSessionDraft.workspace);
+    }
     const trace = state.data?.trace;
     const nav = trace?.navigation;
     if (nav?.parent?.conversationId) return nav.parent.conversationId;
@@ -11665,10 +14843,14 @@ ${session.projectName}` : ''}`;
     const button = $('workspaceOpen');
     if (!button) return;
     const id = wsConversationId();
-    const visible = state.pane === 'detail' && Boolean(id);
+    const home = state.pane === 'home';
+    const visible = home || (state.pane === 'detail' && Boolean(id));
     button.hidden = !visible;
+    const label = '工作区';
+    button.title = label;
+    button.setAttribute('aria-label', label);
     const ws = state.workspace;
-    if (ws?.open && ws.conversationId && id && ws.conversationId !== id) closeWorkspacePanel();
+    if (ws?.open && (!id || (ws.conversationId && ws.conversationId !== id))) closeWorkspacePanel();
   }
 
   function wsTopEntry() {
@@ -11799,14 +14981,17 @@ ${session.projectName}` : ''}`;
 
   function wsOpenPanel() {
     const conversationId = wsConversationId();
-    if (!conversationId) return;
+    if (!conversationId) {
+      if (state.pane === 'home') showCenterTip('当前工作区暂无可用的会话目录，请先进入会话后再打开工作区', 'error');
+      return;
+    }
     const ws = wsState();
     if (ws.open) return;
     ws.open = true;
     ws.stack = [];
     ws.seq = 0;
     ws.conversationId = conversationId;
-    ws.workspace = state.data?.trace?.conversation?.workspace || '';
+    ws.workspace = (state.pane === 'home' && state.newSessionDraft ? state.newSessionDraft.workspace : state.data?.trace?.conversation?.workspace) || '';
     ws.status = null;
     ws.statusLoading = false;
     ws.statusError = '';
@@ -14928,8 +18113,8 @@ ${session.projectName}` : ''}`;
     latestButton.setAttribute('aria-label', '回到最新');
     latestButton.title = '回到最新（拖动可移动位置）';
     const trace = state.data?.trace;
-    const listPage = isMobileView() && state.pane === 'list';
-    if (!trace || listPage || state.detailLoading) {
+    const listPage = isMobileView() && (state.pane === 'list' || state.pane === 'home');
+    if (!trace || listPage || state.pane === 'home' || state.detailLoading) {
       topButton.hidden = true;
       latestButton.hidden = true;
       return;
@@ -15209,7 +18394,10 @@ ${session.projectName}` : ''}`;
 
   function render(data) {
     state.detailLoading = false;
-    if (renderNewSessionDraftState(data)) return;
+    if (state.pane === 'home') {
+      renderHomeState(data);
+      return;
+    }
     if (renderPendingState(data)) return;
     renderNotice(data);
     const viewId = data.selected || '';
@@ -15594,6 +18782,32 @@ ${session.projectName}` : ''}`;
     document.addEventListener('touchcancel', finishPull, {passive: true, capture: true});
   }
 
+  // 手机端整屏左侧栏：从右往左滑动关闭
+  function setupDrawerSwipeClose() {
+    let start = null;
+    document.addEventListener('touchstart', (event) => {
+      start = null;
+      if (!sidebarDrawerOpen()) return;
+      if (!event.touches || event.touches.length !== 1) return;
+      const touch = event.touches[0];
+      start = {x: touch.clientX, y: touch.clientY};
+    }, {passive: true, capture: true});
+    document.addEventListener('touchmove', (event) => {
+      if (!start) return;
+      if (!event.touches || event.touches.length !== 1) { start = null; return; }
+      const touch = event.touches[0];
+      const dx = touch.clientX - start.x;
+      const dy = touch.clientY - start.y;
+      if (Math.abs(dy) > 60 && Math.abs(dy) > Math.abs(dx)) { start = null; return; }
+      if (dx <= -56 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        start = null;
+        closeSidebarDrawer();
+      }
+    }, {passive: true, capture: true});
+    document.addEventListener('touchend', () => { start = null; }, {passive: true, capture: true});
+    document.addEventListener('touchcancel', () => { start = null; }, {passive: true, capture: true});
+  }
+
   // ---------- wiring ----------
   function wire() {
     setupSelectPickers();
@@ -15778,18 +18992,24 @@ ${session.projectName}` : ''}`;
       });
     }
     $('closeList').addEventListener('click', () => {
+      if (sidebarDrawerOpen()) {
+        closeSidebarDrawer();
+        return;
+      }
       if (compactSidebarOpen()) {
         closeCompactSidebar();
         return;
       }
-      resumeDetail();
     });
+    $('sidebarBackdrop')?.addEventListener('click', closeSidebarDrawer);
     $('switchMain').addEventListener('click', () => {
       const nav = state.data?.trace?.navigation;
       if (nav?.parent?.conversationId) returnToMain(nav);
     });
     $('sidebarToggle').addEventListener('click', handleSidebarToggle);
-    for (const button of document.querySelectorAll('.cx-theme-toggle')) button.addEventListener('click', toggleTheme);
+    for (const button of document.querySelectorAll('#displayTheme [data-theme-choice]')) {
+      button.addEventListener('click', () => setThemeChoice(button.dataset.themeChoice));
+    }
     for (const button of document.querySelectorAll('.cx-display-toggle')) button.addEventListener('click', openDisplaySettings);
     $('displaySettingsClose')?.addEventListener('click', closeDisplaySettings);
     $('displaySettingsDone')?.addEventListener('click', closeDisplaySettings);
@@ -15799,6 +19019,88 @@ ${session.projectName}` : ''}`;
       if (event.key === 'Escape') closeDisplaySettings();
     });
     $('displaySettingsReset')?.addEventListener('click', resetDisplaySettings);
+    $('displayVoiceRecords')?.addEventListener('click', () => {
+      closeDisplaySettings({immediate: true});
+      openVoiceRecords();
+    });
+    setupDisplayTips();
+    $('sessionHistoryOpen')?.addEventListener('click', openSessionHistory);
+    $('sessionHistoryBack')?.addEventListener('click', handleSessionHistoryBack);
+    $('sessionHistoryRefresh')?.addEventListener('click', refreshSessionHistory);
+    const sessionHistorySearch = $('sessionHistorySearch');
+    if (sessionHistorySearch) {
+      sessionHistorySearch.addEventListener('input', () => {
+        const h = state.sessionHistory;
+        const value = sessionHistorySearch.value;
+        const clear = $('sessionHistorySearchClear');
+        if (clear) clear.hidden = !value;
+        if (sessionHistorySearchTimer) clearTimeout(sessionHistorySearchTimer);
+        sessionHistorySearchTimer = setTimeout(() => {
+          sessionHistorySearchTimer = null;
+          if (!h.open) return;
+          h.search = String(value || '').trim();
+          renderSessionHistory({resetScroll: true});
+          if (h.search && h.hasMore && !h.loadingAll) void fillSessionHistoryForSearch();
+        }, 160);
+      });
+    }
+    $('sessionHistorySearchClear')?.addEventListener('click', () => {
+      const input = $('sessionHistorySearch');
+      const clear = $('sessionHistorySearchClear');
+      if (input) input.value = '';
+      if (clear) clear.hidden = true;
+      state.sessionHistory.search = '';
+      renderSessionHistory({resetScroll: true});
+    });
+    $('sessionHistoryBody')?.addEventListener('scroll', () => {
+      const h = state.sessionHistory;
+      if (!h.open || h.loading || h.search || !h.hasMore) return;
+      const body = $('sessionHistoryBody');
+      if (!body) return;
+      if (body.scrollHeight - body.scrollTop - body.clientHeight <= 160) void loadSessionHistoryPage();
+    });
+    $('displayVoiceInput')?.addEventListener('change', (event) => setVoiceButtonSetting('input', event.target?.checked === true, {sync: true}));
+    $('displayVoiceChat')?.addEventListener('change', (event) => setVoiceButtonSetting('chat', event.target?.checked === true, {sync: true}));
+    $('composerVoiceInput')?.addEventListener('click', () => { void toggleVoiceInput(); });
+    $('composerVoiceChat')?.addEventListener('click', () => { void toggleVoiceChat(); });
+    $('voiceCallStop')?.addEventListener('click', () => stopVoiceCall());
+    $('voiceCallMute')?.addEventListener('click', toggleVoiceCallMute);
+    $('voiceCallMode')?.addEventListener('click', () => {
+      setVoiceCallMode(state.voice.callMode === 'full' ? 'half' : 'full');
+    });
+    $('voiceCallWave')?.addEventListener('click', () => interruptVoiceCall());
+    $('voiceCallSettings')?.addEventListener('click', () => {
+      const menu = $('voiceConfigMenu');
+      if (menu && !menu.hidden) closeVoiceConfigMenu();
+      else openVoiceConfigMenu();
+    });
+    $('voiceCallHistory')?.addEventListener('click', openVoiceRecords);
+    $('voiceInputCancel')?.addEventListener('click', () => cancelVoiceInput());
+    addEventListener('resize', () => {
+      const menu = $('voiceConfigMenu');
+      if (menu && !menu.hidden) positionVoiceConfigMenu();
+    });
+    $('voiceConfigRoot')?.addEventListener('click', (event) => {
+      const row = event.target.closest('[data-voice-config]');
+      if (row) void showVoiceConfigOptions(row.dataset.voiceConfig);
+    });
+    $('voiceRecordsClose')?.addEventListener('click', closeVoiceRecords);
+    $('voiceRecordsBackdrop')?.addEventListener('click', closeVoiceRecords);
+    $('voiceRecordBack')?.addEventListener('click', showVoiceRecordsList);
+    $('voiceRecordsModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeVoiceRecords();
+      }
+    });
+    document.addEventListener('click', (event) => {
+      const menu = $('voiceConfigMenu');
+      if (!menu || menu.hidden) return;
+      if (event.target.closest('#voiceConfigMenu, #voiceCallSettings')) return;
+      closeVoiceConfigMenu();
+    });
     const fontRange = $('displayFontSize');
     if (fontRange) {
       fontRange.addEventListener('input', () => applyDisplayValue('fontSize', fontRange.value));
@@ -15814,8 +19116,8 @@ ${session.projectName}` : ''}`;
     }
     setupPinchZoom();
     setupPullGestures();
-    $('sidebarLogout')?.addEventListener('click', logoutConnection);
-    $('logoutBtn')?.addEventListener('click', logoutConnection);
+    setupDrawerSwipeClose();
+    $('displayLogout')?.addEventListener('click', logoutConnection);
     try { for (const key of LEGACY_JUMP_POSITION_STORAGE) localStorage.removeItem(key); } catch { /* storage is optional */ }
     state.jumpPosition = loadJumpPosition();
     setupJumpDrag();
@@ -15879,7 +19181,7 @@ ${session.projectName}` : ''}`;
       }
     });
 
-    $('newSessionOpen').addEventListener('click', () => openNewSession());
+    $('newSessionOpen').addEventListener('click', () => openHome({resetInput: true}));
     $('newProjectGroup').addEventListener('click', () => openProjectGroupModal({mode: 'create'}));
     $('projectCollapseAll').addEventListener('click', toggleAllProjects);
     const searchIcon = $('sideSearchIcon');
@@ -16043,8 +19345,6 @@ ${session.projectName}` : ''}`;
         const target = $(targetId);
         if (target && [...target.options].some((option) => option.value === value)) target.value = value;
         updateComposerUsage();
-        const usage = $('composerSettingsUsage');
-        if (usage) usage.textContent = composerUsageSummary();
       });
     }
     $('composerUsage').addEventListener('click', (event) => {
@@ -16075,6 +19375,53 @@ ${session.projectName}` : ''}`;
       if (event.key === 'Escape') closeNewSession();
     });
     const composerInput = $('composerInput');
+    setupComposerVoiceLongPress(composerInput);
+    const composerWorkspace = $('composerWorkspace');
+    if (composerWorkspace) {
+      const wsIcon = $('composerWorkspaceIcon');
+      if (wsIcon && !wsIcon.firstChild) wsIcon.append(svgIcon('folder'));
+      const wsCaret = $('composerWorkspaceCaret');
+      if (wsCaret && !wsCaret.firstChild) wsCaret.append(svgIcon('chevron'));
+      composerWorkspace.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (sidebarDrawerOpen()) return;
+        const pop = $('composerWorkspacePop');
+        if (pop && !pop.hidden) closeComposerWorkspacePop();
+        else openComposerWorkspacePop();
+      });
+    }
+    $('composerWorkspaceQuery')?.addEventListener('input', renderComposerWorkspaceList);
+    $('composerWorkspaceQuery')?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        const value = String(event.currentTarget.value || '').trim();
+        if (value) void switchHomeWorkspace(value);
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        closeComposerWorkspacePop();
+      }
+    });
+    document.addEventListener('click', (event) => {
+      const pop = $('composerWorkspacePop');
+      if (!pop || pop.hidden) return;
+      const chip = $('composerWorkspace');
+      if (pop.contains(event.target) || chip?.contains(event.target)) return;
+      closeComposerWorkspacePop();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      const pop = $('composerWorkspacePop');
+      if (pop && !pop.hidden) {
+        event.preventDefault();
+        closeComposerWorkspacePop();
+        return;
+      }
+      if (!sidebarDrawerOpen()) return;
+      if (document.querySelector('.cx-modal:not([hidden]), .cx-attach-sheet:not([hidden]), .cx-fullscreen:not([hidden]), #workspacePanel:not([hidden]), .cx-file-viewer:not([hidden])')) return;
+      event.preventDefault();
+      closeSidebarDrawer();
+    }, true);
     composerInput.addEventListener('input', () => {
       if (state.composerNote) {
         state.composerNote = '';
@@ -16296,6 +19643,12 @@ ${session.projectName}` : ''}`;
     addEventListener('popstate', handlePopState);
     addEventListener('resize', () => {
       updateCompactMode();
+      if (!isMobileView() && $('app')?.dataset.drawer) {
+        delete $('app').dataset.drawer;
+        const bd = $('sidebarBackdrop');
+        if (bd) bd.hidden = true;
+        document.body.classList.remove('cx-drawer-open');
+      }
       applySidebarWidth();
       syncComposerHeight();
       updateCloseListButton();

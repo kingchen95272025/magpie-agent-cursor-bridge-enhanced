@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>远程控制 · Grok Build（Cursor）· Magpie Bridge</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<meta name="theme-color" content="#FFFFFF">
-<meta name="android-navigation-bar-color" content="#FFFFFF">
+<meta name="theme-color" content="#F5F5F5">
+<meta name="android-navigation-bar-color" content="#F5F5F5">
 <meta name="color-scheme" content="light dark">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -17,7 +17,7 @@
 <link rel="stylesheet" href="execution.css">
 </head>
 <body>
-<main class="cx-app" id="app" data-pane="list" data-sidebar="shown">
+<main class="cx-app" id="app" data-pane="home" data-sidebar="shown">
   <aside class="cx-sidebar" aria-label="项目与会话">
     <div class="cx-side-head">
       <div class="cx-side-brand">
@@ -28,12 +28,10 @@
         </div>
         <div class="cx-brand-sub">Grok Build（Cursor）· Magpie Bridge</div>
       </div>
+      <button id="sidebarDisplaySettings" class="cx-display-toggle cx-side-display-toggle" type="button" aria-label="设置" title="设置"></button>
       <div class="cx-side-head-actions">
         <button id="projectCollapseAll" class="cx-collapse-all" type="button" title="收起所有项目与会话分组">全部收起</button>
         <label class="cx-follow" title="自动跟随最近活跃的主会话；点选主会话或子代理后暂停跟随"><input id="followToggle" type="checkbox" checked> 跟随活跃</label>
-        <button id="sidebarDisplaySettings" class="cx-display-toggle cx-side-display-toggle" type="button" aria-label="设置" title="设置"></button>
-        <button id="sidebarLogout" class="cx-logout-btn cx-side-logout" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
-        <button id="sidebarThemeToggle" class="cx-theme-toggle cx-side-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
         <button id="closeList" class="cx-close-list" type="button" hidden aria-label="关闭侧栏并返回会话"></button>
       </div>
     </div>
@@ -64,6 +62,7 @@
     <div class="cx-side-foot">活跃会话置顶 · 长按会话可重命名 · 项目可钉住/拖动/分组 · 每项目默认 5 个会话 · 只读 bridge.db</div>
     <div class="cx-side-resize" id="sidebarResize" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" aria-valuemin="260" aria-valuemax="560" aria-valuenow="294" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>
   </aside>
+  <div class="cx-sidebar-backdrop" id="sidebarBackdrop" hidden></div>
   <section class="cx-main">
     <header class="cx-topbar">
       <div class="cx-topbar-nav">
@@ -73,8 +72,8 @@
           <span class="cx-live" id="liveStatus"><span class="cx-dot" id="liveDot" data-state="idle"></span><span id="liveText">读取中…</span></span>
           <button id="displaySettingsOpen" class="cx-display-toggle" type="button" aria-label="设置" title="设置"></button>
           <button id="workspaceOpen" class="cx-ws-open" type="button" aria-label="工作区" title="工作区" hidden></button>
-          <button id="logoutBtn" class="cx-logout-btn" type="button" aria-label="退出当前连接" title="退出当前连接"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg></button>
-          <button id="themeToggle" class="cx-theme-toggle" type="button" data-theme-toggle aria-label="切换到暗黑主题" title="切换到暗黑主题"></button>
+          <button id="composerVoiceChat" class="cx-voice-btn" type="button" aria-label="语音对话" title="语音对话" hidden></button>
+          <button id="sessionHistoryOpen" class="cx-ws-open" type="button" aria-label="历史会话" title="历史会话"></button>
         </div>
       </div>
       <div class="cx-topbar-context">
@@ -86,6 +85,12 @@
     </header>
     <div class="cx-notice" id="notice" hidden></div>
     <div class="cx-scroll" id="scroll">
+      <section class="cx-home" id="homeView" aria-label="首页">
+        <div class="cx-home-hero">
+          <img class="cx-home-logo" src="/pwa/icon-192.png" alt="" width="64" height="64">
+          <h1 class="cx-home-title">欢迎回来，想从哪里开始？</h1>
+        </div>
+      </section>
       <div class="cx-stream">
         <section id="summary" class="cx-summary" hidden></section>
         <nav id="subagentBar" class="cx-subagent-bar" hidden aria-label="主会话与子代理切换"></nav>
@@ -129,8 +134,67 @@
         <div class="cx-queue-list" id="composerQueueList"></div>
         <div class="cx-queue-error" id="composerQueueError" hidden></div>
       </div>
+      <div id="voiceCallDock" class="cx-voice-call-dock">
+        <div class="cx-voice-call" id="voiceCallPanel" data-mode="half" hidden>
+          <div class="cx-voice-call-head">
+            <div class="cx-voice-call-lead">
+              <span class="cx-voice-call-title">语音对话</span>
+              <span class="cx-voice-call-time" id="voiceCallTime">0:00</span>
+              <span class="cx-voice-call-state" id="voiceCallState">连接中…</span>
+            </div>
+            <div class="cx-voice-call-actions">
+              <button id="voiceCallMode" class="cx-voice-call-action" type="button" data-label="全屏" aria-label="全屏显示" title="全屏显示"></button>
+              <button id="voiceCallMute" class="cx-voice-call-action" type="button" data-label="静音" aria-pressed="false" aria-label="静音" title="静音"></button>
+              <button id="voiceCallSettings" class="cx-voice-call-action" type="button" data-label="设置" aria-label="语音设置" title="语音设置"></button>
+              <button id="voiceCallHistory" class="cx-voice-call-action" type="button" data-label="记录" aria-label="语音记录" title="语音记录"></button>
+              <button id="voiceCallStop" class="cx-voice-call-action cx-voice-call-stop" type="button" data-label="挂断" aria-label="挂断" title="挂断"></button>
+            </div>
+          </div>
+          <div class="cx-voice-call-hero" aria-hidden="true">
+            <div class="cx-voice-call-orb">
+              <img src="/pwa/icon-192.png" alt="" width="44" height="44">
+            </div>
+            <span class="cx-voice-call-hint">点击波形可打断</span>
+          </div>
+          <button class="cx-voice-call-wave" id="voiceCallWave" type="button" aria-label="点击打断助手说话" title="点击打断助手说话"></button>
+          <div class="cx-voice-call-log" id="voiceCallLog" aria-live="polite"></div>
+          <div class="cx-voice-config" id="voiceConfigMenu" hidden>
+            <div class="cx-voice-config-panel" id="voiceConfigRoot">
+              <button type="button" class="cx-voice-config-row" data-voice-config="voice"><span>Voice</span><span class="cx-voice-config-value" id="voiceConfigVoiceValue">Ara</span><span class="cx-voice-config-chevron" aria-hidden="true">›</span></button>
+              <button type="button" class="cx-voice-config-row" data-voice-config="speed"><span>Speed</span><span class="cx-voice-config-value" id="voiceConfigSpeedValue">1x</span><span class="cx-voice-config-chevron" aria-hidden="true">›</span></button>
+              <button type="button" class="cx-voice-config-row" data-voice-config="quality"><span>Quality</span><span class="cx-voice-config-value" id="voiceConfigQualityValue">Standard 8k</span><span class="cx-voice-config-chevron" aria-hidden="true">›</span></button>
+              <button type="button" class="cx-voice-config-row" data-voice-config="language"><span>Language</span><span class="cx-voice-config-value" id="voiceConfigLanguageValue">Auto-detect</span><span class="cx-voice-config-chevron" aria-hidden="true">›</span></button>
+              <button type="button" class="cx-voice-config-row" data-voice-config="microphone"><span>Microphone</span><span class="cx-voice-config-value" id="voiceConfigMicrophoneValue">System Default</span><span class="cx-voice-config-chevron" aria-hidden="true">›</span></button>
+            </div>
+            <div class="cx-voice-config-panel" id="voiceConfigOptions" hidden></div>
+          </div>
+        </div>
+      </div>
+      <div class="cx-voice-input" id="voiceInputPanel" data-phase="preparing" hidden>
+        <div class="cx-voice-input-row">
+          <span class="cx-voice-input-dot" aria-hidden="true"></span>
+          <span class="cx-voice-input-state" id="voiceInputState">正在准备麦克风…</span>
+          <span class="cx-voice-input-time" id="voiceInputTime"></span>
+          <span class="cx-voice-input-wave" id="voiceInputWave" aria-hidden="true"></span>
+          <button id="voiceInputCancel" class="cx-voice-input-cancel" type="button" aria-label="取消语音输入">取消</button>
+        </div>
+        <div class="cx-voice-input-preview" id="voiceInputPreview" hidden></div>
+      </div>
+      <div class="cx-workspace-bar" id="homeWorkspaceBar" hidden>
+        <button id="composerWorkspace" class="cx-workspace-chip" type="button" aria-label="切换工作目录" title="切换工作目录">
+          <span class="cx-workspace-chip-icon" id="composerWorkspaceIcon" aria-hidden="true"></span>
+          <span class="cx-workspace-chip-label" id="composerWorkspaceLabel"></span>
+          <span class="cx-workspace-chip-caret" id="composerWorkspaceCaret" aria-hidden="true"></span>
+        </button>
+        <div class="cx-workspace-pop" id="composerWorkspacePop" hidden>
+          <div class="cx-workspace-pop-title">切换工作目录</div>
+          <input id="composerWorkspaceQuery" class="cx-workspace-pop-input" type="text" placeholder="搜索或输入绝对路径" autocomplete="off" spellcheck="false" aria-label="搜索或输入工作目录">
+          <div class="cx-workspace-pop-list" id="composerWorkspaceList"></div>
+        </div>
+      </div>
       <div class="cx-composer-box" id="composerBox">
         <div class="cx-composer-tools">
+          <button id="composerUsage" class="cx-context-ring" type="button" aria-label="查看上下文占用"></button>
           <button id="composerSettingsOpen" class="cx-composer-summary" type="button" aria-label="调整运行模式、模型与参数"></button>
           <div class="cx-tool-scroll">
             <div class="cx-tool"><span>模式</span><select id="composerMode" class="cx-tool-select" aria-label="运行模式"></select></div>
@@ -149,7 +213,7 @@
           <div class="cx-slash-menu" id="composerMention" hidden></div>
           <button id="composerExpand" class="cx-expand-btn" type="button" aria-label="全屏输入" title="全屏输入"></button>
           <div class="cx-composer-side">
-            <button id="composerUsage" class="cx-context-ring" type="button" aria-label="查看上下文占用"></button>
+            <button id="composerVoiceInput" class="cx-voice-btn" type="button" aria-label="语音输入" title="语音输入" hidden></button>
             <button id="composerStop" class="cx-stop-btn" type="button" hidden>■ 停止</button>
             <button id="composerSend" class="cx-send-btn" type="button" aria-label="发送消息">↑</button>
           </div>
@@ -256,7 +320,6 @@
           <select id="composerSettingsFast" class="cx-select"></select>
         </div>
       </div>
-      <p class="cx-field-hint" id="composerSettingsUsage"></p>
     </div>
     <footer class="cx-modal-foot">
       <button id="composerSettingsDone" class="cx-btn cx-btn-primary" type="button">完成</button>
@@ -272,13 +335,23 @@
     </header>
     <div class="cx-modal-body">
       <div class="cx-field">
-        <span class="cx-field-label" id="displayDensityLabel">对话密度</span>
+        <span class="cx-field-label" id="displayThemeLabel">主题</span>
+        <div class="cx-seg cx-seg-2" id="displayTheme" role="group" aria-labelledby="displayThemeLabel">
+          <button type="button" class="cx-seg-btn" data-theme-choice="light" aria-pressed="false">浅色</button>
+          <button type="button" class="cx-seg-btn" data-theme-choice="dark" aria-pressed="false">深色</button>
+        </div>
+      </div>
+      <div class="cx-field">
+        <div class="cx-field-head">
+          <span class="cx-field-label" id="displayDensityLabel">对话密度</span>
+          <button class="cx-tip-btn" type="button" data-tip="displayDensityHint" aria-label="对话密度说明" aria-expanded="false" aria-controls="displayDensityHint" title="对话密度说明"></button>
+        </div>
         <div class="cx-seg" id="displayDensity" role="group" aria-labelledby="displayDensityLabel">
           <button type="button" class="cx-seg-btn" data-density="compact" aria-pressed="false" title="工具调用只显示单行摘要，不展开细节">精简</button>
           <button type="button" class="cx-seg-btn" data-density="balanced" aria-pressed="true" title="默认折叠，可按需展开查看参数与结果（默认）">平衡</button>
           <button type="button" class="cx-seg-btn" data-density="detailed" aria-pressed="false" title="所有思考过程与工具调用全部展开，显示完整细节">详细</button>
         </div>
-        <p class="cx-field-hint cx-display-hint" id="displayDensityHint">选择 Agent 工具调用在对话中显示的详细程度。平衡（默认）：工具调用默认折叠，可按需展开查看参数与结果。</p>
+        <p class="cx-field-hint cx-display-hint cx-tip-note" id="displayDensityHint" hidden>选择 Agent 工具调用在对话中显示的详细程度。平衡（默认）：工具调用默认折叠，可按需展开查看参数与结果。</p>
       </div>
       <div class="cx-field">
         <div class="cx-range-head">
@@ -290,19 +363,85 @@
       </div>
       <div class="cx-field">
         <div class="cx-range-head">
-          <label class="cx-field-label" for="displayZoom">缩放比例</label>
+          <span class="cx-range-label">
+            <label class="cx-field-label" for="displayZoom">缩放比例</label>
+            <button class="cx-tip-btn" type="button" data-tip="displayScaleTip" aria-label="缩放说明" aria-expanded="false" aria-controls="displayScaleTip" title="缩放说明"></button>
+          </span>
           <output class="cx-range-value" id="displayZoomValue" for="displayZoom">100%</output>
         </div>
         <input id="displayZoom" class="cx-range" type="range" min="50" max="200" step="5" value="100" aria-label="缩放比例">
         <div class="cx-range-scale"><span>50%</span><span>200%</span></div>
+        <p class="cx-field-hint cx-display-hint cx-tip-note" id="displayScaleTip" hidden>字体大小与缩放比例均为整体界面缩放，两者叠加生效；当前总缩放 100%。手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。</p>
       </div>
-      <p class="cx-field-hint cx-display-hint" id="displayScaleSummary">当前总缩放：100%（字体大小 × 缩放比例）</p>
-      <p class="cx-field-hint cx-display-hint">字体大小与缩放比例均为整体界面缩放，两者叠加生效；手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。</p>
+      <div class="cx-field">
+        <span class="cx-field-label">语音按钮</span>
+        <label class="cx-toggle-row" for="displayVoiceInput">
+          <span class="cx-toggle-copy"><strong>显示语音输入按钮</strong><span>输入框左侧 · 语音转文字</span></span>
+          <input id="displayVoiceInput" class="cx-switch" type="checkbox" aria-label="显示语音输入按钮">
+        </label>
+        <label class="cx-toggle-row" for="displayVoiceChat">
+          <span class="cx-toggle-copy"><strong>显示语音对话按钮</strong><span>页面右上角 · 实时语音对话</span></span>
+          <input id="displayVoiceChat" class="cx-switch" type="checkbox" aria-label="显示语音对话按钮">
+        </label>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">语音记录</span>
+        <button id="displayVoiceRecords" class="cx-settings-logout cx-settings-link" type="button">
+          <span>查看历史语音对话</span>
+        </button>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">连接</span>
+        <button id="displayLogout" class="cx-settings-logout" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
+          <span>退出当前连接</span>
+        </button>
+      </div>
     </div>
     <footer class="cx-modal-foot">
       <button id="displaySettingsReset" class="cx-btn" type="button">恢复默认</button>
       <button id="displaySettingsDone" class="cx-btn cx-btn-primary" type="button">完成</button>
     </footer>
+  </section>
+</div>
+<div class="cx-ws cx-history-page" id="sessionHistoryPage" hidden>
+  <header class="cx-ws-head">
+    <button id="sessionHistoryBack" class="cx-icon-btn cx-ws-back" type="button" aria-label="关闭历史会话" title="返回"></button>
+    <div class="cx-ws-titlewrap">
+      <strong class="cx-ws-title">历史会话</strong>
+      <span class="cx-ws-subtitle" id="sessionHistorySubtitle"></span>
+    </div>
+    <button id="sessionHistoryRefresh" class="cx-icon-btn cx-ws-refresh" type="button" aria-label="刷新" title="刷新"></button>
+  </header>
+  <div class="cx-history-page-toolbar">
+    <div class="cx-ws-search cx-history-search">
+      <span class="cx-icon" id="sessionHistorySearchIcon"></span>
+      <input id="sessionHistorySearch" class="cx-ws-search-input" type="search" placeholder="搜索会话标题或 ID…" autocomplete="off" aria-label="搜索当前项目的会话">
+      <button id="sessionHistorySearchClear" class="cx-ws-search-clear" type="button" aria-label="清空搜索" title="清空搜索" hidden>✕</button>
+    </div>
+  </div>
+  <div class="cx-ws-body" id="sessionHistoryBody">
+    <div class="cx-ws-stack">
+      <section class="cx-ws-section cx-history-section" id="sessionHistoryList" aria-live="polite"></section>
+    </div>
+    <div class="cx-history-status" id="sessionHistoryStatus" hidden></div>
+  </div>
+</div>
+<div class="cx-modal" id="voiceRecordsModal" hidden>
+  <div class="cx-modal-backdrop" id="voiceRecordsBackdrop"></div>
+  <section class="cx-modal-card cx-voice-records-card" role="dialog" aria-modal="true" aria-labelledby="voiceRecordsTitle">
+    <header class="cx-modal-head">
+      <button id="voiceRecordBack" class="cx-icon-btn" type="button" aria-label="返回记录列表" title="返回" hidden></button>
+      <span class="cx-modal-title" id="voiceRecordsTitle">语音记录</span>
+      <button id="voiceRecordsClose" class="cx-icon-btn" type="button" aria-label="关闭语音记录" title="关闭"></button>
+    </header>
+    <div class="cx-voice-records-body">
+      <div class="cx-voice-records-list" id="voiceRecordsList"></div>
+      <div class="cx-voice-record" id="voiceRecordDetail" hidden>
+        <div class="cx-voice-record-meta" id="voiceRecordMeta"></div>
+        <div class="cx-voice-record-messages" id="voiceRecordMessages"></div>
+      </div>
+    </div>
   </section>
 </div>
 <div class="cx-modal" id="projectGroupModal" hidden>
@@ -403,7 +542,7 @@
     <div class="cx-attachments cx-attachments-full" id="composerFullscreenAttachments" hidden></div>
     <div class="cx-fullscreen-foot-row">
       <span class="cx-fullscreen-meta" id="composerFullscreenMeta"></span>
-      <button id="composerFullscreenAttach" class="cx-btn cx-fullscreen-attach" type="button" aria-label="添加图片或文件" title="添加图片或文件">＋ 附件</button>
+      <button id="composerFullscreenAttach" class="cx-fullscreen-attach-btn" type="button" aria-label="添加图片或文件" title="添加图片或文件"></button>
       <button id="composerFullscreenSend" class="cx-btn cx-btn-primary" type="button">发送</button>
     </div>
     <div class="cx-fullscreen-note" id="composerFullscreenNote" hidden></div>
@@ -517,7 +656,7 @@
       <button type="button" class="cx-attach-sheet-item cx-attach-sheet-toggle" id="attachPlanRow" aria-pressed="false">
         <span class="cx-attach-sheet-icon" data-icon="plan"></span>
         <span class="cx-attach-sheet-label">先做计划</span>
-        <span class="cx-switch" aria-hidden="true"><span class="cx-switch-knob"></span></span>
+        <span class="cx-toggle-track" aria-hidden="true"><span class="cx-toggle-knob"></span></span>
       </button>
     </div>
   </div>
@@ -537,6 +676,7 @@
   <footer class="cx-ws-foot" id="wsFoot" hidden></footer>
 </div>
 <div class="cx-pull-hint" id="pullHint" hidden role="status" aria-live="polite"></div>
+<div class="cx-toast" id="toast" hidden role="status" aria-live="polite"></div>
 <script src="execution-ui.js"></script>
 </body>
 </html>

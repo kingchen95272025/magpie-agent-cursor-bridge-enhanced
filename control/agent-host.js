@@ -1407,7 +1407,7 @@ export function createAgentHostControl({
     return {sessionId, socket: sock};
   }
 
-  async function sendUserMessage({sessionId, text, mode = '', modelId = '', parameters = [], skills = [], commands = [], workspace = '', images = [], files = [], extraContext = []}) {
+  async function sendUserMessage({sessionId, text, mode = '', modelId = '', parameters = [], skills = [], commands = [], workspace = '', images = [], files = [], extraContext = [], voiceCall = false}) {
     const sock = requireSocket();
     const content = textOf(text).trim();
     const hasImages = Array.isArray(images) && images.length > 0;
@@ -1415,6 +1415,9 @@ export function createAgentHostControl({
     const attachments = await resolveAttachments({sock, sessionId, workspace, skillNames: skills, commandNames: commands, images, files, extraContext});
     const userMessage = {text: content, messageId: randomUUID()};
     if (mode && Object.hasOwn(MODE_ENUM, mode)) userMessage.mode = MODE_ENUM[mode];
+    // 语音对话发起的任务与 Cursor 桌面端一致：UserMessage 带 sentByVoiceCall，
+    // 引擎据此注入语音提醒并在本轮结束产出 voice call 话语（见 docs/voice-call 设计）。
+    if (voiceCall === true) userMessage.sentByVoiceCall = true;
     if (attachments) userMessage.selectedContext = attachments;
     const request = {sessionId, action: {userMessageAction: {userMessage}}};
     let requestedModel = null;

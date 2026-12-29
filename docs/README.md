@@ -11,6 +11,7 @@
 | 了解控制台各项功能 | [控制台说明](console.md) |
 | 使用远程控制（连接密钥、公网隧道、手机访问、排障） | [远程控制使用说明](remote-control.md) |
 | 查看远程控制（公网访问、连接密钥、隧道）实现技术方案 | [远程控制实现技术方案](remote-control-design.md) |
+| 查看远程控制页语音能力（Voice Input / Voice Chat）调研与方案 | [远程控制页语音能力方案](remote-voice-design.md) |
 | 接管 Cursor CLI / Grok CLI、Agents Window、Remote-SSH | [客户端与平台接入](integrations.md) |
 | 理解协议细节、模型目录与数据安全 | [工作原理详解](architecture.md) |
 | 排查问题 | [常见问题与排障](faq.md) |

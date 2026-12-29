@@ -29,7 +29,8 @@ import {
   extractUserQuery,
   toolSummary,
   promptsMatch,
-  subagentIdFromResult
+  subagentIdFromResult,
+  searchExecutionMessages
 } from '../control/execution.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -766,9 +767,9 @@ test('standalone execution server serves the page and state API on its own port'
   assert.match(page.body, /src="\/execution-ui\.js\?v=[^"]+"/);
   assert.match(page.body, /href="\/execution\.css\?v=[^"]+"/);
   assert.match(page.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}&theme=light"`));
-  assert.match(page.body, /<meta name="theme-color" content="#FFFFFF">/);
+  assert.match(page.body, /<meta name="theme-color" content="#F5F5F5">/);
   assert.doesNotMatch(page.body, /name="theme-color"[^>]*#2B5BFF/i);
-  assert.match(page.body, /<meta name="android-navigation-bar-color" content="#FFFFFF">/);
+  assert.match(page.body, /<meta name="android-navigation-bar-color" content="#F5F5F5">/);
   assert.match(page.body, /<meta name="color-scheme" content="light dark">/);
   assert.match(page.body, /<meta name="viewport" content="[^"]*viewport-fit=cover/);
   assert.equal(page.headers['accept-ch'], 'Sec-CH-Prefers-Color-Scheme');
@@ -794,8 +795,8 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(appManifest.start_url, '/');
   assert.equal(appManifest.scope, '/');
   assert.equal(appManifest.short_name, '远程控制');
-  assert.equal(appManifest.theme_color, '#FFFFFF');
-  assert.equal(appManifest.background_color, '#F1F4F9');
+  assert.equal(appManifest.theme_color, '#F5F5F5');
+  assert.equal(appManifest.background_color, '#F5F5F5');
   assert.ok(appManifest.icons.some((icon) => icon.sizes === '192x192' && icon.type === 'image/png' && icon.purpose === 'any'));
   assert.ok(appManifest.icons.some((icon) => icon.sizes === '512x512' && icon.type === 'image/png' && icon.purpose === 'any'));
   assert.ok(appManifest.icons.some((icon) => icon.sizes === '512x512' && icon.type === 'image/png' && icon.purpose === 'maskable'));
@@ -811,14 +812,14 @@ test('standalone execution server serves the page and state API on its own port'
   assert.match(sw.body, /remote-shell-v2/);
   const versionedManifest = await request(port, {path: `/manifest.webmanifest?v=${appVersion}`});
   assert.equal(versionedManifest.status, 200, 'versioned manifest URL is served');
-  assert.equal(JSON.parse(versionedManifest.body).theme_color, '#FFFFFF');
-  assert.equal(JSON.parse(versionedManifest.body).background_color, '#F1F4F9');
+  assert.equal(JSON.parse(versionedManifest.body).theme_color, '#F5F5F5');
+  assert.equal(JSON.parse(versionedManifest.body).background_color, '#F5F5F5');
   const darkQueryPage = await request(port, {path: '/?theme=dark'});
-  assert.match(darkQueryPage.body, /<meta name="theme-color" content="#191C24">/);
+  assert.match(darkQueryPage.body, /<meta name="theme-color" content="#101217">/);
   assert.match(darkQueryPage.body, /<meta name="android-navigation-bar-color" content="#101217">/);
   assert.match(darkQueryPage.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}&theme=dark"`));
   const darkQueryManifest = await request(port, {path: `/manifest.webmanifest?v=${appVersion}&theme=dark`});
-  assert.equal(JSON.parse(darkQueryManifest.body).theme_color, '#191C24');
+  assert.equal(JSON.parse(darkQueryManifest.body).theme_color, '#101217');
   assert.equal(JSON.parse(darkQueryManifest.body).background_color, '#101217');
   // Xiaomi's browser shell dims light theme colors and never colors the bottom
   // bar: it gets a fullscreen manifest and omits theme_color in light mode
@@ -832,14 +833,14 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(xiaomiApp.display, 'fullscreen');
   assert.deepEqual(xiaomiApp.display_override, ['fullscreen']);
   assert.equal(Object.hasOwn(xiaomiApp, 'theme_color'), false, 'Xiaomi light manifest omits theme_color for the default white fallback');
-  assert.equal(xiaomiApp.background_color, '#F1F4F9');
+  assert.equal(xiaomiApp.background_color, '#F5F5F5');
   const xiaomiDarkManifest = await request(port, {
     path: `/manifest.webmanifest?v=${appVersion}&theme=dark`,
     headers: {'user-agent': xiaomiUa}
   });
   const xiaomiDarkApp = JSON.parse(xiaomiDarkManifest.body);
   assert.equal(xiaomiDarkApp.display, 'fullscreen');
-  assert.equal(xiaomiDarkApp.theme_color, '#191C24');
+  assert.equal(xiaomiDarkApp.theme_color, '#101217');
   const shellManifest = await request(port, {path: `/manifest.webmanifest?v=${appVersion}&theme=light&shell=xiaomi`});
   const shellApp = JSON.parse(shellManifest.body);
   assert.equal(shellApp.display, 'fullscreen', 'shell=xiaomi marker works without the Xiaomi UA');
@@ -849,7 +850,7 @@ test('standalone execution server serves the page and state API on its own port'
   assert.doesNotMatch(xiaomiPage.body, /name="android-navigation-bar-color"/);
   assert.match(xiaomiPage.body, new RegExp(`rel="manifest" href="/manifest\\.webmanifest\\?v=${appVersion.replaceAll('.', '\\.')}&theme=light&shell=xiaomi"`));
   const xiaomiDarkPage = await request(port, {path: '/?theme=dark', headers: {'user-agent': xiaomiUa}});
-  assert.match(xiaomiDarkPage.body, /<meta name="theme-color" content="#191C24">/);
+  assert.match(xiaomiDarkPage.body, /<meta name="theme-color" content="#101217">/);
   assert.match(xiaomiDarkPage.body, /&theme=dark&shell=xiaomi"/);
   const chromeManifest = await request(port, {
     path: `/manifest.webmanifest?v=${appVersion}&theme=dark`,
@@ -890,15 +891,15 @@ test('standalone execution server serves the page and state API on its own port'
   const putDark = JSON.parse((await request(port, {method: 'PUT', path: '/api/execution/settings', headers: jsonHeaders, body: JSON.stringify({key: 'theme', value: 'dark'})})).body);
   assert.equal(putDark.ok, true);
   const darkSettingPage = await request(port, {path: '/'});
-  assert.match(darkSettingPage.body, /<meta name="theme-color" content="#191C24">/);
+  assert.match(darkSettingPage.body, /<meta name="theme-color" content="#101217">/);
   assert.match(darkSettingPage.body, /<meta name="android-navigation-bar-color" content="#101217">/);
   assert.match(darkSettingPage.body, /&theme=dark"/);
   const darkSettingManifest = await request(port, {path: '/manifest.webmanifest'});
-  assert.equal(JSON.parse(darkSettingManifest.body).theme_color, '#191C24');
+  assert.equal(JSON.parse(darkSettingManifest.body).theme_color, '#101217');
   assert.equal(JSON.parse(darkSettingManifest.body).background_color, '#101217');
   await request(port, {method: 'PUT', path: '/api/execution/settings', headers: jsonHeaders, body: JSON.stringify({key: 'theme', value: 'light'})});
   const lightSettingPage = await request(port, {path: '/'});
-  assert.match(lightSettingPage.body, /<meta name="theme-color" content="#FFFFFF">/);
+  assert.match(lightSettingPage.body, /<meta name="theme-color" content="#F5F5F5">/);
   assert.match(lightSettingPage.body, /&theme=light"/);
 
   const first = await request(port, {path: '/api/execution/state', headers});
@@ -2782,7 +2783,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="accessGate"/);
   assert.match(page, /id="accessGateForm"/);
   assert.doesNotMatch(page, /Beta 测试版：本期仅实现局域网远程控制/);
-  assert.match(page, /<main class="cx-app" id="app" data-pane="list" data-sidebar="shown">/);
+  assert.match(page, /<main class="cx-app" id="app" data-pane="home" data-sidebar="shown">/);
   assert.match(page, /id="followToggle"/);
   assert.match(page, /id="sessionList"/);
   assert.match(page, /id="subagentBar"/);
@@ -2810,7 +2811,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="commitFullscreenInput"/);
   assert.match(page, /id="commitFullscreenDone"/);
   assert.match(page, /id="commitFullscreenClose"/);
-  assert.match(page, /data-pane="list"/);
+  assert.match(page, /id="homeView"/);
+  assert.match(page, /data-pane="home"/);
   assert.match(page, /每项目默认 5 个/);
   assert.doesNotMatch(page, /backLink/);
   assert.doesNotMatch(page, /__CONTROL_TOKEN__|__BRIDGE_TOKEN__/);
@@ -2885,11 +2887,13 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /markTaskCardLocated/);
   assert.match(script, /returnToMain\(nav\)/);
   assert.match(script, /\$\('closeList'\)\.addEventListener\('click', \(\) => \{/);
+  assert.match(script, /if \(sidebarDrawerOpen\(\)\) \{\n\s+closeSidebarDrawer\(\);/);
   assert.match(script, /if \(compactSidebarOpen\(\)\) \{\n\s+closeCompactSidebar\(\);/);
   assert.match(script, /\$\('sidebarToggle'\)\.addEventListener\('click', handleSidebarToggle\)/);
   assert.match(script, /function handleSidebarToggle/);
   assert.match(script, /function resumeDetail/);
-  assert.match(script, /function showList/);
+  assert.match(script, /function showHome/);
+  assert.match(script, /function showHomeInternal/);
   assert.match(script, /function toggleSidebar/);
   assert.match(script, /SIDEBAR_WIDTH_STORAGE/);
   assert.match(script, /function clampSidebarWidth/);
@@ -2899,11 +2903,17 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /pinnedTree\.open = state\.expandedPinnedSessions\.has\(project\.key\)/);
   assert.doesNotMatch(script, /pinnedTree\.open = true/);
   assert.match(page, /id="sidebarResize"/);
-  assert.match(page, /id="themeToggle"/);
-  assert.match(page, /id="sidebarThemeToggle"/);
+  assert.match(page, /id="displayTheme"/);
+  assert.match(page, /data-theme-choice="light"/);
+  assert.match(page, /data-theme-choice="dark"/);
+  assert.match(page, /id="displayLogout"/);
+  assert.doesNotMatch(page, /id="themeToggle"/);
+  assert.doesNotMatch(page, /id="sidebarThemeToggle"/);
+  assert.doesNotMatch(page, /id="logoutBtn"/);
+  assert.doesNotMatch(page, /id="sidebarLogout"/);
   assert.match(script, /THEME_STORAGE/);
-  assert.match(script, /THEME_BAR_COLORS = \{ light: '#FFFFFF', dark: '#191C24' \}/);
-  assert.match(script, /THEME_NAV_COLORS = \{ light: '#FFFFFF', dark: '#101217' \}/);
+  assert.match(script, /THEME_BAR_COLORS = \{ light: '#F5F5F5', dark: '#101217' \}/);
+  assert.match(script, /THEME_NAV_COLORS = \{ light: '#F5F5F5', dark: '#101217' \}/);
   assert.match(script, /XIAOMI_SHELL = \/XiaoMi/);
   assert.match(script, /function applyThemeMeta\(name, content\)/);
   assert.match(script, /applyThemeMeta\('theme-color', null\)/);
@@ -2912,7 +2922,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /manifestUrl\.searchParams\.set\('shell', 'xiaomi'\)/);
   assert.match(script, /function currentTheme/);
   assert.match(script, /function toggleTheme/);
-  assert.match(script, /querySelectorAll\('\.cx-theme-toggle'\)/);
+  assert.match(script, /querySelectorAll\('#displayTheme \[data-theme-choice\]'\)/);
+  assert.match(script, /\$\('displayLogout'\)\?\.addEventListener\('click', logoutConnection\)/);
   assert.match(script, /function scrollToTop/);
   assert.match(script, /topButton\.textContent = '↑'/);
   assert.match(script, /latestButton\.textContent = '↓'/);
@@ -3006,7 +3017,18 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="composerSettingsContext"/);
   assert.match(page, /id="composerSettingsEffort"/);
   assert.match(page, /id="composerSettingsFast"/);
-  assert.match(page, /id="composerSettingsUsage"/);
+  assert.doesNotMatch(page, /id="composerSettingsUsage"/);
+  assert.doesNotMatch(script, /composerUsageSummary/);
+  // 「先做计划」开关使用独立 cx-toggle-* 类，避免与设置弹窗 input.cx-switch 样式冲突
+  assert.match(page, /class="cx-toggle-track" aria-hidden="true"><span class="cx-toggle-knob"><\/span><\/span>/);
+  assert.match(executionCss, /\.cx-attach-sheet-toggle \.cx-toggle-track \{/);
+  assert.match(executionCss, /\.cx-attach-sheet-toggle\[aria-pressed="true"\] \.cx-toggle-track \{ background: var\(--accent-solid\); \}/);
+  // 全屏输入底部：精简元信息 + 图标附件按钮 + 主操作
+  assert.match(page, /id="composerFullscreenAttach" class="cx-fullscreen-attach-btn"/);
+  assert.match(executionCss, /\.cx-fullscreen-attach-btn \{/);
+  assert.match(executionCss, /\.cx-fullscreen-foot-row #composerFullscreenSend \{/);
+  assert.match(script, /const parts = \[modeLabel, model, context, effort, fastText\]/);
+  assert.match(script, /const fullscreenAttach = \$\('composerFullscreenAttach'\);\n\s+if \(fullscreenAttach && !fullscreenAttach\.firstChild\) fullscreenAttach\.append\(svgIcon\('plus'\)\);/);
   assert.match(page, /id="askDock"/);
   assert.match(page, /id="askDockTitle"/);
   assert.match(page, /id="askDockMeta"/);
@@ -3039,12 +3061,45 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /api\/execution\/options/);
   assert.match(script, /api\/execution\/sessions\/new/);
   assert.match(script, /function startNewSessionDraft/);
-  assert.match(script, /function renderNewSessionDraftState/);
+  assert.match(script, /function renderHomeState/);
+  assert.match(script, /function enterHomeDraft/);
+  assert.match(script, /function openHome/);
+  assert.match(script, /function latestSessionWorkspace/);
+  assert.match(script, /function defaultHomeWorkspace/);
+  assert.match(script, /function loadDraftComposerOptions/);
   assert.match(script, /NEW_SESSION_DRAFT_ID/);
-  // 新建会话草稿态：从列表页进入也必须无条件 applyPane()，否则移动端
-  // data-pane 仍是 list（.cx-main 被隐藏），首次新建停在列表页、第二次才成功
-  assert.match(script, /if \(state\.pane !== 'detail'\) \{\n\s+state\.pane = 'detail';\n\s+if \(isMobileView\(\)\) pushPaneHistory\(\);\n\s+else syncUrl\(\);\n\s+\}\n(?:\s+\/\/[^\n]*\n)*\s+applyPane\(\);/);
-  assert.doesNotMatch(script, /else \{\n\s+applyPane\(\);\n\s+\}\n\s+if \(state\.caches\.overview\?\.data\)/);
+  // 首页启动页 = 新会话草稿页：pane=home，侧栏在手机端改为 data-drawer 抽屉浮层
+  assert.match(script, /if \(state\.pane === 'home'\) \{\n\s+renderHomeState\(data\);\n\s+return;\n\s+\}/);
+  assert.match(script, /function sidebarDrawerOpen/);
+  assert.match(script, /function openSidebarDrawer/);
+  assert.match(script, /function closeSidebarDrawer/);
+  assert.match(script, /function setupDrawerSwipeClose/);
+  assert.match(script, /state\.pane = 'home';/);
+  assert.match(script, /trackOverlayOpen\('sidebarDrawer', closeSidebarDrawer\)/);
+  assert.match(script, /function switchHomeWorkspace/);
+  assert.match(script, /function updateComposerWorkspace/);
+  assert.match(script, /function renderComposerWorkspaceList/);
+  assert.match(page, /id="sidebarBackdrop" hidden/);
+  assert.match(page, /id="composerWorkspace"/);
+  assert.match(page, /id="composerWorkspacePop" hidden/);
+  assert.match(page, /id="composerWorkspaceQuery"/);
+  assert.match(page, /欢迎回来，想从哪里开始？/);
+  // 首页右上角工作区 / 语音对话直接作用于当前所选目录；提示改为屏幕居中 toast
+  assert.doesNotMatch(script, /请先进入一个会话后再开始语音对话/);
+  assert.doesNotMatch(script, /请先进入一个会话后再查看工作区/);
+  assert.match(page, /id="toast" hidden role="status"/);
+  assert.match(executionCss, /\.cx-toast \{/);
+  assert.match(executionCss, /\.cx-toast\.is-shown \{/);
+  assert.match(script, /function showCenterTip/);
+  assert.match(script, /function conversationIdForWorkspace/);
+  assert.match(script, /if \(state\.pane === 'home' && state\.newSessionDraft\) \{\n\s+return \{sessionId: '', title: '', workspace:/);
+  assert.match(script, /ws\.workspace = \(state\.pane === 'home' && state\.newSessionDraft \? state\.newSessionDraft\.workspace : state\.data\?\.trace\?\.conversation\?\.workspace\) \|\| '';/);
+  assert.match(executionCss, /#displaySettingsModal:not\(\[hidden\]\) \.cx-modal-card \{ animation: cx-sheet-in/);
+  assert.match(executionCss, /#displaySettingsModal\.cx-modal-closing \.cx-modal-card \{ animation: cx-sheet-out/);
+  assert.match(script, /modal\.classList\.add\('cx-modal-closing'\)/);
+  assert.doesNotMatch(executionCss, /\.cx-app\[data-pane="home"\] \.cx-composer-tools > \.cx-context-ring \{ display: none;/);
+  assert.match(script, /\$\('newSessionOpen'\)\.addEventListener\('click', \(\) => openHome\(\{resetInput: true\}\)\)/);
+  assert.match(script, /openHome\(\{workspace: project\.path, resetInput: true\}\)/);
   // 草稿态不属于任何已有会话：URL 与 history 不携带旧会话的 conversation
   assert.match(script, /const target = state\.newSessionDraft \? '' : conversationId;/);
   assert.match(script, /cxConversation: state\.pane === 'detail' && !state\.newSessionDraft \? \(state\.conversation \|\| ''\) : ''/);
@@ -3085,7 +3140,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -3283,29 +3338,75 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-picker-block \.cx-picker-trigger/);
   assert.match(css, /\.cx-ask-dock \{/);
   assert.match(css, /\.cx-ask-dock \{ max-height: calc\(46dvh \/ var\(--cx-zoom, 1\)\);/);
-  assert.match(css, /data-pane="list"\] \.cx-main/);
-  assert.match(css, /data-pane="detail"\] \.cx-sidebar/);
+  assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-home \{ display: flex;/);
+  assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-main \{ background: var\(--cx-home-bg\); \}/);
+  assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-composer-input \{ min-height: 56px;/);
+  assert.match(css, /\.cx-app \.cx-sidebar \{ display: none; \}/);
+  assert.match(css, /\.cx-app\[data-drawer="shown"\] \.cx-sidebar \{/);
+  assert.match(css, /width: calc\(100vw \/ var\(--cx-zoom, 1\)\);/);
+  // 满屏抽屉内列表自身纵向滚动（body 已禁滚，定高侧栏不能 overflow: visible）
+  assert.match(css, /\.cx-session-list \{ flex-direction: column; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; max-height: none;/);
+  assert.match(css, /\.cx-app\[data-drawer="shown"\] \.cx-sidebar-backdrop \{/);
+  assert.match(css, /@keyframes cx-drawer-in/);
+  assert.match(css, /\.cx-workspace-bar \{ position: relative; max-width: none;/);
+  assert.match(css, /\.cx-workspace-bar \.cx-workspace-chip \{/);
+  assert.match(css, /\.cx-workspace-chip \{/);
+  assert.match(css, /\.cx-workspace-pop \{ position: absolute; z-index: 55; left: 0; right: 0; bottom: calc\(100% \+ 8px\); width: auto;/);
+  assert.match(css, /\.cx-workspace-pop \{ left: 0; right: 0; bottom: calc\(100% \+ 8px\); width: auto; border-radius: 16px; \}/);
+  // 移动端顶栏 / 输入栏 / 侧栏头 / 工作区底栏去玻璃白，统一为页面底色（消除与系统状态栏的色差）
+  assert.match(css, /\.cx-side-head \{[^}]*background: var\(--cx-bg\); backdrop-filter: none;/);
+  assert.match(css, /background: var\(--cx-bg\); backdrop-filter: none; -webkit-backdrop-filter: none;\n\s+border: 0; border-bottom: 1px solid var\(--line\);/);
+  assert.match(css, /\.cx-composer \{ position: fixed;[^}]*background: var\(--cx-bg\); backdrop-filter: none;/);
+  assert.match(css, /\.cx-ws-foot \{[^}]*background: var\(--cx-bg\); backdrop-filter: none;/);
+  // 工作区及各全屏子页面（文件查看器 / 全屏输入）顶栏底栏统一页面底色，无白条色差、无分隔线
+  assert.match(css, /\.cx-ws-head \{[^}]*border-bottom: 1px solid transparent; background: var\(--cx-bg\);/);
+  assert.match(css, /\.cx-ws-foot \{[^}]*border-top: 1px solid transparent; background: var\(--cx-bg\);/);
+  assert.match(css, /\.cx-file-viewer-head \{[^}]*border-bottom: 1px solid transparent; background: var\(--cx-bg\);/);
+  assert.match(css, /\.cx-file-viewer-foot \{[^}]*border-top: 1px solid transparent; background: var\(--cx-bg\);/);
+  assert.match(css, /\.cx-fullscreen-head \{[^}]*border-bottom: 1px solid transparent; flex-shrink: 0; background: var\(--cx-bg\);/);
+  assert.match(css, /\.cx-fullscreen-foot \{[^}]*border-top: 1px solid transparent; background: var\(--cx-bg\);/);
+  // 文件查看器内容区：页面底色 + 白卡（代码 / diff / markdown）
+  assert.match(css, /\.cx-file-viewer-body \{ flex: 1 1 auto; min-height: 0; overflow: auto; background: var\(--cx-bg\); padding: 10px 10px 22px; \}/);
+  assert.match(css, /\.cx-file-viewer-body \.cx-code-body \{[^}]*background: var\(--cx-card\); border: 1px solid var\(--line\); border-radius: 16px; \}/);
+  assert.match(css, /\.cx-file-viewer-body \.cx-md \{[^}]*background: var\(--cx-card\); border: 1px solid var\(--line\); border-radius: 16px; \}/);
+  assert.match(css, /\.cx-file-viewer-body \.cx-diff \{ background: var\(--cx-card\); border: 1px solid var\(--line\); border-radius: 16px; \}/);
+  assert.match(css, /\.cx-ws\[data-split="1"\] \.cx-ws-side \{[^}]*background: var\(--cx-bg\); \}/);
+  assert.match(css, /\.cx-ws-side-head \{[^}]*border-bottom: 1px solid transparent; background: var\(--cx-bg\); \}/);
+  assert.match(page, /id="homeWorkspaceBar" hidden/);
+  assert.match(script, /value\.replace\(\/\^\\\/\(\?:Users\|home\)\\\/\[\^\/\]\+\\\/\/, '~\/'/);
+  assert.match(css, /#displaySettingsModal \.cx-settings-logout \{ appearance: none; width: 100%; height: 44px;/);
+  assert.match(page, /id="displayLogout" class="cx-settings-logout" type="button">\n\s+<svg/);
+  assert.match(css, /#displaySettingsModal \.cx-modal-card \{ max-width: 480px; \}/);
+  assert.match(css, /#displaySettingsModal \.cx-field \{ padding: 15px 0;/);
+  assert.match(css, /#displaySettingsModal \.cx-settings-logout/);
+  assert.match(script, /const releaseStop = \(\) => \{/);
+  assert.match(script, /toggleVoiceInput\(\{hold: true\}\)/);
+  assert.match(script, /正在聆听，可以说话了/);
+  assert.match(script, /if \(state\.voice\.inputPhase === 'listening'\) void stopVoiceInput\(\);\n\s+else if \(state\.voice\.inputPhase === 'preparing'\) cancelVoiceInput\(\{silent: true\}\);/);
   assert.match(css, /data-sidebar="hidden"/);
   assert.match(css, /grid-template-columns: var\(--cx-side-w, 294px\) minmax\(0, 1fr\)/);
   assert.match(css, /\.cx-side-resize \{ position: absolute;/);
   assert.match(css, /\.cx-side-resize \{ display: none; \}/);
   assert.match(css, /body\.cx-sidebar-resizing/);
-  assert.match(css, /\.cx-theme-toggle \{ appearance: none;/);
+  assert.match(css, /\.cx-seg-2 \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
+  assert.match(css, /\.cx-settings-logout \{ width: 100%; \}/);
+  assert.doesNotMatch(css, /\.cx-theme-toggle/);
+  assert.doesNotMatch(css, /\.cx-logout-btn/);
   assert.match(css, /\.cx-fixed-title \{ display: none; \}/);
   assert.match(css, /\.cx-fixed-title \{ display: block; order: 3;/);
   assert.match(css, /\.cx-topbar-nav, \.cx-topbar-context \{ display: contents; \}/);
   assert.match(css, /\.cx-top-right \{ order: 6; margin-left: auto;/);
   assert.match(css, /\.cx-mode-badge \{ order: 4;/);
   assert.match(css, /\.cx-switch-main \{ order: 5;/);
-  // 手机一级页头部：退出连接/主题紧跟主机名，关闭按钮单独靠右（留白防误触），次行才是全部收起/跟随活跃
+  // 手机一级页头部：设置按钮在首行右上角，次行才是全部收起/跟随活跃
   assert.match(css, /\.cx-side-brand \{ order: 1; flex: 0 1 auto; \}/);
-  assert.match(css, /\.cx-side-logout \{ order: 2; \}/);
-  assert.match(css, /\.cx-side-theme-toggle \{ order: 3; \}/);
-  assert.match(css, /\.cx-close-list \{ order: 4; margin-left: auto; \}/);
+  assert.match(css, /\.cx-side-display-toggle \{ order: 2; margin-left: auto; \}/);
+  assert.match(css, /\.cx-close-list \{ order: 3; \}/);
   assert.match(css, /\.cx-side-head::after \{ content: ""; display: block; flex-basis: 100%; height: 0; order: 5; \}/);
   assert.match(css, /\.cx-collapse-all \{ order: 6; \}/);
   assert.match(css, /\.cx-follow \{ order: 7; \}/);
-  assert.match(css, /\.cx-side-display-toggle \{ order: 8; \}/);
+  assert.doesNotMatch(css, /\.cx-side-logout/);
+  assert.doesNotMatch(css, /\.cx-side-theme-toggle/);
   // 页面切换过渡与加载反馈
   assert.match(css, /@keyframes cx-pane-in-right/);
   assert.match(css, /@keyframes cx-pane-in-left/);
@@ -3335,8 +3436,13 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.doesNotMatch(css, /\.cx-task-go \{ padding: 2px 0; \}/);
 
   // C「通透浮岛」设计契约断言（防旧魔数与旧布局回归）
-  assert.match(css, /--bg: #F1F4F9;/);
+  // 全页面 / 首页 / 状态栏统一底色：浅色 #F5F5F5、暗黑 #101217（--cx-home-bg 与 --bg 同色）
+  assert.match(css, /--bg: #F5F5F5;/);
+  assert.match(css, /--side: #F5F5F5;/);
+  assert.match(css, /--cx-home-bg: #F5F5F5;/);
   assert.match(css, /--bg: #101217;/);
+  assert.match(css, /--side: #101217;/);
+  assert.match(css, /--cx-home-bg: #101217;/);
   assert.match(css, /--accent-solid: #2B5BFF;/);
   assert.match(css, /--cx-composer-h/);
   assert.doesNotMatch(css, /60dvh \+ 312px/);
@@ -3345,7 +3451,42 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-context-ring \{[^}]*width: 44px; height: 44px;/);
   assert.match(css, /\.cx-send-btn \{[^}]*width: 44px; height: 44px;/);
   assert.match(css, /\.cx-composer-input \{[^}]*scrollbar-width: none/);
-  assert.ok(page.indexOf('id="composerInput"') < page.indexOf('id="composerExpand"') && page.indexOf('id="composerExpand"') < page.indexOf('id="composerUsage"'), 'input row order: textarea -> transparent expand -> context ring');
+  // 语音布局（docs/remote-voice-design.md §5.5）：上下文圆环移到上一行工具条最左侧；
+  // 麦克风在输入行停止按钮左侧，语音对话按钮在顶栏右上角（语音按钮默认隐藏，设置页各自开关）
+  assert.ok(page.indexOf('id="composerUsage"') < page.indexOf('id="composerSettingsOpen"'), 'context ring sits left of the tools-row summary');
+  assert.ok(page.indexOf('class="cx-composer-tools"') < page.indexOf('id="composerUsage"') && page.indexOf('id="composerUsage"') < page.indexOf('class="cx-composer-main"'), 'context ring belongs to the tools row, not the input row');
+  assert.ok(page.indexOf('id="composerInput"') < page.indexOf('id="composerExpand"') && page.indexOf('id="composerExpand"') < page.indexOf('id="composerVoiceInput"') && page.indexOf('id="composerVoiceInput"') < page.indexOf('id="composerStop"') && page.indexOf('id="composerStop"') < page.indexOf('id="composerSend"'), 'input row order: textarea -> expand -> voice input -> stop -> send');
+  assert.ok(page.indexOf('class="cx-top-right"') < page.indexOf('id="composerVoiceChat"') && page.indexOf('id="workspaceOpen"') < page.indexOf('id="composerVoiceChat"'), 'voice chat button sits rightmost in top-right header');
+  assert.ok(page.indexOf('class="cx-side-brand"') < page.indexOf('id="sidebarDisplaySettings"') && page.indexOf('id="sidebarDisplaySettings"') < page.indexOf('class="cx-side-head-actions"'), 'sidebar settings button moved to header top-right, out of actions row');
+  assert.match(page, /id="composerVoiceInput"[^>]*\bhidden\b/);
+  assert.match(page, /id="composerVoiceChat"[^>]*\bhidden\b/);
+  assert.match(page, /id="voiceCallPanel"[^>]*\bhidden\b/);
+  assert.match(page, /id="displayVoiceInput"/);
+  assert.match(page, /id="displayVoiceChat"/);
+  assert.match(page, /id="displayScaleTip"[^>]*\bhidden\b/);
+  assert.doesNotMatch(page, /id="displayVoiceTip"/);
+  assert.doesNotMatch(page, /data-tip="displayVoiceTip"/);
+  assert.match(css, /\.cx-composer-tools > \.cx-context-ring \{[^}]*width: 30px; height: 30px;/);
+  assert.match(css, /\.cx-voice-btn \{[^}]*width: 44px; height: 44px;/);
+  assert.match(css, /#composerVoiceInput svg \{[^}]*width: 24px; height: 24px;/);
+  assert.match(css, /\.cx-top-right \.cx-voice-btn \{[^}]*width: 36px; height: 36px;/);
+  assert.match(css, /\.cx-top-right \.cx-voice-btn svg \{[^}]*width: 20px; height: 20px;/);
+  assert.match(css, /\.cx-voice-btn\.is-recording[^}]*\}/);
+  assert.match(css, /\.cx-switch:checked/);
+  assert.match(css, /\.cx-tip-btn/);
+  assert.match(script, /function setupDisplayTips/);
+  assert.match(script, /function setupComposerVoiceLongPress/);
+  assert.match(script, /setupComposerVoiceLongPress\(composerInput\)/);
+  assert.match(script, /const VOICE_BUTTONS_DEFAULT = Object\.freeze\(\{input: false, chat: false\}\)/);
+  assert.match(script, /function applyVoiceButtonsVisibility/);
+  assert.match(script, /function toggleVoiceInput/);
+  assert.match(script, /function toggleVoiceChat/);
+  assert.match(script, /function startVoiceCapture/);
+  assert.match(script, /api\/execution\/voice\/stt/);
+  assert.match(script, /api\/execution\/voice\/call\/start/);
+  assert.match(script, /api\/execution\/voice\/call\/events/);
+  assert.match(script, /function queueVoicePlayback/);
+  assert.match(script, /queueSettingSync\('voiceButtons', state\.voiceButtons\)/);
   assert.match(script, /function setAskDockMinimized/);
   assert.match(script, /function syncComposerOffset/);
   assert.match(script, /input\.placeholder = isMobileView\(\) \? '输入消息…'/);
@@ -3410,7 +3551,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'conversationDensity'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -3667,10 +3808,15 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(js, /rowCap: WS_DIFF_ROW_CAP/);
   assert.match(js, /if \(confirmUi\.busy\) return;/);
   assert.match(js, /'cx-ws-panel-open'/);
-  // 手机会话页顶栏不再重复退出/主题按钮，左侧栏保留
-  assert.match(css, /\.cx-top-right #logoutBtn,\s*\.cx-top-right #themeToggle \{ display: none; \}/);
-  // 顶栏顺序：设置（齿轮）在左、工作区在右；顶栏主机名隐藏，手机端图标加大
-  assert.ok(html.indexOf('id="displaySettingsOpen"') < html.indexOf('id="workspaceOpen"'));
+  // 退出连接与主题配置收进设置弹窗，页面不再保留对应图标按钮
+  assert.match(html, /id="displayTheme"/);
+  assert.match(html, /id="displayLogout"/);
+  assert.doesNotMatch(html, /id="logoutBtn"/);
+  assert.doesNotMatch(html, /id="themeToggle"/);
+  assert.doesNotMatch(html, /cx-theme-toggle/);
+  assert.doesNotMatch(html, /cx-logout-btn/);
+  // 顶栏顺序：设置（齿轮）在左、工作区其次、语音对话最右；顶栏主机名隐藏，手机端图标加大
+  assert.ok(html.indexOf('id="displaySettingsOpen"') < html.indexOf('id="workspaceOpen"') && html.indexOf('id="workspaceOpen"') < html.indexOf('id="composerVoiceChat"'));
   assert.match(css, /#topHostTag \{ display: none; \}/);
   assert.match(css, /\.cx-top-right #displaySettingsOpen,\s*\.cx-top-right #workspaceOpen,\s*\.cx-ws-open \{ width: 42px; height: 42px; border-radius: 13px; \}/);
   assert.match(css, /\.cx-top-right #displaySettingsOpen svg,\s*\.cx-top-right #workspaceOpen svg,\s*\.cx-ws-open svg \{ width: 22px; height: 22px; \}/);
@@ -3686,9 +3832,11 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(js, /trackOverlayOpen\('commitFullscreen', closeCommitFullscreen\)/);
   assert.match(css, /\.cx-ws-commit-field \{ position: relative; \}/);
   assert.match(css, /\.cx-ws-commit-input \{ width: 100%; resize: vertical; min-height: 84px;/);
-  // 桌面端宽屏：会话主列 1200 居中 + 工作区双栏（右列内嵌预览，仅 ≥861px 生效）
+  // 桌面端宽屏：会话页铺满主列（不再限制 1200px 造成左右大片空白）+ 工作区双栏（右列内嵌预览，仅 ≥861px 生效）
   assert.match(html, /<aside class="cx-ws-side" id="wsSide" hidden/);
-  assert.match(css, /--cx-col-w: 1200px/);
+  assert.doesNotMatch(css, /--cx-col-w: 1200px/);
+  assert.match(css, /\.cx-topbar \{ width: 100%; margin-left: 0; margin-right: 0; \}/);
+  assert.match(css, /\.cx-stream \{ max-width: none; padding-left: 24px; padding-right: 24px; \}/);
   assert.match(css, /\.cx-ws\[data-split="1"\] \{ display: grid;/);
   assert.match(css, /\.cx-ws\[data-view="hub"\] \.cx-ws-hub \{ display: grid;/);
   assert.match(js, /function wsIsSplit\(/);
@@ -3706,4 +3854,247 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(js, /const PULL_OLDER_PX = 56;/);
   assert.match(js, /const PULL_RELOAD_PX = 200;/);
   assert.match(js, /if \(shouldReload\) location\.reload\(\);/);
+});
+
+test('voice search finds message hits by scope, date window and id', {skip: SKIP}, async (t) => {
+  const {dbPath} = fakeRoot(t);
+  seedDatabase(dbPath);
+  const all = await searchExecutionMessages(dbPath, {sessionId: 'conv-run', query: '登录', scope: 'everything'});
+  assert.ok(all.hits.length >= 1);
+  const hit = all.hits.find((item) => item.id === 'u-0');
+  assert.ok(hit, 'user runtime message hit');
+  assert.equal(hit.role, 'user');
+  assert.equal(hit.conversationId, 'conv-run');
+  assert.match(hit.text, /登录/);
+  assert.match(hit.when, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.ok(hit.title, 'hit carries the conversation title');
+  const scoped = await searchExecutionMessages(dbPath, {sessionId: 'conv-run', query: '登录', scope: 'this-chat'});
+  assert.ok(scoped.hits.length >= 1 && scoped.hits.every((item) => item.conversationId === 'conv-run'));
+  const earlier = await searchExecutionMessages(dbPath, {sessionId: 'conv-run', query: '登录', scope: 'earlier'});
+  assert.ok(earlier.hits.every((item) => item.conversationId !== 'conv-run'));
+  const noPrompt = await searchExecutionMessages(dbPath, {sessionId: 'conv-run', query: 'Workspace Path', scope: 'everything'});
+  assert.equal(noPrompt.hits.length, 0, 'prompt origin messages are excluded');
+  const byId = await searchExecutionMessages(dbPath, {sessionId: 'conv-run', id: 'u-1'});
+  assert.equal(byId.hits.length, 1);
+  assert.equal(byId.hits[0].id, 'u-1');
+  const future = await searchExecutionMessages(dbPath, {sessionId: 'conv-run', query: '登录', scope: 'everything', from: '2099-01-01'});
+  assert.equal(future.hits.length, 0);
+  const empty = await searchExecutionMessages(dbPath, {sessionId: 'conv-run', query: '  '});
+  assert.equal(empty.hits.length, 0);
+});
+
+test('session history quick switcher and single-line composer placeholder are wired', () => {
+  const pageHtml = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const styleSheet = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const scriptSource = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const historyOpen = pageHtml.indexOf('id="sessionHistoryOpen"');
+  assert.ok(historyOpen > 0, 'history session button exists in the top bar');
+  assert.ok(historyOpen > pageHtml.indexOf('id="composerVoiceChat"'), 'history button sits rightmost after the voice button');
+  // 整页历史会话（对齐工作区/git 管理），不再是弹窗
+  assert.match(pageHtml, /id="sessionHistoryPage" hidden/);
+  assert.match(pageHtml, /id="sessionHistoryBack"/);
+  assert.match(pageHtml, /id="sessionHistoryRefresh"/);
+  assert.match(pageHtml, /id="sessionHistorySubtitle"/);
+  assert.match(pageHtml, /id="sessionHistoryBody"/);
+  assert.match(pageHtml, /id="sessionHistorySearch"/);
+  assert.match(pageHtml, /id="sessionHistoryList"/);
+  assert.match(pageHtml, /id="sessionHistoryStatus" hidden/);
+  assert.doesNotMatch(pageHtml, /id="sessionHistoryModal"/);
+
+  // 页面放大时 placeholder 保持单行省略，不再折成两行被裁切
+  assert.match(styleSheet, /\.cx-composer-input::placeholder \{ color: var\(--muted-2\); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; \}/);
+  assert.match(scriptSource, /input\.placeholder = isMobileView\(\) \? '输入消息…' : '输入首条消息开始新会话；\/ 选择命令或技能，@ 引用文件'/);
+  assert.match(scriptSource, /syncComposerHeight\(\);\n\s+syncComposerOffset\(\);/);
+  // 顶栏历史图标与语音按钮等大；输入框和发送按钮组留间距（语音输入关闭时不贴边）
+  assert.match(styleSheet, /#sessionHistoryOpen svg \{ width: 20px; height: 20px; \}/);
+  assert.match(styleSheet, /#sessionHistoryOpen svg \{ width: 24px; height: 24px; \}/);
+  assert.match(styleSheet, /\.cx-composer-side \{ margin-left: 4px; \}/);
+  assert.match(styleSheet, /\.cx-composer-side \{ margin-left: 8px; \}/);
+
+  // 历史会话整页样式：复用 .cx-ws 全屏骨架 + 卡片行列表
+  assert.match(styleSheet, /\.cx-ws\.cx-history-page \{ z-index: 66; \}/);
+  assert.match(styleSheet, /\.cx-history-page-toolbar \{ flex-shrink: 0; padding: 10px 16px 0; \}/);
+  assert.match(styleSheet, /\.cx-history-row \{ appearance: none; width: 100%; border: 0; border-top: 1px solid var\(--line\);/);
+  assert.match(styleSheet, /\.cx-history-row:first-child \{ border-top: 0; \}/);
+  assert.match(styleSheet, /\.cx-history-row\[data-selected="1"\] \{ background: var\(--cx-accent-wash\); \}/);
+  assert.match(styleSheet, /\.cx-history-tag\[data-kind="pinned"\]/);
+  assert.match(styleSheet, /\.cx-history-tag\[data-kind="running"\]/);
+  assert.match(styleSheet, /\.cx-history-row-chevron \{/);
+  assert.doesNotMatch(styleSheet, /#sessionHistoryModal/);
+
+  // 交互：当前项目定位、置顶/活跃排序、搜索、分页滚动加载、内存缓存与静默刷新
+  assert.match(scriptSource, /function sessionHistoryProject\(\)/);
+  assert.match(scriptSource, /function openSessionHistory\(\)/);
+  assert.match(scriptSource, /function closeSessionHistory\(\)/);
+  assert.match(scriptSource, /trackOverlayOpen\('sessionHistory', closeSessionHistory\)/);
+  assert.match(scriptSource, /const rank = \(entry\) => \(entry\.pinned \? 0 : \(entry\.running \? 1 : 2\)\);/);
+  assert.match(scriptSource, /entry\.title\.toLowerCase\(\)\.includes\(q\) \|\| entry\.id\.toLowerCase\(\)\.includes\(q\)/);
+  assert.match(scriptSource, /api\/execution\/sessions\?project=\$\{encodeURIComponent\(h\.projectKey\)\}&offset=\$\{offset\}&limit=\$\{HISTORY_PAGE_SIZE\}/);
+  assert.match(scriptSource, /fresh \? '&fresh=1' : ''/);
+  assert.match(scriptSource, /body\.scrollHeight - body\.scrollTop - body\.clientHeight <= 160\) void loadSessionHistoryPage\(\)/);
+  assert.match(scriptSource, /\$\('sessionHistoryBody'\)\?\.addEventListener\('scroll'/);
+  assert.match(scriptSource, /if \(!reset && !h\.hasMore\) return;/);
+  assert.match(scriptSource, /async function fillSessionHistoryForSearch\(\)/);
+  assert.match(scriptSource, /if \(!isMobileView\(\)\) \{[\s\S]{0,80}?closeSessionHistory\(\);[\s\S]{0,80}?navigateTo\(entry\.id\);/);
+  assert.match(scriptSource, /state\.sessionHistoryReturn = \{[\s\S]{0,120}?sessionId: entry\.id,/);
+  assert.match(scriptSource, /state\.sessionHistory\.underDetail = true;/);
+  // 返回恢复：详情页返回按钮 / 系统返回手势回到历史会话页（保留搜索与滚动位置）
+  assert.match(scriptSource, /function restoreSessionHistoryFromDetail\(\)/);
+  assert.match(scriptSource, /function cancelSessionHistoryUnderDetail\(\)/);
+  assert.match(scriptSource, /function handleSessionHistoryBack\(\)/);
+  assert.match(scriptSource, /st\.cxOverlay === 'sessionHistory' && state\.sessionHistory\.underDetail && overlays\.some\(\(entry\) => entry\.id === 'sessionHistory'\)/);
+  assert.match(scriptSource, /if \(isMobileView\(\) && state\.sessionHistoryReturn && state\.sessionHistoryReturn\.sessionId === String\(state\.conversation \|\| ''\)\) \{/);
+  assert.match(scriptSource, /if \(state\.sessionHistory\.underDetail && state\.sessionHistoryReturn && id !== state\.sessionHistoryReturn\.sessionId\)/);
+  assert.match(scriptSource, /\$\('sessionHistoryOpen'\)\?\.addEventListener\('click', openSessionHistory\)/);
+  assert.match(scriptSource, /\$\('sessionHistoryBack'\)\?\.addEventListener\('click', handleSessionHistoryBack\)/);
+  assert.match(scriptSource, /\$\('sessionHistoryRefresh'\)\?\.addEventListener\('click', refreshSessionHistory\)/);
+  assert.match(scriptSource, /if \(sessionHistoryOpen && !sessionHistoryOpen\.firstChild\) sessionHistoryOpen\.append\(svgIcon\('clock'\)\)/);
+  assert.match(scriptSource, /if \(sessionHistoryBack && !sessionHistoryBack\.firstChild\) sessionHistoryBack\.append\(svgIcon\('back'\)\)/);
+  assert.match(scriptSource, /if \(sessionHistoryRefresh && !sessionHistoryRefresh\.firstChild\) sessionHistoryRefresh\.append\(svgIcon\('refresh'\)\)/);
+  // 打开缓存秒开 + 过期后台静默刷新 + 刷新按钮强制 fresh；渲染用 DocumentFragment 批量挂载
+  assert.match(scriptSource, /cache: new Map\(\)/);
+  assert.match(scriptSource, /function cacheSessionHistory\(\)/);
+  assert.match(scriptSource, /const cached = h\.projectKey \? h\.cache\.get\(h\.projectKey\) : null;/);
+  assert.match(scriptSource, /if \(stale\) void loadSessionHistoryPage\(\{reset: true, silent: true\}\);/);
+  assert.match(scriptSource, /function refreshSessionHistory\(\)/);
+  assert.match(scriptSource, /void loadSessionHistoryPage\(\{reset: true, fresh: true\}\);/);
+  assert.match(scriptSource, /document\.createDocumentFragment\(\)/);
+  // 服务端：按项目缓存 30 秒（活跃会话写库不再触发每次全量扫描）；新建/改名/删除清缓存
+  assert.match(EXECUTION_SERVER_SOURCE, /const SESSIONS_MEMO_TTL = 30 \* 1000;/);
+  assert.match(EXECUTION_SERVER_SOURCE, /const sessionsMemo = new Map\(\);/);
+  assert.match(EXECUTION_SERVER_SOURCE, /const fresh = url\.searchParams\.get\('fresh'\) === '1';/);
+  assert.match(EXECUTION_SERVER_SOURCE, /if \(!fresh && cached && now\(\) - cached\.at < SESSIONS_MEMO_TTL\) found = cached\.found;/);
+  assert.match(EXECUTION_SERVER_SOURCE, /sessionsMemo\.set\(key, \{at: now\(\), found\}\);/);
+  assert.match(EXECUTION_SERVER_SOURCE, /sessionsMemo\.clear\(\);/);
+});
+
+test('voice call grok-build parity: waveform, config menu, records and audio pipeline fixes are wired', () => {
+  const pageHtml = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const styleSheet = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const scriptSource = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // 通话条：计时 / 波形 / 图标按钮 / 全屏与半屏 / 配置菜单 / 记录弹窗
+  assert.match(pageHtml, /id="voiceCallTime"/);
+  assert.match(pageHtml, /id="voiceCallWave"/);
+  assert.match(pageHtml, /id="voiceCallSettings"/);
+  assert.match(pageHtml, /id="voiceCallHistory"/);
+  assert.match(pageHtml, /id="voiceCallMode"/);
+  assert.match(pageHtml, /id="voiceCallDock"/);
+  assert.match(pageHtml, /id="voiceConfigMenu" hidden/);
+  assert.match(pageHtml, /data-voice-config="voice"/);
+  assert.match(pageHtml, /data-voice-config="speed"/);
+  assert.match(pageHtml, /data-voice-config="quality"/);
+  assert.match(pageHtml, /data-voice-config="language"/);
+  assert.match(pageHtml, /data-voice-config="microphone"/);
+  assert.match(pageHtml, /id="voiceRecordsModal" hidden/);
+  assert.match(pageHtml, /id="displayVoiceRecords"/);
+  assert.match(pageHtml, /id="voiceInputPanel"[^>]*hidden/);
+  assert.match(pageHtml, /id="voiceInputCancel"/);
+  assert.match(pageHtml, /id="voiceInputPreview" hidden/);
+  assert.doesNotMatch(pageHtml, /id="voiceCallCancel"/);
+  assert.match(styleSheet, /\.cx-voice-call-wave \{ display: flex;/);
+  assert.match(styleSheet, /\.cx-voice-call-wave span \{/);
+  assert.match(styleSheet, /\.cx-voice-config-row \{/);
+  assert.match(styleSheet, /\.cx-voice-msg\[data-role="user"\]/);
+  assert.match(styleSheet, /#displaySettingsModal \.cx-settings-link \{ color: var\(--cx-fg\); \}/);
+  // 全屏默认、可切半屏；配置菜单 fixed 锚定；播放抖动缓冲 + 流式上传 + 半双工
+  assert.match(styleSheet, /\.cx-voice-call\[data-mode="full"\] \{ position: fixed; inset: 0; z-index: 67;/);
+  assert.match(styleSheet, /\.cx-voice-call-hero \{ display: none; \}/);
+  assert.match(styleSheet, /\.cx-voice-config \{ position: fixed; z-index: 68;/);
+  assert.match(styleSheet, /\.cx-voice-input\[data-phase="preparing"\]/);
+  assert.match(styleSheet, /\.cx-voice-btn\.is-preparing/);
+  // 音频链路修复：手势内解锁 AudioContext、采集恢复不阻塞、流式上传 + 分块回退、G.711 默认省流
+  assert.match(scriptSource, /function unlockVoiceAudio\(\)/);
+  assert.doesNotMatch(scriptSource, /await refreshVoiceStatus\(\{force: true\}\)/);
+  assert.match(scriptSource, /if \(context\.state === 'suspended'\) context\.resume\?\.\(\);/);
+  assert.match(scriptSource, /const VOICE_PCMU_RATE = 8000;/);
+  assert.match(scriptSource, /const VOICE_PREFS_DEFAULT = Object\.freeze\(\{voiceId: 'ara', speed: 1, language: 'auto', microphone: '', audioFormat: 'pcmu'\}\);/);
+  assert.match(scriptSource, /const VOICE_PLAYBACK_LEAD = 0\.18;/);
+  assert.match(scriptSource, /function createOrderedUploader\(\{flushBytes, maxPacketBytes, maxQueueBytes = 0, maxConcurrency = 3,/);
+  assert.match(scriptSource, /maxPacketBytes: Math\.min\(180 \* 1024, Math\.round\(bytesPerSecond \* 2\)\),/);
+  assert.match(scriptSource, /maxQueueBytes: bytesPerSecond \* 30,/);
+  assert.match(scriptSource, /if \(maxQueueBytes > 0 && queued > maxQueueBytes\) \{/);
+  assert.match(scriptSource, /body: JSON\.stringify\(\{callId, seq: index, pcm16: bytesToBase64\(bytes\)\}\),/);
+  assert.match(scriptSource, /discardPending\(\)/);
+  assert.doesNotMatch(scriptSource, /call\/audio\/stream/);
+  assert.doesNotMatch(scriptSource, /stt\/stream/);
+  assert.match(scriptSource, /function flushVoicePlayback\(\)/);
+  assert.match(scriptSource, /function isVoiceAssistantSpeaking\(\)/);
+  assert.match(scriptSource, /if \(state\.voice\.muted \|\| isVoiceAssistantSpeaking\(\)\) \{/);
+  assert.match(scriptSource, /source\.start\(playback\.nextTime\)/);
+  assert.match(scriptSource, /event\.type === 'response-cancelled'/);
+  assert.match(scriptSource, /function setVoiceCallMode\(mode\)/);
+  assert.match(scriptSource, /trackOverlayOpen\('voiceCallFull', \(\) => setVoiceCallMode\('half'\)\)/);
+  assert.match(scriptSource, /function positionVoiceConfigMenu\(\)/);
+  assert.match(scriptSource, /function interruptVoiceCall\(\)/);
+  assert.match(scriptSource, /\$\('voiceCallWave'\)\?\.addEventListener\('click', \(\) => interruptVoiceCall\(\)\)/);
+  assert.match(scriptSource, /function pcm16ToUlawByte\(sample\)/);
+  assert.match(scriptSource, /const ULAW_DECODE_TABLE = /);
+  assert.match(scriptSource, /audio: prefs\.microphone \? \{\.\.\.baseConstraints, deviceId: \{exact: prefs\.microphone\}\} : baseConstraints/);
+  // 语音输入：状态机 + 流式转写 + 准备/可说话提示
+  assert.match(scriptSource, /function setVoiceInputPhaseUi\(\)/);
+  assert.match(scriptSource, /正在准备麦克风…/);
+  assert.match(scriptSource, /正在聆听，可以说话了/);
+  assert.match(scriptSource, /正在转写…/);
+  assert.match(scriptSource, /const VOICE_INPUT_RATE = 12000;/);
+  assert.match(scriptSource, /function openVoiceInputStream\(language, \{onPartial = null\} = \{\}\)/);
+  assert.match(scriptSource, /api\/execution\/voice\/stt\/start\?language=/);
+  assert.match(scriptSource, /api\/execution\/voice\/stt\/audio\?sessionId=/);
+  assert.match(scriptSource, /api\/execution\/voice\/stt\/stop/);
+  assert.match(scriptSource, /rate: VOICE_INPUT_RATE,/);
+  assert.match(scriptSource, /function cancelVoiceInput\(/);
+  // 语音输入低延迟：中间文本实时显示 + 停止时尾部音频并入 stop + 原位替换
+  assert.match(scriptSource, /function setVoiceInputPartial\(text\)/);
+  assert.match(scriptSource, /detachPending\(\)/);
+  assert.match(scriptSource, /get lastSeq\(\) \{ return seq - 1; \}/);
+  assert.match(scriptSource, /body\.seq = lastSeq \+ 1;/);
+  assert.match(scriptSource, /body\.pcm16 = bytesToBase64\(tail\);/);
+  assert.match(scriptSource, /function replaceComposerText\(inserted, replacement\)/);
+  assert.match(scriptSource, /function removeComposerText\(inserted\)/);
+  assert.match(scriptSource, /insertComposerText\(partial, \{focus: false\}\)/);
+  // 配置菜单与记录
+  assert.match(scriptSource, /const VOICE_PREFS_STORAGE = 'cx-voice-prefs-v1';/);
+  assert.match(scriptSource, /const VOICE_RECORDS_STORAGE = 'cx-voice-records-v1';/);
+  assert.match(scriptSource, /const VOICE_VOICE_OPTIONS = \[/);
+  assert.match(scriptSource, /const VOICE_SPEED_OPTIONS = \[/);
+  assert.match(scriptSource, /const VOICE_AUDIO_FORMAT_OPTIONS = \[/);
+  assert.match(scriptSource, /const VOICE_LANGUAGE_OPTIONS = \[/);
+  assert.match(scriptSource, /function openVoiceConfigMenu\(\)/);
+  assert.match(scriptSource, /function showVoiceConfigOptions\(kind\)/);
+  assert.match(scriptSource, /function applyVoicePref\(kind, value/);
+  assert.match(scriptSource, /function applyVoiceCallQuality\(\)/);
+  assert.match(scriptSource, /apiJson\('api\/execution\/voice\/call\/config'/);
+  assert.match(scriptSource, /function openVoiceRecords\(\)/);
+  assert.match(scriptSource, /function saveVoiceRecord\(\)/);
+  assert.match(scriptSource, /function showVoiceRecordsList\(\)/);
+  assert.match(scriptSource, /function showVoiceRecordDetail\(record\)/);
+  assert.match(scriptSource, /localStorage\.setItem\(VOICE_RECORDS_STORAGE/);
+  assert.match(scriptSource, /function startVoiceWaveLoop\(\)/);
+  assert.match(scriptSource, /function startVoiceCallTimer\(\)/);
+  assert.match(scriptSource, /voiceId: prefs\.voiceId \|\| 'ara'/);
+  assert.match(scriptSource, /audioFormat: format,/);
+  assert.match(scriptSource, /\$\('displayVoiceRecords'\)\?\.addEventListener\('click', \(\) => \{/);
+  // 服务端：call/start 带 voice/speed/audioFormat、call/config 路由、流式上传与流式 STT、SSE 断开自动结束通话
+  assert.match(EXECUTION_SERVER_SOURCE, /url\.pathname === '\/api\/execution\/voice\/call\/config'/);
+  assert.match(EXECUTION_SERVER_SOURCE, /speed: body\.speed,\s*\n\s*voiceId: String\(body\.voiceId \|\| ''\),\s*\n\s*audioFormat: String\(body\.audioFormat \|\| ''\),/);
+  assert.match(EXECUTION_SERVER_SOURCE, /url\.pathname === '\/api\/execution\/voice\/stt\/start'/);
+  assert.match(EXECUTION_SERVER_SOURCE, /url\.pathname === '\/api\/execution\/voice\/stt\/audio'/);
+  assert.match(EXECUTION_SERVER_SOURCE, /url\.pathname === '\/api\/execution\/voice\/stt\/stop'/);
+  assert.match(EXECUTION_SERVER_SOURCE, /if \(body\.seq !== undefined\) input\.seq = body\.seq;/);
+  assert.match(EXECUTION_SERVER_SOURCE, /function applyVoiceSttChunk\(entry, seq, bytes\)/);
+  assert.match(EXECUTION_SERVER_SOURCE, /const VOICE_STT_FINISH_WAIT_MS = 1500;/);
+  assert.match(EXECUTION_SERVER_SOURCE, /entry\.nextSeq <= finalSeq/);
+  assert.match(EXECUTION_SERVER_SOURCE, /if \(typeof body\.pcm16 === 'string' && body\.pcm16/);
+  assert.match(EXECUTION_SERVER_SOURCE, /const latest = typeof entry\.stream\?\.text === 'function' \? entry\.stream\.text\(\) : null;/);
+  assert.match(EXECUTION_SERVER_SOURCE, /voiceApi\.transcribeOpen\(\{language\}\)/);
+  assert.match(EXECUTION_SERVER_SOURCE, /if \(typeof voiceApi\.callStop === 'function'\) voiceApi\.callStop\(callId\);/);
+  const voiceSource = fs.readFileSync(path.join(repoRoot, 'control/execution-voice.js'), 'utf8');
+  assert.match(voiceSource, /function drainCallAudio\(call\)/);
+  assert.match(voiceSource, /if \(index < call\.audioNextSeq\) return \{ok: true, duplicate: true/);
+  assert.match(voiceSource, /function callConfigure\(callId, body = \{\}\)/);
+  assert.match(voiceSource, /const requestedVoiceId = String\(body\.voiceId \|\| ''\)\.trim\(\)\.slice\(0, 40\);/);
+  assert.match(voiceSource, /export const VOICE_MAX_AUDIO_CHUNK_BYTES = 256 \* 1024;/);
+  assert.match(voiceSource, /export const VOICE_DEFAULT_AUDIO_FORMAT = 'pcmu';/);
+  assert.match(voiceSource, /export function createStreamSttSession\(/);
+  assert.match(voiceSource, /case 'response\.cancelled':/);
+  assert.match(voiceSource, /audioFormat: call\.audioFormat/);
 });

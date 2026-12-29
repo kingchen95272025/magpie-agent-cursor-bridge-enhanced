@@ -15,7 +15,7 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'
 ]);
 export const EXECUTION_UI_MODES = Object.freeze(['agent', 'plan', 'debug', 'multitask', 'ask']);
 // 会话详情「对话密度」：精简只留单行摘要，平衡为默认折叠（可展开），详细全部展开。
@@ -203,6 +203,13 @@ function normalizeConversationModes(raw) {
   return out;
 }
 
+// 语音按钮显示开关：麦克风（Voice Input）与波形（Voice Chat）两个按钮各自独立，
+// 默认都不显示；缺省或非布尔值按 false 处理，未知字段丢弃。
+export function normalizeExecutionUiVoiceButtons(raw) {
+  const source = isPlainObject(raw) ? raw : {};
+  return {input: source.input === true, chat: source.chat === true};
+}
+
 // Validate + normalize one setting value. Throws an Error with statusCode 400
 // for unknown keys or malformed payloads; callers (migrate) may skip invalid
 // entries instead.
@@ -246,6 +253,8 @@ export function sanitizeExecutionUiSetting(key, value) {
       if (typeof value !== 'string' || !EXECUTION_UI_DENSITIES.includes(value)) throw invalid('对话密度取值无效');
       return value;
     }
+    case 'voiceButtons':
+      return normalizeExecutionUiVoiceButtons(value);
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }
