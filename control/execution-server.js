@@ -3485,6 +3485,41 @@ export function createExecutionServer({
         }
       }
 
+      if (req.method === 'POST' && url.pathname === '/api/execution/sessions/title') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        const title = typeof body.title === 'string' ? body.title.replace(/\s+/g, ' ').trim() : '';
+        if (title.length > 200) return sendJson(res, 400, {ok: false, error: '会话名称过长（最多 200 字符）'});
+        if (typeof control.setSessionTitle !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持同步会话名称到 Grok Build'});
+        }
+        try {
+          // capture: 首次远端改名时记录 Cursor 原标题，供以后“恢复默认”回写。
+          let previousTitle = '';
+          let captured = false;
+          if (body.capture === true && typeof control.sessionTitle === 'function') {
+            try {
+              const current = await control.sessionTitle({sessionId: conversation});
+              previousTitle = String(current?.title || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+              captured = true;
+            } catch { /* best effort: setSessionTitle below reports a real failure */ }
+          }
+          const result = await control.setSessionTitle({sessionId: conversation, title});
+          log(`execution session title ${title ? 'updated' : 'cleared'} conversation=${conversation}${title ? ` length=${title.length}` : ''}`);
+          return sendJson(res, 200, {ok: true, synced: true, title: String(result?.title ?? title), previousTitle, captured});
+        } catch (error) {
+          const message = String(error?.message || error);
+          const notFound = /not found/i.test(message);
+          return sendJson(res, notFound ? 404 : 502, {
+            ok: false,
+            code: notFound ? 'session_not_found' : 'agent_host_error',
+            error: `同步会话名称到 Grok Build 失败：${message}`
+          });
+        }
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/execution/sessions/delete') {
         let body;
         try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }

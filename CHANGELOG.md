@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.70（引擎 0.2.73 不变：远程控制页会话改名回写 Grok Build（Cursor））
+
+- **问题与根因**：远程控制页的长按重命名此前只把别名写入执行服务 UI 设置 `layout.sessionNames`（`execution-ui-settings.json`），仅覆盖远端页展示，没有任何写回 Grok Build（Cursor）的路径；Cursor 侧会话标题来自 Agent Host 会话目录（`ListSessions` / `meta.json` 的 `title`）与本地 `composerHeaders` 镜像，因此远端改名不会同步到桌面端。
+- **Agent Host 标题读写**（`control/agent-host.js`）：新增 `sessionTitle({sessionId})`（`ListSessions` 取当前 `title`）与 `setSessionTitle({sessionId, title})`（`SetSessionTitle` 写回）。清除标题时显式发送空串而非省略字段：实测 daemon 在 `title` 省略时只清 sidecar，内存 `live.title` 仍残留导致 `ListSessions` 继续返回旧标题；空串会同时清掉 `live.title` 与 sidecar，Cursor 桌面端对账后恢复正常标题。
+- **服务端接口**（`control/execution-server.js`）：新增 `POST /api/execution/sessions/title`（沿用现有鉴权）：校验会话 ID 与标题长度（≤200），`capture: true` 时先读取 Cursor 原标题并返回 `previousTitle` / `captured`（读取失败不阻断写回且 `captured: false`），会话不存在返回 `404 session_not_found`，daemon 异常 `502`，控制对象不支持 `501`。
+- **前端重命名流程**（`control/execution-ui.js` / `control/execution-ui-settings.js`）：`saveSessionRename` 改为异步调用回写接口，同步中禁用按钮并显示「同步中…」；成功提示「会话已重命名并同步到 Grok Build」，失败保留本地别名并提示「仅本页生效，未同步到 Grok Build：原因」。布局新增 `sessionOriginalTitles`（首次成功同步时记录 Cursor 原标题快照），清除别名时用快照回写恢复（空快照则清除标题），同步成功后删除快照；旧版本遗留的纯本地别名没有快照，直接清除不会触碰 Cursor 原标题，重新保存一次即可建立快照并同步。服务端与客户端布局规范化同步支持该字段（上限 500 条、标题 200 字）。
+- **验证**：全量 `node --test test/*.test.js` 716 项 686 通过 / 30 Windows 跳过 / 0 失败（`test/agent-host.test.js` 新增 `sessionTitle` / `setSessionTitle` 断言；`test/execution.test.js` 新增 `POST /api/execution/sessions/title` 鉴权/校验/capture/404/501 断言与布局规范化、前端源码断言）。真实 Agent Host 实测：临时会话经 HTTP 接口设置标题 → `ListSessions` / `meta.json` 更新 → 清除恢复为空；真实 Cursor 会话写入标题后当前标签页即时更新，`state.vscdb.composerHeaders` 随 WatchSessions 对账同步，还原后界面与数据库均恢复原值（临时测试会话已清理）；本机 `setup.command` 重装为工作区构建并重启执行服务与隧道，经公网隧道确认新 `execution-ui.js` 已包含回写接口调用。
+- 版本号升至 0.3.70（引擎 0.2.73 不变，引擎资产仍指向 v0.3.69）。
+
 ## 0.3.69（引擎 0.2.73：Windows 快捷入口目录打开修复、AskQuestion 异步完成动作支持）
 
 - **修复 Windows 控制台「快捷入口」目录点不开（issue #71 现象 B）**（`control/server.js`）：`run()` 原来写死 `windowsHide: true`；`/api/open` 在 Windows 用 `explorer.exe <target>` 打开目录时，libuv 的 `windowsHide` 会写入 `STARTUPINFO` 的 `wShowWindow = SW_HIDE`，explorer 作为 GUI 进程创建的文件夹窗口继承隐藏状态（窗口被创建但不可见）；explorer 退出码仍为 1 被 `/api/open` 当作成功，前端没有错误提示，表现出来就是「点击没反应」。`.log` 文件能打开是因为文件被交给默认程序（记事本自行显示），不受 explorer 的 STARTUPINFO 影响。`run()` 新增 `windowsHide` 选项（默认仍为 `true`，其余 PowerShell/探测调用保持隐藏控制台），`/api/open` 的 GUI opener 传 `windowsHide: false`。

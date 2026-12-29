@@ -1444,6 +1444,7 @@ test('execution UI settings store persists normalized values and migrates per ke
     expandedPinnedSessions: ['/p/a', '/p/a'],
     expandedSessionSubagents: ['main-1'],
     sessionNames: {s1: '  我的会话  ', s2: '   ', '': '无 ID', s3: '新'.repeat(160)},
+    sessionOriginalTitles: {s1: '  原标题  ', s2: '', s3: 42, '': '无 ID', s4: '标\n题'.repeat(60)},
     collapsedProjects: ['/p/a'],
     collapsedGroups: ['g1', 'missing']
   });
@@ -1456,6 +1457,11 @@ test('execution UI settings store persists normalized values and migrates per ke
   assert.deepEqual(layout.settings.layout.collapsedGroups, ['g1']);
   assert.deepEqual(layout.settings.layout.expandedSessionSubagents, ['main-1']);
   assert.deepEqual(layout.settings.layout.sessionNames, {s1: '我的会话', s3: '新'.repeat(100)});
+  assert.equal(layout.settings.layout.sessionOriginalTitles.s1, '原标题');
+  assert.equal(layout.settings.layout.sessionOriginalTitles.s2, '');
+  assert.equal(Object.hasOwn(layout.settings.layout.sessionOriginalTitles, 's3'), false);
+  assert.equal(layout.settings.layout.sessionOriginalTitles.s4, '标 题'.repeat(60).slice(0, 200));
+  assert.equal(Object.hasOwn(layout.settings.layout.sessionOriginalTitles, ''), false);
 
   for (const [key, value] of [
     ['sidebar', false],
@@ -2203,6 +2209,108 @@ test('execution server control endpoints drive Agent Host and merge pending ques
   assert.deepEqual(calls.filter((call) => call.kind === 'delete-sessions').at(-1).sessionIds, ['conv-extra']);
   const afterDelete = JSON.parse((await request(port, {path: '/api/execution/state', headers})).body);
   assert.equal(afterDelete.projects.flatMap((project) => project.sessions.map((session) => session.id)).includes('conv-extra'), false);
+});
+
+test('execution session title endpoint syncs renames and restores through Agent Host', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const calls = [];
+  let currentTitle = '模型生成的原标题';
+  let fail = '';
+  const control = {
+    sessionTitle: async ({sessionId}) => {
+      calls.push({kind: 'get-title', sessionId});
+      if (fail === 'get') throw new Error('lookup boom');
+      return {title: currentTitle};
+    },
+    setSessionTitle: async ({sessionId, title = ''}) => {
+      calls.push({kind: 'set-title', sessionId, title});
+      if (fail === 'set') throw new Error(`Agent host session not found: ${sessionId}`);
+      currentTitle = title;
+      return {title};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const unauthorized = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({conversation: 'conv-run', title: '新名字'})
+  });
+  assert.equal(unauthorized.status, 403);
+  const badId = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: '../bad', title: '新名字'})
+  });
+  assert.equal(badId.status, 400);
+  const tooLong = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: 'conv-run', title: '长'.repeat(201)})
+  });
+  assert.equal(tooLong.status, 400);
+
+  // 首次改名：capture 读取 Cursor 原标题并随响应返回。
+  const renamed = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: 'conv-run', title: '  新名字  ', capture: true})
+  });
+  assert.equal(renamed.status, 200);
+  const renamedBody = JSON.parse(renamed.body);
+  assert.equal(renamedBody.ok, true);
+  assert.equal(renamedBody.title, '新名字');
+  assert.equal(renamedBody.previousTitle, '模型生成的原标题');
+  assert.equal(renamedBody.captured, true);
+  assert.deepEqual(calls.filter((call) => call.kind === 'get-title'), [{kind: 'get-title', sessionId: 'conv-run'}]);
+  assert.deepEqual(calls.filter((call) => call.kind === 'set-title'), [{kind: 'set-title', sessionId: 'conv-run', title: '新名字'}]);
+
+  // 清除/恢复：标题为空时同样走 SetSessionTitle，控制层会省略 title 字段。
+  const cleared = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: 'conv-run', title: ''})
+  });
+  assert.equal(cleared.status, 200);
+  assert.equal(JSON.parse(cleared.body).title, '');
+  assert.deepEqual(calls.filter((call) => call.kind === 'set-title').at(-1), {kind: 'set-title', sessionId: 'conv-run', title: ''});
+  assert.equal(calls.filter((call) => call.kind === 'get-title').length, 1);
+
+  // capture 读取失败时不阻断改名，previousTitle 回退为空且 captured=false（前端不写快照）。
+  fail = 'get';
+  const captureFailed = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: 'conv-run', title: '另一个名字', capture: true})
+  });
+  assert.equal(captureFailed.status, 200);
+  const captureFailedBody = JSON.parse(captureFailed.body);
+  assert.equal(captureFailedBody.previousTitle, '');
+  assert.equal(captureFailedBody.captured, false);
+  fail = '';
+
+  // Agent Host 找不到会话：404 + 明确错误码，页面可降级为“仅本页生效”。
+  fail = 'set';
+  const missing = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: 'conv-missing', title: '新名字'})
+  });
+  assert.equal(missing.status, 404);
+  const missingBody = JSON.parse(missing.body);
+  assert.equal(missingBody.ok, false);
+  assert.equal(missingBody.code, 'session_not_found');
+  assert.match(missingBody.error, /同步会话名称到 Grok Build 失败/);
+  fail = '';
+
+  // 老控制对象没有标题方法时返回 501。
+  const saved = control.setSessionTitle;
+  delete control.setSessionTitle;
+  const unsupported = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: 'conv-run', title: '新名字'})
+  });
+  assert.equal(unsupported.status, 501);
+  control.setSessionTitle = saved;
 });
 
 test('bridge settings validate the execution port and reserved remote link', () => {
@@ -3051,6 +3159,9 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function saveSessionRename/);
   assert.match(script, /function sessionDisplayName/);
   assert.match(script, /sessionNames/);
+  assert.match(script, /sessionOriginalTitles/);
+  assert.match(script, /api\/execution\/sessions\/title/);
+  assert.match(script, /同步到 Grok Build/);
   assert.match(script, /function applyNewSessionModelParams/);
   assert.match(script, /function applyComposerModel/);
   assert.match(script, /function updateComposerUsage/);

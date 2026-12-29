@@ -1549,6 +1549,32 @@ export function createAgentHostControl({
     return {results: ids.map((sessionId) => ({sessionId, error: byId.get(sessionId) || ''}))};
   }
 
+  // 会话标题读写走 Agent Host 的同一对通道：ListSessions 返回当前 title，
+  // SetSessionTitle 设置/清除标题。清除时显式发送空串而不是省略字段：daemon
+  // 在 title 省略时只清 sidecar，内存里 live.title 仍残留，ListSessions 会继续
+  // 返回旧标题；空串会同时清掉 live.title 与 sidecar 的 title。Cursor 自己在
+  // 界面里重命名也是调用 SetSessionTitle，daemon 随后通过 WatchSessions 推送
+  // 给 IDE 并对账回 composerHeaders。
+  async function sessionTitle({sessionId}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    if (!id) throw new Error('会话 ID 无效');
+    const listed = await rpcCall(sock, 'ListSessions', {allWorkspaces: true, sessionId: id}, {timeoutMs: 8000});
+    const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+    const session = sessions.find((item) => textOf(item?.sessionId) === id) || null;
+    if (!session) throw new Error(`Agent host session not found: ${id}`);
+    return {title: textOf(session.title).trim()};
+  }
+
+  async function setSessionTitle({sessionId, title = ''}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    if (!id) throw new Error('会话 ID 无效');
+    const next = textOf(title).trim();
+    await rpcCall(sock, 'SetSessionTitle', {sessionId: id, title: next}, {timeoutMs: 12000});
+    return {title: next};
+  }
+
   async function interruptTurn({sessionId, turnId = ''}) {
     const sock = requireSocket();
     let activeTurnId = textOf(turnId).trim();
@@ -1888,6 +1914,8 @@ export function createAgentHostControl({
     reorderQueuedTurns,
     sendQueuedTurnNow,
     deleteSessions,
+    sessionTitle,
+    setSessionTitle,
     interruptTurn,
     respondAskQuestion,
     respondExecApproval,

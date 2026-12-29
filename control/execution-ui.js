@@ -1073,6 +1073,7 @@
       sideSig: ''
     },
     sessionRename: null,
+    sessionRenameSaving: false,
     attachments: new Map(),
     imageViewer: null,
     error: '',
@@ -3537,7 +3538,7 @@
     return Boolean(layout && (
       layout.groups?.length || Object.keys(layout.assignments || {}).length || layout.pinned?.length
       || Object.keys(layout.orders || {}).length || Object.keys(layout.pinnedSessions || {}).length
-      || Object.keys(layout.sessionNames || {}).length
+      || Object.keys(layout.sessionNames || {}).length || Object.keys(layout.sessionOriginalTitles || {}).length
       || layout.expandedPinnedSessions?.length || layout.expandedSessionSubagents?.length
       || layout.collapsedProjects?.length || layout.collapsedGroups?.length
     ));
@@ -7293,7 +7294,7 @@ ${session.projectName}` : ''}`;
   const PROJECT_LAYOUT_STORAGE = 'bridge-execution-project-layout';
 
   function defaultProjectLayout() {
-    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, sessionNames: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: []};
+    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, sessionNames: {}, sessionOriginalTitles: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: []};
   }
 
   function sessionDisplayName(conversationId, fallback = '') {
@@ -7350,6 +7351,16 @@ ${session.projectName}` : ''}`;
           const label = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 100);
           if (!cleanId || !label) continue;
           layout.sessionNames[cleanId] = label;
+          count += 1;
+        }
+      }
+      if (raw.sessionOriginalTitles && typeof raw.sessionOriginalTitles === 'object' && !Array.isArray(raw.sessionOriginalTitles)) {
+        let count = 0;
+        for (const [id, title] of Object.entries(raw.sessionOriginalTitles)) {
+          if (count >= 500) break;
+          const cleanId = String(id || '').trim().slice(0, 200);
+          if (!cleanId || typeof title !== 'string') continue;
+          layout.sessionOriginalTitles[cleanId] = title.replace(/\s+/g, ' ').trim().slice(0, 200);
           count += 1;
         }
       }
@@ -8301,13 +8312,23 @@ ${session.projectName}` : ''}`;
     const original = String(originalTitle || '');
     const alias = state.projectLayout?.sessionNames?.[conversationId] || '';
     state.sessionRename = {id: conversationId, originalTitle: original};
+    state.sessionRenameSaving = false;
     const input = $('sessionRenameInput');
     if (input) input.value = alias || original || '';
+    const saveBtn = $('sessionRenameSave');
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '保存';
+    }
+    const cancelBtn = $('sessionRenameCancel');
+    if (cancelBtn) cancelBtn.disabled = false;
+    const closeBtn = $('sessionRenameClose');
+    if (closeBtn) closeBtn.disabled = false;
     const hint = $('sessionRenameHint');
     if (hint) {
       hint.textContent = alias
-        ? `当前为自定义名称；留空或改回原标题并保存可恢复：${original || '（无标题）'}`
-        : '正在使用默认标题；输入新名称保存即可重命名，留空保存恢复默认';
+        ? `当前为自定义名称，保存后会同步到 Grok Build（Cursor）；留空或改回原标题并保存可恢复：${original || '（无标题）'}`
+        : '正在使用默认标题；输入新名称保存后会同步到 Grok Build（Cursor），留空保存恢复默认';
     }
     modal.hidden = false;
     trackOverlayOpen('sessionRenameModal', closeSessionRename);
@@ -8317,6 +8338,7 @@ ${session.projectName}` : ''}`;
   }
 
   function closeSessionRename() {
+    if (state.sessionRenameSaving) return;
     const modal = $('sessionRenameModal');
     if (!modal || modal.hidden) return;
     modal.hidden = true;
@@ -8324,21 +8346,69 @@ ${session.projectName}` : ''}`;
     trackOverlayClosed('sessionRenameModal');
   }
 
-  function saveSessionRename() {
+  async function saveSessionRename() {
     const target = state.sessionRename;
-    if (!target) return;
+    if (!target || state.sessionRenameSaving) return;
     const input = $('sessionRenameInput');
     const raw = String(input?.value || '').replace(/\s+/g, ' ').trim().slice(0, 100);
     const original = String(target.originalTitle || '').replace(/\s+/g, ' ').trim();
     const alias = raw && raw !== original ? raw : '';
-    if (!state.projectLayout) state.projectLayout = defaultProjectLayout();
-    if (!state.projectLayout.sessionNames || typeof state.projectLayout.sessionNames !== 'object') {
-      state.projectLayout.sessionNames = {};
-    }
-    if (alias) state.projectLayout.sessionNames[target.id] = alias;
-    else delete state.projectLayout.sessionNames[target.id];
     const id = target.id;
-    closeSessionRename();
+    const layout = state.projectLayout || defaultProjectLayout();
+    if (!layout.sessionNames || typeof layout.sessionNames !== 'object') layout.sessionNames = {};
+    if (!layout.sessionOriginalTitles || typeof layout.sessionOriginalTitles !== 'object') layout.sessionOriginalTitles = {};
+    const previousAlias = layout.sessionNames[id] || '';
+    const hasOriginalTitle = Object.hasOwn(layout.sessionOriginalTitles, id);
+    const originalTitle = hasOriginalTitle ? String(layout.sessionOriginalTitles[id] || '') : '';
+
+    // 写回策略：
+    //  - 输入新名称：通过 Agent Host SetSessionTitle 同步到 Grok Build（Cursor）；
+    //    首次同步用 capture 记录 Cursor 原标题，供之后清除别名时恢复。
+    //  - 清除别名：只有此前成功同步过（留有原标题快照）才回写恢复；
+    //    旧版本留下的纯本地别名不触碰 Cursor，避免误清其原有标题。
+    let sync = null;
+    if (alias) sync = {title: alias, capture: !hasOriginalTitle, restoring: false};
+    else if (previousAlias && hasOriginalTitle) sync = {title: originalTitle, capture: false, restoring: true};
+
+    const saveBtn = $('sessionRenameSave');
+    const cancelBtn = $('sessionRenameCancel');
+    const closeBtn = $('sessionRenameClose');
+    let syncError = null;
+    let result = null;
+    if (sync) {
+      state.sessionRenameSaving = true;
+      if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '同步中…'; }
+      if (cancelBtn) cancelBtn.disabled = true;
+      if (closeBtn) closeBtn.disabled = true;
+      try {
+        result = await apiJson('api/execution/sessions/title', {
+          method: 'POST',
+          body: {conversation: id, title: sync.title, capture: Boolean(sync.capture)}
+        });
+      } catch (error) {
+        syncError = error;
+      } finally {
+        state.sessionRenameSaving = false;
+        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = '保存'; }
+        if (cancelBtn) cancelBtn.disabled = false;
+        if (closeBtn) closeBtn.disabled = false;
+      }
+    }
+
+    if (alias) layout.sessionNames[id] = alias;
+    else delete layout.sessionNames[id];
+    if (sync && !syncError) {
+      if (sync.capture) {
+        // 读取原标题失败时不写快照：留待下次保存重试，避免之后“恢复默认”误清标题。
+        if (result?.captured === true) {
+          layout.sessionOriginalTitles[id] = String(result?.previousTitle || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+        }
+      } else if (sync.restoring) {
+        delete layout.sessionOriginalTitles[id];
+      }
+    }
+    state.projectLayout = layout;
+    if (state.sessionRename === target) closeSessionRename();
     saveProjectLayout();
     state.sessionListVersion += 1;
     state.sessionsKey = '';
@@ -8351,6 +8421,17 @@ ${session.projectName}` : ''}`;
         renderCrumb(state.data);
         renderSummary(state.data.trace);
       }
+    }
+    if (syncError) {
+      const message = String(syncError?.message || syncError);
+      setComposerNote(alias
+        ? `会话已重命名（仅本页生效，未同步到 Grok Build：${message}）`
+        : `已恢复默认会话名称（仅本页生效，未同步到 Grok Build：${message}）`, 'error');
+      return;
+    }
+    if (sync) {
+      setComposerNote(alias ? '会话已重命名并同步到 Grok Build' : '已恢复默认会话名称并同步到 Grok Build');
+      return;
     }
     setComposerNote(alias ? '会话已重命名' : '已恢复默认会话名称');
   }

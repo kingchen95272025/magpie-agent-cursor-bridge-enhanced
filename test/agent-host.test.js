@@ -209,12 +209,14 @@ test('agent host control creates sessions, sends modes/attachments, interrupts a
     ListSessions: ({stream}) => respondJson(stream, {
       sessions: [{
         sessionId: 's2',
+        title: '旧标题',
         status: 'AGENT_HOST_SESSION_STATUS_RUNNING',
         runningTurnId: 'turn-9',
         requestedModel: {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]}
       }]
     }),
     InterruptTurn: ({stream}) => respondJson(stream, {interrupted: true}),
+    SetSessionTitle: ({stream}) => respondJson(stream, {}),
     RespondToInteraction: ({stream}) => respondJson(stream, {status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED'}),
     ListQueuedTurns: ({stream}) => respondJson(stream, {
       turns: [{
@@ -362,6 +364,15 @@ test('agent host control creates sessions, sends modes/attachments, interrupts a
   const deleted = await control.deleteSessions({sessionIds: ['s2', 'bad', 's2']});
   assert.deepEqual(deleted.results, [{sessionId: 's2', error: ''}, {sessionId: 'bad', error: 'boom'}]);
   assert.deepEqual(daemon.calls.filter((call) => call.method === 'DeleteSessions').at(-1).body, {sessionIds: ['s2', 'bad']});
+
+  // 会话标题：读 ListSessions 的 title；设置/清除都走 SetSessionTitle，清除显式发空串。
+  assert.deepEqual(await control.sessionTitle({sessionId: 's2'}), {title: '旧标题'});
+  await assert.rejects(() => control.sessionTitle({sessionId: 'missing'}), /Agent host session not found: missing/);
+  assert.deepEqual(await control.setSessionTitle({sessionId: 's2', title: '  新标题  '}), {title: '新标题'});
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'SetSessionTitle').at(-1).body, {sessionId: 's2', title: '新标题'});
+  assert.deepEqual(await control.setSessionTitle({sessionId: 's2', title: '   '}), {title: ''});
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'SetSessionTitle').at(-1).body, {sessionId: 's2', title: ''});
+  await assert.rejects(() => control.setSessionTitle({sessionId: '  ', title: 'x'}), /会话 ID 无效/);
 });
 
 test('agent host interactions watcher parses pending AskQuestion snapshots', {skip: SKIP}, async (t) => {

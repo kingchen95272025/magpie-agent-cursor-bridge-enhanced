@@ -78,6 +78,7 @@ export function normalizeExecutionUiLayout(raw) {
     orders: {},
     pinnedSessions: {},
     sessionNames: {},
+    sessionOriginalTitles: {},
     expandedPinnedSessions: [],
     expandedSessionSubagents: [],
     collapsedProjects: [],
@@ -143,6 +144,18 @@ export function normalizeExecutionUiLayout(raw) {
       const label = cleanText(name, 100);
       if (!cleanId || !label) continue;
       layout.sessionNames[cleanId] = label;
+      count += 1;
+    }
+  }
+  // Cursor 侧的原始会话标题快照（首次从远端改名时记录）：清除远端别名时
+  // 用它回写，恢复 Cursor 原本的标题。允许空串，表示当时 Cursor 没有自定义标题。
+  if (isPlainObject(raw.sessionOriginalTitles)) {
+    let count = 0;
+    for (const [id, title] of Object.entries(raw.sessionOriginalTitles)) {
+      if (count >= 500) break;
+      const cleanId = String(id || '').trim().slice(0, 200);
+      if (!cleanId || typeof title !== 'string') continue;
+      layout.sessionOriginalTitles[cleanId] = title.replace(/\s+/g, ' ').trim().slice(0, 200);
       count += 1;
     }
   }
