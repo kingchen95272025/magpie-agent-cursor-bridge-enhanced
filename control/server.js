@@ -325,11 +325,13 @@ async function waitForInstallJob(p, {pollMs = 600} = {}) {
   }
 }
 
-function run(command, args, {timeout = 15000, env} = {}) {
+function run(command, args, {timeout = 15000, env, windowsHide = true} = {}) {
   return new Promise((resolve) => {
     // windowsHide is a no-op off Windows; there it keeps the PowerShell pid
-    // probe from flashing a console window on every status poll.
-    execFile(command, args, {encoding: 'utf8', timeout, maxBuffer: 2 * 1024 * 1024, windowsHide: true, ...(env ? {env} : {})}, (error, stdout, stderr) => {
+    // probe from flashing a console window on every status poll. GUI openers
+    // (explorer.exe) must opt out: libuv maps windowsHide to SW_HIDE in
+    // STARTUPINFO, which hides the folder window explorer creates (#71).
+    execFile(command, args, {encoding: 'utf8', timeout, maxBuffer: 2 * 1024 * 1024, windowsHide, ...(env ? {env} : {})}, (error, stdout, stderr) => {
       resolve({
         ok: !error,
         code: typeof error?.code === 'number' ? error.code : (error ? null : 0),
@@ -3728,7 +3730,10 @@ export function createControlServer({
           try { fs.mkdirSync(target, {recursive: true, mode: 0o700}); } catch { /* report the real path below */ }
         }
         if (!external && !fs.existsSync(target)) return sendJson(res, 404, {ok: false, error: `路径不存在：${target}`});
-        const result = await run(opener.command, opener.args, {timeout: 10000});
+        // explorer.exe creates its folder window with the STARTUPINFO show
+        // state; windowsHide would make it SW_HIDE and the window invisible
+        // (#71). The GUI opener must not inherit the hidden console flag.
+        const result = await run(opener.command, opener.args, {timeout: 10000, windowsHide: false});
         // explorer.exe exits 1 even when it opened the folder.
         const opened = result.ok || (platform.IS_WIN && result.code === 1);
         return sendJson(res, opened ? 200 : 500, opened ? {ok: true} : {ok: false, error: result.error || '打开失败'});

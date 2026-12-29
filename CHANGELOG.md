@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.69（引擎 0.2.73：Windows 快捷入口目录打开修复、AskQuestion 异步完成动作支持）
+
+- **修复 Windows 控制台「快捷入口」目录点不开（issue #71 现象 B）**（`control/server.js`）：`run()` 原来写死 `windowsHide: true`；`/api/open` 在 Windows 用 `explorer.exe <target>` 打开目录时，libuv 的 `windowsHide` 会写入 `STARTUPINFO` 的 `wShowWindow = SW_HIDE`，explorer 作为 GUI 进程创建的文件夹窗口继承隐藏状态（窗口被创建但不可见）；explorer 退出码仍为 1 被 `/api/open` 当作成功，前端没有错误提示，表现出来就是「点击没反应」。`.log` 文件能打开是因为文件被交给默认程序（记事本自行显示），不受 explorer 的 STARTUPINFO 影响。`run()` 新增 `windowsHide` 选项（默认仍为 `true`，其余 PowerShell/探测调用保持隐藏控制台），`/api/open` 的 GUI opener 传 `windowsHide: false`。
+- **引擎 0.2.73：支持 Cursor 异步提问完成动作 `AsyncAskQuestionCompletionAction`（issue #71 现象 A）**：模型发起 AskQuestion 挂起等待用户选择时，Cursor 3.36 在「回答后 30 秒未收到 completion echo 重投」「会话加载/重开时重放已提交或已取消的问卷」「无 live 交互时补交答案或取消」等场景发送 `AsyncAskQuestionCompletionAction`（按 `original_tool_call_id` 携带 `AskQuestionResult`）。旧引擎把该动作归为 unsupported：RunRequest 路径返回 `unsupported Cursor RunRequest action: AsyncAskQuestionCompletionAction`（客户端重试失败后重建会话，本轮已流式输出的思考与工具上下文丢失）；活跃流 ConversationAction 路径只 warn 忽略（`ignoring unsupported runtime ConversationAction`），用户答案不会进入模型上下文。新引擎在活跃流按 `original_tool_call_id` 结算 pending AskQuestion 交互（与 `AskQuestionInteractionResponse` 走同一结果通道，重复/未知调用幂等忽略），在 RunRequest 路径按 Resume 续跑并把答案/取消结果注入 pending 工具轮（优先于 store 中旧的 interrupted 结算 head）。
+- **验证**：引擎 `cargo test --locked -p cursor-server` 549 passed / 0 failed / 7 ignored（新增 `server/tests/ask_question_completion.rs` 3 项：活跃流异步完成结算并继续模型调用、RunRequest 携带答案续跑且无 interrupted 兜底、rejected 原因进入模型历史）；插件 `node --test test/*.test.js` 715 项 685 通过 / 30 Windows 跳过 / 0 失败（新增 `quick entry folder opens without windowsHide` 静态断言）；本机 0.3.68 + 引擎 0.2.72 真机复测：Agent Host 触发 AskQuestion 挂起约 12 分钟（引擎每 30s 日志 `tool round still waiting for client tool results`，无超时），`RespondToInteraction` 回答后同一 run `tool result committed` → `model context prepared provider_call_index=1` → `Run ended outcome=Completed`，上下文正常续跑。
+- 版本号升至 0.3.69（引擎 0.2.73，引擎资产指向本次 Release）。
+
 ## 0.3.68（引擎 0.2.72 不变：修复移动端新建会话首次点击无反应）
 
 - **修复移动端「新建会话」首次无反馈、第二次才成功**（`control/execution-ui.js`）：`startNewSessionDraft` 在 `state.pane !== 'detail'` 分支只更新状态与 history，漏调 `applyPane()`；移动端 CSS 以 `.cx-app[data-pane="list"] .cx-main { display: none; }` 隐藏主区，导致从列表页首次进入草稿态时 `data-pane` 仍为 `list`、弹窗已关闭而草稿输入栏被隐藏（没有任何反馈、也没进入会话页面）；第二次因 `state.pane` 已是 `detail` 走 else 分支补上 `applyPane()` 才成功。现改为条件分支后统一调用 `applyPane()`，与 `selectConversation` / `openPendingConversation` 对齐。

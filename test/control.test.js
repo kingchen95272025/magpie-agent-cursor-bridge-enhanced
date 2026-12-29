@@ -2103,3 +2103,14 @@ test('console database, diagnostics and capacity controls are wired', () => {
   assert.match(ui, /function renderOccupancy\(\)/);
   assert.match(ui, /dbOccupancy = data\.occupancy/);
 });
+
+test('quick entry folder opens without windowsHide so explorer shows its window (issue #71)', () => {
+  const source = fs.readFileSync(path.join(repoRoot, 'control/server.js'), 'utf8');
+  // Windows explorer is a GUI process: libuv maps windowsHide to SW_HIDE in
+  // STARTUPINFO, so the folder window explorer creates stays invisible while
+  // the exit code still reads as success. run() must expose the flag and
+  // /api/open must pass windowsHide: false for GUI openers.
+  assert.match(source, /function run\(command, args, \{timeout = 15000, env, windowsHide = true\} = \{\}\)/);
+  assert.match(source, /maxBuffer: 2 \* 1024 \* 1024, windowsHide, /);
+  assert.match(source, /run\(opener\.command, opener\.args, \{timeout: 10000, windowsHide: false\}\)/);
+});
