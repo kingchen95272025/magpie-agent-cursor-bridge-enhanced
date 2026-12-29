@@ -341,7 +341,6 @@ body.cx-project-dragging, body.cx-project-dragging * { cursor: grabbing !importa
 
 .cx-scroll { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 .cx-stream { max-width: 940px; margin: 0 auto; padding: 4px 6px 24px; display: flex; flex-direction: column; gap: 10px; }
-.cx-foot { flex-shrink: 0; display: flex; justify-content: center; gap: 4px 14px; flex-wrap: wrap; padding: 8px 16px 2px; border-top: 0; font-size: 10px; color: var(--muted-2); text-align: center; }
 
 /* ---------- 会话摘要（Bento 概览卡） ---------- */
 .cx-summary { display: flex; flex-direction: column; gap: 10px; padding: 15px 18px; background: var(--cx-card); border: 1px solid var(--line); border-radius: 20px; box-shadow: var(--sh-card); }
@@ -1637,7 +1636,6 @@ body.cx-fullscreen-open { overflow: hidden; }
     box-shadow: var(--sh-pop);
   }
   html[data-compact="1"] .cx-app[data-compact-sidebar="shown"] .cx-close-list { display: inline-flex; }
-  html[data-compact="1"] .cx-foot { display: none; }
   /* 紧凑 + 极窄有效宽度（窄窗口叠加高缩放）：浮层侧栏整体纵向滚动，避免头部占满后看不到项目与会话 */
   html[data-compact="1"][data-zoom-tight="1"] .cx-app[data-compact-sidebar="shown"] .cx-sidebar { overflow-y: auto; }
   html[data-compact="1"][data-zoom-tight="1"] .cx-app[data-compact-sidebar="shown"] .cx-session-list { flex: none; overflow: visible; }

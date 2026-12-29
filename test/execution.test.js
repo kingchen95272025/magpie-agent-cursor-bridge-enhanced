@@ -2586,7 +2586,9 @@ test('console keeps an execution entry and settings card while the page stays st
 
   const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
   assert.match(page, /<title>远程控制 · Grok Build（Cursor）· Magpie Bridge<\/title>/);
-  assert.match(page, /链接与二维码自动携带连接密钥/);
+  // 底部安全提示语已移除（用户要求）
+  assert.doesNotMatch(page, /链接与二维码自动携带连接密钥/);
+  assert.doesNotMatch(page, /class="cx-foot"/);
   assert.match(page, /id="accessGate"/);
   assert.match(page, /id="accessGateForm"/);
   assert.doesNotMatch(page, /Beta 测试版：本期仅实现局域网远程控制/);
