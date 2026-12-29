@@ -2775,7 +2775,7 @@ test('console keeps an execution entry and settings card while the page stays st
   const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   assert.equal(manifest.scripts.execution, 'node control/execution-server.js');
 
-  const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const page = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(page, /<title>远程控制 · Grok Build（Cursor）· Magpie Bridge<\/title>/);
   // 底部安全提示语已移除（用户要求）
   assert.doesNotMatch(page, /链接与二维码自动携带连接密钥/);
@@ -2878,7 +2878,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function latestTodoCall/);
   assert.match(script, /function renderTodoDock/);
   assert.match(script, /renderTodoDock\(\);/);
-  const executionCss = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const executionCss = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(executionCss, /\.cx-todo-dock \{/);
   assert.match(executionCss, /\.cx-composer\[data-collapsed="1"\] \.cx-todo-dock \{ display: none; \}/);
   // 子代理卡片「任务详情」默认折叠：详细档下也不自动展开，点击才展开
@@ -3154,7 +3154,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /state\.jumpPosition = \{left: Math\.round\(rect\.left\), top: Math\.round\(rect\.top\)\};/);
   assert.match(script, /const jumpBottom = Math\.ceil\(window\.innerHeight - top \+ 10\);/);
   assert.match(script, /Math\.floor\(composerTop - height - 10\)/);
-  const executionCssForJump = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const executionCssForJump = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
   // 跳转按钮尺寸不再随缩放档位变化（反向 zoom 已固定视觉 38/40px）
   assert.doesNotMatch(executionCssForJump, /data-zoom-tight="1"\] \.cx-jump \{/);
   assert.doesNotMatch(executionCssForJump, /data-zoom-ultra="1"\] \.cx-jump \{/);
@@ -3884,9 +3884,9 @@ test('voice search finds message hits by scope, date window and id', {skip: SKIP
 });
 
 test('session history quick switcher and single-line composer placeholder are wired', () => {
-  const pageHtml = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
-  const styleSheet = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
-  const scriptSource = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const pageHtml = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8').replace(/\r\n/g, '\n');
+  const styleSheet = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
+  const scriptSource = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
   const historyOpen = pageHtml.indexOf('id="sessionHistoryOpen"');
   assert.ok(historyOpen > 0, 'history session button exists in the top bar');
   assert.ok(historyOpen > pageHtml.indexOf('id="composerVoiceChat"'), 'history button sits rightmost after the voice button');
@@ -3969,9 +3969,9 @@ test('session history quick switcher and single-line composer placeholder are wi
 });
 
 test('voice call grok-build parity: waveform, config menu, records and audio pipeline fixes are wired', () => {
-  const pageHtml = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
-  const styleSheet = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
-  const scriptSource = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const pageHtml = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8').replace(/\r\n/g, '\n');
+  const styleSheet = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
+  const scriptSource = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
   // 通话条：计时 / 波形 / 图标按钮 / 全屏与半屏 / 配置菜单 / 记录弹窗
   assert.match(pageHtml, /id="voiceCallTime"/);
   assert.match(pageHtml, /id="voiceCallWave"/);
@@ -4087,7 +4087,7 @@ test('voice call grok-build parity: waveform, config menu, records and audio pip
   assert.match(EXECUTION_SERVER_SOURCE, /const latest = typeof entry\.stream\?\.text === 'function' \? entry\.stream\.text\(\) : null;/);
   assert.match(EXECUTION_SERVER_SOURCE, /voiceApi\.transcribeOpen\(\{language\}\)/);
   assert.match(EXECUTION_SERVER_SOURCE, /if \(typeof voiceApi\.callStop === 'function'\) voiceApi\.callStop\(callId\);/);
-  const voiceSource = fs.readFileSync(path.join(repoRoot, 'control/execution-voice.js'), 'utf8');
+  const voiceSource = fs.readFileSync(path.join(repoRoot, 'control/execution-voice.js'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(voiceSource, /function drainCallAudio\(call\)/);
   assert.match(voiceSource, /if \(index < call\.audioNextSeq\) return \{ok: true, duplicate: true/);
   assert.match(voiceSource, /function callConfigure\(callId, body = \{\}\)/);

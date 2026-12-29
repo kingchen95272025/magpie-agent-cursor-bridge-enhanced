@@ -10,7 +10,7 @@
 - **历史会话整页与返回恢复**：顶栏最右新增时钟图标（`#sessionHistoryOpen`）打开整页历史会话（`#sessionHistoryPage`，对齐工作区/git 管理布局：标题与总数、搜索、刷新、按置顶 → 运行中 → 最近更新排序，行内标题/项目/时间/状态/置顶标签）；每页 20 条、搜索模式 100 条/页并边搜边补全（最多 600）、`#sessionHistoryBody` 滑到底加载下一页；服务端 `/api/execution/sessions` 按项目缓存 30s（`sessionsMemo`，`fresh=1` 绕过、新建/改名/删除清缓存），前端 `state.sessionHistory.cache` 按项目缓存（再次打开零请求秒开，>15s 后台静默刷新，刷新保留旧列表并替换第一页）；移动端从历史页点进会话后详情页返回/系统返回回到历史页并保留搜索词、高亮与滚动位置，历史页再返回回到进入前（首页或原会话）；从详情页打开历史页选会话返回历史页后再返回回原会话。
 - **远程控制页体验与视觉优化**：首页启动页（logo + 欢迎语）与首页工作目录快速切换（chip + 搜索/绝对路径浮层）；设置弹窗重设计（统一中性色/细分隔线、抽屉开关动画、居中轻提示替代底部提示行、语音开关与语音记录入口）；工作区/git 管理/文件查看器/全屏输入/顶栏统一底色 `var(--cx-bg)` 去分割线（全屏沉浸感）、文件查看器灰底白卡、manifest 主题/背景 `#F5F5F5`；移动端侧栏 `#sessionList` 恢复纵向滚动；输入框占位符放大时单行省略不裁切（移动端「输入消息…」）；语音按钮与发送按钮间距、顶栏图标尺寸统一。
 - **验证**：`node --test test/*.test.js` 747 项 717 通过 / 30 Windows 跳过 / 0 失败（新增 `test/execution-voice.test.js` 27 项，`test/execution.test.js` 增补语音/历史会话/返回恢复断言）；ego-browser 移动端 390×844 真机端到端（真实中文 WAV 注入 + 受托点击）：全屏默认/切半屏/系统返回收起、配置菜单位置、点波形打断、Standard 8k 与 High 24k 通话、语音对话末段语音→首音频 1.31s（模拟 700ms RTT 1.58s）、音频排程 0 间隙、语音输入停止→最终 0.47s（模拟 700ms RTT 1.26–1.29s）与实时中间文本预览；引擎 `cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server` 全绿（576 passed / 0 failed / 7 ignored）；五平台引擎由 `engine-0.2.74` 重建，darwin-arm64 先行验证后其余四平台 Docker 构建。
-- 其他修复：`lib/settings.js` 隔离损坏的设置 journal 时备份文件名增加唯一后缀，避免同一毫秒内二次隔离覆盖前一份诊断备份（Linux CI 偶发断言）。
+- 其他修复：`lib/settings.js` 隔离损坏的设置 journal 时备份文件名增加唯一后缀，避免同一毫秒内二次隔离覆盖前一份诊断备份（Linux CI 偶发断言）；静态断言测试读取 HTML/CSS/JS 统一归一化 CRLF 换行（Windows CI）。
 - 版本号升至 0.3.71（引擎 0.2.74，五平台引擎资产随 v0.3.71 发布）。
 
 ## 0.3.70（引擎 0.2.73 不变：远程控制页会话改名回写 Grok Build（Cursor））
