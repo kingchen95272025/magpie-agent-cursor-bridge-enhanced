@@ -340,51 +340,40 @@ footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center
           <span class="m-logo" aria-hidden="true">M</span>
           <div><strong>Magpie</strong><span class="m-tag">Your plans. Your data. Any agent.</span></div>
         </div>
-        <p>Magpie 是一款<strong>开源的本地 AI Agent 枢纽</strong>：把你已经在付费的各种套餐与额度（Claude、ChatGPT、Copilot、GLM Coding Plan、Kimi Code、Qoder、WorkBuddy 等，既包括 API Key 也包括<strong>个人订阅的反向代理</strong>）汇入本机的一个统一网关，在 Claude Code、Codex、Claude Desktop、Grok Build（Cursor）以及任何 agent 中使用——一个用完，自动换下一个。</p>
+        <p>开源的<strong>本地 AI Agent 枢纽</strong>：把已付费的套餐与额度（Claude、ChatGPT、Copilot、GLM Coding Plan、Kimi Code、Qoder、WorkBuddy 等，含 API Key 与<strong>个人订阅反代</strong>）汇入本机统一网关，在 Claude Code、Codex、Grok Build（Cursor）等任意 agent 中复用——一个用完，自动换下一个。</p>
         <ul>
-          <li><strong>套餐池化 + 自动接管</strong>：额度耗尽、触发限流或配额重置时自动切换到下一个渠道（reset-aware / failover）</li>
-          <li><strong>个人订阅反代</strong>：内置多种「个人订阅」渠道的反向代理预设——例如 <strong>Qoder</strong>、<strong>WorkBuddy</strong>、CodeBuddy、GLM Coding Plan、Kimi Code 等：用你已登录的个人订阅凭据经本机网关转成标准接口，任意 agent 直接使用</li>
-          <li><strong>一个网关适配所有 API</strong>：本机网关统一各供应商协议；每个 agent 可以指定自己的模型</li>
-          <li><strong>记忆 / 技能 / MCP 跨 agent 复用</strong>：换 agent 不用从头开始</li>
-          <li><strong>密钥更安全</strong>：密钥对 agent 以占位符形式暴露；按 agent 统计用量</li>
-          <li><strong>原生小工具</strong>：桌面应用 + TUI + CLI，内置 Agents 页面、插件市场（Discover / Plugins）</li>
+          <li><strong>池化与自动接管</strong>：多账号 / 多 Key 池化，额度耗尽、限流或配额重置时自动 failover（reset-aware）</li>
+          <li><strong>个人订阅反代</strong>：内置 <strong>Qoder</strong>、<strong>WorkBuddy</strong>、CodeBuddy、GLM Coding Plan、Kimi Code 等个人订阅的反代预设，登录态经本机网关转成标准接口</li>
+          <li><strong>统一网关</strong>：一个本地网关适配各家 API，每个 agent 可指定自己的模型；记忆 / 技能 / MCP 跨 agent 复用</li>
         </ul>
       </div>
       <div class="card m-side">
         <h3>获取 Magpie</h3>
-        <p>官网提供 macOS / Windows / Linux 安装包与文档。安装 Magpie 后，在 <strong>Magpie → Plugins</strong> 添加本插件，在 <strong>Magpie → Agents</strong> 分配模型即可。</p>
+        <p>安装后在 <strong>Magpie → Plugins</strong> 添加本插件，在 <strong>Magpie → Agents</strong> 分配模型即可。</p>
         <div class="m-links">
           <a class="btn btn-primary" href="https://usemagpie.ai/zh/" target="_blank" rel="noopener">Magpie 官网 usemagpie.ai →</a>
-          <a class="btn btn-ghost" href="https://github.com/yetone/magpie" target="_blank" rel="noopener">GitHub：yetone/magpie</a>
-          <a class="btn btn-ghost" href="https://github.com/yetone/magpie-releases/releases/latest" target="_blank" rel="noopener">下载安装包</a>
+          <a class="btn btn-ghost" href="https://github.com/yetone/magpie" target="_blank" rel="noopener">GitHub</a>
+          <a class="btn btn-ghost" href="https://github.com/yetone/magpie-releases/releases/latest" target="_blank" rel="noopener">下载</a>
         </div>
         <p style="font-size:12px;color:var(--muted)">Magpie 由 yetone 开发并开源；本桥接是社区增强版插件，与 Magpie 官方无关。</p>
       </div>
     </div>
 
-    <h2 style="margin-top:36px" id="magpie-vs-ccswitch">Magpie 和 cc-switch 有什么区别？</h2>
-    <p class="lead">常有人问「用 cc-switch 切供应商不就够了」。两者定位不同、并不冲突：<strong>cc-switch 管「配置切换」，Magpie 是「带本地网关与调度能力的 Agent 枢纽」</strong>。</p>
+    <h2 style="margin-top:28px" id="magpie-vs-ccswitch">和 cc-switch 有什么不同？</h2>
+    <p class="lead" style="margin-bottom:12px">常有人问「用 cc-switch 切供应商不就够了」。两者定位不同、不冲突：<strong>cc-switch 管配置切换，Magpie 是带本地网关与调度能力的 Agent 枢纽</strong>。</p>
     <div class="cmp-wrap">
       <table class="cmp">
         <thead><tr><th>对比项</th><th>Magpie</th><th>cc-switch</th></tr></thead>
         <tbody>
-          <tr><td>一句话</td><td data-col="magpie" data-col-label="Magpie">把套餐汇进本机网关，在所有 agent 里复用，用完自动换</td><td data-col="cc-switch" data-col-label="cc-switch">一键在多个 API 供应商 / 配置之间切换，不用手改 JSON / TOML / YAML</td></tr>
-          <tr><td>核心对象</td><td data-col="magpie" data-col-label="Magpie"><strong>模型、路由组、Agent、插件</strong></td><td data-col="cc-switch" data-col-label="cc-switch"><strong>供应商配置</strong>（base URL + Key 等）、MCP、Skills、Prompts</td></tr>
-          <tr><td>工作方式</td><td data-col="magpie" data-col-label="Magpie">本机 HTTP 网关（<code>127.0.0.1:3425/v1</code>）+ Agents 页面给每个 agent 分配模型 / 路由组</td><td data-col="cc-switch" data-col-label="cc-switch">为每个应用保存多套配置，点一下写入对应客户端的配置文件</td></tr>
-          <tr><td>额度调度</td><td data-col="magpie" data-col-label="Magpie">多套餐 / 多 Key 池化：额度耗尽、限流时自动 failover；按回合选模型</td><td data-col="cc-switch" data-col-label="cc-switch">手动切换整套配置（同一应用同一时间生效一套）</td></tr>
-          <tr><td>个人订阅反代</td><td data-col="magpie" data-col-label="Magpie">内置个人订阅的反代与登录态接管（Qoder、WorkBuddy、CodeBuddy、GLM Coding Plan、Kimi Code 等），经本机网关转成标准接口给任意 agent</td><td data-col="cc-switch" data-col-label="cc-switch">主要围绕 API 供应商配置（base URL + Key 等）的切换</td></tr>
-          <tr><td>客户端覆盖</td><td data-col="magpie" data-col-label="Magpie">Claude Code、Codex、Claude Desktop、Grok Build（Cursor）等 + 插件生态（本桥接即其一）</td><td data-col="cc-switch" data-col-label="cc-switch">Claude Code / Codex / Gemini CLI / Grok Build / OpenCode 等 20+ CLI 与桌面应用</td></tr>
-          <tr><td>扩展生态</td><td data-col="magpie" data-col-label="Magpie">Agents、Plugins 插件市场、记忆 / 技能 / MCP 跨 agent 共享、按 agent 用量统计、TUI / CLI</td><td data-col="cc-switch" data-col-label="cc-switch">MCP / Skills / Prompts 集中管理与一键回填</td></tr>
+          <tr><td>定位</td><td data-col="magpie" data-col-label="Magpie">套餐汇入本机网关，在任意 agent 里复用，用完自动换</td><td data-col="cc-switch" data-col-label="cc-switch">一键在多个 API 供应商配置之间切换，不用手改 JSON / TOML / YAML</td></tr>
+          <tr><td>工作方式</td><td data-col="magpie" data-col-label="Magpie">本机 HTTP 网关（<code>127.0.0.1:3425/v1</code>）+ Agents 页面分配模型 / 路由组</td><td data-col="cc-switch" data-col-label="cc-switch">为每个应用保存多套供应商配置（base URL + Key），点一下写入对应客户端</td></tr>
+          <tr><td>额度调度</td><td data-col="magpie" data-col-label="Magpie">多套餐 / 多 Key 池化：额度耗尽、限流时自动 failover，按回合选模型</td><td data-col="cc-switch" data-col-label="cc-switch">手动切换整套配置（同一应用同一时间生效一套）</td></tr>
+          <tr><td>个人订阅</td><td data-col="magpie" data-col-label="Magpie">内置个人订阅反代（Qoder、WorkBuddy、CodeBuddy、GLM Coding Plan、Kimi Code 等）与登录态接管</td><td data-col="cc-switch" data-col-label="cc-switch">以 API 供应商配置（base URL + Key 等）的切换为主</td></tr>
           <tr><td>与本项目</td><td data-col="magpie" data-col-label="Magpie"><strong>必需</strong>：本桥接把 Magpie 的模型目录与网关接进 Grok Build（Cursor）</td><td data-col="cc-switch" data-col-label="cc-switch">可并存：给其它 CLI 换 Key 很方便，但不能替代 Magpie 的网关与插件能力</td></tr>
         </tbody>
       </table>
     </div>
-    <div class="notes" style="margin-top:12px">
-      <div class="note-card"><strong>只给单个 CLI 换 Key</strong>cc-switch 更轻：开箱即用、切换直观，想用多个供应商就存多套配置。</div>
-      <div class="note-card"><strong>想统一调度与复用</strong>Magpie：多套餐池化 + 自动 failover + 记忆 / 技能 / MCP 跨 agent + 插件市场（含本桥接）。</div>
-      <div class="note-card"><strong>也可以一起用</strong>Magpie 管模型网关与插件；cc-switch 管其它 CLI 的供应商切换，互不干扰。</div>
-    </div>
-    <p class="cmp-note">cc-switch 是独立开源项目（<a href="https://ccswitch.io" target="_blank" rel="noopener">ccswitch.io</a> · <a href="https://github.com/farion1231/cc-switch" target="_blank" rel="noopener">GitHub</a>）；此处仅作定位对比，具体能力以各自官方说明为准。</p>
+    <p class="cmp-note">只给单个 CLI 换 Key：cc-switch 更轻；想统一调度、跨 agent 复用或个人订阅反代：用 Magpie；两者可同时使用。cc-switch 为独立开源项目（<a href="https://ccswitch.io" target="_blank" rel="noopener">ccswitch.io</a> · <a href="https://github.com/farion1231/cc-switch" target="_blank" rel="noopener">GitHub</a>），具体能力以各自官方说明为准。</p>
   </section>
 
   <section class="section" id="intro">
