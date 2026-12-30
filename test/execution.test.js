@@ -5409,12 +5409,17 @@ test('remote page wires the prompt optimizer and commit message generator contro
   const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
   const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
   const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
-  for (const id of ['composerOptimize', 'composerOptimizeUndo', 'composerFullscreenOptimize', 'composerFullscreenOptimizeUndo', 'commitFullscreenOptimize', 'commitFullscreenOptimizeUndo']) {
+  for (const id of ['composerOptimize', 'composerOptimizeUndo', 'composerClear', 'composerFullscreenOptimize', 'composerFullscreenOptimizeUndo', 'composerFullscreenClear', 'commitFullscreenOptimize', 'commitFullscreenOptimizeUndo', 'commitFullscreenClear']) {
     assert.match(html, new RegExp(`id="${id}"`), `execution.html element: ${id}`);
   }
   assert.match(js, /api\/execution\/prompt\/optimize/);
   assert.match(js, /function promptOptimizeRequestBody\(/);
   assert.match(js, /body\.conversation = id/);
+  assert.match(js, /function composerInputClear\(/);
+  assert.match(js, /function wsCommitInputClear\(/);
+  assert.match(js, /function wsCommitFullscreenClear\(/);
+  assert.match(js, /id = 'wsCommitClear'/);
+  assert.match(css, /\.cx-clear-btn:hover:not\(:disabled\)/);
   assert.match(js, /api\/execution\/git\/commit-message/);
   assert.match(js, /function promptOptimizeRun\(/);
   assert.match(js, /function promptOptimizeUndo\(/);

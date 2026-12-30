@@ -4010,14 +4010,20 @@
     if (composerOptimize && !composerOptimize.firstChild) composerOptimize.append(svgIcon('sparkle'));
     const composerOptimizeUndo = $('composerOptimizeUndo');
     if (composerOptimizeUndo && !composerOptimizeUndo.firstChild) composerOptimizeUndo.append(svgIcon('undo'));
+    const composerClear = $('composerClear');
+    if (composerClear && !composerClear.firstChild) composerClear.append(svgIcon('close'));
     const composerFullscreenOptimize = $('composerFullscreenOptimize');
     if (composerFullscreenOptimize && !composerFullscreenOptimize.firstChild) composerFullscreenOptimize.append(svgIcon('sparkle'));
     const composerFullscreenOptimizeUndo = $('composerFullscreenOptimizeUndo');
     if (composerFullscreenOptimizeUndo && !composerFullscreenOptimizeUndo.firstChild) composerFullscreenOptimizeUndo.append(svgIcon('undo'));
+    const composerFullscreenClear = $('composerFullscreenClear');
+    if (composerFullscreenClear && !composerFullscreenClear.firstChild) composerFullscreenClear.append(svgIcon('close'));
     const commitFullscreenOptimize = $('commitFullscreenOptimize');
     if (commitFullscreenOptimize && !commitFullscreenOptimize.firstChild) commitFullscreenOptimize.append(svgIcon('sparkle'));
     const commitFullscreenOptimizeUndo = $('commitFullscreenOptimizeUndo');
     if (commitFullscreenOptimizeUndo && !commitFullscreenOptimizeUndo.firstChild) commitFullscreenOptimizeUndo.append(svgIcon('undo'));
+    const commitFullscreenClear = $('commitFullscreenClear');
+    if (commitFullscreenClear && !commitFullscreenClear.firstChild) commitFullscreenClear.append(svgIcon('close'));
     const composerFold = $('composerFold');
     if (composerFold && !composerFold.firstChild) composerFold.append(svgIcon('chevron'));
     const voiceInputButton = $('composerVoiceInput');
@@ -5748,9 +5754,19 @@
 
   function promptOptimizeTarget(kind) {
     if (kind === 'fullscreen') {
-      return {input: $('composerFullscreenInput'), button: $('composerFullscreenOptimize'), undoButton: $('composerFullscreenOptimizeUndo')};
+      return {
+        input: $('composerFullscreenInput'),
+        button: $('composerFullscreenOptimize'),
+        undoButton: $('composerFullscreenOptimizeUndo'),
+        clearButton: $('composerFullscreenClear')
+      };
     }
-    return {input: $('composerInput'), button: $('composerOptimize'), undoButton: $('composerOptimizeUndo')};
+    return {
+      input: $('composerInput'),
+      button: $('composerOptimize'),
+      undoButton: $('composerOptimizeUndo'),
+      clearButton: $('composerClear')
+    };
   }
 
   function promptOptimizeBusy(kind) {
@@ -5761,7 +5777,7 @@
   function promptOptimizeRefresh() {
     for (const kind of ['composer', 'fullscreen']) {
       const entry = promptOptimizeState[kind];
-      const {input, button, undoButton} = promptOptimizeTarget(kind);
+      const {input, button, undoButton, clearButton} = promptOptimizeTarget(kind);
       if (!input || !button) continue;
       const loading = Boolean(entry.loading);
       const queueMode = kind === 'fullscreen' && state.fullscreenMode !== 'composer';
@@ -5775,6 +5791,12 @@
         undoButton.disabled = Boolean(state.composerSending);
         undoButton.setAttribute('aria-label', '撤销优化');
         undoButton.title = '撤销优化';
+      }
+      if (clearButton) {
+        clearButton.hidden = queueMode || !String(input.value || '').trim();
+        clearButton.disabled = Boolean(state.composerSending);
+        clearButton.setAttribute('aria-label', '清空输入');
+        clearButton.title = '清空输入';
       }
     }
   }
@@ -5873,6 +5895,28 @@
     }
     input.dispatchEvent(new Event('input', {bubbles: true}));
     promptOptimizeRefresh();
+  }
+
+  // 一键清空输入框文本（取消进行中的优化/撤销态；附件不动）
+  function composerInputClear(kind) {
+    const entry = promptOptimizeState[kind];
+    const {input} = promptOptimizeTarget(kind);
+    if (!input || !String(input.value || '').trim() || promptOptimizeBusy(kind)) return;
+    promptOptimizeCancel(kind);
+    entry.undo = null;
+    input.value = '';
+    if (kind === 'fullscreen') {
+      const note = $('composerFullscreenNote');
+      if (note) { note.hidden = true; note.textContent = ''; }
+      updateFullscreenMeta();
+    } else {
+      syncComposerHeight();
+      composerSlash?.close();
+      composerMention?.close();
+    }
+    input.dispatchEvent(new Event('input', {bubbles: true}));
+    promptOptimizeRefresh();
+    try { input.focus(); } catch { /* ignore */ }
   }
 
   function openFullscreen(mode) {
@@ -17487,6 +17531,15 @@ ${session.projectName}` : ''}`;
         }
       });
       field.append(input);
+      const clear = el('button', 'cx-icon-btn cx-sc-composer-optimize cx-clear-btn');
+      clear.id = 'wsCommitClear';
+      clear.type = 'button';
+      clear.title = '清空提交信息';
+      clear.setAttribute('aria-label', '清空提交信息');
+      clear.append(svgIcon('close'));
+      clear.hidden = true;
+      clear.addEventListener('click', () => wsCommitInputClear());
+      field.append(clear);
       const optimizeUndo = el('button', 'cx-icon-btn cx-sc-composer-optimize cx-optimize-undo');
       optimizeUndo.id = 'wsCommitOptimizeUndo';
       optimizeUndo.type = 'button';
@@ -17583,9 +17636,17 @@ ${session.projectName}` : ''}`;
     const loading = Boolean(ws.commitMessageGenerating);
     const canGenerate = commitOptimizeCanGenerate();
     const busy = Boolean(ws.busy);
-    for (const [buttonId, undoId] of [['wsCommitOptimize', 'wsCommitOptimizeUndo'], ['commitFullscreenOptimize', 'commitFullscreenOptimizeUndo']]) {
+    const model = wsNextStepModel();
+    const inputDisabled = Boolean(model?.inputDisabled);
+    const fullscreenInput = $('commitFullscreenInput');
+    const rows = [
+      ['wsCommitOptimize', 'wsCommitOptimizeUndo', 'wsCommitClear', ws.commitMessage || ''],
+      ['commitFullscreenOptimize', 'commitFullscreenOptimizeUndo', 'commitFullscreenClear', fullscreenInput ? fullscreenInput.value : (ws.commitMessage || '')]
+    ];
+    for (const [buttonId, undoId, clearId, text] of rows) {
       const button = $(buttonId);
       const undo = $(undoId);
+      const clear = $(clearId);
       if (button) {
         button.classList.toggle('is-loading', loading);
         button.disabled = !loading && !canGenerate;
@@ -17596,6 +17657,12 @@ ${session.projectName}` : ''}`;
       if (undo) {
         undo.hidden = loading || !ws.commitMessageUndo;
         undo.disabled = busy && !loading;
+      }
+      if (clear) {
+        clear.hidden = !String(text || '').trim();
+        clear.disabled = busy || inputDisabled;
+        clear.title = '清空提交信息';
+        clear.setAttribute('aria-label', '清空提交信息');
       }
     }
   }
@@ -17685,6 +17752,43 @@ ${session.projectName}` : ''}`;
     if (fullInput) fullInput.value = original;
     updateCommitFullscreenMeta();
     syncWsCommitControls();
+  }
+
+  // 一键清空提交信息（底部栏与全屏共用；取消进行中的生成、清除撤销态）
+  function wsCommitInputClear() {
+    const ws = wsState();
+    if (!ws.open || ws.busy) return;
+    const model = wsNextStepModel();
+    if (model?.inputDisabled) return;
+    if (ws.commitMessageGenerating) wsCommitOptimizeCancel();
+    if (!String(ws.commitMessage || '').trim()) return;
+    ws.commitMessage = '';
+    ws.commitMessageUndo = null;
+    wsSaveCommitDraft();
+    const panelInput = $('wsCommitInput');
+    if (panelInput) {
+      panelInput.value = '';
+      panelInput.style.height = 'auto';
+      panelInput.style.height = `${Math.min(120, Math.max(22, panelInput.scrollHeight))}px`;
+    }
+    const fullInput = $('commitFullscreenInput');
+    if (fullInput) fullInput.value = '';
+    updateCommitFullscreenMeta();
+    syncWsCommitControls();
+    try { panelInput?.focus(); } catch { /* ignore */ }
+  }
+
+  function wsCommitFullscreenClear() {
+    const ws = wsState();
+    const input = $('commitFullscreenInput');
+    if (!input || !ws.open || ws.busy) return;
+    const model = wsNextStepModel();
+    if (model?.inputDisabled) return;
+    if (ws.commitMessageGenerating) wsCommitOptimizeCancel();
+    if (!String(input.value || '').trim()) return;
+    input.value = '';
+    syncCommitFullscreenInput();
+    try { input.focus(); } catch { /* ignore */ }
   }
 
   // ----- commit message fullscreen input -----
@@ -20643,6 +20747,7 @@ ${session.projectName}` : ''}`;
     $('commitFullscreenDone')?.addEventListener('click', () => closeCommitFullscreen());
     $('commitFullscreenOptimize')?.addEventListener('click', () => { void wsCommitOptimizeRun(); });
     $('commitFullscreenOptimizeUndo')?.addEventListener('click', () => wsCommitOptimizeUndo());
+    $('commitFullscreenClear')?.addEventListener('click', () => wsCommitFullscreenClear());
     const commitFullscreenInput = $('commitFullscreenInput');
     if (commitFullscreenInput) {
       commitFullscreenInput.addEventListener('input', syncCommitFullscreenInput);
@@ -21284,8 +21389,10 @@ ${session.projectName}` : ''}`;
     $('composerExpand').addEventListener('click', openFullscreenInput);
     $('composerOptimize')?.addEventListener('click', () => { void promptOptimizeRun('composer'); });
     $('composerOptimizeUndo')?.addEventListener('click', () => promptOptimizeUndo('composer'));
+    $('composerClear')?.addEventListener('click', () => composerInputClear('composer'));
     $('composerFullscreenOptimize')?.addEventListener('click', () => { void promptOptimizeRun('fullscreen'); });
     $('composerFullscreenOptimizeUndo')?.addEventListener('click', () => promptOptimizeUndo('fullscreen'));
+    $('composerFullscreenClear')?.addEventListener('click', () => composerInputClear('fullscreen'));
     $('composerPlus')?.addEventListener('click', () => openAttachSheet());
     $('composerFullscreenAttach')?.addEventListener('click', () => openAttachSheet());
     $('attachSheetBackdrop')?.addEventListener('click', closeAttachSheet);

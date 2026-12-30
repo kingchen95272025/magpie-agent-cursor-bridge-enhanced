@@ -2323,6 +2323,7 @@ body.cx-image-viewer-open { overflow: hidden; }
 .cx-optimize-btn:disabled { opacity: .42; cursor: default; }
 .cx-optimize-btn[hidden] { display: none !important; }
 .cx-optimize-btn svg { width: 15px; height: 15px; }
+.cx-clear-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 10%, transparent); color: var(--red-ink); }
 .cx-composer-tools > .cx-optimize-btn { margin-left: 2px; }
 /* 优化提示词 / 生成提交信息按钮的进行中状态：隐藏图标、显示旋转环（再次点击取消） */
 .cx-optimize-btn.is-loading svg,
