@@ -2,11 +2,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http2 from 'node:http2';
-import crypto, {randomUUID} from 'node:crypto';
-import {execFile} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import platform, {cursorUserDirFor} from '../lib/platform.js';
 import {powershellExecutable} from '../lib/install.js';
 import {sqlite, quoteText} from './database.js';
+import {
+  ACCESS_TOKEN_KEY,
+  LEGACY_ACCESS_TOKEN_KEY,
+  SAFE_STORAGE_PREFIX,
+  KEYCHAIN_SERVICE,
+  KEYCHAIN_ACCOUNT,
+  decryptCursorSafeStorage,
+  decryptCursorWindowsSafeStorage,
+  decodeJwtPayload,
+  runCommand
+} from '../lib/cursor-credentials.js';
 
 // Voice capabilities for the remote execution page (Voice Input + Voice
 // Chat), see docs/remote-voice-design.md.
@@ -44,13 +54,6 @@ const VOICE_AUDIO_PENDING_LIMIT = 512;
 const VOICE_AUDIO_PENDING_BYTES = 8 * 1024 * 1024;
 const VOICE_AUDIO_GAP_MS = 1500;
 
-const ACCESS_TOKEN_KEY = 'cursorAuth/accessToken';
-const LEGACY_ACCESS_TOKEN_KEY = 'cursor.accessToken';
-const SAFE_STORAGE_PREFIX = 'cursor-safe-storage:v1:';
-const KEYCHAIN_SERVICE = 'Cursor Safe Storage';
-const KEYCHAIN_ACCOUNT = 'Cursor Key';
-const SAFE_STORAGE_SALT = 'saltysalt';
-const SAFE_STORAGE_ITERATIONS = 1003;
 const ACCOUNT_BACKUP_FILE = 'account-backup.json';
 const ACCOUNT_DATA_DIR = '.cursor-byok-v3';
 const CONNECT_FLAG_END_STREAM = 0x02;
@@ -68,71 +71,9 @@ function voiceError(statusCode, code, message) {
   return error;
 }
 
-// ---------- Cursor credential decoding ----------
-
-// Cursor stores `cursorAuth/accessToken` as `<prefix><base64(v10|payload)>`
-// where the payload is Electron safeStorage AES-128-CBC data keyed by the
-// macOS Keychain secret (`PBKDF2-SHA1`, salt `saltysalt`, 1003 iterations,
-// 16-byte key, IV = 16 spaces). `v10` is Chromium's macOS key-derivation tag.
-export function decryptCursorSafeStorage(encoded, keychainPassword) {
-  if (typeof encoded !== 'string' || !encoded.startsWith(SAFE_STORAGE_PREFIX)) {
-    throw new Error('凭据编码格式不支持');
-  }
-  if (!keychainPassword) throw new Error('缺少钥匙串密钥');
-  const raw = Buffer.from(encoded.slice(SAFE_STORAGE_PREFIX.length), 'base64');
-  if (raw.length < 4) throw new Error('凭据内容无效');
-  const data = raw[0] === 0x76 && raw[1] === 0x31 && raw[2] === 0x30 ? raw.subarray(3) : raw;
-  const key = crypto.pbkdf2Sync(String(keychainPassword), SAFE_STORAGE_SALT, 1003, 16, 'sha1');
-  const decipher = crypto.createDecipheriv('aes-128-cbc', key, Buffer.alloc(16, 0x20));
-  return Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
-}
-
-// Windows: Electron's os_crypt keeps a random 256-bit AES key in `Local State`
-// as `os_crypt.encrypted_key` (base64, `DPAPI` prefix + DPAPI blob, current-user
-// scope) and encrypts each value as `v10 || 12-byte nonce || AES-256-GCM
-// (ciphertext || 16-byte tag)` — Chromium's Windows v10 format. Cursor wraps
-// that buffer with the same `cursor-safe-storage:v1:` prefix it uses on macOS.
-export function decryptCursorWindowsSafeStorage(encoded, aesKey) {
-  if (typeof encoded !== 'string' || !encoded.startsWith(SAFE_STORAGE_PREFIX)) {
-    throw new Error('凭据编码格式不支持');
-  }
-  const key = Buffer.isBuffer(aesKey) ? aesKey : (aesKey instanceof Uint8Array ? Buffer.from(aesKey) : null);
-  if (!key || key.length !== 32) throw new Error('缺少 Windows 凭据密钥');
-  const raw = Buffer.from(encoded.slice(SAFE_STORAGE_PREFIX.length), 'base64');
-  if (raw.length < 3 + 12 + 16) throw new Error('凭据内容无效');
-  if (!(raw[0] === 0x76 && raw[1] === 0x31 && raw[2] === 0x30)) throw new Error('凭据编码格式不支持');
-  const nonce = raw.subarray(3, 15);
-  const body = raw.subarray(15, raw.length - 16);
-  const tag = raw.subarray(raw.length - 16);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(body), decipher.final()]).toString('utf8');
-}
-
-export function decodeJwtPayload(token) {
-  if (typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  try {
-    const payload = Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
-    const parsed = JSON.parse(payload);
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-export function runCommand(file, args, {timeout = 6000} = {}) {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, {encoding: 'utf8', timeout, windowsHide: true}, (error, stdout, stderr) => {
-      if (error) {
-        reject(new Error(String(stderr || error.message || error).trim() || '命令执行失败'));
-        return;
-      }
-      resolve(String(stdout || '').trim());
-    });
-  });
-}
+// Cursor credential decoding lives in lib/cursor-credentials.js (shared with
+// the Agent Host auth repair path); re-exported here for existing callers.
+export {decryptCursorSafeStorage, decryptCursorWindowsSafeStorage, decodeJwtPayload, runCommand};
 
 export function normalizePcmInput(value) {
   if (Buffer.isBuffer(value)) return value;

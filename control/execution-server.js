@@ -26,6 +26,7 @@ import {
   fingerprintRevision,
   conversationExists,
   readRunningTurnId,
+  settleStaleRuns,
   resolveUserTurnTarget,
   cutTraceForFork,
   lightenTrace,
@@ -741,25 +742,72 @@ export function createExecutionServer({
   // bridge.db. Remember the fork cut point so the page can open the new
   // session immediately and preview the inherited history from the parent.
   const FORK_STORE_FILE = 'execution-forks.json';
-  const FORK_PREVIEW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  const FORK_PREVIEW_TTL_MS = 30 * 24 * 60 * 60 * 1000;
   let forkPreviews = null;
+  // 自动生成的 copy 名：`源(copy)`、`源(copy 2)`、`源(copy 3)`…（重名时序号递增）。
+  function splitCopyTitle(title) {
+    const text = String(title || '').trim();
+    const match = /^(.*?)\s*\(copy(?:\s+(\d+))?\)$/i.exec(text);
+    if (!match) return {base: text, index: 1};
+    const parsed = Number(match[2]);
+    return {base: String(match[1] || '').trim(), index: Number.isFinite(parsed) && parsed > 1 ? Math.floor(parsed) : 1};
+  }
+  function copyTitleFor(base, index = 1) {
+    const suffix = index <= 1 ? '(copy)' : `(copy ${index})`;
+    const text = String(base || '').trim() || '分支会话';
+    return `${text.slice(0, Math.max(1, 120 - suffix.length))}${suffix}`;
+  }
+  function nextUniqueCopyTitle(base, used, maxIndex = 999) {
+    const cleanBase = String(base || '').trim() || '分支会话';
+    for (let index = 1; index <= maxIndex; index += 1) {
+      const candidate = copyTitleFor(cleanBase, index);
+      if (!used.has(candidate)) return candidate;
+    }
+    return `${cleanBase.slice(0, 90)}(copy ${Date.now().toString(36)})`.slice(0, 120);
+  }
   function loadForkPreviews() {
     if (forkPreviews) return forkPreviews;
     forkPreviews = new Map();
+    let normalized = false;
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(root, FORK_STORE_FILE), 'utf8'));
       const list = Array.isArray(raw?.forks) ? raw.forks : [];
       const stamp = now();
+      const entries = [];
       for (const entry of list) {
         const forkId = String(entry?.forkId || '').trim();
         const parentId = String(entry?.parentId || '').trim();
         const throughTurnId = String(entry?.throughTurnId || '').trim();
-        if (!CONVERSATION_ID.test(forkId) || !CONVERSATION_ID.test(parentId) || !throughTurnId) continue;
+        if (!CONVERSATION_ID.test(forkId) || !CONVERSATION_ID.test(parentId)) continue;
+        // throughTurnId 为空 = 整份复制的分支（列表快捷复制），不再要求必须有回合。
         const createdAt = Number(entry.createdAt) || 0;
         if (createdAt && stamp - createdAt > FORK_PREVIEW_TTL_MS) continue;
-        forkPreviews.set(forkId, {forkId, parentId, throughTurnId, title: String(entry.title || '').slice(0, 200), createdAt});
+        let title = String(entry.title || '').slice(0, 200);
+        // 旧版分支命名「源 · 分支」统一迁移为「源(copy)」。
+        if (/\s*·\s*分支/.test(title)) {
+          const base = title.replace(/(?:\s*·\s*分支)+/g, '').replace(/(?:\(copy(?:\s+\d+)?\))+$/i, '').trim();
+          if (base) title = copyTitleFor(base, 1);
+          normalized = true;
+        }
+        entries.push({forkId, parentId, throughTurnId, title, createdAt});
+      }
+      // 按创建时间排序后给重名的 copy 标题依次编号（源(copy)、源(copy 2)…）。
+      entries.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || String(a.forkId).localeCompare(String(b.forkId)));
+      const used = new Set();
+      for (const entry of entries) {
+        let title = entry.title;
+        if (/\(copy(?:\s+\d+)?\)$/i.test(title) && used.has(title)) {
+          const next = nextUniqueCopyTitle(splitCopyTitle(title).base, used, 200);
+          if (next !== title) { title = next; normalized = true; }
+        }
+        entry.title = title;
+        used.add(title);
+        forkPreviews.set(entry.forkId, entry);
       }
     } catch { /* no forks recorded yet */ }
+    if (normalized) {
+      try { persistForkPreviews(); } catch { /* best effort */ }
+    }
     return forkPreviews;
   }
   function persistForkPreviews() {
@@ -772,18 +820,129 @@ export function createExecutionServer({
   }
   function rememberForkPreview(entry) {
     loadForkPreviews().set(entry.forkId, entry);
+    forkPreviewTraces.delete(entry.forkId);
     persistForkPreviews();
+    sessionsMemo.clear();
   }
   function forgetForkPreview(forkId) {
     forkPreviewTraces.delete(forkId);
     if (!loadForkPreviews().delete(forkId)) return;
     persistForkPreviews();
+    sessionsMemo.clear();
   }
   function forkPreviewFor(conversationId) {
     return loadForkPreviews().get(conversationId) || null;
   }
   function forkPreviewRevision(preview) {
-    return shortHash({fork: preview.forkId, parent: preview.parentId, turn: preview.throughTurnId});
+    return shortHash({fork: preview.forkId, parent: preview.parentId, turn: preview.throughTurnId, title: preview.title || ''});
+  }
+  function forkPreviewsSignature() {
+    const rows = [...loadForkPreviews().values()]
+      .map((entry) => [entry.forkId, entry.parentId, entry.throughTurnId, entry.title || '', Number(entry.createdAt) || 0])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+    return shortHash(rows);
+  }
+  // 所有已显示/已落库的会话标题（含 fork 覆盖后的名称），用于 fork 自动命名去重。
+  async function usedForkTitles() {
+    const titles = new Set();
+    const previews = loadForkPreviews();
+    for (const preview of previews.values()) {
+      if (preview && preview.title) titles.add(preview.title);
+    }
+    try {
+      const overview = await readExecutionOverview(database, {limit: 100});
+      for (const project of overview?.allProjects || []) {
+        for (const session of project.sessions || []) {
+          const id = String(session?.id || '');
+          if (!id) continue;
+          const title = previews.get(id)?.title || String(session.title || '');
+          if (title) titles.add(title);
+        }
+      }
+    } catch { /* best effort: fork 仍然继续 */ }
+    return titles;
+  }
+  // 把分支会话并进 overview：
+  //   - 尚未落库的 fork：直接作为 forked 条目出现在父会话所在项目的会话列表里
+  //     （标题「源(copy)」），不必等首条新消息落库；
+  //   - 已落库的 fork：不出新条目，但用 fork 记录里的标题覆盖 DB 推导出的标题
+  //     （否则列表会显示源会话的首条消息内容）；改名前一直是「源(copy)」。
+  function mergeForkPreviews(loaded, {limit = 5} = {}) {
+    const previews = [...loadForkPreviews().values()].filter((entry) => entry && entry.forkId);
+    if (!previews.length) return loaded;
+    const allProjects = (Array.isArray(loaded?.allProjects) ? loaded.allProjects : []).map((project) => ({
+      ...project,
+      sessions: Array.isArray(project.sessions) ? project.sessions.slice() : []
+    }));
+    if (!allProjects.length) return loaded;
+    const knownIds = new Set();
+    const parentProject = new Map();
+    for (const project of allProjects) {
+      for (const session of project.sessions) {
+        if (!session?.id) continue;
+        knownIds.add(session.id);
+        if (!parentProject.has(session.id)) parentProject.set(session.id, project.key);
+      }
+    }
+    let changed = false;
+    for (const preview of previews) {
+      const title = String(preview.title || '').trim();
+      if (!title || !knownIds.has(preview.forkId)) continue;
+      for (const project of allProjects) {
+        for (const session of project.sessions) {
+          if (session.id === preview.forkId && session.title !== title) {
+            session.title = title;
+            changed = true;
+          }
+        }
+      }
+    }
+    for (const preview of previews) {
+      if (knownIds.has(preview.forkId)) continue;
+      let projectKey = parentProject.get(preview.parentId) || '';
+      // 父会话本身可能是未落库的分支（预览）：沿 parent 链找到落在 DB 项目里的根。
+      for (let hop = 0, cursor = preview; !projectKey && hop < 8 && cursor; hop += 1) {
+        const parent = loadForkPreviews().get(cursor.parentId);
+        if (!parent || parent === cursor) break;
+        projectKey = parentProject.get(parent.parentId) || '';
+        cursor = parent;
+      }
+      if (!projectKey) continue;
+      const project = allProjects.find((entry) => entry.key === projectKey);
+      if (!project) continue;
+      project.sessions.push({
+        id: preview.forkId,
+        title: preview.title || '分支会话',
+        running: false,
+        status: 'forked',
+        activeRunId: null,
+        runId: '',
+        updatedAt: Number(preview.createdAt) || 0
+      });
+      project.sessions.sort((a, b) => Number(b.running) - Number(a.running)
+        || (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)
+        || String(a.id).localeCompare(String(b.id)));
+      project.total = project.sessions.length;
+      project.updatedAt = project.sessions.reduce((max, session) => Math.max(max, Number(session.updatedAt) || 0), 0);
+      knownIds.add(preview.forkId);
+      changed = true;
+    }
+    const active = (Array.isArray(loaded?.active) ? loaded.active : []).map((entry) => {
+      const preview = previews.find((item) => item.forkId === entry?.id);
+      const title = preview && String(preview.title || '').trim();
+      return title && entry.title !== title ? {...entry, title} : entry;
+    });
+    if (changed) {
+      allProjects.sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running))
+        || (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)
+        || String(a.key).localeCompare(String(b.key)));
+    }
+    return {
+      ...loaded,
+      allProjects,
+      projects: allProjects.map((project) => ({...project, sessions: project.sessions.slice(0, limit)})),
+      active
+    };
   }
   const forkPreviewTraces = new Map();
   const FORK_PREVIEW_CACHE_MS = 60 * 1000;
@@ -792,13 +951,13 @@ export function createExecutionServer({
     if (!preview) return null;
     let existsInDb = false;
     try { existsInDb = await conversationExists(database, conversationId); } catch { existsInDb = false; }
-    if (existsInDb) {
-      forgetForkPreview(conversationId);
-      return null;
-    }
+    // 已落库：trace 走 DB 路径（标题由 ensureTraceEntry 按 fork 记录覆盖），
+    // 但保留 fork 元数据——它是该会话的标题来源（改名也会更新它）。
+    if (existsInDb) return null;
     const cached = forkPreviewTraces.get(conversationId);
+    const revision = forkPreviewRevision(preview);
     if (cached && cached.throughTurnId === preview.throughTurnId && cached.parentId === preview.parentId
-      && now() - cached.at < FORK_PREVIEW_CACHE_MS) {
+      && cached.value?.revision === revision && now() - cached.at < FORK_PREVIEW_CACHE_MS) {
       return cached.value;
     }
     let parentTrace = null;
@@ -817,7 +976,6 @@ export function createExecutionServer({
     if (!trace) return null;
     const lightResult = lightenTrace(trace);
     const light = lightResult.trace;
-    const revision = forkPreviewRevision(preview);
     const value = {trace, light, revision};
     forkPreviewTraces.set(conversationId, {
       at: now(), parentId: preview.parentId, throughTurnId: preview.throughTurnId, value
@@ -1489,18 +1647,19 @@ export function createExecutionServer({
   async function overviewSnapshot({force = false} = {}) {
     const stamp = now();
     const mode = readMode();
-    const signature = executionFileSignature(files);
+    const signature = `${executionFileSignature(files)}|forks:${forkPreviewsSignature()}`;
     if (!force && overviewMemo && overviewMemo.signature === signature && overviewMemo.mode === mode
       && stamp - overviewMemo.at < OVERVIEW_MEMO_TTL) {
       return overviewMemo;
     }
     const loaded = await readExecutionOverview(database, {limit: 5});
+    const merged = mergeForkPreviews(loaded, {limit: 5});
     const data = {
-      exists: loaded.exists,
-      selected: loaded.selected || null,
-      projects: loaded.projects,
-      active: loaded.active,
-      allProjects: loaded.allProjects || []
+      exists: merged.exists,
+      selected: merged.selected || null,
+      projects: merged.projects,
+      active: merged.active,
+      allProjects: merged.allProjects || []
     };
     const etag = shortHash({
       exists: data.exists,
@@ -1734,6 +1893,8 @@ export function createExecutionServer({
         if (!missingSchemaError(error)) throw error;
         trace = null;
       }
+      const forkTitle = String(forkPreviewFor(conversationId)?.title || '').trim();
+      if (trace && forkTitle && trace.conversation) trace.conversation.title = forkTitle;
       if (!trace) {
         let exists = fs.existsSync(database);
         let pending = false;
@@ -4417,6 +4578,7 @@ export function createExecutionServer({
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         try {
           const requestedTurnId = String(body.turnId || '').trim();
+          const force = body.force === true;
           let result = await control.interruptTurn({sessionId: conversation, turnId: requestedTurnId});
           if (!result?.interrupted && !requestedTurnId
             && (result?.reason === 'not_running' || result?.reason === 'still_running')) {
@@ -4425,8 +4587,39 @@ export function createExecutionServer({
             // 再试一次，它即 Agent Host 的 turnId。
             const dbTurnId = await readRunningTurnId(database, conversation).catch(() => '');
             if (dbTurnId && dbTurnId !== String(result?.turnId || '')) {
-              const retry = await control.interruptTurn({sessionId: conversation, turnId: dbTurnId});
+              let retry = null;
+              try {
+                retry = await control.interruptTurn({sessionId: conversation, turnId: dbTurnId});
+              } catch {
+                // 未知回合无法打断：与 not_running 同等对待，交给下面的残留收尾。
+                retry = {interrupted: false, reason: 'not_running', turnId: dbTurnId};
+              }
               if (retry?.interrupted) result = retry;
+              else if (retry?.reason === 'not_running') result = {...result, reason: 'not_running'};
+            }
+          }
+          if (!result?.interrupted && (result?.reason === 'not_running' || force)) {
+            // Agent Host 已没有运行中的回合（daemon 重启/回合丢失），但 bridge.db 里
+            // 还留着 running run（僵尸运行状态），或用户明确选择了强制终止：把残留
+            // 收尾，会话才会离开活跃列表，停止/删除也不再被拦。
+            try {
+              const settled = await settleStaleRuns(database, conversation, {
+                now: now(),
+                reason: force ? 'force_stop' : 'stale_run'
+              });
+              if (settled.runs > 0) {
+                log(`execution interrupt settled ${settled.runs} stale run(s) conversation=${conversation} force=${force}`);
+                result = {
+                  interrupted: true,
+                  settled: true,
+                  forced: force === true,
+                  turnId: String(result?.turnId || ''),
+                  reason: force ? 'force_stopped' : 'settled'
+                };
+                invalidateConversationCaches([conversation]);
+              }
+            } catch (error) {
+              log(`execution interrupt settle failed conversation=${conversation}: ${error?.message || error}`);
             }
           }
           invalidateQueueCache(conversation);
@@ -4493,8 +4686,10 @@ export function createExecutionServer({
           if (!targetTurnId && messageId) {
             const target = await resolveUserTurnTarget(database, conversation, {messageId});
             targetTurnId = target?.turnId || '';
+            if (!targetTurnId) return sendJson(res, 400, {ok: false, error: '无法定位要创建分支的回合'});
           }
-          if (!targetTurnId) return sendJson(res, 400, {ok: false, error: '无法定位要创建分支的回合'});
+          // 既没有 turnId 也没有 messageId：列表里的快捷复制——克隆整个会话
+          // （daemon 侧不传 throughTurnId），daemon 重启后丢事件历史的旧会话也能复制。
           const state = typeof control.sessionState === 'function'
             ? await control.sessionState({sessionId: conversation})
             : null;
@@ -4509,8 +4704,16 @@ export function createExecutionServer({
               sourceTitle = trace?.conversation?.title || '';
             } catch { /* title is optional */ }
           }
+          if (!sourceTitle) sourceTitle = forkPreviewFor(conversation)?.title || '';
           const requestedTitle = String(body.title || '').replace(/\s+/g, ' ').trim();
-          const title = (requestedTitle || (sourceTitle ? `${sourceTitle} · 分支` : '分支会话')).slice(0, 120);
+          let title;
+          if (requestedTitle) {
+            title = requestedTitle.slice(0, 120);
+          } else {
+            const baseTitle = splitCopyTitle(String(sourceTitle || '').trim().replace(/(?:\s*·\s*分支)+$/g, '')).base || '分支会话';
+            const usedTitles = await usedForkTitles();
+            title = nextUniqueCopyTitle(baseTitle, usedTitles);
+          }
           const result = await control.forkSession({sessionId: conversation, throughTurnId: targetTurnId, title});
           if (!result?.sessionId) return sendJson(res, 502, {ok: false, error: '创建分支会话失败：未返回新会话 ID'});
           rememberForkPreview({
@@ -4520,7 +4723,7 @@ export function createExecutionServer({
             title,
             createdAt: now()
           });
-          log(`execution session forked parent=${conversation} turn=${targetTurnId} fork=${result.sessionId}`);
+          log(`execution session forked parent=${conversation} turn=${targetTurnId || 'all'} fork=${result.sessionId} title=${title}`);
           return sendJson(res, 200, {ok: true, ...result, title});
         } catch (error) {
           return sendJson(res, 502, {ok: false, error: `创建分支会话失败：${error.message}`});
@@ -4549,6 +4752,15 @@ export function createExecutionServer({
             } catch { /* best effort: setSessionTitle below reports a real failure */ }
           }
           const result = await control.setSessionTitle({sessionId: conversation, title});
+          // 未落库的分支会话：标题存在 fork 预览里（列表/预览 trace 都读它），
+          // 改名后立刻同步并让预览缓存重建。
+          const forkPreview = forkPreviewFor(conversation);
+          if (forkPreview && title && title !== forkPreview.title) {
+            forkPreview.title = title.slice(0, 200);
+            forkPreviewTraces.delete(conversation);
+            persistForkPreviews();
+            invalidateConversationCaches([conversation]);
+          }
           log(`execution session title ${title ? 'updated' : 'cleared'} conversation=${conversation}${title ? ` length=${title.length}` : ''}`);
           sessionsMemo.clear();
           return sendJson(res, 200, {ok: true, synced: true, title: String(result?.title ?? title), previousTitle, captured});
@@ -4569,11 +4781,36 @@ export function createExecutionServer({
         const conversation = String(body.conversation || '').trim();
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         if (body.confirm !== true) return sendJson(res, 400, {ok: false, error: '删除会话需要二次确认'});
+        const force = body.force === true;
         try {
           let trace = null;
           try { trace = await readExecutionTrace(database, {conversationId: conversation}); } catch { trace = null; }
-          if (trace && (trace.conversation?.status === 'running' || (trace.live && trace.live.state && trace.live.state !== 'idle'))) {
-            return sendJson(res, 409, {ok: false, code: 'running', error: '会话正在运行，请先停止后再删除'});
+          const traceRunning = Boolean(trace && (trace.conversation?.status === 'running'
+            || (trace.live && trace.live.state && trace.live.state !== 'idle')));
+          if (traceRunning) {
+            // 区分「Agent Host 真在运行」与「残留运行状态（daemon 重启/回合丢失）」：
+            // 后者直接允许删除（删除本身会清掉运行行）；前者只有 force 显式确认才强制删除。
+            let agentRunningTurn = 'unknown';
+            if (typeof control.sessionState === 'function') {
+              try {
+                const state = await control.sessionState({sessionId: conversation});
+                agentRunningTurn = state?.found === false ? '' : String(state?.runningTurnId || '').trim();
+              } catch { agentRunningTurn = 'unknown'; }
+            }
+            if (agentRunningTurn) {
+              if (!force) {
+                return sendJson(res, 409, {ok: false, code: 'running', error: '会话正在运行，请先停止后再删除'});
+              }
+              log(`execution session force delete conversation=${conversation} agentTurn=${agentRunningTurn}`);
+              try {
+                await control.interruptTurn({sessionId: conversation, turnId: agentRunningTurn});
+              } catch { /* force delete continues even when the turn cannot be interrupted */ }
+            } else {
+              log(`execution session stale-state delete conversation=${conversation}`);
+            }
+            try {
+              await settleStaleRuns(database, conversation, {now: now(), reason: force ? 'force_delete' : 'stale_delete'});
+            } catch { /* the delete below clears the run rows anyway */ }
           }
           const ids = [conversation];
           if (trace && !trace.conversation?.subagent) {
@@ -4596,6 +4833,7 @@ export function createExecutionServer({
               agentHostWarning = String(error?.message || error);
             }
           }
+          if (forkPreviewFor(conversation)) forgetForkPreview(conversation);
           memo = null;
           invalidateConversationCaches(ids);
           sessionsMemo.clear();

@@ -121,6 +121,11 @@
 | 远程控制页视觉与交互统一：首页启动页（logo + 欢迎语）与首页工作目录快速切换 chip/搜索浮层；设置弹窗重设计（统一中性色/细分隔线、抽屉开关动画、居中轻提示、语音按钮开关与语音记录入口）；工作区/git 管理/文件查看器/全屏输入/顶栏统一底色 `var(--cx-bg)` 去分割线（全屏沉浸）、文件查看器灰底白卡、manifest 主题/背景 `#F5F5F5`；移动端侧栏 `#sessionList` 恢复纵向滚动；输入框占位符放大时单行省略、移动端「输入消息…」；语音按钮间距与顶栏图标尺寸统一 | ✅ 0.3.71（引擎 0.2.74） |
 | 远程控制页消息操作：每条用户消息一键复制、检查点 #N 徽标，长按/右键消息打开操作面板（复制消息 / 编辑并重新发送 / 从此消息或回复创建分支）；编辑重发经 Agent Host `SendAction` 携带原始 `messageId` 与该回合前 `conversationState`（`AttachSession` 回放取 `baseHistory`），可选 `restoreFileCheckpoints` 同时还原工作区文件，运行中禁用；`bridge.db` 仅展示检查点链活动分支（旧分支行保留不显示）；`ForkSession` 创建分支会话并立即预览继承至该回合的历史（`/trace`、`/live`、`/call`、`/stream` 支持分支预览），首条消息后落库 | ✅ 0.3.73（引擎 0.2.74 不变） |
 | 远程控制页停止可靠性与首页手势：停止请求 10s 超时 + 自动重试一次（`STOP_REQUEST_TIMEOUT_MS` / `STOP_AUTO_RETRIES`）、瞬断重试、服务端回退数据库 `runs.cursor_request_id` 定位当前回合，避免一次挂起请求锁死停止按钮或刷新后仍显示运行中；手机端首页全面屏返回/左→右滑手势：轻滑打开左侧栏并提示再返回退出，两次或长滑（≥50% 屏宽）由浏览器/PWA 原生退出，独立 PWA 优先 `window.close()` | ✅ 0.3.73（引擎 0.2.74 不变） |
+| 远程控制页 Agent Host 认证自愈：`Model List` 遇 `listing models needs an access token` 时读取本机 Cursor 登录凭据（`cursorAuth/accessToken` 密文经 macOS 钥匙串 / Windows DPAPI 解密，回退明文并跳过过期 JWT）经 `UpdateDaemonAuth` 推送 daemon（固定 clientInstanceId、带 issuedAtMs/expiresAtMs）并重试；成功冷却 30s / 失败 60s、并发合并；凭据工具抽到 `lib/cursor-credentials.js` 与语音共享 | ✅ 0.3.74（引擎 0.2.74 不变） |
+| 僵尸运行会话清理与强制终止/删除：`settleStaleRuns` 按引擎取消形态收尾残留 running 行（runs / llm_calls / active_run_id / invalidated_generations）；`/api/execution/interrupt` 在 daemon 报 `not_running` 或 `force:true` 时自动收尾并返回 `settled`；`/api/execution/sessions/delete` 残留状态直接放行、真运行 409，`force:true` 先尽力中断再删；前端「强制终止会话」确认与「强制删除」二次确认；`live` 只认仍在运行的 run 的待处理回合与 running 调用 | ✅ 0.3.74（引擎 0.2.74 不变） |
+| 远程控制页首页新建会话默认选项跟随最近一次会话：`rememberComposerChoice` 把模式/模型/参数写回 newSession 偏好（选项变更、会话选项加载、发送消息），首页草稿与刷新后按偏好初始化（不再固定回默认模型）；桌面端顶栏新增回到首页按钮 `#homeOpen`（仅桌面端会话详情页显示） | ✅ 0.3.74（引擎 0.2.74 不变） |
+| 分支会话命名与列表：fork 默认名 `源(copy)`，重名依次 `源(copy 2)`、`源(copy 3)`…，旧 `源 · 分支` 记录自动迁移去重；未落库 fork 以 `forked` 状态实时并入父会话项目列表（overview/sessions，含 etag 签名），落库后不重复且保持 fork 标题（列表/活跃栏/trace），改名同步、删除清理；会话列表项「复制会话」按钮整份克隆（不带 turnId 调 ForkSession 克隆当前状态，不依赖事件历史）；列表状态标签「分支」与 accent 圆点 | ✅ 0.3.74（引擎 0.2.74 不变） |
+| 远程控制页下拉刷新重构：左侧栏抽屉内下拉（列表顶部，≥80px 松开）刷新会话列表（不整页重载）；首页全局下拉刷新整页；会话详情页保持轻拉加载更早 / 远拉刷新整页；修复抽屉 overlay 阻塞手势（仅非抽屉浮层阻塞）、pull 提示 z-index 62、抽屉 overscroll 拦截 | ✅ 0.3.74（引擎 0.2.74 不变） |
 
 ## 平台、客户端接入与官方功能
 

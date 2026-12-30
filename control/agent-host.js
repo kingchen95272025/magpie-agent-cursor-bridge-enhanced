@@ -6,6 +6,8 @@ import {spawn} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
 import {cursorDirFor} from '../lib/platform.js';
 import {cursorProxyEnv} from '../lib/agents-window-repair.js';
+import {decodeJwtPayload, readCursorAccessToken} from '../lib/cursor-credentials.js';
+import {sqlite} from './database.js';
 
 // Minimal client for Cursor's local Agent Host daemon (the `grok-agents`
 // process that owns session turns, tool execution and AskQuestion
@@ -39,6 +41,18 @@ const WATCH_BACKOFF_MS = [2500, 5000, 10000, 30000, 60000];
 const WATCH_LOG_COOLDOWN_MS = 5 * 60 * 1000;
 const RPC_IDLE_MS = 15 * 1000;
 const MODEL_CACHE_MS = 30 * 1000;
+// The Agent Host daemon only holds auth in memory: it receives credentials
+// when the IDE (or CLI) pushes them via UpdateDaemonAuth. After a daemon
+// restart (Cursor update, crash, idle exit) no client may have pushed again
+// yet, so ListModels fails with "listing models needs an access token" until
+// the next push. The bridge repairs this by pushing the local Cursor
+// credential itself; a stable clientInstanceId keeps the push idempotent.
+const AUTH_REPAIR_CLIENT_ID = 'magpie-cursor-bridge-auth-repair';
+const AUTH_REPAIR_OK_COOLDOWN_MS = 30 * 1000;
+const AUTH_REPAIR_FAILURE_COOLDOWN_MS = 60 * 1000;
+// The daemon installs the pushed token asynchronously (credential change →
+// transport refresh), so ListModels can need a moment after UpdateDaemonAuth.
+const AUTH_REPAIR_RETRY_DELAYS_MS = [120, 200, 350, 500];
 
 // Cursor starts the Agent Host daemon (`grok-agents`) with `--detached`, whose
 // preset includes a 60 s no-client grace: once the IDE holds no surface
@@ -1242,10 +1256,12 @@ export function createAgentHostControl({
   socketPath = '',
   platform = process.platform,
   userName = defaultUserName(environment),
-  log = () => {}
+  log = () => {},
+  readAuthToken = null
 } = {}) {
   const watchers = new Map();
   let modelCache = {socket: '', at: 0, payload: null};
+  const authRepair = {at: 0, ok: false, pending: null};
 
   const socket = () => findAgentHostSocket({home, environment, socketPath, platform, userName});
   const requireSocket = () => {
@@ -1254,11 +1270,91 @@ export function createAgentHostControl({
     return found;
   };
 
+  function needsDaemonAuthRepair(error) {
+    return /needs an access token/i.test(String(error?.message || error || ''));
+  }
+
+  async function readLocalAuthToken() {
+    if (typeof readAuthToken === 'function') {
+      const value = await readAuthToken();
+      if (typeof value === 'string') return {token: value};
+      return value && typeof value === 'object' ? value : null;
+    }
+    return readCursorAccessToken({homeDir: home, platformName: platform, readSqlite: sqlite});
+  }
+
+  // Push the local Cursor access token to the daemon (UpdateDaemonAuth) so a
+  // daemon that started without auth recovers without the user signing in
+  // again. Returns true when the daemon accepted and installed the token.
+  async function repairDaemonAuth(sock) {
+    if (authRepair.pending) return authRepair.pending;
+    if (authRepair.at) {
+      const cooldown = authRepair.ok ? AUTH_REPAIR_OK_COOLDOWN_MS : AUTH_REPAIR_FAILURE_COOLDOWN_MS;
+      if (Date.now() - authRepair.at < cooldown) return false;
+    }
+    const task = (async () => {
+      try {
+        const credential = await readLocalAuthToken();
+        const token = textOf(credential?.token).trim();
+        if (!token) throw new Error('未找到 Cursor 登录凭据');
+        const payload = decodeJwtPayload(token);
+        const expiresAtMs = Number(credential?.expMs) || (payload?.exp ? Number(payload.exp) * 1000 : 0);
+        const nowMs = Date.now();
+        if (expiresAtMs && expiresAtMs <= nowMs) throw new Error('Cursor 登录凭据已过期');
+        const issuedAtMs = payload?.iat ? Number(payload.iat) * 1000 : nowMs;
+        const body = {
+          accessToken: token,
+          issuedAtMs: String(issuedAtMs),
+          clientInstanceId: AUTH_REPAIR_CLIENT_ID,
+          signedOut: false
+        };
+        if (expiresAtMs > 0) body.expiresAtMs = String(expiresAtMs);
+        const result = await rpcCall(sock, 'UpdateDaemonAuth', body, {timeoutMs: 15000});
+        if (result?.accepted !== true) {
+          throw new Error(`Agent Host 拒绝凭据${result?.rejectionReason ? `：${result.rejectionReason}` : ''}`);
+        }
+        authRepair.at = Date.now();
+        authRepair.ok = true;
+        log('agent host auth repaired from the local Cursor credential');
+        return true;
+      } catch (error) {
+        authRepair.at = Date.now();
+        authRepair.ok = false;
+        log(`agent host auth repair failed: ${error?.message || error}`);
+        return false;
+      } finally {
+        authRepair.pending = null;
+      }
+    })();
+    authRepair.pending = task;
+    return task;
+  }
+
+  async function listModelsAfterAuthRepair(sock) {
+    let lastError = null;
+    for (let attempt = 0; attempt <= AUTH_REPAIR_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, AUTH_REPAIR_RETRY_DELAYS_MS[attempt - 1]));
+      try {
+        return await rpcCall(sock, 'ListModels', {}, {timeoutMs: 12000});
+      } catch (error) {
+        lastError = error;
+        if (!needsDaemonAuthRepair(error)) throw error;
+      }
+    }
+    throw lastError;
+  }
+
   async function listModels(sock, {refresh = false, nowMs = Date.now()} = {}) {
     if (!refresh && modelCache.payload && modelCache.socket === sock && nowMs - modelCache.at < MODEL_CACHE_MS) {
       return modelCache.payload;
     }
-    const payload = await rpcCall(sock, 'ListModels', {}, {timeoutMs: 12000});
+    let payload;
+    try {
+      payload = await rpcCall(sock, 'ListModels', {}, {timeoutMs: 12000});
+    } catch (error) {
+      if (!needsDaemonAuthRepair(error) || !(await repairDaemonAuth(sock))) throw error;
+      payload = await listModelsAfterAuthRepair(sock);
+    }
     modelCache = {socket: sock, at: nowMs, payload};
     return payload;
   }
@@ -1765,14 +1861,21 @@ export function createAgentHostControl({
   // given turn (inclusive of that turn's reply). A client-minted forkSessionId
   // keeps the new session id deterministic; the call itself is not retried to
   // avoid creating duplicates.
+  // Fork a new Agent Host session containing the source history through the
+  // given turn (inclusive of that turn's reply); an empty throughTurnId copies
+  // the whole session (the daemon clones its current conversation state when
+  // throughTurnId is omitted, which also works for sessions whose event
+  // history was dropped by a daemon restart). A client-minted forkSessionId
+  // keeps the new session id deterministic; the call itself is not retried to
+  // avoid creating duplicates.
   async function forkSession({sessionId, throughTurnId = '', title = ''}) {
     const sock = requireSocket();
     const id = textOf(sessionId).trim();
     const turnId = textOf(throughTurnId).trim();
     if (!id) throw new Error('会话 ID 无效');
-    if (!turnId) throw new Error('缺少要分支的回合');
     const forkSessionId = randomUUID();
-    const request = {sessionId: id, throughTurnId: turnId, forkSessionId};
+    const request = {sessionId: id, forkSessionId};
+    if (turnId) request.throughTurnId = turnId;
     const nextTitle = textOf(title).trim();
     if (nextTitle) request.title = nextTitle;
     const response = await rpcCall(sock, 'ForkSession', request, {timeoutMs: 20000});

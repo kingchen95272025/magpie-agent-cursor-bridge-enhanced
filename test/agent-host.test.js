@@ -584,7 +584,13 @@ test('agent host forkSession creates a fork through the requested turn without r
   assert.equal(call.body.throughTurnId, 'turn-2');
   assert.equal(call.body.title, '分支会话');
   assert.equal(call.body.forkSessionId, forked.sessionId);
-  await assert.rejects(() => control.forkSession({sessionId: 's2', throughTurnId: ''}), /缺少要分支的回合/);
+  // 不指定回合时复制整个会话：请求里不出现 throughTurnId（daemon 克隆当前状态）。
+  const copiedAll = await control.forkSession({sessionId: 's2'});
+  assert.match(copiedAll.sessionId, /^[0-9a-f-]{36}$/);
+  const allCall = daemon.calls.filter((item) => item.method === 'ForkSession').at(-1);
+  assert.equal(allCall.body.sessionId, 's2');
+  assert.equal(Object.hasOwn(allCall.body, 'throughTurnId'), false);
+  assert.notEqual(allCall.body.forkSessionId, call.body.forkSessionId);
 });
 
 test('agent host interactions watcher parses pending AskQuestion snapshots', {skip: SKIP}, async (t) => {
@@ -1335,4 +1341,79 @@ test('agent host daemon spawn refuses unsupported platforms and custom daemon ro
     spawnAgentHostDaemon({platform: 'darwin', environment: {MOLTEN_GLASS_DAEMON_DIR: '/tmp/custom'}}),
     {ok: false, reason: 'custom-daemon-dir'}
   );
+});
+
+function makeAuthTestJwt(payload) {
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${encode({alg: 'HS256', typ: 'JWT'})}.${encode(payload)}.signature`;
+}
+
+test('agent host repairs a daemon that started without auth by pushing the local Cursor credential', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const token = makeAuthTestJwt({sub: 'user-1', iat: 1790000000, exp: 1890000000});
+  let authed = false;
+  const daemon = startFakeDaemon(t, {
+    ListModels: ({stream}) => {
+      if (!authed) return respondJson(stream, {code: 'failed_precondition', message: 'listing models needs an access token'});
+      respondJson(stream, {models: [{modelId: 'm1', displayName: 'Model One', variants: []}]});
+    },
+    UpdateDaemonAuth: ({body, stream}) => {
+      if (body?.accessToken === token) {
+        authed = true;
+        return respondJson(stream, {accepted: true, privacyMode: 'PRIVACY_MODE_NO_TRAINING'});
+      }
+      respondJson(stream, {accepted: false, rejectionReason: 'access token rejected'});
+    }
+  });
+  await daemon.ready;
+  const logs = [];
+  const control = createAgentHostControl({
+    home,
+    environment: {},
+    socketPath: daemon.socket,
+    readAuthToken: async () => ({token, expMs: 1890000000 * 1000}),
+    log: (line) => logs.push(String(line))
+  });
+  t.after(() => control.close());
+
+  const options = await control.options({});
+  assert.equal(options.error, '');
+  assert.deepEqual(options.models.map((model) => model.id), ['m1']);
+  const methods = daemon.calls.map((call) => call.method);
+  assert.deepEqual(methods.slice(0, 3), ['ListModels', 'UpdateDaemonAuth', 'ListModels']);
+  const push = daemon.calls.find((call) => call.method === 'UpdateDaemonAuth').body;
+  assert.equal(push.accessToken, token);
+  assert.equal(push.clientInstanceId, 'magpie-cursor-bridge-auth-repair');
+  assert.equal(push.issuedAtMs, String(1790000000 * 1000));
+  assert.equal(push.expiresAtMs, String(1890000000 * 1000));
+  assert.equal(push.signedOut, false);
+  assert.ok(logs.some((line) => line.includes('auth repaired')));
+});
+
+test('agent host auth repair reads the local credential once per cooldown when none is available', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const daemon = startFakeDaemon(t, {
+    ListModels: ({stream}) => respondJson(stream, {code: 'failed_precondition', message: 'listing models needs an access token'})
+  });
+  await daemon.ready;
+  let reads = 0;
+  const logs = [];
+  const control = createAgentHostControl({
+    home,
+    environment: {},
+    socketPath: daemon.socket,
+    readAuthToken: async () => { reads += 1; throw new Error('no credential'); },
+    log: (line) => logs.push(String(line))
+  });
+  t.after(() => control.close());
+
+  const first = await control.options({});
+  assert.match(first.error, /listing models needs an access token/);
+  const second = await control.options({});
+  assert.match(second.error, /listing models needs an access token/);
+  assert.equal(reads, 1);
+  assert.equal(daemon.calls.filter((call) => call.method === 'UpdateDaemonAuth').length, 0);
+  assert.ok(logs.some((line) => line.includes('auth repair failed')));
 });

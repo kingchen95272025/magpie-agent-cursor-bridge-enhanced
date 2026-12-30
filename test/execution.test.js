@@ -24,6 +24,7 @@ import {
   readExecutionWorkspace,
   readExecutionState,
   readRunningTurnId,
+  settleStaleRuns,
   resolveUserTurnTarget,
   cutTraceForFork,
   sliceTraceWindow,
@@ -2491,10 +2492,10 @@ test('execution fork endpoint creates a preview trace served by trace, live, cal
     sessionId: forkId,
     copied: {messages: 2, replayableUpdates: 2},
     seedTurnCount: 1,
-    title: '原会话 · 分支'
+    title: '原会话(copy)'
   });
   assert.deepEqual(calls.find((call) => call.kind === 'fork').args, {
-    sessionId: 'conv-branch', throughTurnId: 'turn-new', title: '原会话 · 分支'
+    sessionId: 'conv-branch', throughTurnId: 'turn-new', title: '原会话(copy)'
   });
 
   const traceResponse = await request(port, {path: `/api/execution/trace?conversation=${forkId}`, headers});
@@ -2504,7 +2505,7 @@ test('execution fork endpoint creates a preview trace served by trace, live, cal
   assert.equal(traceBody.pending, false);
   assert.equal(traceBody.conversationId, forkId);
   assert.equal(traceBody.conversation.id, forkId);
-  assert.equal(traceBody.conversation.title, '原会话 · 分支');
+  assert.equal(traceBody.conversation.title, '原会话(copy)');
   assert.ok(traceBody.revision);
   assert.deepEqual(traceBody.steps.map((step) => [step.kind, step.id]), [
     ['user', BRANCH_NEW_USER],
@@ -3662,7 +3663,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-file-ref \{/);
   assert.match(css, /\.cx-code-line\.is-focus \{/);
   assert.match(css, /\.cx-session-main \{/);
-  assert.match(css, /\.cx-session-pin, \.cx-session-delete \{/);
+  assert.match(css, /\.cx-session-pin, \.cx-session-fork, \.cx-session-delete \{/);
   assert.match(css, /\.cx-confirm-card \{/);
   assert.match(css, /\.cx-project-handle \{/);
   assert.match(css, /\.cx-project-pin, \.cx-project-add, \.cx-project-menu-btn \{/);
@@ -4247,7 +4248,17 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(js, /function setupPullGestures\(/);
   assert.match(js, /const PULL_OLDER_PX = 56;/);
   assert.match(js, /const PULL_RELOAD_PX = 200;/);
-  assert.match(js, /if \(shouldReload\) location\.reload\(\);/);
+  assert.match(js, /if \(mode === 'list'\) void refreshSessionListFromPull\(\);/);
+  assert.match(js, /else location\.reload\(\);/);
+  // 左侧栏/首页下拉刷新会话列表（≥80px 松开触发，不整页重载）
+  assert.match(js, /const PULL_LIST_REFRESH_PX = 80;/);
+  assert.match(js, /function refreshSessionListFromPull\(/);
+  assert.match(js, /showPullHint\('松开刷新会话列表', 'reload'\)/);
+  assert.match(css, /z-index: 62;/);
+  assert.match(css, /body:has\(\.cx-app\[data-drawer="shown"\]\) \{ overscroll-behavior-y: contain; \}/);
+  // 未落库分支会话的列表状态标签
+  assert.match(js, /forked: '分支'/);
+  assert.match(css, /\.cx-dot\[data-state="forked"\] \{ background: var\(--cx-accent\); \}/);
 });
 
 test('voice search finds message hits by scope, date window and id', {skip: SKIP}, async (t) => {
@@ -4491,4 +4502,424 @@ test('voice call grok-build parity: waveform, config menu, records and audio pip
   assert.match(voiceSource, /export function createStreamSttSession\(/);
   assert.match(voiceSource, /case 'response\.cancelled':/);
   assert.match(voiceSource, /audioFormat: call\.audioFormat/);
+});
+
+test('settleStaleRuns cancels stale running rows and releases the active run', async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  sql(layout.dbPath, `
+UPDATE llm_calls SET status = 'running', finished_at_ms = NULL, duration_ms = 0 WHERE call_id = 'call-b0';
+CREATE TABLE invalidated_generations (run_id TEXT PRIMARY KEY, reason TEXT NOT NULL, invalidated_at_ms INTEGER NOT NULL);
+`);
+  const before = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-run'});
+  assert.equal(before.conversation.status, 'running');
+  assert.notEqual(before.live.state, 'idle');
+  assert.deepEqual(await settleStaleRuns(layout.dbPath, 'conv-run', {now: T(150000), reason: 'stale_run'}), {runs: 1});
+  const after = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-run'});
+  assert.equal(after.conversation.status, 'cancelled');
+  assert.equal(after.live.state, 'idle');
+  assert.equal(after.conversation.activeRunId, null);
+  assert.equal(sql(layout.dbPath, "SELECT status FROM runs WHERE run_id = 'run-b';").trim(), 'cancelled');
+  assert.equal(
+    sql(layout.dbPath, "SELECT status || '|' || duration_ms || '|' || finished_at_ms FROM llm_calls WHERE call_id = 'call-b0';").trim(),
+    `cancelled|${T(150000) - T(92000)}|${T(150000)}`
+  );
+  assert.equal(sql(layout.dbPath, "SELECT active_run_id IS NULL FROM conversations WHERE conversation_id = 'conv-run';").trim(), '1');
+  assert.equal(sql(layout.dbPath, "SELECT reason FROM invalidated_generations WHERE run_id = 'run-b';").trim(), 'stale_run');
+  assert.deepEqual(await settleStaleRuns(layout.dbPath, 'conv-run', {now: T(160000)}), {runs: 0});
+});
+
+test('execution interrupt settles a stale run when Agent Host reports not_running', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    interruptTurn: async () => ({interrupted: false, reason: 'not_running'}),
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const settled = await request(port, {
+    method: 'POST', path: '/api/execution/interrupt', headers,
+    body: JSON.stringify({conversation: 'conv-run'})
+  });
+  assert.equal(settled.status, 200);
+  assert.deepEqual(JSON.parse(settled.body), {ok: true, interrupted: true, settled: true, forced: false, turnId: '', reason: 'settled'});
+  assert.equal(sql(layout.dbPath, "SELECT status FROM runs WHERE run_id = 'run-b';").trim(), 'cancelled');
+  const again = await request(port, {
+    method: 'POST', path: '/api/execution/interrupt', headers,
+    body: JSON.stringify({conversation: 'conv-run'})
+  });
+  assert.equal(again.status, 200);
+  assert.deepEqual(JSON.parse(again.body), {ok: true, interrupted: false, reason: 'not_running'});
+});
+
+test('execution interrupt keeps still_running without force and settles when forced', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    interruptTurn: async () => ({interrupted: false, reason: 'still_running', turnId: 'turn-stuck'}),
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const plain = await request(port, {
+    method: 'POST', path: '/api/execution/interrupt', headers,
+    body: JSON.stringify({conversation: 'conv-run'})
+  });
+  assert.equal(plain.status, 200);
+  assert.deepEqual(JSON.parse(plain.body), {ok: true, interrupted: false, reason: 'still_running', turnId: 'turn-stuck'});
+  assert.equal(sql(layout.dbPath, "SELECT status FROM runs WHERE run_id = 'run-b';").trim(), 'running');
+  const forced = await request(port, {
+    method: 'POST', path: '/api/execution/interrupt', headers,
+    body: JSON.stringify({conversation: 'conv-run', force: true})
+  });
+  assert.equal(forced.status, 200);
+  assert.deepEqual(JSON.parse(forced.body), {ok: true, interrupted: true, settled: true, forced: true, turnId: 'turn-stuck', reason: 'force_stopped'});
+  assert.equal(sql(layout.dbPath, "SELECT status FROM runs WHERE run_id = 'run-b';").trim(), 'cancelled');
+});
+
+test('execution delete clears stale-run conversations and forces running ones on explicit force', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  let runningTurnId = '';
+  const calls = [];
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    sessionState: async ({sessionId}) => {
+      calls.push(['state', sessionId]);
+      return {found: true, sessionId, runningTurnId, status: '', title: '', requestedModel: null, forkedFromSessionId: ''};
+    },
+    interruptTurn: async (args) => {
+      calls.push(['interrupt', args]);
+      return {interrupted: true, turnId: args.turnId};
+    },
+    deleteSessions: async ({sessionIds}) => {
+      calls.push(['delete', sessionIds]);
+      return {results: []};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  // conv-run 的 run-b 仍是 running，但 Agent Host 报告没有运行中的回合 → 残留状态直接删除。
+  const stale = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: 'conv-run', confirm: true})
+  });
+  assert.equal(stale.status, 200, stale.body);
+  assert.equal(sql(layout.dbPath, "SELECT COUNT(*) FROM conversations WHERE conversation_id = 'conv-run';").trim(), '0');
+
+  // conv-model 的 run-m 也在运行，Agent Host 报告有 runningTurnId → 无 force 409，带 force 删除并尽力中断。
+  runningTurnId = 'turn-live';
+  const blocked = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: 'conv-model', confirm: true})
+  });
+  assert.equal(blocked.status, 409);
+  assert.equal(JSON.parse(blocked.body).code, 'running');
+  assert.equal(sql(layout.dbPath, "SELECT COUNT(*) FROM conversations WHERE conversation_id = 'conv-model';").trim(), '1');
+  const forced = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: 'conv-model', confirm: true, force: true})
+  });
+  assert.equal(forced.status, 200, forced.body);
+  assert.equal(sql(layout.dbPath, "SELECT COUNT(*) FROM conversations WHERE conversation_id = 'conv-model';").trim(), '0');
+  assert.ok(calls.some((call) => call[0] === 'interrupt' && call[1].turnId === 'turn-live'));
+  assert.ok(calls.some((call) => call[0] === 'delete' && call[1].includes('conv-model')));
+});
+
+test('cancelled runs keep no live state even when a pending tool round was left behind', async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  sql(layout.dbPath, `
+UPDATE runs SET status = 'cancelled' WHERE run_id = 'run-b';
+UPDATE conversations SET active_run_id = NULL WHERE conversation_id = 'conv-run';
+`);
+  const trace = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-run'});
+  assert.equal(trace.conversation.status, 'cancelled');
+  assert.equal(trace.live.state, 'idle');
+});
+
+test('home draft follows the recent session choices and desktop gets a home button', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+
+  // 桌面端回首页按钮：header 内的独立按钮（不复用 display-toggle，避免打开显示设置）。
+  assert.match(html, /<button id="homeOpen" class="cx-home-open"[^>]*aria-label="回到首页"/);
+  assert.equal(/id="homeOpen"[^>]*cx-display-toggle/.test(html), false);
+  assert.match(css, /\.cx-home-open \{/);
+  assert.ok(css.includes('.cx-home-open { display: none !important; }'), 'mobile hides the desktop home button');
+  assert.match(js, /homeOpen'\)\?\.addEventListener\('click'/);
+  assert.match(js, /homeOpen\.hidden = isMobileView\(\) \|\| state\.pane !== 'detail'/);
+
+  // 新建会话默认选项跟随最近一次会话/最近一次选择：选项变化、会话选项加载、发送消息
+  // 都会写回 newSession 偏好；首页草稿按偏好初始化（刷新后不再固定回默认模型）。
+  assert.match(js, /function rememberComposerChoice\(\)/);
+  assert.ok((js.match(/rememberComposerChoice\(\);/g) || []).length >= 6);
+  assert.match(js, /enterHomeDraft\(\{workspace: defaultHomeWorkspace\(\), resetInput: true, preferSaved: true\}\)/);
+});
+
+test('fork previews show up in the session list right after forking, follow renames and disappear on delete', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  seedBranchDatabase(layout.dbPath);
+  const calls = [];
+  const forkId = 'fork-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    sessionState: async ({sessionId}) => ({found: true, sessionId, runningTurnId: '', status: '', title: '原会话', requestedModel: null, forkedFromSessionId: ''}),
+    forkSession: async (args) => {
+      calls.push({kind: 'fork', args});
+      return {sessionId: forkId, copied: {messages: 2}, seedTurnCount: 1};
+    },
+    setSessionTitle: async ({sessionId, title = ''}) => {
+      calls.push({kind: 'set-title', sessionId, title});
+      return {title};
+    },
+    deleteSessions: async ({sessionIds}) => {
+      calls.push({kind: 'delete', sessionIds});
+      return {results: []};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const overviewBefore = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  const projectBefore = overviewBefore.projects.find((project) => project.sessions.some((session) => session.id === 'conv-run'));
+  assert.ok(projectBefore, 'seed project visible');
+  const projectKey = projectBefore.key;
+
+  const forked = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/fork', headers,
+    body: JSON.stringify({conversation: 'conv-branch', messageId: BRANCH_NEW_USER})
+  });
+  assert.equal(forked.status, 200, forked.body);
+  assert.equal(JSON.parse(forked.body).title, '原会话(copy)');
+
+  const overviewAfter = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  assert.notEqual(overviewAfter.etag, overviewBefore.etag);
+  assert.equal(overviewAfter.projects.find((project) => project.key === projectKey).total, projectBefore.total + 1);
+
+  const listAfter = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent(projectKey)}&limit=100`, headers})).body);
+  const forkEntry = listAfter.sessions.find((session) => session.id === forkId);
+  assert.ok(forkEntry, 'fork preview listed before its first message lands in bridge.db');
+  assert.equal(forkEntry.title, '原会话(copy)');
+  assert.equal(forkEntry.status, 'forked');
+  assert.equal(forkEntry.running, false);
+  assert.equal(listAfter.project.total, projectBefore.total + 1);
+
+  const renamed = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: forkId, title: '重命名的分支'})
+  });
+  assert.equal(renamed.status, 200, renamed.body);
+  const listRenamed = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent(projectKey)}&limit=100`, headers})).body);
+  assert.equal(listRenamed.sessions.find((session) => session.id === forkId).title, '重命名的分支');
+  const renamedTrace = JSON.parse((await request(port, {path: `/api/execution/trace?conversation=${forkId}`, headers})).body);
+  assert.equal(renamedTrace.conversation.title, '重命名的分支');
+  assert.ok(calls.some((call) => call.kind === 'set-title' && call.sessionId === forkId && call.title === '重命名的分支'));
+
+  const deleted = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: forkId, confirm: true})
+  });
+  assert.equal(deleted.status, 200, deleted.body);
+  const overviewDeleted = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  assert.equal(overviewDeleted.projects.find((project) => project.key === projectKey).total, projectBefore.total);
+  const listDeleted = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent(projectKey)}&limit=100`, headers})).body);
+  assert.equal(listDeleted.sessions.some((session) => session.id === forkId), false);
+  assert.ok(calls.some((call) => call.kind === 'delete' && call.sessionIds.includes(forkId)));
+});
+
+test('landed fork sessions keep the fork title in the list and trace without duplicating rows', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  seedBranchDatabase(layout.dbPath);
+  const forkId = 'fork-cccccccc-cccc-cccc-cccc-cccccccccccc';
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    sessionState: async ({sessionId}) => ({found: true, sessionId, runningTurnId: '', status: '', title: '原会话', requestedModel: null, forkedFromSessionId: ''}),
+    forkSession: async () => ({sessionId: forkId, copied: {messages: 2}, seedTurnCount: 1}),
+    setSessionTitle: async ({sessionId, title = ''}) => ({title}),
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const overview = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  const projectKey = overview.projects.find((project) => project.sessions.some((session) => session.id === 'conv-run')).key;
+  const forked = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/fork', headers,
+    body: JSON.stringify({conversation: 'conv-branch', messageId: BRANCH_NEW_USER})
+  });
+  assert.equal(forked.status, 200, forked.body);
+
+  // 模拟首条消息落库：fork 会话出现在 bridge.db 里（DB 推导标题是源会话首条消息）。
+  sql(layout.dbPath, `
+INSERT INTO conversations(conversation_id, active_run_id, updated_at_ms) VALUES (${S(forkId)}, NULL, ${T(400000)});
+INSERT INTO runs(run_id, conversation_id, status, created_at_ms, updated_at_ms, failure_category, failure_summary) VALUES ('fork-landed-run', ${S(forkId)}, 'completed', ${T(399000)}, ${T(400000)}, NULL, NULL);
+INSERT INTO messages VALUES (${S(forkId)}, 'p-fork', 'user', 'prompt', ${S(parts('<user_info>\nWorkspace Path: /Users/demo/project\n</user_info>\n\n<user_query>源会话的第一条消息</user_query>'))}, NULL, ${T(399100)});
+`);
+
+  const list = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent(projectKey)}&limit=100&fresh=1`, headers})).body);
+  const entries = list.sessions.filter((session) => session.id === forkId);
+  assert.equal(entries.length, 1, 'no duplicate preview row once the fork lands in the DB');
+  assert.equal(entries[0].title, '原会话(copy)');
+  assert.equal(entries[0].status, 'completed');
+
+  const trace = JSON.parse((await request(port, {path: `/api/execution/trace?conversation=${forkId}`, headers})).body);
+  assert.equal(trace.conversation.title, '原会话(copy)');
+
+  const renamed = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/title', headers,
+    body: JSON.stringify({conversation: forkId, title: '改名后的分支'})
+  });
+  assert.equal(renamed.status, 200, renamed.body);
+  const listRenamed = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent(projectKey)}&limit=100&fresh=1`, headers})).body);
+  assert.equal(listRenamed.sessions.filter((session) => session.id === forkId)[0].title, '改名后的分支');
+  const traceRenamed = JSON.parse((await request(port, {path: `/api/execution/trace?conversation=${forkId}`, headers})).body);
+  assert.equal(traceRenamed.conversation.title, '改名后的分支');
+});
+
+test('legacy fork names ending with 分支 normalize to (copy)', async (t) => {
+  const layout = await fakeServer(t);
+  seedBranchDatabase(layout.dbPath);
+  const root = path.dirname(path.dirname(layout.dbPath));
+  const forkId = 'fork-dddddddd-dddd-dddd-dddd-dddddddddddd';
+  fs.writeFileSync(path.join(root, 'execution-forks.json'), JSON.stringify({
+    version: 1,
+    forks: [{forkId, parentId: 'conv-branch', throughTurnId: 'turn-new', title: '原会话 · 分支', createdAt: Date.now()}]
+  }));
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const overview = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  const projectKey = overview.projects.find((project) => project.sessions.some((session) => session.id === 'conv-run')).key;
+  const list = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent(projectKey)}&limit=100&fresh=1`, headers})).body);
+  const entry = list.sessions.find((session) => session.id === forkId);
+  assert.ok(entry, 'legacy fork preview listed');
+  assert.equal(entry.title, '原会话(copy)');
+});
+
+test('session list copy forks the whole session and numbers duplicate copy names', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  seedBranchDatabase(layout.dbPath);
+  const calls = [];
+  let seq = 0;
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    sessionState: async ({sessionId}) => ({found: true, sessionId, runningTurnId: '', status: '', title: '原会话', requestedModel: null, forkedFromSessionId: ''}),
+    forkSession: async (args) => {
+      calls.push({kind: 'fork', args});
+      seq += 1;
+      return {sessionId: `fork-0000000${seq}-1111-1111-1111-111111111111`, copied: {messages: 2}, seedTurnCount: 1};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const forkOnce = async () => JSON.parse((await request(port, {
+    method: 'POST', path: '/api/execution/sessions/fork', headers,
+    body: JSON.stringify({conversation: 'conv-branch'})
+  })).body);
+  const first = await forkOnce();
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.title, '原会话(copy)');
+  assert.equal(calls.at(-1).args.throughTurnId, '');
+  const second = await forkOnce();
+  assert.equal(second.title, '原会话(copy 2)');
+  const third = await forkOnce();
+  assert.equal(third.title, '原会话(copy 3)');
+  assert.equal(new Set([first.sessionId, second.sessionId, third.sessionId]).size, 3);
+
+  const overview = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  const projectKey = overview.projects.find((project) => project.sessions.some((session) => session.id === 'conv-run')).key;
+  const list = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent(projectKey)}&limit=100`, headers})).body);
+  assert.deepEqual(
+    [first, second, third].map((item) => list.sessions.find((session) => session.id === item.sessionId)?.title),
+    ['原会话(copy)', '原会话(copy 2)', '原会话(copy 3)']
+  );
+
+  // 整份复制的预览 trace：保留源会话当前全部步骤（不按回合裁剪）。
+  const parentTrace = JSON.parse((await request(port, {path: '/api/execution/trace?conversation=conv-branch', headers})).body);
+  const copyTrace = JSON.parse((await request(port, {path: `/api/execution/trace?conversation=${first.sessionId}`, headers})).body);
+  assert.equal(copyTrace.conversation.title, '原会话(copy)');
+  assert.deepEqual(copyTrace.steps.map((step) => [step.kind, step.id]), parentTrace.steps.map((step) => [step.kind, step.id]));
+});
+
+test('duplicate legacy fork names are numbered in creation order and persisted', async (t) => {
+  const layout = await fakeServer(t);
+  seedBranchDatabase(layout.dbPath);
+  const root = path.dirname(path.dirname(layout.dbPath));
+  const createdAt = Date.now();
+  const entry = (forkId, title, at) => ({forkId, parentId: 'conv-branch', throughTurnId: 'turn-new', title, createdAt: at});
+  const ids = [
+    'fork-11111111-1111-1111-1111-111111111111',
+    'fork-22222222-2222-2222-2222-222222222222',
+    'fork-33333333-3333-3333-3333-333333333333'
+  ];
+  fs.writeFileSync(path.join(root, 'execution-forks.json'), JSON.stringify({
+    version: 1,
+    forks: [
+      entry(ids[0], 'hi · 分支', createdAt - 3000),
+      entry(ids[1], 'hi(copy)', createdAt - 2000),
+      entry(ids[2], 'hi · 分支', createdAt - 1000)
+    ]
+  }));
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const overview = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  const projectKey = overview.projects.find((project) => project.sessions.some((session) => session.id === 'conv-run')).key;
+  const list = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent(projectKey)}&limit=100`, headers})).body);
+  assert.deepEqual(ids.map((id) => list.sessions.find((session) => session.id === id)?.title), ['hi(copy)', 'hi(copy 2)', 'hi(copy 3)']);
+  const saved = JSON.parse(fs.readFileSync(path.join(root, 'execution-forks.json'), 'utf8'));
+  assert.deepEqual(ids.map((id) => saved.forks.find((fork) => fork.forkId === id)?.title), ['hi(copy)', 'hi(copy 2)', 'hi(copy 3)']);
+});
+
+test('session list exposes a quick fork copy button and home pull reloads the page', () => {
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  assert.match(js, /function forkSessionFromList\(/);
+  assert.match(js, /className = 'cx-session-fork'/);
+  assert.ok(css.includes('.cx-session-pin, .cx-session-fork, .cx-session-delete {'));
+  // 首页/列表页全局下拉 = 刷新整页；会话列表刷新只在左侧栏抽屉里下拉。
+  assert.match(js, /if \(state\.pane === 'home' \|\| state\.pane === 'list'\) return 'page';/);
+  assert.match(js, /showPullHint\('松开刷新页面', 'reload'\)/);
+  assert.match(js, /showPullHint\('松开刷新会话列表', 'reload'\)/);
+  // 左侧栏抽屉本身是 overlay，不能阻塞下拉刷新。
+  assert.match(js, /overlays\.some\(\(entry\) => entry\.id !== 'sidebarDrawer'\)/);
 });

@@ -704,6 +704,9 @@
       add('path', {d: 'M2.2 4.4c0-.7.5-1.2 1.2-1.2h2.8l1.3 1.5h5.1c.7 0 1.2.5 1.2 1.2v5.7c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2z'});
     } else if (name === 'menu') {
       add('path', {d: 'M2.5 4h11M2.5 8h11M2.5 12h11'});
+    } else if (name === 'home') {
+      add('path', {d: 'M2.6 7.4L8 3l5.4 4.4'});
+      add('path', {d: 'M4.2 6.6V12a.9.9 0 0 0 .9.9h1.8V9.5h2.2v3.4h1.8a.9.9 0 0 0 .9-.9V6.6'});
     } else if (name === 'back') {
       add('path', {d: 'M10.5 3L5.5 8l5 5'});
     } else if (name === 'stop') {
@@ -1170,6 +1173,7 @@
     approvalResults: new Map(),
     composerSending: false,
     interrupting: false,
+    forkingSessions: new Set(),
     interruptTarget: '',
     interruptStartedAt: 0,
     interruptRequest: null,
@@ -3237,6 +3241,8 @@
       toggle.title = label;
       toggle.setAttribute('aria-label', label);
     }
+    const homeOpen = $('homeOpen');
+    if (homeOpen) homeOpen.hidden = isMobileView() || state.pane !== 'detail';
   }
 
   function applyPane() {
@@ -3911,6 +3917,8 @@
     state.expandedSessionSubagents = new Set(state.projectLayout.expandedSessionSubagents || []);
     const button = $('sidebarToggle');
     if (button && !button.firstChild) button.append(svgIcon('menu'));
+    const homeOpenButton = $('homeOpen');
+    if (homeOpenButton && !homeOpenButton.firstChild) homeOpenButton.append(svgIcon('home'));
     const close = $('closeList');
     if (close && !close.firstChild) close.append(svgIcon('close'));
     const modalClose = $('newSessionClose');
@@ -4032,7 +4040,12 @@
       error.stale = true;
       throw error;
     }
-    if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+    if (!response.ok || !data || data.ok === false) {
+      const error = new Error(data?.error || `HTTP ${response.status}`);
+      error.code = data?.code || '';
+      error.status = response.status;
+      throw error;
+    }
     return data;
   }
 
@@ -5877,6 +5890,7 @@
     }
     updateComposerUsage(trace);
     renderComposerSettings();
+    if (state.composerModel) rememberComposerChoice();
     if (options.available && !options.error) {
       clearComposerOptionsRetry();
       composerOptionsRetryDelay = 2500;
@@ -8406,6 +8420,7 @@
       }
       const result = await apiJson('api/execution/message', {method: 'POST', body});
       saveConversationMode(conversationId, state.composerMode);
+      rememberComposerChoice();
       input.value = '';
       clearAttachments(conversationId);
       syncComposerHeight();
@@ -8495,10 +8510,18 @@
           });
           if (timer) clearTimeout(timer);
           if (state.interruptRequest !== request) return;
-          if (result.interrupted) setComposerNote('已请求停止当前回合');
-          else if (result.reason === 'not_running') setComposerNote('当前没有运行中的回合', 'info');
-          else if (result.reason === 'still_running') setComposerNote('停止请求未生效，请稍后重试', 'error');
-          else setComposerNote('未能停止当前回合', 'error');
+          if (result.interrupted) {
+            setComposerNote(result.settled
+              ? (result.forced ? '已强制终止并清理运行状态' : '已终止并清理残留运行状态')
+              : '已请求停止当前回合');
+          } else if (result.reason === 'not_running') {
+            setComposerNote('当前没有运行中的回合', 'info');
+          } else if (result.reason === 'still_running') {
+            setComposerNote('停止请求未生效，可确认强制终止', 'error');
+            confirmForceStop(conversationId);
+          } else {
+            setComposerNote('未能停止当前回合', 'error');
+          }
           refreshNow({overview: true, live: true, trace: true});
           return;
         } catch (error) {
@@ -8513,6 +8536,27 @@
     } finally {
       clearInterruptRequest(request);
     }
+  }
+
+  // 停止请求没生效（Agent Host 报 still_running 但打断失败）时的显式强制入口：
+  // 确认后让服务端直接收尾该会话的运行状态（模型若仍在运行，其后续输出被忽略）。
+  function confirmForceStop(conversationId) {
+    if (!conversationId) return;
+    openConfirmDialog({
+      title: '强制终止会话',
+      message: '停止请求未生效，当前回合可能卡在无法中断的状态。强制终止会清理该会话的运行状态；若模型仍在运行，其后续输出将被忽略。',
+      confirmLabel: '强制终止',
+      danger: true,
+      onConfirm: async () => {
+        const result = await apiJson('api/execution/interrupt', {
+          method: 'POST',
+          body: {conversation: conversationId, force: true}
+        });
+        if (result.interrupted) setComposerNote(result.settled ? '已强制终止并清理运行状态' : '已强制终止当前回合');
+        else setComposerNote('强制终止未生效，请稍后重试', 'error');
+        refreshNow({overview: true, live: true, trace: true});
+      }
+    });
   }
 
   function workspaceChoices() {
@@ -8684,6 +8728,21 @@
     };
     try { localStorage.setItem(NEW_SESSION_STORAGE, JSON.stringify(prefs)); } catch { /* storage is optional */ }
     queueSettingSync('newSession', prefs);
+  }
+
+  // 新建会话的默认选项跟随最近一次会话 / 最近一次选择：把当前 composer 的模式、
+  // 模型与参数写回 newSession 偏好（跨刷新、跨设备生效），首页打开草稿时按它初始化。
+  function rememberComposerChoice() {
+    const mode = FALLBACK_MODES.some((item) => item.id === state.composerMode) ? state.composerMode : state.newSessionMode;
+    const model = String(state.composerModel || '').trim() || state.newSessionModel;
+    const parameters = {...(state.composerParameters || {})};
+    const prev = state.newSessionParameters || {};
+    const sameParameters = Object.keys({...prev, ...parameters}).every((key) => prev[key] === parameters[key]);
+    if (mode === state.newSessionMode && model === state.newSessionModel && sameParameters) return;
+    state.newSessionMode = mode;
+    state.newSessionModel = model;
+    state.newSessionParameters = parameters;
+    saveNewSessionPrefs();
   }
 
   function loadNewSessionPrefs() {
@@ -8976,9 +9035,18 @@
     if (parameters && typeof parameters === 'object') state.composerParameters = {...parameters};
     if (options) {
       applyDraftComposerOptions(options, {preferSaved, mode, modelId, parameters});
-    } else if (changedWorkspace || !state.composerOptions) {
-      setDraftComposerLoading();
-      void loadDraftComposerOptions(target, {preferSaved});
+    } else {
+      if (preferSaved && state.composerOptions) {
+        // 回到首页草稿：按新会话偏好（最近一次会话的选择）刷新选项，而不是沿用
+        // 停留在会话详情里的临时状态；模型列表缺失时下面会重新拉取。
+        applyDraftComposerOptions(state.composerOptions, {preferSaved: true, mode, modelId, parameters});
+      }
+      const needsOptions = changedWorkspace || !state.composerOptions;
+      const missingModels = !(state.composerOptions?.models || []).length;
+      if (needsOptions || (preferSaved && missingModels)) {
+        if (!state.composerOptions) setDraftComposerLoading();
+        void loadDraftComposerOptions(target, {preferSaved});
+      }
     }
     syncComposerHeight();
     updateComposer();
@@ -9128,7 +9196,7 @@
       emptyBox.hidden = true;
       emptyBox.removeAttribute('data-loading');
     }
-    if (!state.newSessionDraft) enterHomeDraft({workspace: defaultHomeWorkspace(), resetInput: true});
+    if (!state.newSessionDraft) enterHomeDraft({workspace: defaultHomeWorkspace(), resetInput: true, preferSaved: true});
     updateComposer();
     scheduleJump();
   }
@@ -10162,12 +10230,12 @@
 
   function sessionDotState(session) {
     if (session.running) return 'running';
-    return {completed: 'done', failed: 'error', cancelled: 'cancelled', running: 'running'}[session.status] || 'idle';
+    return {completed: 'done', failed: 'error', cancelled: 'cancelled', running: 'running', forked: 'forked'}[session.status] || 'idle';
   }
 
   function statusLabel(status, running) {
     if (running) return '运行中';
-    return {completed: '已完成', failed: '失败', cancelled: '已取消', running: '运行中'}[status] || '已结束';
+    return {completed: '已完成', failed: '失败', cancelled: '已取消', running: '运行中', forked: '分支'}[status] || '已结束';
   }
 
   function subagentDotState(sub) {
@@ -11431,6 +11499,45 @@ ${session.projectName}` : ''}`;
     const sessionId = session?.id;
     if (!sessionId) return;
     const title = session.title || '（无标题）';
+    const runDelete = async (force = false) => {
+      const result = await apiJson('api/execution/sessions/delete', {
+        method: 'POST',
+        body: {conversation: sessionId, confirm: true, ...(force ? {force: true} : {})}
+      });
+      removeSessionFromLocalCache(sessionId);
+      const cachedDeleted = state.caches.conversations.get(sessionId);
+      if (cachedDeleted) {
+        cachedDeleted.evicted = true;
+        cachedDeleted.requestSeq += 1;
+        state.caches.conversations.delete(sessionId);
+      }
+      const wasCurrent = state.data?.selected === sessionId
+        || state.data?.trace?.conversation?.id === sessionId
+        || state.conversation === sessionId;
+      if (wasCurrent) {
+        state.conversation = '';
+        state.follow = true;
+        const follow = $('followToggle');
+        if (follow) follow.checked = true;
+        state.etag = '';
+        state.selected = '';
+        state.firstRender = true;
+        state.stickBottom = true;
+        state.activeUiId = '';
+        state.seen.clear();
+        state.folds.clear();
+        state.fileChanges = new Map();
+        state.mdPreview.clear();
+        resetTimelineState();
+        const timeline = $('timeline');
+        if (timeline) timeline.textContent = '';
+        closeFileViewer();
+        syncUrl();
+      }
+      const warning = result?.agentHostWarning ? `（Grok Build 会话删除警告：${result.agentHostWarning}）` : '';
+      setComposerNote(`会话已删除${warning}`);
+      refreshNow({overview: true, live: true});
+    };
     openConfirmDialog({
       title: '删除会话',
       message: '确定删除这个会话吗？删除后无法恢复。',
@@ -11438,45 +11545,48 @@ ${session.projectName}` : ''}`;
       confirmLabel: '确认删除',
       danger: true,
       onConfirm: async () => {
-        const result = await apiJson('api/execution/sessions/delete', {
-          method: 'POST',
-          body: {conversation: sessionId, confirm: true}
-        });
-        removeSessionFromLocalCache(sessionId);
-        const cachedDeleted = state.caches.conversations.get(sessionId);
-        if (cachedDeleted) {
-          cachedDeleted.evicted = true;
-          cachedDeleted.requestSeq += 1;
-          state.caches.conversations.delete(sessionId);
+        try {
+          await runDelete(false);
+        } catch (error) {
+          if (error?.code === 'running') {
+            // 会话确实还在运行：把弹窗切换成「强制删除」的二次确认，由服务端先尽力
+            // 中断当前回合、清理运行状态后再删除，不必先手动停止。
+            confirmUi.action = async () => { await runDelete(true); };
+            confirmUi.label = '强制删除';
+            const messageNode = $('confirmMessage');
+            if (messageNode) messageNode.textContent = '会话仍在运行。强制删除会先尝试中断当前回合，并清理运行状态后删除会话。';
+            const submit = $('confirmSubmit');
+            if (submit) submit.textContent = '强制删除';
+            error.message = '点击「强制删除」后再确认一次。';
+          }
+          throw error;
         }
-        const wasCurrent = state.data?.selected === sessionId
-          || state.data?.trace?.conversation?.id === sessionId
-          || state.conversation === sessionId;
-        if (wasCurrent) {
-          state.conversation = '';
-          state.follow = true;
-          const follow = $('followToggle');
-          if (follow) follow.checked = true;
-          state.etag = '';
-          state.selected = '';
-          state.firstRender = true;
-          state.stickBottom = true;
-          state.activeUiId = '';
-          state.seen.clear();
-          state.folds.clear();
-          state.fileChanges = new Map();
-          state.mdPreview.clear();
-          resetTimelineState();
-          const timeline = $('timeline');
-          if (timeline) timeline.textContent = '';
-          closeFileViewer();
-          syncUrl();
-        }
-        const warning = result?.agentHostWarning ? `（Grok Build 会话删除警告：${result.agentHostWarning}）` : '';
-        setComposerNote(`会话已删除${warning}`);
-        refreshNow({overview: true, live: true});
       }
     });
+  }
+
+  // 会话列表里的快捷复制：整份克隆该会话（新会话命名为「源(copy)」/「源(copy 2)」…），
+  // 复制后立即出现在同一项目的会话列表里，不切换当前页面。
+  async function forkSessionFromList(session, button = null) {
+    const id = String(session?.id || '').trim();
+    if (!id || state.forkingSessions.has(id)) return;
+    state.forkingSessions.add(id);
+    if (button) button.disabled = true;
+    try {
+      showCenterTip('正在复制会话…', 'info');
+      const result = await apiJson('api/execution/sessions/fork', {
+        method: 'POST',
+        body: {conversation: id}
+      });
+      if (!result?.sessionId) throw new Error('未返回新会话');
+      showCenterTip(`已创建副本：${result.title || ''}`, 'info');
+      refreshNow({overview: true, live: true});
+    } catch (error) {
+      showCenterTip(String(error?.message || error), 'error');
+    } finally {
+      state.forkingSessions.delete(id);
+      if (button) button.disabled = false;
+    }
   }
 
   function clearProjectDropMarks() {
@@ -11632,7 +11742,18 @@ ${session.projectName}` : ''}`;
       event.stopPropagation();
       deleteSessionWithConfirm(session, entry);
     });
-    actions.append(pin, del);
+    const fork = document.createElement('button');
+    fork.type = 'button';
+    fork.className = 'cx-session-fork';
+    fork.title = '复制会话（创建分支副本）';
+    fork.setAttribute('aria-label', `复制会话 ${displayTitle}`.trim());
+    fork.append(svgIcon('branch'));
+    fork.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      void forkSessionFromList(session, fork);
+    });
+    actions.append(pin, fork, del);
     const swipeActions = el('div', 'cx-swipe-actions');
     const swipePin = document.createElement('button');
     swipePin.type = 'button';
@@ -19448,7 +19569,8 @@ ${session.projectName}` : ''}`;
   // 浏览器原生下拉刷新由 CSS overscroll-behavior-y: contain 屏蔽，避免轻拉误刷新。
   const PULL_OLDER_PX = 56;
   const PULL_RELOAD_PX = 200;
-  const pullUi = {active: false, startX: 0, startY: 0, olderTriggered: false, reloadArmed: false};
+  const PULL_LIST_REFRESH_PX = 80;
+  const pullUi = {active: false, mode: '', startX: 0, startY: 0, olderTriggered: false, reloadArmed: false};
 
   function pullOlderAvailable() {
     const id = state.activeUiId || state.activeConversationId || state.conversation;
@@ -19474,27 +19596,50 @@ ${session.projectName}` : ''}`;
 
   function resetPullGesture() {
     pullUi.active = false;
+    pullUi.mode = '';
     pullUi.olderTriggered = false;
     pullUi.reloadArmed = false;
   }
 
-  function pullGestureAllowed(event) {
-    if (!isMobileView()) return false;
-    if (state.pane !== 'detail') return false;
-    if (overlays.length) return false;
+  // 下拉手势的场景：detail = 当前会话（轻拉加载更早 / 远拉刷新整页）；
+  // list = 手机左侧栏抽屉或首页（下拉刷新会话列表）。
+  function pullGestureMode(event) {
+    if (!isMobileView()) return '';
+    const drawerOpen = sidebarDrawerOpen();
+    // 左侧栏抽屉本身是 overlay（用来让系统返回键先关抽屉），但下拉刷新就发生在
+    // 抽屉内部，它不能像模态/附件面板那样阻塞手势；其它浮层仍然阻塞。
+    if (overlays.some((entry) => entry.id !== 'sidebarDrawer')) return '';
     const target = event.target;
     if (target && typeof target.closest === 'function'
-      && target.closest('.cx-composer, .cx-modal, .cx-attach-sheet, .cx-fullscreen, input, textarea, select')) return false;
-    return scrollView().top() <= 0;
+      && target.closest('.cx-composer, .cx-modal, .cx-attach-sheet, .cx-fullscreen, input, textarea, select')) return '';
+    if (drawerOpen) {
+      const list = document.querySelector('.cx-session-list');
+      return !list || list.scrollTop <= 0 ? 'list' : '';
+    }
+    if (state.pane === 'detail') return scrollView().top() <= 0 ? 'detail' : '';
+    // 首页/列表页（抽屉未开）：全局下拉刷新整页；刷新会话列表只在左侧栏抽屉里下拉。
+    if (state.pane === 'home' || state.pane === 'list') return 'page';
+    return '';
+  }
+
+  async function refreshSessionListFromPull() {
+    showPullHint('正在刷新会话列表…', 'older');
+    try {
+      if (state.caches.overview) state.caches.overview.etag = '';
+      await loadOverview();
+    } catch { /* loadOverview records failures through the polling loop */ }
+    setTimeout(() => hidePullHint(), 260);
   }
 
   function setupPullGestures() {
     document.addEventListener('touchstart', (event) => {
       resetPullGesture();
       if (!event.touches || event.touches.length !== 1) return;
-      if (!pullGestureAllowed(event)) return;
+      const mode = pullGestureMode(event);
+      if (!mode) return;
       const touch = event.touches[0];
       pullUi.active = true;
+      pullUi.mode = mode;
       pullUi.startX = touch.clientX;
       pullUi.startY = touch.clientY;
     }, {passive: true, capture: true});
@@ -19512,6 +19657,28 @@ ${session.projectName}` : ''}`;
       }
       if (Math.abs(dx) > Math.abs(dy) * 1.2) { resetPullGesture(); hidePullHint(); return; }
       if (event.cancelable) event.preventDefault();
+      if (pullUi.mode === 'list') {
+        // 左侧栏抽屉内：下拉刷新会话列表，松开即触发。
+        if (dy >= PULL_LIST_REFRESH_PX) {
+          pullUi.reloadArmed = true;
+          showPullHint('松开刷新会话列表', 'reload');
+        } else {
+          pullUi.reloadArmed = false;
+          showPullHint('下拉刷新会话列表', 'older');
+        }
+        return;
+      }
+      if (pullUi.mode === 'page') {
+        // 首页/列表页全局下拉：刷新整页（重载页面），不刷新会话列表。
+        if (dy >= PULL_RELOAD_PX) {
+          pullUi.reloadArmed = true;
+          showPullHint('松开刷新页面', 'reload');
+        } else {
+          pullUi.reloadArmed = false;
+          showPullHint('下拉刷新页面', 'older');
+        }
+        return;
+      }
       if (dy >= PULL_RELOAD_PX) {
         pullUi.reloadArmed = true;
         showPullHint('松开刷新页面', 'reload');
@@ -19532,9 +19699,12 @@ ${session.projectName}` : ''}`;
     const finishPull = (event) => {
       if (!pullUi.active) return;
       const shouldReload = pullUi.reloadArmed && event.type === 'touchend';
+      const mode = pullUi.mode;
       resetPullGesture();
       hidePullHint();
-      if (shouldReload) location.reload();
+      if (!shouldReload) return;
+      if (mode === 'list') void refreshSessionListFromPull();
+      else location.reload();
     };
     document.addEventListener('touchend', finishPull, {passive: true, capture: true});
     document.addEventListener('touchcancel', finishPull, {passive: true, capture: true});
@@ -19765,6 +19935,7 @@ ${session.projectName}` : ''}`;
       if (nav?.parent?.conversationId) returnToMain(nav);
     });
     $('sidebarToggle').addEventListener('click', handleSidebarToggle);
+    $('homeOpen')?.addEventListener('click', () => { showHome(); });
     for (const button of document.querySelectorAll('#displayTheme [data-theme-choice]')) {
       button.addEventListener('click', () => setThemeChoice(button.dataset.themeChoice));
     }
@@ -20063,6 +20234,7 @@ ${session.projectName}` : ''}`;
     $('composerMode').addEventListener('change', () => {
       state.composerMode = $('composerMode').value;
       saveConversationMode(state.composerConversation, state.composerMode);
+      rememberComposerChoice();
       updateComposerUsage();
       renderComposerSettings();
     });
@@ -20071,10 +20243,12 @@ ${session.projectName}` : ''}`;
       state.composerModel = modelId;
       const model = (state.composerOptions?.models || []).find((item) => item.id === modelId) || null;
       if (model) applyComposerModel(model, state.composerParameters);
+      rememberComposerChoice();
     });
     for (const [fieldId, paramId] of COMPOSER_PARAM_FIELDS) {
       $(fieldId)?.addEventListener('change', () => {
         state.composerParameters = {...state.composerParameters, [paramId]: $(fieldId).value};
+        rememberComposerChoice();
         updateComposerUsage();
         renderComposerSettings();
       });
@@ -20095,6 +20269,7 @@ ${session.projectName}` : ''}`;
       }
       const model = (state.composerOptions?.models || []).find((item) => item.id === state.composerModel) || null;
       if (model) applyComposerModel(model, state.composerParameters);
+      rememberComposerChoice();
       renderComposerSettings();
     });
     for (const [fieldId, paramId] of COMPOSER_SETTINGS_PARAM_FIELDS) {
@@ -20104,6 +20279,7 @@ ${session.projectName}` : ''}`;
         const targetId = paramId === 'context' ? 'composerContext' : paramId === 'reasoning' ? 'composerEffort' : 'composerFast';
         const target = $(targetId);
         if (target && [...target.options].some((option) => option.value === value)) target.value = value;
+        rememberComposerChoice();
         updateComposerUsage();
       });
     }

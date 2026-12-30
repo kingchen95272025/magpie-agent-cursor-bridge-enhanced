@@ -1531,18 +1531,26 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     .filter((step) => step.kind === 'round' && step.status === 'pending')
     .sort((a, b) => b.at - a.at);
   const runningCall = llmCalls.filter((call) => call.status === 'running').sort((a, b) => a.createdAt - b.createdAt).pop() || null;
+  // 只有仍处于 running 的 run 的待处理回合 / running 调用才算 live：取消（或异常
+  // 结束）的会话可能在库里留下 pending 的 tool_round 或 running 的 llm_call，按
+  // run 状态过滤，避免已结束的会话一直显示「等待工具结果 / 模型生成中」。
+  const liveRunIds = new Set(runs.filter((run) => run.status === 'running').map((run) => String(run.id || '')));
+  const livePendingRounds = pendingRounds.filter((round) => !round.runId || liveRunIds.has(String(round.runId)));
+  const liveRunningCall = runningCall && (!runningCall.runId || liveRunIds.has(String(runningCall.runId)))
+    ? runningCall
+    : null;
   let live = {state: 'idle'};
-  if (runningCall) {
-    live = {state: 'model', label: '模型生成中', model: runningCall.model, callId: runningCall.id, runId: runningCall.runId, startedAt: runningCall.createdAt};
+  if (liveRunningCall) {
+    live = {state: 'model', label: '模型生成中', model: liveRunningCall.model, callId: liveRunningCall.id, runId: liveRunningCall.runId, startedAt: liveRunningCall.createdAt};
   } else {
-    for (const round of pendingRounds) {
+    for (const round of livePendingRounds) {
       const pending = round.calls.filter((call) => call.status === 'pending');
       if (!pending.length) continue;
       live = {state: 'tool', label: '等待客户端返回工具结果', names: pending.map((call) => call.name), callIds: pending.map((call) => call.id), runId: round.runId, startedAt: round.at, roundId: round.id};
       break;
     }
-    if (live.state === 'idle' && pendingRounds.length) {
-      live = {state: 'waiting', label: '等待客户端响应', runId: pendingRounds[0].runId, startedAt: pendingRounds[0].updatedAt, roundId: pendingRounds[0].id};
+    if (live.state === 'idle' && livePendingRounds.length) {
+      live = {state: 'waiting', label: '等待客户端响应', runId: livePendingRounds[0].runId, startedAt: livePendingRounds[0].updatedAt, roundId: livePendingRounds[0].id};
     }
     if (live.state === 'idle') {
       const runningRun = runs.filter((run) => run.status === 'running').sort((a, b) => b.updatedAt - a.updatedAt)[0];
@@ -1796,6 +1804,58 @@ export async function readRunningTurnId(dbPath, conversationId) {
   } catch {
     return '';
   }
+}
+
+// Close runs that can no longer make progress (a Cursor/daemon restart or a
+// dropped turn leaves runs.status = 'running' in bridge.db forever, which
+// keeps the conversation in the active list and blocks stop/delete). Writes
+// the same row shape the engine writes when a run ends cancelled: run status
+// cancelled, running LLM calls cancelled with a finish timestamp, the
+// conversation's active run released, and the generation marked invalidated
+// so a late completion cannot start another turn. Returns {runs} settled.
+export async function settleStaleRuns(dbPath, conversationId, {now = Date.now(), reason = 'stale_run'} = {}) {
+  if (!validConversationId(conversationId) || !fs.existsSync(dbPath)) return {runs: 0};
+  const q = quoteText(conversationId);
+  let rows;
+  try {
+    rows = await query(dbPath, `SELECT run_id FROM runs WHERE conversation_id = ${q} AND status = 'running'
+      ORDER BY created_at_ms, run_id;`);
+  } catch (error) {
+    if (isMissingSchema(error)) return {runs: 0};
+    throw error;
+  }
+  const runIds = rows.map((row) => String(row.run_id || '')).filter(Boolean);
+  if (!runIds.length) return {runs: 0};
+  const stamp = Math.max(1, Math.floor(Number(now) || Date.now()));
+  let tables = new Set();
+  try {
+    const tableRows = await sqlite(dbPath, "SELECT name FROM sqlite_master WHERE type='table';", {
+      readonly: true, json: true, timeout: 10000, busyTimeout: 5000
+    }).then(parseRows);
+    tables = new Set(tableRows.map((row) => String(row.name || '')));
+  } catch { tables = new Set(); }
+  const list = runIds.map(quoteText).join(', ');
+  const statements = ['BEGIN IMMEDIATE;'];
+  statements.push(`UPDATE runs SET status = 'cancelled', updated_at_ms = ${stamp}
+    WHERE conversation_id = ${q} AND status = 'running';`);
+  if (tables.has('llm_calls')) {
+    statements.push(`UPDATE llm_calls SET status = 'cancelled', finished_at_ms = ${stamp},
+      duration_ms = MAX(0, ${stamp} - created_at_ms)
+      WHERE run_id IN (${list}) AND status = 'running';`);
+  }
+  statements.push(`UPDATE conversations SET active_run_id = NULL, updated_at_ms = ${stamp}
+    WHERE conversation_id = ${q} AND active_run_id IN (${list});`);
+  if (tables.has('invalidated_generations')) {
+    const reasonText = quoteText(reason);
+    for (const runId of runIds) {
+      statements.push(`INSERT INTO invalidated_generations (run_id, reason, invalidated_at_ms)
+        VALUES (${quoteText(runId)}, ${reasonText}, ${stamp})
+        ON CONFLICT(run_id) DO UPDATE SET reason = excluded.reason, invalidated_at_ms = excluded.invalidated_at_ms;`);
+    }
+  }
+  statements.push('COMMIT;');
+  await sqlite(dbPath, statements.join('\n'), {timeout: 15000, busyTimeout: 10000});
+  return {runs: runIds.length};
 }
 
 // ---------- voice chat: cross-conversation message search ----------
