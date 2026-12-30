@@ -5474,6 +5474,16 @@ Rules:
         }
       });
     }
+    $('siteLink')?.addEventListener('click', async (event) => {
+      // Magpie's WebView blocks target="_blank"; hand the official site URL to
+      // the host OS opener through the fixed allow-listed demo target.
+      event.preventDefault();
+      try {
+        await api('/api/open', {method: 'POST', body: {target: 'demo'}});
+      } catch (error) {
+        notice(`打开官网失败：${error.message}`, 'error');
+      }
+    });
     $('refresh').addEventListener('click', () => loadStatus());
     $('executionOpen').addEventListener('click', async () => {
       const button = $('executionOpen');
