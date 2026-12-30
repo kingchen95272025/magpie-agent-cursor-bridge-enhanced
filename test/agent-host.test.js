@@ -1323,7 +1323,7 @@ test('agent host daemon spawn builds a detached Cursor launch with the bridge pr
   }
   fs.mkdirSync(path.join(root, 'data', 'ca'), {recursive: true});
   fs.writeFileSync(path.join(root, 'data', 'ca', 'ca.crt'), 'CA');
-  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({proxy: 'http://127.0.0.1:58160'}));
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({state: 'connected', proxy: 'http://127.0.0.1:58160'}));
   let captured = null;
   const spawnImpl = (command, args, options) => {
     captured = {command, args, options};
@@ -1365,6 +1365,35 @@ test('agent host daemon spawn builds a detached Cursor launch with the bridge pr
   assert.equal(typeof captured.options.stdio[1], 'number');
   assert.equal(captured.options.stdio[1], captured.options.stdio[2]);
   assert.ok(fs.existsSync(path.join(daemonRoot, 'daemon.log')));
+});
+
+test('agent host daemon spawn ignores a disconnected lastProxy', {skip: SKIP}, (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-spawn-off-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const home = path.join(base, 'home');
+  const root = path.join(base, 'bridge');
+  const app = path.join(base, 'FakeCursor.app');
+  const resApp = path.join(app, 'Contents', 'Resources', 'app');
+  const nodePath = path.join(resApp, 'resources', 'helpers', 'node');
+  const daemonScript = path.join(resApp, 'extensions', 'cursor-agent-host', 'dist', 'agent-host-daemon', 'dist', 'bin', 'daemon.cjs');
+  for (const file of [nodePath, daemonScript]) {
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.writeFileSync(file, 'x');
+  }
+  // status.json keeps lastProxy after a disconnect for port reuse; it must
+  // not be injected into a daemon spawned while disconnected (issue #52).
+  fs.mkdirSync(root, {recursive: true});
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({state: 'disconnected', lastProxy: 'http://127.0.0.1:58160'}));
+  let captured = null;
+  const spawnImpl = (command, args, options) => {
+    captured = {options};
+    return {pid: 4242, on() {}, unref() {}};
+  };
+  const result = spawnAgentHostDaemon({home, root, environment: {PATH: '/usr/bin'}, platform: 'darwin', appPath: app, spawnImpl});
+  assert.equal(result.ok, true);
+  assert.equal(captured.options.env.HTTPS_PROXY, undefined);
+  assert.equal(captured.options.env.https_proxy, undefined);
+  assert.equal(captured.options.env.NODE_USE_ENV_PROXY, undefined);
 });
 
 test('agent host daemon spawn refuses unsupported platforms and custom daemon roots', () => {

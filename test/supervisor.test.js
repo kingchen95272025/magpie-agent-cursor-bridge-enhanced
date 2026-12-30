@@ -88,6 +88,7 @@ function harness(options={}) {
     reconcileOrca:options.reconcileOrca,
     orcaIntervalMs:options.orcaIntervalMs??30*1000,
     reconcileExecutionService:options.reconcileExecutionService,
+    reconcileExecutionTunnel:options.reconcileExecutionTunnel,
     reconcileAgentsWindow:options.reconcileAgentsWindow,
     onEngineStderr:()=>{},
     wait:async(ms)=>{
@@ -207,22 +208,36 @@ test('execution service reconcile runs on every loop pass with current settings'
   const h=harness({
     maxTicks:2,
     configure:()=>({...BASE_SETTINGS,executionService:'on',executionPort:3655}),
-    reconcileExecutionService:({settings})=>{calls.push(`${settings.executionService}:${settings.executionPort}`);}
+    reconcileExecutionService:({settings,active})=>{calls.push(`${settings.executionService}:${settings.executionPort}:${active}`);}
   });
   await h.supervisor.run();
   assert.ok(calls.length>=2,'called on every loop pass');
-  assert.deepEqual([...new Set(calls)],['on:3655']);
-  // The hook also runs while the connection is inactive (bridge paused or
-  // disconnected), so the managed service survives bridge state changes.
+  assert.ok(calls.every((call)=>call.startsWith('on:3655:')),'the configured settings reach the manager');
+  assert.equal(calls[0],'on:3655:false','the first pass has no engine yet');
+  assert.ok(calls.slice(1).every((call)=>call==='on:3655:true'),'the running engine keeps the managed service on');
+  // While disconnected the service is stopped (active=false) so it cannot
+  // keep Cursor's Agent Host daemon alive with the dead bridge proxy (issue #52).
   const offline=[];
   const h2=harness({
     connection:()=>'{}',
     maxTicks:1,
     configure:()=>({...BASE_SETTINGS,executionService:'on',executionPort:3655}),
-    reconcileExecutionService:({settings})=>{offline.push(settings.executionService);}
+    reconcileExecutionService:({settings,active})=>{offline.push(`${settings.executionService}:${active}`);}
   });
   await h2.supervisor.run();
-  assert.ok(offline.includes('on'));
+  assert.ok(offline.includes('on:false'));
+});
+test('execution tunnel reconcile also follows the connection state',async()=>{
+  const calls=[];
+  const h=harness({
+    maxTicks:2,
+    configure:()=>({...BASE_SETTINGS,executionTunnel:'on'}),
+    reconcileExecutionTunnel:({settings,active})=>{calls.push(`${settings.executionTunnel}:${active}`);}
+  });
+  await h.supervisor.run();
+  assert.ok(calls.length>=2);
+  assert.equal(calls[0],'on:false','no engine yet');
+  assert.ok(calls.slice(1).every((call)=>call==='on:true'),'the tunnel follows a running engine');
 });
 test('an inactive connection never starts the engine',async()=>{
   const h=harness({connection:()=>'{}',maxTicks:1});

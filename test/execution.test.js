@@ -2849,6 +2849,51 @@ test('bridge execution service manager owns start, crash restart, port change an
   assert.equal(alive.size, 0);
 });
 
+test('execution service manager stops while the connection is inactive and resumes on reconnect', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-exec-active-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const alive = new Set();
+  const spawned = [];
+  let nextPid = 6000;
+  const manager = createExecutionServiceManager({
+    root,
+    home: root,
+    scriptPath: path.join(root, 'execution-server.js'),
+    spawnService: ({port}) => {
+      const pid = nextPid;
+      nextPid += 1;
+      alive.add(pid);
+      spawned.push({pid, port});
+      return {pid};
+    },
+    isAlive: (pid) => alive.has(pid),
+    commandOf: async () => 'node control/execution-server.js --port 3601',
+    kill: (pid) => { alive.delete(pid); },
+    probe: async () => true,
+    now: () => 100000,
+    sleep: async () => {},
+    log: () => {},
+    errorLog: () => {}
+  });
+  t.after(() => manager.shutdown());
+  const settings = {executionService: 'on', executionPort: 3601};
+  await manager.reconcile(settings, {active: true});
+  assert.equal(spawned.length, 1);
+  assert.equal(readExecutionServiceState(root).desired, 'on');
+  // The bridge disconnected (plugin disabled/removed): the saved intent stays
+  // on, but the service stops so it cannot keep Cursor's Agent Host daemon
+  // alive with the dead bridge proxy (issue #52).
+  await manager.reconcile(settings, {active: false});
+  assert.equal(alive.size, 0);
+  assert.equal(readExecutionServiceState(root).desired, 'off');
+  assert.equal(readExecutionServiceState(root).running, false);
+  // Reconnect brings it back from the saved intent.
+  await manager.reconcile(settings, {active: true});
+  assert.equal(spawned.length, 2);
+  assert.equal(alive.size, 1);
+  assert.equal(readExecutionServiceState(root).desired, 'on');
+});
+
 test('bridge execution service manager adopts a live listener and stops it', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-exec-adopt-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));

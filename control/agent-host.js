@@ -770,7 +770,12 @@ function bridgeProxyFromRoot(root) {
   if (!root) return '';
   try {
     const status = JSON.parse(fs.readFileSync(path.join(root, 'status.json'), 'utf8'));
-    const proxy = textOf(status?.proxy || status?.lastProxy).trim();
+    // Only a live connection has a proxy to inject: status.json keeps
+    // `lastProxy` after a disconnect for port reuse, but handing that dead
+    // port to a freshly spawned daemon would pin it on a closed listener
+    // (issue #52).
+    const live = status?.state === 'connected' || status?.state === 'standby';
+    const proxy = live ? textOf(status?.proxy).trim() : '';
     if (proxy) return proxy;
   } catch { /* fall through to agent-env */ }
   try {

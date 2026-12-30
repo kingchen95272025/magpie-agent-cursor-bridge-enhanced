@@ -47,7 +47,13 @@ import {
   installEntry,
   removeEntry,
   agentExecutable,
-  agentStatus
+  agentStatus,
+  daemonEnvProxy,
+  parseElapsedSeconds,
+  processStartTimeMs,
+  windowsDaemonInventory,
+  reapStaleAgentHostDaemon,
+  agentHostDaemonSnapshot
 } from '../lib/cursor-agent.js';
 import {cursorAgentCompatibility, CURSOR_AGENT_TESTED} from '../lib/compatibility.js';
 
@@ -1134,4 +1140,190 @@ test('cursor-agent compatibility uses its own tested build', () => {
   const newer = cursorAgentCompatibility('2026.11.20-abc');
   assert.equal(newer.status, 'newer');
   assert.equal(cursorAgentCompatibility(null).status, 'unknown');
+});
+
+test('process start time decoding covers ps etime and Linux proc', () => {
+  assert.equal(parseElapsedSeconds('05:17'), 317);
+  assert.equal(parseElapsedSeconds('11:05:17'), 11 * 3600 + 5 * 60 + 17);
+  assert.equal(parseElapsedSeconds(' 3-12:05:17\n'), 3 * 86400 + 12 * 3600 + 5 * 60 + 17);
+  assert.equal(parseElapsedSeconds(''), null);
+  assert.equal(parseElapsedSeconds('not-a-time'), null);
+  const at = 1_000_000_000;
+  const started = processStartTimeMs(4242, {plat: 'darwin', now: () => at, exec: () => ({status: 0, stdout: '00:10\n'})});
+  assert.equal(started, at - 10_000);
+  assert.equal(processStartTimeMs(4242, {plat: 'darwin', now: () => at, exec: () => ({status: 1, stdout: ''})}), null);
+  assert.equal(processStartTimeMs(0, {plat: 'darwin'}), null);
+  assert.equal(processStartTimeMs(4242, {plat: 'win32'}), null);
+});
+
+test('reapStaleAgentHostDaemon ends POSIX daemons that still carry the bridge proxy', () => {
+  const killed = [];
+  const envs = {
+    101: {text: 'HTTPS_PROXY=http://127.0.0.1:58160 NODE_USE_ENV_PROXY=1', read: true},
+    102: {text: 'HTTPS_PROXY=http://127.0.0.1:7890', read: true},
+    103: {text: '', read: false},
+    104: {text: '', read: false}
+  };
+  const run = (pids, extra = {}) => reapStaleAgentHostDaemon({
+    plat: 'darwin',
+    proxy: 'http://127.0.0.1:58160',
+    disconnectedAt: 2000,
+    oldCursorSeenAt: 0,
+    now: () => 3000,
+    kill: (pid, signal) => killed.push([pid, signal]),
+    probes: {
+      pids: () => pids,
+      env: (pid) => envs[pid],
+      startTime: (pid) => (pid === 103 ? 1000 : 2500)
+    },
+    ...extra
+  });
+  // 101 still points at the bridge proxy; 102 uses the user's own proxy and
+  // stays; 103's environment is unreadable and it started before the
+  // disconnect so the time fallback ends it; 104's environment is unreadable
+  // but it started after the disconnect and stays.
+  const result = run([101, 102, 103, 104]);
+  assert.deepEqual(result.killed, [101, 103]);
+  assert.deepEqual(killed, [[101, 'SIGTERM'], [103, 'SIGTERM']]);
+  // Without a disconnect timestamp nothing is reaped.
+  killed.length = 0;
+  assert.deepEqual(run([101], {disconnectedAt: 0}).killed, []);
+  assert.deepEqual(killed, []);
+});
+
+test('reapStaleAgentHostDaemon on Windows ends daemons while a pre-disconnect Cursor is alive', () => {
+  const killed = [];
+  const inventory = (over) => ({
+    daemons: [{pid: 201, ppid: 1, createdMs: 900, command: ''}, {pid: 202, ppid: 2, createdMs: 2500, command: ''}],
+    cursor: [],
+    ...over
+  });
+  const run = (inv, extra = {}) => reapStaleAgentHostDaemon({
+    plat: 'win32',
+    disconnectedAt: 2000,
+    oldCursorSeenAt: 0,
+    now: () => 4000,
+    kill: (pid) => killed.push(pid),
+    probes: {inventory: () => inv},
+    ...extra
+  });
+  // A Cursor started before the disconnect is still alive: every daemon may
+  // carry the old environment and is ended.
+  const old = run(inventory({cursor: [{pid: 9, createdMs: 1000}]}));
+  assert.deepEqual(old.killed, [201, 202]);
+  assert.equal(old.oldCursorSeenAt, 4000);
+  // A Cursor started after the disconnect left only the daemons from before
+  // the disconnect stale.
+  killed.length = 0;
+  const fresh = run(inventory({cursor: [{pid: 9, createdMs: 3000}]}));
+  assert.deepEqual(fresh.killed, [201]);
+  assert.equal(fresh.oldCursorSeenAt, 0);
+  // An orphan spawned by the old Cursor up to the last time it was seen is
+  // ended; a daemon the new Cursor spawned afterwards stays.
+  killed.length = 0;
+  const late = run(inventory({
+    daemons: [
+      {pid: 203, ppid: 1, createdMs: 3500, command: ''},
+      {pid: 204, ppid: 1, createdMs: 4500, command: ''}
+    ],
+    cursor: []
+  }), {oldCursorSeenAt: 4000});
+  assert.deepEqual(late.killed, [203]);
+  assert.equal(late.oldCursorSeenAt, 4000);
+  // No usable inventory (PowerShell missing) leaves the daemons alone.
+  killed.length = 0;
+  const unavailable = reapStaleAgentHostDaemon({
+    plat: 'win32', disconnectedAt: 2000, kill: (pid) => killed.push(pid), probes: {inventory: () => null}
+  });
+  assert.deepEqual(unavailable.killed, []);
+  assert.deepEqual(killed, []);
+  assert.equal(unavailable.error, 'inventory-unavailable');
+});
+
+test('reapStaleAgentHostDaemon waits out a brief disconnect (bridge restart grace)', () => {
+  const killed = [];
+  const run = (now) => reapStaleAgentHostDaemon({
+    plat: 'darwin',
+    proxy: 'http://127.0.0.1:58160',
+    disconnectedAt: 2000,
+    now: () => now,
+    graceMs: 20000,
+    kill: (pid) => killed.push(pid),
+    probes: {pids: () => [101], env: () => ({text: 'HTTPS_PROXY=http://127.0.0.1:58160', read: true})}
+  });
+  // 3 s after disconnect: a bridge restart/upgrade is still in flight and the
+  // daemon keeping its bridge proxy is wanted; nothing is reaped.
+  assert.deepEqual(run(5000).killed, []);
+  assert.deepEqual(killed, []);
+  // Past the grace window the disconnect is real: the stale daemon is ended.
+  assert.deepEqual(run(25000).killed, [101]);
+  assert.deepEqual(killed, [101]);
+});
+
+test('agentHostDaemonSnapshot reports daemons and whether they still use the bridge proxy', () => {
+  const snapshot = agentHostDaemonSnapshot({
+    plat: 'darwin',
+    proxy: 'http://127.0.0.1:58160',
+    probes: {
+      pids: () => [301, 302],
+      env: (pid) => (pid === 301 ? {text: '', read: false} : {text: 'HTTPS_PROXY=http://127.0.0.1:58160', read: true})
+    }
+  });
+  assert.deepEqual(snapshot, {
+    platform: 'darwin',
+    count: 2,
+    pids: [301, 302],
+    envReadable: true,
+    usesBridgeProxy: true,
+    proxy: 'http://127.0.0.1:58160'
+  });
+  const clean = agentHostDaemonSnapshot({
+    plat: 'darwin',
+    proxy: 'http://127.0.0.1:58160',
+    probes: {pids: () => [301], env: () => ({text: 'HTTPS_PROXY=http://127.0.0.1:7890', read: true})}
+  });
+  assert.equal(clean.usesBridgeProxy, false);
+  assert.equal(clean.proxy, '');
+  const windows = agentHostDaemonSnapshot({
+    plat: 'win32',
+    probes: {inventory: () => ({daemons: [{pid: 7, createdMs: 1, command: ''}], cursor: []})}
+  });
+  assert.deepEqual(windows, {platform: 'win32', count: 1, pids: [7], envReadable: false, usesBridgeProxy: null, proxy: ''});
+});
+
+test('daemonEnvProxy reads HTTPS_PROXY from a daemon environment text', () => {
+  assert.equal(daemonEnvProxy('HTTPS_PROXY=http://127.0.0.1:58160 NODE_USE_ENV_PROXY=1'), 'http://127.0.0.1:58160');
+  assert.equal(daemonEnvProxy('https_proxy=http://127.0.0.1:58160'), 'http://127.0.0.1:58160');
+  assert.equal(daemonEnvProxy('PATH=/usr/bin'), '');
+  assert.equal(daemonEnvProxy(''), '');
+});
+
+test('windowsDaemonInventory parses the PowerShell process listing', () => {
+  const calls = [];
+  const inventory = windowsDaemonInventory({
+    plat: 'win32',
+    environment: {},
+    powershell: 'powershell.exe',
+    exec: (command, args) => {
+      calls.push([command, ...args].join(' '));
+      return {
+        status: 0,
+        stdout: JSON.stringify({
+          // Single objects instead of arrays: Windows PowerShell 5.1 collapses
+          // one-element lists; the parser must tolerate both shapes.
+          daemons: {pid: 12, ppid: 3, created: '2026-12-30T03:05:17.000Z', command: 'grok-agents'},
+          cursor: [{pid: 4, created: '2026-12-30T02:00:00.000Z'}]
+        })
+      };
+    }
+  });
+  assert.match(calls[0], /Get-CimInstance Win32_Process/);
+  assert.deepEqual(inventory.daemons, [{pid: 12, ppid: 3, createdMs: Date.parse('2026-12-30T03:05:17.000Z'), command: 'grok-agents'}]);
+  assert.deepEqual(inventory.cursor, [{pid: 4, createdMs: Date.parse('2026-12-30T02:00:00.000Z')}]);
+  assert.equal(windowsDaemonInventory({plat: 'darwin'}), null);
+  const failed = windowsDaemonInventory({
+    plat: 'win32', environment: {}, powershell: 'powershell.exe',
+    exec: () => ({status: 1, stdout: ''})
+  });
+  assert.equal(failed, null);
 });

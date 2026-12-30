@@ -307,7 +307,8 @@ export function diagnoseInjection({
   cursorProxy = null,
   journalExists = false,
   agentEnvExists = false,
-  launchEntryInstalled = false
+  launchEntryInstalled = false,
+  agentHostDaemon = null
 } = {}) {
   const hints = [];
   const proxy = typeof cursorProxy === 'string' ? cursorProxy : '';
@@ -338,6 +339,23 @@ export function diagnoseInjection({
       id: 'pending-proxy-journal',
       label: '存在未还原的代理记录',
       hint: '检测到 settings-journal.json，说明上次连接写入的 Cursor 代理设置尚未还原（后台未运行或被强杀）。请在控制台点「强制重置」以还原 Cursor 代理并重新启动后台。'
+    });
+  }
+  // Cursor 3.34+ caches its model list in the grok-agents daemon and reads
+  // the proxy from its own process environment; a daemon spawned while the
+  // bridge was connected keeps showing the Magpie list after the plugin is
+  // removed (issue #52).
+  const daemonCount = Number(agentHostDaemon?.count) || 0;
+  if (!connected && daemonCount > 0) {
+    const pids = Array.isArray(agentHostDaemon?.pids) && agentHostDaemon.pids.length
+      ? `（PID ${agentHostDaemon.pids.join(', ')}）`
+      : '';
+    hints.push({
+      id: 'stale-agent-daemon',
+      label: 'Cursor Agent Host 守护进程仍在运行',
+      hint: agentHostDaemon?.usesBridgeProxy
+        ? `桥接未连接，但 grok-agents 守护进程仍在用桥接代理 ${agentHostDaemon.proxy || ''} 运行${pids}，会继续显示缓存里的 Magpie 模型列表并让官方模型请求失败。请完全退出 Cursor（等待数秒让守护进程退出）后重新打开。`
+        : `桥接未连接，但 grok-agents 守护进程仍在运行${pids}。若 Cursor 仍显示 Magpie 模型列表或官方模型不可用，请完全退出 Cursor（等待数秒）后重新打开。`
     });
   }
   return hints;

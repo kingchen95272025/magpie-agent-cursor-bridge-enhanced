@@ -11,7 +11,7 @@ import {gatewayModels, magpieGatewayBase, chooseConnection} from '../lib/config.
 import {atomic, document, restoreProxy} from '../lib/settings.js';
 import {cursorCompatibility, compareVersions} from '../lib/compatibility.js';
 import {cursorNetworkFor} from '../lib/cursor-network.js';
-import {agentStatus, installWrapper, removeWrapper, installShellHook, removeShellHook, installEnvHook, installEntry, removeEntry, agentsWindowStatus, fixAgentsWindowLocalLoop, removeAgentEnv} from '../lib/cursor-agent.js';
+import {agentStatus, installWrapper, removeWrapper, installShellHook, removeShellHook, installEnvHook, installEntry, removeEntry, agentsWindowStatus, fixAgentsWindowLocalLoop, removeAgentEnv, agentHostDaemonSnapshot, reapStaleAgentHostDaemon} from '../lib/cursor-agent.js';
 import {grokCliStatus, installGrokConfig, removeGrokConfig} from '../lib/grok-cli.js';
 import {installWindowsLaunchEntry, removeWindowsLaunchEntry, windowsLaunchEntryStatus, grokBuildVersionFor} from '../lib/windows-launch.js';
 import {orcaStatus, reconcileOrca} from '../lib/orca.js';
@@ -1174,6 +1174,17 @@ export async function stopBridge(repoRoot) {
     // agent-env it is a no-op, and the next start rewrites the file.
     removeAgentEnv(p.root);
     try { removeGrokConfig({home: p.home}); } catch { /* best effort; the supervisor hook already logs */ }
+    // An explicit stop is not a brief restart: end Cursor's Agent Host daemon
+    // if it still carries the bridge proxy, otherwise Cursor keeps the cached
+    // Magpie model list after a restart (issue #52). Isolated roots (tests,
+    // portable copies) must never touch the real machine's daemon.
+    if (p.home === os.homedir()) {
+      try {
+        const lastProxy = typeof runtime?.lastProxy === 'string' ? runtime.lastProxy : '';
+        const disconnectedAt = Date.parse(runtime?.disconnectedAt || '') || Date.now();
+        reapStaleAgentHostDaemon({home: p.home, environment: process.env, plat: platform.platform, proxy: lastProxy, disconnectedAt});
+      } catch { /* best effort */ }
+    }
   }
   return {stopped: failures.length === 0, failures};
 }
@@ -1196,7 +1207,7 @@ export function bridgeRunning(repoRoot) {
 // releases, backs up and clears the runtime state, then runs setup from
 // scratch. User parameters (bridge-settings.json) and the Magpie connection
 // (connection.json) are deliberately preserved; the database and logs too.
-const RESET_STATE_ENTRIES = ['status.json', 'effective.json', 'agent-env', 'agent-env.cmd', 'settings-journal.json', 'supervisor.lock'];
+const RESET_STATE_ENTRIES = ['status.json', 'effective.json', 'agent-env', 'agent-env.cmd', 'settings-journal.json', 'supervisor.lock', 'daemon-reap.json'];
 
 function resetStamp(date) {
   const pad = (n) => String(n).padStart(2, '0');
@@ -1856,7 +1867,15 @@ export function createControlServer({
       agentEnvExists: fs.existsSync(path.join(p.root, 'agent-env')) || fs.existsSync(path.join(p.root, 'agent-env.cmd')),
       launchEntryInstalled: platform.IS_WIN
         ? Boolean(windowsLaunchEntryStatus({root: p.root, home: p.home}).installed)
-        : false
+        : false,
+      // The Agent Host daemon keeps the model list and the environment it was
+      // spawned with; a stale one keeps the Magpie list after disconnect.
+      agentHostDaemon: agentHostDaemonSnapshot({
+        home: p.home,
+        environment: process.env,
+        plat: platform.platform,
+        proxy: typeof runtime.lastProxy === 'string' ? runtime.lastProxy : ''
+      })
     };
     for (const hint of diagnoseInjection(injection)) hints.set(hint.id, hint);
     const integrity = readJson(path.join(p.repo, 'integrity.json'));

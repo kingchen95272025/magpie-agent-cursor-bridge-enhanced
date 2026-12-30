@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {atomic,restoreProxy} from './lib/settings.js';
 import {paths,run,verifyPackageFiles,verifyEngine,initializeCertificate,stage,activate,stopJob,pruneReleases,removeWindowsAutostart,windowsAutostartLeft,deleteWindowsTask,acquireInstallerLock,releaseInstallerLock,repositorySlug,pluginRegistration,writeActivationJournal,clearActivationJournal,recoverInterruptedActivation} from './lib/install.js';
 import {ensureEngine,pruneEngineCache} from './lib/engine-assets.js';
-import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix,removeAgentEnv} from './lib/cursor-agent.js';
+import {installWrapper,removeWrapper,installShellHook,removeShellHook,installEnvHook,removeEnvHook,installEntry,removeEntry,removeAgentsWindowLocalLoopFix,removeAgentEnv,reapStaleAgentHostDaemon} from './lib/cursor-agent.js';
 import {installWindowsLaunchEntry,removeWindowsLaunchEntry} from './lib/windows-launch.js';
 import {syncGrokConfig,removeGrokConfig} from './lib/grok-cli.js';
 import {removeOrca,reconcileOrca} from './lib/orca.js';
@@ -52,6 +52,17 @@ try {
         // launcher (or a POSIX shell hook) to keep pointing Cursor at a dead
         // port after uninstall (issue #52).
         removeAgentEnv(p.root);
+        // Cursor's Agent Host daemon keeps the bridge proxy in its own process
+        // environment; end a stale one so a restart of Cursor does not keep
+        // the cached Magpie model list (issue #52).
+        try {
+          let lastProxy='';
+          try {
+            const status=JSON.parse(fs.readFileSync(path.join(p.root,'status.json'),'utf8'));
+            lastProxy=typeof status?.lastProxy==='string'?status.lastProxy:'';
+          } catch { /* no status file */ }
+          reapStaleAgentHostDaemon({home:p.home,plat:platform.platform,proxy:lastProxy,disconnectedAt:Date.now()});
+        } catch { /* best effort */ }
         // Remote-SSH profiles live on the user's servers; remove the bridge's
         // guarded block and CA from each enabled host best-effort. Missing
         // network/auth is reported but never blocks the local uninstall.

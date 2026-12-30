@@ -14,7 +14,7 @@ import {pruneDatabase} from './control/database.js';
 import {buildRunReport} from './control/run-report.js';
 import {runRetentionWorker} from './lib/retention.js';
 import {pruneCapacity,capacitySummaryLine} from './lib/capacity.js';
-import {writeAgentEnv,removeAgentEnv,installEnvHook,reconcileDaemonProtocol} from './lib/cursor-agent.js';
+import {writeAgentEnv,removeAgentEnv,installEnvHook,reconcileDaemonProtocol,reapStaleAgentHostDaemon} from './lib/cursor-agent.js';
 import {createAgentsWindowProxyRepair} from './lib/agents-window-repair.js';
 import {withLoopbackNoProxy} from './lib/engine-env.js';
 import {syncGrokConfig} from './lib/grok-cli.js';
@@ -73,6 +73,52 @@ function syncAgentEnv(extra) {
     windowsLaunchSync(active);
   }
 }
+// Cursor's Agent Host daemon keeps the bridge proxy it was spawned with in
+// its own process environment; after the plugin is disabled or removed it
+// still dials the dead bridge port, serves its cached Magpie model list and
+// makes official models fail (issue #52). While disconnected after a live
+// connection, end the stale daemon every 5 s until the old Cursor exits
+// (Windows) or the daemon no longer carries the bridge proxy (POSIX).
+let everLive=false;
+let disconnectedSince=0;
+let lastOldCursorSeenAt=0;
+let lastDaemonReapAt=0;
+const DAEMON_REAP_INTERVAL_MS=5000;
+// A bridge restart/upgrade stops the engine for a few seconds; the daemon
+// keeping its bridge proxy is wanted there. Only a disconnect that lasts
+// (plugin disabled/removed, stopped) reaps the daemon.
+const DAEMON_REAP_GRACE_MS=20000;
+function reapAgentHostDaemon() {
+  if(!everLive||!disconnectedSince) return;
+  // Isolated roots (tests, portable copies) must never touch the real
+  // machine's Cursor daemon.
+  if(homeDir()!==os.homedir()) return;
+  const now=Date.now();
+  if(now-lastDaemonReapAt<DAEMON_REAP_INTERVAL_MS) return;
+  lastDaemonReapAt=now;
+  let result;
+  try {
+    result=reapStaleAgentHostDaemon({
+      home:homeDir(),
+      environment:process.env,
+      plat:platform.platform,
+      proxy:lastProxy,
+      disconnectedAt:disconnectedSince,
+      oldCursorSeenAt:lastOldCursorSeenAt,
+      graceMs:DAEMON_REAP_GRACE_MS
+    });
+  } catch(error) {
+    // Cleanup must never disturb the supervisor loop.
+    console.error(`[bridge] stale grok-agents cleanup skipped: ${error?.message||error}`);
+    return;
+  }
+  if(result?.oldCursorSeenAt&&result.oldCursorSeenAt!==lastOldCursorSeenAt) {
+    lastOldCursorSeenAt=result.oldCursorSeenAt;
+    try { atomic(file('daemon-reap.json'),JSON.stringify({oldCursorSeenAt:lastOldCursorSeenAt},null,2)); } catch { /* best effort */ }
+  }
+  if(result?.killed?.length) console.log(`[bridge] ended stale grok-agents daemon after disconnect (pid=${result.killed.join(',')})`);
+}
+
 // `magpie plugin update` replaces the plugin without running setup, so an
 // upgraded install can reach the new supervisor with the 0.2.46 Agents Window
 // block still missing from the user's shell rc. Re-assert it on every start:
@@ -117,16 +163,50 @@ function syncGrokCli(state) {
   else if(result.removed) console.log(`grok models restored: ${result.path}`);
   else if(!result.ok&&result.reason!=='not-installed') console.error(`grok models sync skipped: ${result.error||result.reason}`);
 }
-const status=(state,extra={})=>{if(typeof extra.proxy==='string'&&extra.proxy) lastProxy=extra.proxy;const signature=JSON.stringify({version,state,...extra,lastProxy});if(signature!==lastStatus){
-  const updated=new Date().toISOString();
-  atomic(file('status.json'),JSON.stringify({version,state,...extra,lastProxy,updated},null,2));
-  lastStatus=signature;
-  // Record only real transitions (the signature dedupes the two-second poll):
-  // this is the timeline diagnostics use to explain engine restarts and
-  // disconnects that have no timestamp in supervisor.log (issue #38).
-  recordTimelineForMode(root,{type:'status',at:updated,state,mode:extra.mode,engineMode:extra.engineMode,engineOfficialModels:extra.engineOfficialModels,model:extra.model,models:extra.models,proxy:extra.proxy,backend:extra.backend,pid:extra.pid,reason:extra.reason,warning:extra.warning},activeRunMode);
-  syncAgentEnv(extra);syncGrokCli(state);
-}};
+const status=(state,extra={})=>{
+  if(typeof extra.proxy==='string'&&extra.proxy) lastProxy=extra.proxy;
+  const live=state==='connected'||state==='standby';
+  if(live) {
+    everLive=true;
+    disconnectedSince=0;
+  } else if(everLive&&!disconnectedSince) {
+    disconnectedSince=Date.now();
+  }
+  // Published so a supervisor restarted while disconnected still knows when
+  // the connection went away (see seedDisconnectState).
+  if(everLive&&!live&&disconnectedSince) extra={...extra,disconnectedAt:new Date(disconnectedSince).toISOString()};
+  const signature=JSON.stringify({version,state,...extra,lastProxy});
+  if(signature!==lastStatus){
+    const updated=new Date().toISOString();
+    atomic(file('status.json'),JSON.stringify({version,state,...extra,lastProxy,updated},null,2));
+    lastStatus=signature;
+    // Record only real transitions (the signature dedupes the two-second poll):
+    // this is the timeline diagnostics use to explain engine restarts and
+    // disconnects that have no timestamp in supervisor.log (issue #38).
+    recordTimelineForMode(root,{type:'status',at:updated,state,mode:extra.mode,engineMode:extra.engineMode,engineOfficialModels:extra.engineOfficialModels,model:extra.model,models:extra.models,proxy:extra.proxy,backend:extra.backend,pid:extra.pid,reason:extra.reason,warning:extra.warning},activeRunMode);
+    syncAgentEnv(extra);syncGrokCli(state);
+  }
+  if(everLive&&!live) reapAgentHostDaemon();
+};
+// Seeded in supervise() before the loop starts: a previous supervisor that
+// was connected (or already disconnected at a recorded time) means Cursor's
+// Agent Host daemon may still hold the bridge proxy from that connection.
+function seedDisconnectState() {
+  try {
+    const previous=JSON.parse(fs.readFileSync(file('status.json'),'utf8'));
+    if(previous?.state==='connected'||previous?.state==='standby') {
+      everLive=true;
+    } else {
+      const at=Date.parse(previous?.disconnectedAt||'');
+      if(Number.isFinite(at)) { everLive=true; disconnectedSince=at; }
+    }
+  } catch { /* first run */ }
+  try {
+    const saved=JSON.parse(fs.readFileSync(file('daemon-reap.json'),'utf8'));
+    const seen=Number(saved?.oldCursorSeenAt);
+    if(Number.isFinite(seen)&&seen>0) lastOldCursorSeenAt=seen;
+  } catch { /* first run */ }
+}
 // On Windows Magpie's agent sandbox writes connection.json to its own
 // fallback path (see connectionFilesFor); accept the first file that exists.
 // A rooted install (tests, portable copies) must not fall back to the real
@@ -331,6 +411,7 @@ if(command==='status') {
   fs.mkdirSync(root,{recursive:true,mode:0o700});
   if(!platform.IS_WIN) process.umask(0o077);
   try {activeRunMode=readBridgeSettings(root).runMode;} catch { /* keep the default */ }
+  seedDisconnectState();
   // Apply file-level capacity budgets (logs, diagnostics, temp dumps) before
   // serving; the periodic retention worker keeps them bounded afterwards.
   try {
@@ -479,8 +560,14 @@ if(command==='status') {
     reconcileOrca:({takeover})=>applyOrcaTakeover(takeover),
     reconcileRemoteSsh:state=>remoteSsh.reconcile(state),
     reconcileAgentsWindow:({proxy,backend})=>agentsWindowRepair.tick({proxy,backend}),
-    reconcileExecutionService:state=>executionService.reconcile(state.settings),
-    reconcileExecutionTunnel:state=>executionTunnel.reconcile(state.settings),
+    // The execution service and its tunnel follow the connection: while the
+    // bridge is disconnected (plugin disabled/removed, stopped) they are
+    // stopped so they cannot keep Cursor's Agent Host daemon alive with the
+    // dead bridge proxy in its environment (issue #52). The saved
+    // executionService/executionTunnel intent stays on and they come back
+    // when the connection returns.
+    reconcileExecutionService:state=>executionService.reconcile(state.settings,{active:state.active}),
+    reconcileExecutionTunnel:state=>executionTunnel.reconcile(state.settings,{active:state.active}),
     // The engine stays in follow-client mode so switching protocols never
     // restarts it; explicit choices are enforced through Cursor's settings
     // keys (and the relaunched daemon), not through GetServerConfig.

@@ -285,6 +285,24 @@ test('quick tunnel captures the random URL, backfills executionRemoteUrl and upd
   await manager.shutdown();
 });
 
+test('the tunnel follows connection activity: inactive stops it, reconnect restarts it', async (t) => {
+  const root = tempRoot(t);
+  const spawner = makeSpawner();
+  const {manager} = makeManager(root, spawner, {sendMailNotice: async () => ({sent: false})});
+  const settings = armedSettings({executionTunnel: 'on', executionTunnelProvider: 'quick', executionPort: 13590});
+  writeBridgeSettings(root, settings);
+  await manager.reconcile(settings, {active: true});
+  assert.equal(spawner.spawnCalls.length, 1);
+  // Bridge disconnected: the tunnel stops with the execution service (issue #52).
+  await manager.reconcile(settings, {active: false});
+  assert.equal(spawner.alive.size, 0);
+  assert.equal(readExecutionTunnelState(root).status, 'stopped');
+  // Reconnect restarts it from the saved intent.
+  await manager.reconcile(settings, {active: true});
+  assert.equal(spawner.spawnCalls.length, 2);
+  await manager.shutdown();
+});
+
 test('named-token tunnel uses TUNNEL_TOKEN_FILE (never argv) and a fixed https URL', async (t) => {
   const root = tempRoot(t);
   const token = 'Z'.repeat(90);

@@ -315,3 +315,18 @@ test('diagnoseInjection reports stale proxy, env, launcher and journal leftovers
   assert.deepEqual(diagnoseInjection({connected: false, cursorProxy: 'http://10.0.0.2:8080'}), []);
   assert.deepEqual(diagnoseInjection({connected: false, cursorProxy: null}), []);
 });
+
+test('diagnoseInjection flags a running Agent Host daemon only when disconnected', () => {
+  const daemon = {count: 1, pids: [96150], usesBridgeProxy: true, proxy: 'http://127.0.0.1:58160'};
+  assert.deepEqual(diagnoseInjection({connected: true, agentHostDaemon: daemon}), []);
+  const stale = diagnoseInjection({connected: false, agentHostDaemon: daemon});
+  assert.deepEqual(stale.map((hint) => hint.id), ['stale-agent-daemon']);
+  assert.match(stale[0].hint, /127\.0\.0\.1:58160/);
+  assert.match(stale[0].hint, /96150/);
+  // Windows cannot read the daemon environment: still warn while it runs.
+  const unknown = diagnoseInjection({connected: false, agentHostDaemon: {count: 1, pids: [12], usesBridgeProxy: null, proxy: ''}});
+  assert.deepEqual(unknown.map((hint) => hint.id), ['stale-agent-daemon']);
+  assert.doesNotMatch(unknown[0].hint, /桥接代理/);
+  assert.match(unknown[0].hint, /12/);
+  assert.deepEqual(diagnoseInjection({connected: false, agentHostDaemon: {count: 0, pids: []}}), []);
+});
