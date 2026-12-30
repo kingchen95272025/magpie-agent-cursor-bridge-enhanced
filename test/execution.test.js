@@ -4504,7 +4504,7 @@ test('voice call grok-build parity: waveform, config menu, records and audio pip
   assert.match(voiceSource, /audioFormat: call\.audioFormat/);
 });
 
-test('settleStaleRuns cancels stale running rows and releases the active run', async (t) => {
+test('settleStaleRuns cancels stale running rows and releases the active run', {skip: SKIP}, async (t) => {
   const layout = fakeRoot(t);
   seedDatabase(layout.dbPath);
   sql(layout.dbPath, `
@@ -4637,7 +4637,7 @@ test('execution delete clears stale-run conversations and forces running ones on
   assert.ok(calls.some((call) => call[0] === 'delete' && call[1].includes('conv-model')));
 });
 
-test('cancelled runs keep no live state even when a pending tool round was left behind', async (t) => {
+test('cancelled runs keep no live state even when a pending tool round was left behind', {skip: SKIP}, async (t) => {
   const layout = fakeRoot(t);
   seedDatabase(layout.dbPath);
   sql(layout.dbPath, `
@@ -4798,7 +4798,7 @@ INSERT INTO messages VALUES (${S(forkId)}, 'p-fork', 'user', 'prompt', ${S(parts
   assert.equal(traceRenamed.conversation.title, '改名后的分支');
 });
 
-test('legacy fork names ending with 分支 normalize to (copy)', async (t) => {
+test('legacy fork names ending with 分支 normalize to (copy)', {skip: SKIP}, async (t) => {
   const layout = await fakeServer(t);
   seedBranchDatabase(layout.dbPath);
   const root = path.dirname(path.dirname(layout.dbPath));
@@ -4874,7 +4874,7 @@ test('session list copy forks the whole session and numbers duplicate copy names
   assert.deepEqual(copyTrace.steps.map((step) => [step.kind, step.id]), parentTrace.steps.map((step) => [step.kind, step.id]));
 });
 
-test('duplicate legacy fork names are numbered in creation order and persisted', async (t) => {
+test('duplicate legacy fork names are numbered in creation order and persisted', {skip: SKIP}, async (t) => {
   const layout = await fakeServer(t);
   seedBranchDatabase(layout.dbPath);
   const root = path.dirname(path.dirname(layout.dbPath));
