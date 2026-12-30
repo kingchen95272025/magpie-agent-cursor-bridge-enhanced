@@ -878,6 +878,7 @@ test('home voice conversations send tasks by creating a session in the selected 
   assert.match(EXECUTION_SERVER_SOURCE, /async function voiceSendTask\(sessionId, request, workspace\)/);
   assert.match(EXECUTION_SERVER_SOURCE, /const created = await control\.createSession\(\{workspace: targetWorkspace\}\)/);
   assert.match(EXECUTION_SERVER_SOURCE, /workspace: targetWorkspace,\s*\n\s*voiceCall: true/);
+  assert.match(EXECUTION_SERVER_SOURCE, /if \(createdNew\) \{\s*\n\s*const autoTitle = await setNewSessionTitle\(target, request\);\s*\n\s*ideSync\.schedule\(/);
   assert.match(voiceSource, /if \(typeof sendTask !== 'function' \|\| \(!call\.sessionId && !call\.workspace\)\)/);
   assert.match(voiceSource, /const result = await sendTask\(call\.sessionId, request, call\.workspace\)/);
   assert.match(voiceSource, /if \(!call\.sessionId && result\?\.sessionId\) call\.sessionId = String\(result\.sessionId\)/);

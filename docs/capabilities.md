@@ -126,6 +126,9 @@
 | 远程控制页首页新建会话默认选项跟随最近一次会话：`rememberComposerChoice` 把模式/模型/参数写回 newSession 偏好（选项变更、会话选项加载、发送消息），首页草稿与刷新后按偏好初始化（不再固定回默认模型）；桌面端顶栏新增回到首页按钮 `#homeOpen`（仅桌面端会话详情页显示） | ✅ 0.3.74（引擎 0.2.74 不变） |
 | 分支会话命名与列表：fork 默认名 `源(copy)`，重名依次 `源(copy 2)`、`源(copy 3)`…，旧 `源 · 分支` 记录自动迁移去重；未落库 fork 以 `forked` 状态实时并入父会话项目列表（overview/sessions，含 etag 签名），落库后不重复且保持 fork 标题（列表/活跃栏/trace），改名同步、删除清理；会话列表项「复制会话」按钮整份克隆（不带 turnId 调 ForkSession 克隆当前状态，不依赖事件历史）；列表状态标签「分支」与 accent 圆点 | ✅ 0.3.74（引擎 0.2.74 不变） |
 | 远程控制页下拉刷新重构：左侧栏抽屉内下拉（列表顶部，≥80px 松开）刷新会话列表（不整页重载）；首页全局下拉刷新整页；会话详情页保持轻拉加载更早 / 远拉刷新整页；修复抽屉 overlay 阻塞手势（仅非抽屉浮层阻塞）、pull 提示 z-index 62、抽屉 overscroll 拦截 | ✅ 0.3.74（引擎 0.2.74 不变） |
+| 远程会话同步进 Cursor IDE 历史：远程控制页新建 / fork 的会话自动镜像到 Cursor `state.vscdb`（`composerHeaders` + inline `composerData` + `bubbleId` 行，`conversationState` 经 connect+proto `AttachSession` 原样取得）；`sessions/new` / 语音新建 / `sessions/fork` 后 `schedule` 重试、每 25s `sweep` 回填与更新、改名同步、删除清理；原生会话不触碰、被 IDE 删除则 suppressed；`cursor-ide-sync.json` 注册表；IDE 需 Reload Window / 重启 Cursor 才显示 | ✅ 0.3.75（引擎 0.2.74 不变） |
+| 返回来源（从哪进就从哪返）：左侧栏抽屉进入的会话，顶部返回与系统返回均重新打开抽屉；手机详情页返回按钮 title「返回上一页」 | ✅ 0.3.75（引擎 0.2.74 不变） |
+| 首屏 / 加载 / 抽屉动效：`data-booting` 滑光加载条 + Logo 弹入呼吸 + shimmer 占位；首页 hero / 输入栏入场与 `cx-pane-in-left`；骨架屏 shimmer 错峰重做、列表首次入场 `.cx-list-enter`；抽屉关闭 `.cx-drawer-out` 滑出动画 | ✅ 0.3.75（引擎 0.2.74 不变） |
 
 ## 平台、客户端接入与官方功能
 

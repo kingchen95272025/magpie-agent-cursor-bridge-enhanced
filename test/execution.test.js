@@ -2018,6 +2018,7 @@ test('execution server control endpoints drive Agent Host and merge pending ques
       };
     },
     createSession: async (args) => { calls.push({kind: 'create', args}); return {sessionId: 'new-conv'}; },
+    setSessionTitle: async (args) => { calls.push({kind: 'set-title', args}); return {title: args.title}; },
     sendUserMessage: async (args) => {
       calls.push({kind: 'send', args});
       return {turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'};
@@ -2108,6 +2109,9 @@ test('execution server control endpoints drive Agent Host and merge pending ques
     sessionId: 'new-conv', text: 'hello', mode: 'multitask', modelId: 'm1',
     parameters: [{id: 'context', value: '1m'}], skills: ['foo'], commands: ['cmd'], workspace
   });
+  // 远程新建会话用首条消息摘要作为 Agent Host 标题（Agents Window 不再显示「新建智能体」）。
+  const newTitle = calls.find((call) => call.kind === 'set-title');
+  assert.deepEqual(newTitle.args, {sessionId: 'new-conv', title: 'hello'});
 
   const follow = await request(port, {
     method: 'POST', path: '/api/execution/message', headers,
@@ -2122,6 +2126,7 @@ test('execution server control endpoints drive Agent Host and merge pending ques
   assert.equal(JSON.parse(follow.body).ok, true);
   const followSend = calls.filter((call) => call.kind === 'send').at(-1);
   assert.equal(followSend.args.sessionId, 'conv-run');
+  assert.equal(calls.filter((call) => call.kind === 'set-title').length, 1, 'follow-up messages keep the existing title');
   assert.equal(followSend.args.text, '继续');
   assert.equal(followSend.args.mode, 'plan');
   assert.equal(followSend.args.modelId, 'm-opus');
@@ -3119,7 +3124,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(page, /id="accessGate"/);
   assert.match(page, /id="accessGateForm"/);
   assert.doesNotMatch(page, /Beta 测试版：本期仅实现局域网远程控制/);
-  assert.match(page, /<main class="cx-app" id="app" data-pane="home" data-sidebar="shown">/);
+  assert.match(page, /<main class="cx-app" id="app" data-pane="home" data-sidebar="shown" data-booting="1">/);
   assert.match(page, /id="followToggle"/);
   assert.match(page, /id="sessionList"/);
   assert.match(page, /id="subagentBar"/);
@@ -4922,4 +4927,37 @@ test('session list exposes a quick fork copy button and home pull reloads the pa
   assert.match(js, /showPullHint\('松开刷新会话列表', 'reload'\)/);
   // 左侧栏抽屉本身是 overlay，不能阻塞下拉刷新。
   assert.match(js, /overlays\.some\(\(entry\) => entry\.id !== 'sidebarDrawer'\)/);
+});
+
+test('mobile back returns to the sidebar drawer it came from and loading transitions are wired', () => {
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  // 从哪进就从哪返：左侧栏抽屉点进会话记录来源，返回时重新打开抽屉（而不是停在首页）
+  assert.match(script, /const enteredFromDrawer = enteringDetail && sidebarDrawerOpen\(\);/);
+  assert.match(script, /state\.detailOrigin = enteredFromDrawer \? 'drawer' : ''/);
+  assert.match(script, /const reopenDrawer = cameFromDetail && isMobileView\(\) && state\.detailOrigin === 'drawer';/);
+  assert.match(script, /if \(reopenDrawer\) openSidebarDrawer\(\);/);
+  assert.match(script, /label = detail \? '返回上一页'/);
+  assert.match(script, /openHome\(\{workspace = '', resetInput = true\} = \{\}\) \{\n\s+if \(state\.sessionHistory\.underDetail\) cancelSessionHistoryUnderDetail\(\);\n\s+state\.detailOrigin = '';/);
+  // 抽屉退场动画：data-drawer 先清除（状态即时生效），侧栏挂 .cx-drawer-out 播完滑出再移除
+  assert.match(script, /sidebar\.classList\.add\('cx-drawer-out'\)/);
+  assert.match(script, /const DRAWER_OUT_MS = 240;/);
+  assert.match(css, /@keyframes cx-drawer-out/);
+  assert.match(css, /\.cx-app \.cx-sidebar\.cx-drawer-out \{/);
+  // 首页 / 列表加载动效：启动滑光条与骨架屏 shimmer、列表首次入场、首页 hero 弹入
+  assert.match(html, /data-booting="1"/);
+  assert.match(script, /function finishBootLoading\(\)/);
+  assert.match(script, /function render\(data\) \{\n\s+state\.detailLoading = false;\n\s+finishBootLoading\(\);/);
+  assert.match(script, /const withReveal = \(node\) => \{/);
+  assert.match(script, /list\.append\(withReveal\(details\)\)/);
+  assert.match(css, /@keyframes cx-shimmer/);
+  assert.match(css, /\.cx-skeleton-row \{/);
+  assert.match(css, /\.cx-list-enter \{ animation: cx-list-enter/);
+  assert.match(css, /\.cx-app\[data-booting="1"\]::before/);
+  assert.match(css, /\.cx-app\[data-booting="1"\]\[data-pane="home"\] \.cx-home-logo \{ animation: cx-home-logo-pop/);
+  assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-home \{ animation: cx-home-hero-in/);
+  assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-home-logo \{ animation: cx-home-logo-pop/);
+  assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-composer \{ animation: cx-composer-rise/);
+  assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-main \{ animation: cx-pane-in-left/);
 });

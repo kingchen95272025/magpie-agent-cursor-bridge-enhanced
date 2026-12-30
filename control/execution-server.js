@@ -41,6 +41,7 @@ import {
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createExecutionVoice, VOICE_MAX_PCM_BYTES} from './execution-voice.js';
 import {createAgentHostControl, createAgentHostKeepalive, AGENT_MODES} from './agent-host.js';
+import {createCursorIdeSync} from './cursor-ide-sync.js';
 import {
   UPLOADS_DIR_NAME,
   ATTACHMENT_ID,
@@ -738,6 +739,19 @@ export function createExecutionServer({
   const files = {database, databaseWal: `${database}-wal`, databaseShm: `${database}-shm`};
   const settingsStore = createExecutionUiSettingsStore({root, now});
   const control = agentHost || createAgentHostControl({home: homeDir, log});
+  // Mirrors sessions created / forked outside the IDE into Cursor's own chat
+  // history (composerHeaders + composerData + bubble rows), so the IDE's Chat
+  // History lists them and opens the transcript. Best effort: a failure only
+  // logs; Cursor shows new rows after its next window reload.
+  const ideSync = createCursorIdeSync({
+    home: homeDir,
+    root,
+    log,
+    now,
+    readState: typeof control.sessionConversationState === 'function'
+      ? (sessionId) => control.sessionConversationState({sessionId})
+      : null
+  });
   // Forked sessions exist only in Agent Host until the first message lands in
   // bridge.db. Remember the fork cut point so the page can open the new
   // session immediately and preview the inherited history from the parent.
@@ -990,11 +1004,31 @@ export function createExecutionServer({
   // Routes reuse the /api/ auth guard; credentials stay inside this service.
   // 语音任务发送：已有会话直接发送；首页没有会话时按所选工作目录自动创建新会话，
   // 后续同一通话的 send_task 复用这个新会话。
+  // Cursor's Agents Window shows a daemon session's title; a session created
+  // through the remote page starts with an empty title and would read「新建智能体」.
+  // Mirror the trace list's first-message snippet as the title right after the
+  // first message is sent (fork already passes its own title).
+  function sessionTitleFromText(text, cap = 96) {
+    const line = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!line) return '';
+    return line.length > cap ? `${line.slice(0, cap)}…` : line;
+  }
+  async function setNewSessionTitle(sessionId, text) {
+    const title = sessionTitleFromText(text);
+    if (!title || !sessionId || typeof control.setSessionTitle !== 'function') return '';
+    try {
+      await control.setSessionTitle({sessionId, title});
+    } catch (error) {
+      log(`execution session auto title failed conversation=${sessionId}: ${error?.message || error}`);
+    }
+    return title;
+  }
   async function voiceSendTask(sessionId, request, workspace) {
     let target = String(sessionId || '').trim();
     const targetWorkspace = String(workspace || '').trim();
     let modelId = '';
     let parameters = [];
+    let createdNew = false;
     if (!target) {
       if (!targetWorkspace || !path.isAbsolute(targetWorkspace)) throw new Error('未选择工作目录');
       try {
@@ -1013,6 +1047,7 @@ export function createExecutionServer({
       const created = await control.createSession({workspace: targetWorkspace});
       target = String(created?.sessionId || '').trim();
       if (!target) throw new Error('创建新会话失败');
+      createdNew = true;
     }
     const sent = await control.sendUserMessage({
       sessionId: target,
@@ -1023,6 +1058,10 @@ export function createExecutionServer({
       workspace: targetWorkspace,
       voiceCall: true
     });
+    if (createdNew) {
+      const autoTitle = await setNewSessionTitle(target, request);
+      ideSync.schedule({id: target, title: autoTitle || sessionTitleFromText(request), workspace: targetWorkspace, createdAt: now()});
+    }
     return {...sent, sessionId: target};
   }
 
@@ -4332,6 +4371,8 @@ export function createExecutionServer({
           if (prepared.files.length) sendArgs.files = prepared.files;
           if (prepared.extraContext?.length) sendArgs.extraContext = prepared.extraContext;
           const sent = await control.sendUserMessage(sendArgs);
+          const autoTitle = await setNewSessionTitle(sessionId, text);
+          ideSync.schedule({id: sessionId, title: autoTitle || sessionTitleFromText(text), workspace, createdAt: now()});
           if (prepared.ids.length) {
             uploads.markSent(prepared.ids, {
               conversation: sessionId,
@@ -4705,6 +4746,12 @@ export function createExecutionServer({
             } catch { /* title is optional */ }
           }
           if (!sourceTitle) sourceTitle = forkPreviewFor(conversation)?.title || '';
+          let forkWorkspace = '';
+          try {
+            const cachedTrace = traceCache.get(conversation)?.trace;
+            const forkTrace = cachedTrace || await readExecutionTrace(database, {conversationId: conversation});
+            forkWorkspace = String(forkTrace?.conversation?.workspace || '').trim();
+          } catch { /* workspace is optional for the IDE mirror */ }
           const requestedTitle = String(body.title || '').replace(/\s+/g, ' ').trim();
           let title;
           if (requestedTitle) {
@@ -4724,6 +4771,7 @@ export function createExecutionServer({
             createdAt: now()
           });
           log(`execution session forked parent=${conversation} turn=${targetTurnId || 'all'} fork=${result.sessionId} title=${title}`);
+          ideSync.schedule({id: result.sessionId, title, workspace: forkWorkspace, createdAt: now()});
           return sendJson(res, 200, {ok: true, ...result, title});
         } catch (error) {
           return sendJson(res, 502, {ok: false, error: `创建分支会话失败：${error.message}`});
@@ -4761,6 +4809,7 @@ export function createExecutionServer({
             persistForkPreviews();
             invalidateConversationCaches([conversation]);
           }
+          if (title) void ideSync.renameSession(conversation, title);
           log(`execution session title ${title ? 'updated' : 'cleared'} conversation=${conversation}${title ? ` length=${title.length}` : ''}`);
           sessionsMemo.clear();
           return sendJson(res, 200, {ok: true, synced: true, title: String(result?.title ?? title), previousTitle, captured});
@@ -4834,6 +4883,9 @@ export function createExecutionServer({
             }
           }
           if (forkPreviewFor(conversation)) forgetForkPreview(conversation);
+          for (const id of ids) {
+            try { await ideSync.forgetSession(id); } catch { /* IDE mirror cleanup is best effort */ }
+          }
           memo = null;
           invalidateConversationCaches(ids);
           sessionsMemo.clear();
@@ -4884,10 +4936,42 @@ export function createExecutionServer({
     }
   });
 
+  // ---------- IDE 历史镜像（远程新建 / fork 的会话写入 Cursor 索引） ----------
+  // 每 25 秒看一次 overview：新出现的会话补写，已镜像且 updatedAt 变过的会话
+  // 重写（回合完成后把最终回复带进去）。Cursor 侧要刷新窗口/重启才看到新行。
+  let ideSyncTimer = null;
+  let ideSyncSweeping = false;
+  const IDE_SYNC_SWEEP_MS = 25000;
+
+  async function ideSyncTick() {
+    if (ideSyncSweeping) return;
+    ideSyncSweeping = true;
+    try {
+      const snapshot = await overviewSnapshot();
+      const projects = Array.isArray(snapshot?.data?.allProjects) ? snapshot.data.allProjects : [];
+      const candidates = [];
+      for (const project of projects) {
+        for (const session of project?.sessions || []) {
+          if (!session?.id) continue;
+          candidates.push({
+            id: session.id,
+            title: session.title || '',
+            workspace: session.workspace || project.path || '',
+            updatedAt: Number(session.updatedAt) || 0
+          });
+        }
+      }
+      if (candidates.length) await ideSync.sweep(candidates);
+    } finally {
+      ideSyncSweeping = false;
+    }
+  }
+
   const originalClose = server.close.bind(server);
   server.close = (callback) => {
     try { closeAllStreams('shutdown'); } catch { /* ignore */ }
     try { keepalive?.stop(); } catch { /* ignore */ }
+    try { if (ideSyncTimer) { clearInterval(ideSyncTimer); ideSyncTimer = null; } } catch { /* ignore */ }
     return originalClose(callback);
   };
 
@@ -4910,6 +4994,9 @@ export function createExecutionServer({
       log(`execution view: ${url}`);
       for (const lanUrl of lanUrls) log(`execution view (LAN): ${lanUrl}`);
       try { keepalive?.start(); } catch { /* keepalive must never block startup */ }
+      ideSyncTimer = unrefTimer(setInterval(() => {
+        ideSyncTick().catch((error) => log(`cursor ide sweep failed: ${error?.message || error}`));
+      }, IDE_SYNC_SWEEP_MS));
       resolve({server, port: ownPort, token, url, lanUrls, database, voice: voiceApi});
     });
   });

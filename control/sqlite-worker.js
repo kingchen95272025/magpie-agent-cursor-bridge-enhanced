@@ -36,14 +36,58 @@ export function parseWorkerRequest(text) {
   };
 }
 
+// Semicolons inside string literals ('...' with '' escapes), quoted
+// identifiers ("...") and comments do not end a statement. A plain
+// split(';') tore apart JSON payloads (composerData / bubble rows carry ';')
+// on the Bun path, which is the only path Windows has.
+export function splitSqlStatements(sql) {
+  const text = String(sql || '');
+  const out = [];
+  let start = 0;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === ch) {
+          if (text[i + 1] === ch) { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '-' && text[i + 1] === '-') {
+      i += 2;
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === ';') {
+      out.push(text.slice(start, i));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  out.push(text.slice(start));
+  return out.map((part) => part.trim()).filter(Boolean);
+}
+
 export function executeWorkerRequest(request, Database) {
   const database = new Database(request.dbPath, {readonly: request.readonly, create: !request.readonly});
   try {
     if (request.busyTimeout) database.exec(`PRAGMA busy_timeout = ${request.busyTimeout}`);
     if (request.queryOnly) database.exec('PRAGMA query_only = ON');
-    // Generated scripts never embed ';' in a literal: split them and collect
-    // the rows of the report SELECT that closes a cleanup script.
-    const statements = String(request.sql).split(';').map((part) => part.trim()).filter(Boolean);
+    // Split statements (quote aware) and collect the rows of the closing
+    // SELECT that ends a report script.
+    const statements = splitSqlStatements(request.sql);
     let rows = [];
     for (const statement of statements) {
       if (/^(SELECT|WITH|PRAGMA)\b/i.test(statement)) {

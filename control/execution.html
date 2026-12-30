@@ -17,7 +17,7 @@
 <link rel="stylesheet" href="execution.css">
 </head>
 <body>
-<main class="cx-app" id="app" data-pane="home" data-sidebar="shown">
+<main class="cx-app" id="app" data-pane="home" data-sidebar="shown" data-booting="1">
   <aside class="cx-sidebar" aria-label="项目与会话">
     <div class="cx-side-head">
       <div class="cx-side-brand">
@@ -53,9 +53,9 @@
     <div class="cx-side-section-row"><span class="cx-side-title">项目与会话<span class="cx-side-count" id="sessionCount"></span></span></div>
     <nav class="cx-session-list" id="sessionList" aria-label="按项目分组的主会话" aria-busy="true">
       <div class="cx-list-skeleton" id="listSkeleton" aria-hidden="true">
-        <div class="cx-skeleton-card"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div>
-        <div class="cx-skeleton-card"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div>
-        <div class="cx-skeleton-card"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div>
+        <div class="cx-skeleton-row"><div class="cx-skeleton-avatar"></div><div class="cx-skeleton-col"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div></div>
+        <div class="cx-skeleton-row"><div class="cx-skeleton-avatar"></div><div class="cx-skeleton-col"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div></div>
+        <div class="cx-skeleton-row"><div class="cx-skeleton-avatar"></div><div class="cx-skeleton-col"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div></div>
       </div>
     </nav>
     <p class="cx-side-empty" id="sessionEmpty" hidden>暂无会话</p>

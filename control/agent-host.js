@@ -485,6 +485,176 @@ export function openConnectStream(socketPath, method, body = {}, {onEvent = () =
   return {close};
 }
 
+// --- connect+proto AttachSession: raw ConversationStateStructure -------------
+//
+// The IDE stores a composer's conversation state in composerData.conversationState
+// as "~" + base64(ConversationStateStructure protobuf). The JSON Connect stream
+// above only yields a JSON projection of that message, which does not round-trip
+// byte for byte, so the same endpoint is asked for application/connect+proto
+// frames and the first event's field 3 (conversation_state) is returned verbatim.
+// control/cursor-ide-sync.js uses this to mirror a remotely created session into
+// Cursor's chat history with a state the IDE accepts as its own.
+
+export function encodeProtoVarint(value) {
+  let v = BigInt(value);
+  const out = [];
+  do {
+    let byte = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v) byte |= 0x80;
+    out.push(byte);
+  } while (v);
+  return Buffer.from(out);
+}
+
+function protoVarintField(tag, value) {
+  return Buffer.concat([encodeProtoVarint((tag << 3) | 0), encodeProtoVarint(value)]);
+}
+
+function protoBytesField(tag, bytes) {
+  const payload = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  return Buffer.concat([encodeProtoVarint((tag << 3) | 2), encodeProtoVarint(payload.length), payload]);
+}
+
+function protoStringField(tag, text) {
+  return protoBytesField(tag, Buffer.from(String(text), 'utf8'));
+}
+
+export function readProtoVarint(buf, pos) {
+  let result = 0n;
+  let shift = 0n;
+  let i = pos;
+  for (;;) {
+    if (i >= buf.length) return null;
+    const byte = buf[i++];
+    result |= BigInt(byte & 0x7f) << shift;
+    if (!(byte & 0x80)) break;
+    shift += 7n;
+    if (shift > 63n) return null;
+  }
+  return {value: Number(result), next: i};
+}
+
+// Walks one protobuf message and returns its top-level fields. Length-delimited
+// fields keep their payload as Buffer; varints keep the JS number.
+export function scanProtoFields(buf) {
+  const fields = [];
+  let pos = 0;
+  while (pos < buf.length) {
+    const key = readProtoVarint(buf, pos);
+    if (!key) break;
+    const tag = key.value >>> 3;
+    const wire = key.value & 7;
+    pos = key.next;
+    if (wire === 0) {
+      const v = readProtoVarint(buf, pos);
+      if (!v) break;
+      pos = v.next;
+      fields.push({tag, wire, value: v.value});
+    } else if (wire === 1) {
+      pos += 8;
+      fields.push({tag, wire});
+    } else if (wire === 2) {
+      const l = readProtoVarint(buf, pos);
+      if (!l) break;
+      pos = l.next;
+      const end = pos + l.value;
+      if (end > buf.length) break;
+      fields.push({tag, wire, bytes: buf.subarray(pos, end)});
+      pos = end;
+    } else if (wire === 5) {
+      pos += 4;
+      fields.push({tag, wire});
+    } else {
+      break;
+    }
+  }
+  return fields;
+}
+
+// agent.v1.AttachAgentHostSessionRequest:
+//   1 session_id, 3 background_task_completions_only, 4 client_instance_id,
+//   7 include_saved_conversation_state.
+export function buildAttachSessionProtoRequest({sessionId, clientInstanceId = ''} = {}) {
+  return Buffer.concat([
+    protoStringField(1, sessionId),
+    protoVarintField(3, 0),
+    protoStringField(4, clientInstanceId),
+    protoVarintField(7, 1)
+  ]);
+}
+
+// AgentHostSessionEvent oneof: field 3 carries conversation_state (message).
+export function conversationStateFromSessionEvent(eventBytes) {
+  if (!eventBytes || eventBytes.length < 2) return null;
+  for (const field of scanProtoFields(eventBytes)) {
+    if (field.tag === 3 && field.wire === 2 && field.bytes && field.bytes.length) return field.bytes;
+  }
+  return null;
+}
+
+// Reads the raw ConversationStateStructure bytes for a session from the local
+// daemon. Resolves null on timeout, missing socket or any transport error —
+// callers treat the state as best effort.
+export function readSessionConversationState(socketPath, sessionId, {timeoutMs = 5000, clientInstanceId = ''} = {}) {
+  return new Promise((resolve) => {
+    const id = String(sessionId || '').trim();
+    if (!socketPath || !id) { resolve(null); return; }
+    let settled = false;
+    let client = null;
+    let request = null;
+    let buffer = Buffer.alloc(0);
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { request?.close(); } catch { /* ignore */ }
+      try { client?.close(); } catch { /* ignore */ }
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), Math.max(200, Number(timeoutMs) || 5000));
+    timer.unref?.();
+    try {
+      client = http2.connect('http://localhost', {path: socketPath});
+      client.on('error', () => finish(null));
+      request = client.request({
+        ':method': 'POST',
+        ':path': `/${SERVICE}/AttachSession`,
+        'content-type': 'application/connect+proto',
+        'accept-encoding': 'identity',
+        'connect-protocol-version': '1'
+      });
+      request.on('error', () => finish(null));
+      request.on('data', (chunk) => {
+        if (settled) return;
+        buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+        while (buffer.length >= 5) {
+          const flags = buffer.readUInt8(0);
+          const length = buffer.readUInt32BE(1);
+          if (buffer.length < 5 + length) break;
+          const payload = buffer.subarray(5, 5 + length);
+          buffer = buffer.subarray(5 + length);
+          if (flags & 0x02) { finish(null); return; }
+          if (flags & 0x01) continue; // compressed frame: daemon answers identity
+          const state = conversationStateFromSessionEvent(payload);
+          if (state) { finish(Buffer.from(state)); return; }
+        }
+      });
+      request.on('end', () => finish(null));
+      const body = buildAttachSessionProtoRequest({
+        sessionId: id,
+        clientInstanceId: clientInstanceId || `magpie-ide-sync-${process.pid}-${Date.now().toString(36)}`
+      });
+      const head = Buffer.alloc(5);
+      head.writeUInt8(0, 0);
+      head.writeUInt32BE(body.length, 1);
+      request.end(Buffer.concat([head, body]));
+    } catch {
+      finish(null);
+    }
+  });
+}
+
 // Opens a long-lived bidi Connect stream on OpenAgentHostSurfaceChannel. The
 // daemon counts this stream as a connected client for its idle-exit clock and
 // pushes heartbeats every 15 s. Unlike openConnectStream this keeps the
@@ -1763,6 +1933,21 @@ export function createAgentHostControl({
     };
   }
 
+  // Raw ConversationStateStructure, "~"+base64 like Cursor stores it in
+  // composerData.conversationState. Empty string when the socket or the state
+  // is unavailable — the IDE sync treats it as best effort.
+  async function sessionConversationState({sessionId, timeoutMs = 5000} = {}) {
+    const id = textOf(sessionId).trim();
+    const sock = socket();
+    if (!sock || !id) return '';
+    try {
+      const bytes = await readSessionConversationState(sock, id, {timeoutMs, clientInstanceId: `magpie-ide-sync-${process.pid}`});
+      return bytes && bytes.length ? `~${bytes.toString('base64')}` : '';
+    } catch {
+      return '';
+    }
+  }
+
   // Replay the session's turn history through AttachSession and capture the
   // conversation state right before `turnId` started. The daemon emits a
   // conversationState snapshot at each checkpoint; editing a previous message
@@ -2210,6 +2395,7 @@ export function createAgentHostControl({
     setSessionTitle,
     interruptTurn,
     sessionState,
+    sessionConversationState,
     conversationStateBeforeTurn,
     editUserMessage,
     forkSession,

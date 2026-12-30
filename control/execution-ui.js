@@ -399,6 +399,10 @@
   // 由首页系统返回手势打开时（fromBackGesture）不占浮层历史条目：历史停在首页基线条目上，
   // 下一次返回由浏览器/PWA 原生退出页面（见「首页返回守卫」）。
   let drawerOpenedByBackGesture = false;
+  // 抽屉关闭时的滑出动画：data-drawer 立即清除（状态同步），侧栏元素暂时挂
+  // .cx-drawer-out 播放退场动画，结束后移除（与打开时的 cx-drawer-in 衔接）。
+  let drawerOutTimer = null;
+  const DRAWER_OUT_MS = 240;
 
   function sidebarDrawerOpen() {
     return isMobileView() && $('app')?.dataset.drawer === 'shown';
@@ -410,6 +414,11 @@
     if (!app || app.dataset.drawer === 'shown') return;
     cancelSessionSwipe();
     closeSwipedSessions();
+    const sidebar = document.querySelector('.cx-sidebar');
+    if (sidebar) {
+      if (drawerOutTimer) { clearTimeout(drawerOutTimer); drawerOutTimer = null; }
+      sidebar.classList.remove('cx-drawer-out');
+    }
     if (!fromBackGesture) armHomeGuard();
     drawerOpenedByBackGesture = fromBackGesture === true;
     app.dataset.drawer = 'shown';
@@ -424,6 +433,15 @@
     const app = $('app');
     if (!app || app.dataset.drawer !== 'shown') return;
     const tracked = overlays.some((entry) => entry.id === 'sidebarDrawer');
+    const sidebar = document.querySelector('.cx-sidebar');
+    if (sidebar && isMobileView()) {
+      if (drawerOutTimer) clearTimeout(drawerOutTimer);
+      sidebar.classList.add('cx-drawer-out');
+      drawerOutTimer = setTimeout(() => {
+        sidebar.classList.remove('cx-drawer-out');
+        drawerOutTimer = null;
+      }, DRAWER_OUT_MS);
+    }
     delete app.dataset.drawer;
     const backdrop = $('sidebarBackdrop');
     if (backdrop) backdrop.hidden = true;
@@ -1162,6 +1180,10 @@
     // 只有用户上滑离开底部才置 false（见 syncStickFromScroll）。
     stickBottom: true,
     detailLoading: false,
+    // 进入会话详情时的来源（'drawer' = 左侧栏抽屉），返回时据此回到上一页；
+    // 以及首次渲染会话列表完成后只播放一次入场动画的标记。
+    detailOrigin: '',
+    listRevealDone: false,
     focusReturn: null,
     optionsCache: new Map(),
     askDrafts: new Map(),
@@ -1519,7 +1541,15 @@
 
   // Fresh gate (first load / expired session): open on the mode the user last
   // used (default 连接密钥).
+  // 首屏启动加载：HTML 根元素自带 data-booting="1"（首页 Logo 呼吸 + 顶部滑光
+  // 加载条 + 标题下 shimmer 占位），第一次拿到数据（render）或进入登录门时结束。
+  function finishBootLoading() {
+    const app = $('app');
+    if (app && app.dataset.booting) delete app.dataset.booting;
+  }
+
   function showInitialAccessGate(message = '', tone = '') {
+    finishBootLoading();
     resetAccessFlow();
     const mode = storedAccessMode();
     accessFlow.mode = mode;
@@ -1569,6 +1599,7 @@
   // A key was accepted (or a #k= link was opened) on a TOTP-protected device
   // → preselect the matching mode: 仅动态密码 → 动态密码; 双因素 → 连接密钥 + 动态密码.
   function handleTotpRequired(deviceMode, key = '') {
+    finishBootLoading();
     if (key) accessFlow.key = String(key);
     const mode = deviceMode === 'totp' ? 'code' : 'both';
     accessFlow.mode = mode;
@@ -3132,6 +3163,8 @@
     }
     const wasDraft = Boolean(state.newSessionDraft);
     const enteringDetail = state.pane !== 'detail';
+    // 从哪进入详情就从哪返回：左侧栏抽屉（手机端）点进的会话，返回时重新打开抽屉。
+    const enteredFromDrawer = enteringDetail && sidebarDrawerOpen();
     const previous = state.conversation;
     const displayed = state.data?.selected || '';
     const keepListPane = source === 'follow' && (state.pane === 'list' || state.pane === 'home');
@@ -3147,6 +3180,7 @@
     }
     state.conversation = id;
     if (!keepListPane) state.pane = 'detail';
+    if (enteringDetail && !keepListPane) state.detailOrigin = enteredFromDrawer ? 'drawer' : '';
     const entry = entryById(id, {create: true});
     if (!entry) return;
     const traceLoop = polling.trace;
@@ -3234,7 +3268,7 @@
       const shown = compact ? compactSidebarOpen() : state.sidebarVisible;
       let label;
       if (mobile) {
-        label = detail ? '返回首页' : (sidebarDrawerOpen() ? '关闭左侧边栏' : '打开左侧边栏');
+        label = detail ? '返回上一页' : (sidebarDrawerOpen() ? '关闭左侧边栏' : '打开左侧边栏');
       } else {
         label = shown ? '隐藏项目会话栏' : '显示项目会话栏';
       }
@@ -3609,6 +3643,9 @@
 
   function showHomeInternal({fromHistory = false} = {}) {
     if (state.sessionHistory.underDetail) cancelSessionHistoryUnderDetail();
+    const cameFromDetail = state.pane === 'detail';
+    const reopenDrawer = cameFromDetail && isMobileView() && state.detailOrigin === 'drawer';
+    if (cameFromDetail) state.detailOrigin = '';
     if (state.pane === 'detail') rememberDetailScroll();
     state.pane = 'home';
     if (sidebarDrawerOpen()) closeSidebarDrawer();
@@ -3624,6 +3661,8 @@
       updateComposer();
     }
     scheduleJump();
+    // 从左侧栏进入的会话：返回时回到左侧栏（重新打开抽屉），而不是停在首页。
+    if (reopenDrawer) openSidebarDrawer();
   }
 
   function showHome() {
@@ -9054,6 +9093,7 @@
 
   function openHome({workspace = '', resetInput = true} = {}) {
     if (state.sessionHistory.underDetail) cancelSessionHistoryUnderDetail();
+    state.detailOrigin = '';
     const hadDrawer = sidebarDrawerOpen();
     if (hadDrawer) closeSidebarDrawer();
     const wasHome = state.pane === 'home';
@@ -9077,6 +9117,7 @@
 
   // 「新建会话」入口直接进入首页即新会话页：首条消息在输入框发送时创建会话。
   function startNewSessionDraft({workspace, mode, modelId, parameters, options}) {
+    state.detailOrigin = '';
     state.pane = 'home';
     applyPane();
     enterHomeDraft({workspace: String(workspace || '').trim(), resetInput: true, options, mode, modelId, parameters});
@@ -12359,6 +12400,17 @@ ${session.projectName}` : ''}`;
     const prevTop = list.scrollTop;
     list.removeAttribute('aria-busy');
     list.textContent = '';
+    // 首次加载完成后列表项依次入场（只播一次；后续轮询刷新不重复播放）。
+    const revealEnter = !state.listRevealDone && !filtering;
+    let revealIndex = 0;
+    const withReveal = (node) => {
+      if (revealEnter && node) {
+        node.classList.add('cx-list-enter');
+        node.style.setProperty('--cx-i', String(Math.min(revealIndex, 10)));
+        revealIndex += 1;
+      }
+      return node;
+    };
     const nowMs = Date.now() + state.clockOffset;
     const groups = state.projectLayout?.groups || [];
     const grouped = new Map(groups.map((group) => [group.id, []]));
@@ -12415,9 +12467,9 @@ ${session.projectName}` : ''}`;
       if (!groupEntries.length && !filtering) body.append(el('div', 'cx-project-group-empty', '暂无项目，可拖动项目到这里或通过项目菜单移入'));
       else for (const entry of groupEntries) body.append(renderProjectEntry(entry, selectedMain, nowMs, subagentInfo));
       details.append(body);
-      list.append(details);
+      list.append(withReveal(details));
     }
-    for (const entry of sortedProjectEntries(ungrouped, '')) list.append(renderProjectEntry(entry, selectedMain, nowMs, subagentInfo));
+    for (const entry of sortedProjectEntries(ungrouped, '')) list.append(withReveal(renderProjectEntry(entry, selectedMain, nowMs, subagentInfo)));
     const tail = el('div', 'cx-project-drop-tail', '拖到这里：移出项目组 / 移至未分组末尾');
     tail.id = 'projectDropTail';
     tail.hidden = true;
@@ -12432,6 +12484,7 @@ ${session.projectName}` : ''}`;
       empty.append(reset);
       list.append(empty);
     }
+    if (revealEnter && revealIndex > 0) state.listRevealDone = true;
     list.scrollTop = prevTop;
     updateCollapseAllButton();
   }
@@ -19225,6 +19278,7 @@ ${session.projectName}` : ''}`;
     box.append(head);
     for (let i = 0; i < 3; i += 1) {
       const card = el('div', 'cx-skeleton-card');
+      card.style.setProperty('--cx-i', String(i));
       card.append(el('div', 'cx-skeleton-line'), el('div', 'cx-skeleton-line'), el('div', 'cx-skeleton-line'));
       box.append(card);
     }
@@ -19273,6 +19327,7 @@ ${session.projectName}` : ''}`;
 
   function render(data) {
     state.detailLoading = false;
+    finishBootLoading();
     if (state.pane === 'home') {
       renderHomeState(data);
       return;
