@@ -99,6 +99,48 @@ section[id] { scroll-margin-top: 76px; }
   .hero .tags { justify-content: center; }
 }
 
+/* Magpie 简介 + cc-switch 对比 */
+.magpie-intro { display: grid; gap: 14px; grid-template-columns: 1.15fr .85fr; align-items: start; }
+@media (max-width: 900px) { .magpie-intro { grid-template-columns: 1fr; } }
+.m-head { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+.m-logo { width: 44px; height: 44px; border-radius: 13px; background: linear-gradient(135deg, #1f2937, #0b1020); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 20px; letter-spacing: -.02em; flex-shrink: 0; box-shadow: 0 8px 18px -10px rgba(15, 23, 42, .6); }
+.m-head strong { font-size: 17px; display: block; line-height: 1.3; }
+.m-tag { color: var(--muted); font-size: 12.5px; }
+.card p { margin: 0 0 8px; }
+.card p:last-child { margin-bottom: 0; }
+.card.k-card ul { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 7px; }
+.card.k-card li { position: relative; padding-left: 16px; font-size: 13.5px; color: var(--muted); line-height: 1.65; }
+.card.k-card li::before { content: ''; position: absolute; left: 2px; top: .62em; width: 6px; height: 6px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
+.card.k-card li strong { color: var(--fg); }
+.m-side { display: flex; flex-direction: column; gap: 10px; }
+.m-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.m-links .btn { height: 40px; padding: 0 14px; font-size: 13px; border-radius: 11px; }
+.cmp-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 18px; background: var(--card); box-shadow: var(--shadow); -webkit-overflow-scrolling: touch; }
+table.cmp { width: 100%; border-collapse: collapse; min-width: 660px; font-size: 13px; line-height: 1.65; }
+.cmp th, .cmp td { padding: 11px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line-2); color: var(--muted); }
+.cmp thead th { background: color-mix(in srgb, var(--accent) 6%, var(--card)); color: var(--fg); font-size: 13px; font-weight: 700; white-space: nowrap; }
+.cmp thead th:nth-child(2) { color: var(--accent); }
+.cmp tbody tr:last-child td { border-bottom: 0; }
+.cmp td:first-child, .cmp th:first-child { white-space: nowrap; font-weight: 700; color: var(--fg); width: 96px; }
+.cmp td strong { color: var(--fg); }
+.cmp-note { margin-top: 10px; font-size: 12px; color: var(--muted); }
+@media (max-width: 640px) {
+  .m-logo { width: 40px; height: 40px; font-size: 18px; border-radius: 12px; }
+  .m-head strong { font-size: 16px; }
+  .card.k-card li { font-size: 13px; }
+  .m-links .btn { flex: 1 1 auto; justify-content: center; }
+  .cmp-wrap { margin-left: 0; margin-right: 0; overflow: visible; }
+  table.cmp { display: block; min-width: 0; width: 100%; font-size: 13px; }
+  .cmp thead { display: none; }
+  .cmp tbody, .cmp tr, .cmp td { display: block; }
+  .cmp tr { padding: 12px 14px; border-bottom: 1px solid var(--line-2); }
+  .cmp tbody tr:last-child { border-bottom: 0; }
+  .cmp td { border: 0; padding: 3px 0; width: auto; white-space: normal; }
+  .cmp td:first-child { font-weight: 800; color: var(--fg); margin-bottom: 4px; }
+  .cmp td[data-col]::before { content: attr(data-col-label); display: inline-block; font-size: 11px; font-weight: 700; color: var(--accent); background: var(--wash); border-radius: 999px; padding: 1px 8px; margin-right: 6px; vertical-align: 1px; }
+  .cmp td[data-col="cc-switch"]::before { color: var(--muted); background: var(--line-2); }
+}
+
 /* 分区 */
 .section { padding: 52px 0 6px; }
 .section h2 { display: flex; align-items: center; gap: 10px; font-size: clamp(21px, 3.2vw, 28px); margin: 0 0 8px; letter-spacing: -.015em; line-height: 1.3; }
@@ -243,6 +285,7 @@ footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center
       <span class="full">Grok Build（Cursor）· Magpie Bridge</span><span class="short">Magpie Bridge</span><span class="beta">增强版</span>
     </a>
     <nav class="top-links">
+      <a class="hide-md" href="#what-is-magpie">Magpie 简介</a>
       <a class="hide-md" href="#features">核心能力</a>
       <a class="hide-sm" href="#magpie">搭配 Magpie</a>
       <a class="hide-md" href="#remote">远程控制亮点</a>
@@ -286,6 +329,62 @@ footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center
         </figure>
       </div>
     </div>
+  </section>
+
+  <section class="section" id="what-is-magpie">
+    <h2>先认识 Magpie</h2>
+    <p class="lead">本插件是 <strong>Magpie</strong> 的插件——使用前请先安装 Magpie 桌面端（macOS / Windows / Linux）。</p>
+    <div class="magpie-intro">
+      <div class="card k-card">
+        <div class="m-head">
+          <span class="m-logo" aria-hidden="true">M</span>
+          <div><strong>Magpie</strong><span class="m-tag">Your plans. Your data. Any agent.</span></div>
+        </div>
+        <p>Magpie 是一款<strong>开源的本地 AI Agent 枢纽</strong>：把你已经在付费的各种套餐与额度（Claude、ChatGPT、Copilot、GLM Coding Plan、Kimi Code、Qoder、WorkBuddy 等，既包括 API Key 也包括<strong>个人订阅的反向代理</strong>）汇入本机的一个统一网关，在 Claude Code、Codex、Claude Desktop、Grok Build（Cursor）以及任何 agent 中使用——一个用完，自动换下一个。</p>
+        <ul>
+          <li><strong>套餐池化 + 自动接管</strong>：额度耗尽、触发限流或配额重置时自动切换到下一个渠道（reset-aware / failover）</li>
+          <li><strong>个人订阅反代</strong>：内置多种「个人订阅」渠道的反向代理预设——例如 <strong>Qoder</strong>、<strong>WorkBuddy</strong>、CodeBuddy、GLM Coding Plan、Kimi Code 等：用你已登录的个人订阅凭据经本机网关转成标准接口，任意 agent 直接使用</li>
+          <li><strong>一个网关适配所有 API</strong>：本机网关统一各供应商协议；每个 agent 可以指定自己的模型</li>
+          <li><strong>记忆 / 技能 / MCP 跨 agent 复用</strong>：换 agent 不用从头开始</li>
+          <li><strong>密钥更安全</strong>：密钥对 agent 以占位符形式暴露；按 agent 统计用量</li>
+          <li><strong>原生小工具</strong>：桌面应用 + TUI + CLI，内置 Agents 页面、插件市场（Discover / Plugins）</li>
+        </ul>
+      </div>
+      <div class="card m-side">
+        <h3>获取 Magpie</h3>
+        <p>官网提供 macOS / Windows / Linux 安装包与文档。安装 Magpie 后，在 <strong>Magpie → Plugins</strong> 添加本插件，在 <strong>Magpie → Agents</strong> 分配模型即可。</p>
+        <div class="m-links">
+          <a class="btn btn-primary" href="https://usemagpie.ai/zh/" target="_blank" rel="noopener">Magpie 官网 usemagpie.ai →</a>
+          <a class="btn btn-ghost" href="https://github.com/yetone/magpie" target="_blank" rel="noopener">GitHub：yetone/magpie</a>
+          <a class="btn btn-ghost" href="https://github.com/yetone/magpie-releases/releases/latest" target="_blank" rel="noopener">下载安装包</a>
+        </div>
+        <p style="font-size:12px;color:var(--muted)">Magpie 由 yetone 开发并开源；本桥接是社区增强版插件，与 Magpie 官方无关。</p>
+      </div>
+    </div>
+
+    <h2 style="margin-top:36px" id="magpie-vs-ccswitch">Magpie 和 cc-switch 有什么区别？</h2>
+    <p class="lead">常有人问「用 cc-switch 切供应商不就够了」。两者定位不同、并不冲突：<strong>cc-switch 管「配置切换」，Magpie 是「带本地网关与调度能力的 Agent 枢纽」</strong>。</p>
+    <div class="cmp-wrap">
+      <table class="cmp">
+        <thead><tr><th>对比项</th><th>Magpie</th><th>cc-switch</th></tr></thead>
+        <tbody>
+          <tr><td>一句话</td><td data-col="magpie" data-col-label="Magpie">把套餐汇进本机网关，在所有 agent 里复用，用完自动换</td><td data-col="cc-switch" data-col-label="cc-switch">一键在多个 API 供应商 / 配置之间切换，不用手改 JSON / TOML / YAML</td></tr>
+          <tr><td>核心对象</td><td data-col="magpie" data-col-label="Magpie"><strong>模型、路由组、Agent、插件</strong></td><td data-col="cc-switch" data-col-label="cc-switch"><strong>供应商配置</strong>（base URL + Key 等）、MCP、Skills、Prompts</td></tr>
+          <tr><td>工作方式</td><td data-col="magpie" data-col-label="Magpie">本机 HTTP 网关（<code>127.0.0.1:3425/v1</code>）+ Agents 页面给每个 agent 分配模型 / 路由组</td><td data-col="cc-switch" data-col-label="cc-switch">为每个应用保存多套配置，点一下写入对应客户端的配置文件</td></tr>
+          <tr><td>额度调度</td><td data-col="magpie" data-col-label="Magpie">多套餐 / 多 Key 池化：额度耗尽、限流时自动 failover；按回合选模型</td><td data-col="cc-switch" data-col-label="cc-switch">手动切换整套配置（同一应用同一时间生效一套）</td></tr>
+          <tr><td>个人订阅反代</td><td data-col="magpie" data-col-label="Magpie">内置个人订阅的反代与登录态接管（Qoder、WorkBuddy、CodeBuddy、GLM Coding Plan、Kimi Code 等），经本机网关转成标准接口给任意 agent</td><td data-col="cc-switch" data-col-label="cc-switch">主要围绕 API 供应商配置（base URL + Key 等）的切换</td></tr>
+          <tr><td>客户端覆盖</td><td data-col="magpie" data-col-label="Magpie">Claude Code、Codex、Claude Desktop、Grok Build（Cursor）等 + 插件生态（本桥接即其一）</td><td data-col="cc-switch" data-col-label="cc-switch">Claude Code / Codex / Gemini CLI / Grok Build / OpenCode 等 20+ CLI 与桌面应用</td></tr>
+          <tr><td>扩展生态</td><td data-col="magpie" data-col-label="Magpie">Agents、Plugins 插件市场、记忆 / 技能 / MCP 跨 agent 共享、按 agent 用量统计、TUI / CLI</td><td data-col="cc-switch" data-col-label="cc-switch">MCP / Skills / Prompts 集中管理与一键回填</td></tr>
+          <tr><td>与本项目</td><td data-col="magpie" data-col-label="Magpie"><strong>必需</strong>：本桥接把 Magpie 的模型目录与网关接进 Grok Build（Cursor）</td><td data-col="cc-switch" data-col-label="cc-switch">可并存：给其它 CLI 换 Key 很方便，但不能替代 Magpie 的网关与插件能力</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="notes" style="margin-top:12px">
+      <div class="note-card"><strong>只给单个 CLI 换 Key</strong>cc-switch 更轻：开箱即用、切换直观，想用多个供应商就存多套配置。</div>
+      <div class="note-card"><strong>想统一调度与复用</strong>Magpie：多套餐池化 + 自动 failover + 记忆 / 技能 / MCP 跨 agent + 插件市场（含本桥接）。</div>
+      <div class="note-card"><strong>也可以一起用</strong>Magpie 管模型网关与插件；cc-switch 管其它 CLI 的供应商切换，互不干扰。</div>
+    </div>
+    <p class="cmp-note">cc-switch 是独立开源项目（<a href="https://ccswitch.io" target="_blank" rel="noopener">ccswitch.io</a> · <a href="https://github.com/farion1231/cc-switch" target="_blank" rel="noopener">GitHub</a>）；此处仅作定位对比，具体能力以各自官方说明为准。</p>
   </section>
 
   <section class="section" id="intro">
