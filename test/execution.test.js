@@ -23,6 +23,9 @@ import {
   readExecutionTrace,
   readExecutionWorkspace,
   readExecutionState,
+  readRunningTurnId,
+  resolveUserTurnTarget,
+  cutTraceForFork,
   sliceTraceWindow,
   executionEtag,
   deleteExecutionConversations,
@@ -163,6 +166,46 @@ CREATE INDEX llm_calls_conversation_created ON llm_calls(conversation_id, create
     );
   }
   sql(dbPath, `${schema}\n${rows.join('\n')}\n`);
+}
+
+const BRANCH_OLD_USER = 'runtime:cursor:user:11111111-1111-1111-1111-111111111111:ev1';
+const BRANCH_NEW_USER = 'runtime:cursor:user:11111111-1111-1111-1111-111111111111:ev2';
+const BRANCH_UUID = '11111111-1111-1111-1111-111111111111';
+
+function seedBranchDatabase(dbPath) {
+  const assistant = (id, text, thinking) => JSON.stringify({
+    message_id: id, role: 'assistant', origin: 'assistant',
+    content: {kind: 'assistant', text, thinking, tool_calls: []}
+  });
+  sql(dbPath, `
+ALTER TABLE runs ADD COLUMN cursor_request_id TEXT;
+ALTER TABLE runs ADD COLUMN base_checkpoint_id INTEGER;
+ALTER TABLE runs ADD COLUMN head_checkpoint_id INTEGER;
+CREATE TABLE conversation_checkpoints(checkpoint_id INTEGER PRIMARY KEY, conversation_id TEXT NOT NULL, parent_checkpoint_id INTEGER, state_digest TEXT, created_at_ms INTEGER NOT NULL);
+CREATE TABLE checkpoint_messages(checkpoint_id INTEGER NOT NULL, ordinal INTEGER NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(checkpoint_id, ordinal));
+CREATE TABLE input_anchors(conversation_id TEXT NOT NULL, input_id TEXT NOT NULL, base_checkpoint_id INTEGER, created_at_ms INTEGER NOT NULL, PRIMARY KEY(conversation_id, input_id));
+INSERT INTO conversations VALUES ('conv-branch', 'run-new', ${T(30000)});
+INSERT INTO runs(run_id, conversation_id, status, created_at_ms, updated_at_ms, failure_category, failure_summary, cursor_request_id, base_checkpoint_id, head_checkpoint_id) VALUES
+  ('run-old', 'conv-branch', 'completed', ${T(0)}, ${T(20000)}, NULL, NULL, 'turn-old', 1, 2),
+  ('run-new', 'conv-branch', 'completed', ${T(15000)}, ${T(30000)}, NULL, NULL, 'turn-new', 1, 3);
+INSERT INTO conversation_checkpoints VALUES
+  (1, 'conv-branch', NULL, 'digest-1', ${T(0)}),
+  (2, 'conv-branch', 1, 'digest-2', ${T(20000)}),
+  (3, 'conv-branch', 1, 'digest-3', ${T(30000)});
+INSERT INTO checkpoint_messages VALUES
+  (2, 0, 'conv-branch', ${S(BRANCH_OLD_USER)}),
+  (2, 1, 'conv-branch', 'run-old:assistant:0'),
+  (3, 0, 'conv-branch', ${S(BRANCH_NEW_USER)}),
+  (3, 1, 'conv-branch', 'run-new:assistant:0');
+INSERT INTO input_anchors VALUES ('conv-branch', 'cursor:user:${BRANCH_UUID}', 1, ${T(0)});
+INSERT INTO messages VALUES ('conv-branch', 'p-0', 'user', 'prompt', ${S(parts('<user_info>\nWorkspace Path: /Users/demo/project\n</user_info>'))}, NULL, ${T(0)});
+INSERT INTO messages VALUES ('conv-branch', ${S(BRANCH_OLD_USER)}, 'user', 'runtime', ${S(parts('<user_query>旧分支问题</user_query>'))}, NULL, ${T(100)});
+INSERT INTO messages VALUES ('conv-branch', 'run-old:assistant:0', 'assistant', 'assistant', ${S(assistant('run-old:assistant:0', '旧分支回答', '旧分支思考'))}, NULL, ${T(2000)});
+INSERT INTO messages VALUES ('conv-branch', ${S(BRANCH_NEW_USER)}, 'user', 'runtime', ${S(parts('<user_query>修改后的需求</user_query>'))}, NULL, ${T(15000)});
+INSERT INTO messages VALUES ('conv-branch', 'run-new:assistant:0', 'assistant', 'assistant', ${S(assistant('run-new:assistant:0', '新分支回答', '新分支思考'))}, NULL, ${T(30000)});
+INSERT INTO llm_calls VALUES ('run-old:0', 'run-old', 'conv-branch', 'group/ds', 'DeepSeek-Flash', 'completed', 1000, 100, 10, 2, 0, 0, ${T(1000)}, ${T(2000)}, 'stop', NULL, NULL, 'high', 0);
+INSERT INTO llm_calls VALUES ('run-new:0', 'run-new', 'conv-branch', 'group/ds', 'DeepSeek-Flash', 'completed', 2000, 200, 20, 3, 0, 1, ${T(20000)}, ${T(30000)}, 'stop', NULL, NULL, 'high', 0);
+`);
 }
 
 function fakeServer(t) {
@@ -2212,6 +2255,298 @@ test('execution server control endpoints drive Agent Host and merge pending ques
   assert.equal(afterDelete.projects.flatMap((project) => project.sessions.map((session) => session.id)).includes('conv-extra'), false);
 });
 
+test('execution interrupt falls back to the running run cursor_request_id when Agent Host reports not_running', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  // 旧库可能没有 cursor_request_id 列：缺失时读取返回空串而不是抛错。
+  assert.equal(await readRunningTurnId(layout.dbPath, 'conv-run'), '');
+  sql(layout.dbPath, `ALTER TABLE runs ADD COLUMN cursor_request_id TEXT;
+    UPDATE runs SET cursor_request_id = 'req-turn-db' WHERE run_id = 'run-b';`);
+  assert.equal(await readRunningTurnId(layout.dbPath, 'conv-run'), 'req-turn-db');
+  assert.equal(await readRunningTurnId(layout.dbPath, 'conv-missing'), '');
+  const calls = [];
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    interruptTurn: async (args) => {
+      calls.push(args);
+      if (args.turnId === 'req-turn-db') return {interrupted: true, turnId: args.turnId};
+      return {interrupted: false, reason: 'not_running'};
+    },
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  const interrupted = await request(port, {
+    method: 'POST', path: '/api/execution/interrupt', headers,
+    body: JSON.stringify({conversation: 'conv-run'})
+  });
+  assert.equal(interrupted.status, 200);
+  assert.deepEqual(JSON.parse(interrupted.body), {ok: true, interrupted: true, turnId: 'req-turn-db'});
+  assert.deepEqual(calls, [
+    {sessionId: 'conv-run', turnId: ''},
+    {sessionId: 'conv-run', turnId: 'req-turn-db'}
+  ]);
+});
+
+test('execution trace keeps only the active branch and exposes checkpoint metadata', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  seedBranchDatabase(layout.dbPath);
+  const trace = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-branch'});
+  assert.equal(trace.conversation.id, 'conv-branch');
+  assert.deepEqual(trace.steps.map((step) => [step.kind, step.id]), [
+    ['user', BRANCH_NEW_USER],
+    ['round', 'run-new:assistant:0']
+  ]);
+  const userStep = trace.steps[0];
+  assert.equal(userStep.turnId, 'turn-new');
+  assert.equal(userStep.userMessageId, BRANCH_UUID);
+  assert.equal(userStep.checkpointIndex, 1);
+  assert.equal(userStep.text.text, '修改后的需求');
+  const roundStep = trace.steps[1];
+  assert.equal(roundStep.turnId, 'turn-new');
+  assert.equal(roundStep.text.text, '新分支回答');
+  assert.equal(roundStep.thinking.text, '新分支思考');
+  assert.equal(JSON.stringify(trace).includes('旧分支'), false, 'rewound branch rows stay hidden');
+  assert.deepEqual(trace.conversation.runs.map((run) => ({id: run.id, turnId: run.cursorRequestId})), [
+    {id: 'run-new', turnId: 'turn-new'}
+  ]);
+
+  const target = await resolveUserTurnTarget(layout.dbPath, 'conv-branch', {messageId: BRANCH_NEW_USER});
+  assert.deepEqual(target, {
+    rowId: BRANCH_NEW_USER,
+    messageId: BRANCH_UUID,
+    inputId: `cursor:user:${BRANCH_UUID}`,
+    turnId: 'turn-new',
+    at: T(15000)
+  });
+  assert.equal((await resolveUserTurnTarget(layout.dbPath, 'conv-branch', {turnId: 'turn-new'})).rowId, BRANCH_NEW_USER);
+  assert.equal(await resolveUserTurnTarget(layout.dbPath, 'conv-branch', {messageId: 'runtime:cursor:user:99999999-9999-9999-9999-999999999999:ev9'}), null);
+});
+
+test('cutTraceForFork keeps history through the requested turn and recomputes metadata', () => {
+  const trace = {
+    conversation: {
+      id: 'parent', title: '父会话', status: 'running', activeRunId: 'r3', runningSince: T(500),
+      updatedAt: T(600), startedAt: T(0), models: ['Opus'],
+      runs: [
+        {id: 'r1', cursorRequestId: 't1', status: 'completed', createdAt: T(100), updatedAt: T(200)},
+        {id: 'r2', cursorRequestId: 't2', status: 'running', createdAt: T(300), updatedAt: T(400)},
+        {id: 'r3', cursorRequestId: 't3', status: 'completed', createdAt: T(500), updatedAt: T(600)}
+      ]
+    },
+    steps: [
+      {kind: 'user', id: 'u1', turnId: 't1', at: T(100)},
+      {kind: 'round', id: 'g1', runId: 'r1', turnId: 't1', at: T(150), llm: {model: 'Opus', inputTokens: 10, outputTokens: 2, cacheReadTokens: 1, reasoningTokens: 0}, calls: [{name: 'Task', subagent: {id: 'sub-1'}}]},
+      {kind: 'user', id: 'u2', turnId: 't2', at: T(300)},
+      {kind: 'round', id: 'g2', runId: 'r2', turnId: 't2', at: T(350), llm: {model: 'Opus', inputTokens: 20, outputTokens: 3, cacheReadTokens: 2, reasoningTokens: 1}, calls: []},
+      {kind: 'user', id: 'u3', turnId: 't3', at: T(500)},
+      {kind: 'round', id: 'g3', runId: 'r3', turnId: 't3', at: T(550), llm: {model: 'Opus', inputTokens: 40, outputTokens: 4, cacheReadTokens: 3, reasoningTokens: 0}, calls: []}
+    ],
+    live: {state: 'running'}
+  };
+  const cut = cutTraceForFork(trace, {forkId: 'fork-1', title: '分支会话', throughTurnId: 't2'});
+  assert.deepEqual(cut.steps.map((step) => step.id), ['u1', 'g1', 'u2', 'g2']);
+  assert.equal(cut.steps[1].calls[0].subagent, null);
+  assert.equal(cut.conversation.id, 'fork-1');
+  assert.equal(cut.conversation.title, '分支会话');
+  assert.equal(cut.conversation.status, 'completed');
+  assert.equal(cut.conversation.activeRunId, null);
+  assert.equal(cut.conversation.runningSince, null);
+  assert.equal(cut.conversation.rounds, 2);
+  assert.deepEqual(cut.conversation.runs.map((run) => run.id), ['r1', 'r2']);
+  assert.deepEqual(cut.conversation.usage, {inputTokens: 30, outputTokens: 5, cacheReadTokens: 3, reasoningTokens: 1});
+  assert.deepEqual(cut.conversation.models, ['Opus']);
+  assert.equal(cut.conversation.updatedAt, T(400));
+  assert.equal(cut.conversation.durationMs, 400);
+  assert.deepEqual(cut.navigation, {mode: 'main', currentId: 'fork-1', parent: null, subagents: []});
+  assert.deepEqual(cut.live, {state: 'idle'});
+});
+
+test('execution message edit endpoint resolves the checkpoint and forwards the edit to Agent Host', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  seedBranchDatabase(layout.dbPath);
+  const calls = [];
+  let runningTurnId = '';
+  let noCheckpoint = false;
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    sessionState: async ({sessionId}) => {
+      calls.push({kind: 'state', sessionId});
+      return {found: true, sessionId, runningTurnId, status: '', title: '测试会话', requestedModel: null, forkedFromSessionId: ''};
+    },
+    conversationStateBeforeTurn: async (args) => {
+      calls.push({kind: 'capture', args});
+      return noCheckpoint ? null : {baseHistory: {mode: 'AGENT_MODE_PLAN', turns: [{id: 't1'}]}};
+    },
+    editUserMessage: async (args) => {
+      calls.push({kind: 'edit', args});
+      return {turnId: 'turn-4', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE', messageId: args.messageId};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const edited = await request(port, {
+    method: 'POST', path: '/api/execution/message/edit', headers,
+    body: JSON.stringify({conversation: 'conv-branch', messageId: BRANCH_NEW_USER, text: '  修改后的需求 v2  ', restoreFiles: true})
+  });
+  assert.equal(edited.status, 200, edited.body);
+  assert.deepEqual(JSON.parse(edited.body), {
+    ok: true, turnId: 'turn-4', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE', messageId: BRANCH_UUID
+  });
+  assert.deepEqual(calls.find((call) => call.kind === 'capture').args, {sessionId: 'conv-branch', turnId: 'turn-new'});
+  assert.deepEqual(calls.find((call) => call.kind === 'edit').args, {
+    sessionId: 'conv-branch',
+    text: '修改后的需求 v2',
+    messageId: BRANCH_UUID,
+    baseHistory: {mode: 'AGENT_MODE_PLAN', turns: [{id: 't1'}]},
+    restoreFileCheckpoints: true
+  });
+
+  const withoutRestore = await request(port, {
+    method: 'POST', path: '/api/execution/message/edit', headers,
+    body: JSON.stringify({conversation: 'conv-branch', turnId: 'turn-new', text: '再次修改'})
+  });
+  assert.equal(withoutRestore.status, 200, withoutRestore.body);
+  assert.equal(calls.filter((call) => call.kind === 'edit').at(-1).args.restoreFileCheckpoints, false);
+
+  const missingText = await request(port, {
+    method: 'POST', path: '/api/execution/message/edit', headers,
+    body: JSON.stringify({conversation: 'conv-branch', messageId: BRANCH_NEW_USER, text: '   '})
+  });
+  assert.equal(missingText.status, 400);
+
+  runningTurnId = 'turn-running';
+  const capturesBefore = calls.filter((call) => call.kind === 'capture').length;
+  const editsBefore = calls.filter((call) => call.kind === 'edit').length;
+  const running = await request(port, {
+    method: 'POST', path: '/api/execution/message/edit', headers,
+    body: JSON.stringify({conversation: 'conv-branch', messageId: BRANCH_NEW_USER, text: '运行中编辑'})
+  });
+  assert.equal(running.status, 409);
+  assert.equal(JSON.parse(running.body).code, 'running');
+  assert.equal(calls.filter((call) => call.kind === 'capture').length, capturesBefore);
+  assert.equal(calls.filter((call) => call.kind === 'edit').length, editsBefore);
+
+  runningTurnId = '';
+  noCheckpoint = true;
+  const missingCheckpoint = await request(port, {
+    method: 'POST', path: '/api/execution/message/edit', headers,
+    body: JSON.stringify({conversation: 'conv-branch', messageId: BRANCH_NEW_USER, text: '无检查点'})
+  });
+  assert.equal(missingCheckpoint.status, 409);
+  assert.equal(JSON.parse(missingCheckpoint.body).code, 'no_checkpoint');
+
+  const unknownTarget = await request(port, {
+    method: 'POST', path: '/api/execution/message/edit', headers,
+    body: JSON.stringify({conversation: 'conv-branch', messageId: 'runtime:cursor:user:99999999-9999-9999-9999-999999999999:ev9', text: 'x'})
+  });
+  assert.equal(unknownTarget.status, 409);
+  assert.equal(JSON.parse(unknownTarget.body).code, 'no_checkpoint');
+});
+
+test('execution fork endpoint creates a preview trace served by trace, live, call and stream', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  seedBranchDatabase(layout.dbPath);
+  const calls = [];
+  let runningTurnId = '';
+  const forkId = 'fork-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    sessionState: async ({sessionId}) => {
+      calls.push({kind: 'state', sessionId});
+      return {found: true, sessionId, runningTurnId, status: '', title: '原会话', requestedModel: null, forkedFromSessionId: ''};
+    },
+    forkSession: async (args) => {
+      calls.push({kind: 'fork', args});
+      return {sessionId: forkId, copied: {messages: 2, replayableUpdates: 2}, seedTurnCount: 1};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    listQueuedTurns: async () => ({turns: [], queueRevision: 0}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0,
+    streamHeartbeatMs: 200, streamQueuePollMs: 60, streamWatchDebounceMs: 30, streamStatFallbackMs: 100
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const forked = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/fork', headers,
+    body: JSON.stringify({conversation: 'conv-branch', messageId: BRANCH_NEW_USER})
+  });
+  assert.equal(forked.status, 200, forked.body);
+  assert.deepEqual(JSON.parse(forked.body), {
+    ok: true,
+    sessionId: forkId,
+    copied: {messages: 2, replayableUpdates: 2},
+    seedTurnCount: 1,
+    title: '原会话 · 分支'
+  });
+  assert.deepEqual(calls.find((call) => call.kind === 'fork').args, {
+    sessionId: 'conv-branch', throughTurnId: 'turn-new', title: '原会话 · 分支'
+  });
+
+  const traceResponse = await request(port, {path: `/api/execution/trace?conversation=${forkId}`, headers});
+  assert.equal(traceResponse.status, 200, traceResponse.body);
+  const traceBody = JSON.parse(traceResponse.body);
+  assert.equal(traceBody.exists, true);
+  assert.equal(traceBody.pending, false);
+  assert.equal(traceBody.conversationId, forkId);
+  assert.equal(traceBody.conversation.id, forkId);
+  assert.equal(traceBody.conversation.title, '原会话 · 分支');
+  assert.ok(traceBody.revision);
+  assert.deepEqual(traceBody.steps.map((step) => [step.kind, step.id]), [
+    ['user', BRANCH_NEW_USER],
+    ['round', 'run-new:assistant:0']
+  ]);
+  assert.equal(JSON.stringify(traceBody).includes('旧分支'), false);
+
+  const liveResponse = await request(port, {path: `/api/execution/live?conversation=${forkId}`, headers});
+  assert.equal(liveResponse.status, 200, liveResponse.body);
+  const liveBody = JSON.parse(liveResponse.body);
+  assert.equal(liveBody.exists, true);
+  assert.equal(liveBody.pending, false);
+  assert.equal(liveBody.traceRevision, traceBody.revision);
+
+  const callResponse = await request(port, {
+    path: `/api/execution/call?conversation=${forkId}&round=${encodeURIComponent('run-new:assistant:0')}`, headers
+  });
+  assert.equal(callResponse.status, 200, callResponse.body);
+  const callBody = JSON.parse(callResponse.body);
+  assert.equal(callBody.ok, true);
+  assert.equal(callBody.round, 'run-new:assistant:0');
+  assert.equal(callBody.thinking.text, '新分支思考');
+
+  const stream = await openSse(port, `/api/execution/stream?conversation=${forkId}`, {[TOKEN_HEADER_NAME]: token});
+  t.after(() => stream.abort());
+  assert.equal(stream.status, 200);
+  const hello = await stream.waitFor((event) => event.type === 'hello', 2000);
+  assert.equal(hello.data.exists, true);
+  assert.equal(hello.data.pending, false);
+  assert.equal(hello.data.traceRevision, traceBody.revision);
+
+  runningTurnId = 'turn-running';
+  const forksBefore = calls.filter((call) => call.kind === 'fork').length;
+  const running = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/fork', headers,
+    body: JSON.stringify({conversation: 'conv-branch', turnId: 'turn-new'})
+  });
+  assert.equal(running.status, 409);
+  assert.equal(JSON.parse(running.body).code, 'running');
+  assert.equal(calls.filter((call) => call.kind === 'fork').length, forksBefore);
+});
+
 test('execution session title endpoint syncs renames and restores through Agent Host', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const calls = [];
@@ -3260,6 +3595,13 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function submitNewSession/);
   assert.match(script, /function sendComposerMessage/);
   assert.match(script, /function stopConversation/);
+  // 停止请求带超时与重试：不再因一次挂起的请求永久锁死停止按钮。
+  assert.match(script, /const STOP_REQUEST_TIMEOUT_MS = 10000;/);
+  assert.match(script, /const STOP_RETRY_MIN_INTERVAL_MS = 800;/);
+  assert.match(script, /const STOP_AUTO_RETRIES = 1;/);
+  assert.match(script, /停止请求超时，请重试/);
+  assert.match(script, /signal: controller\.signal/);
+  assert.doesNotMatch(script, /if \(state\.interrupting\) return;/);
   assert.match(script, /function submitAskAnswer/);
   assert.match(script, /function pendingInteractionForCall/);
   assert.match(script, /'multitask'/);
@@ -3418,6 +3760,18 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function handlePopState/);
   assert.match(script, /addEventListener\('popstate', handlePopState\)/);
   assert.match(script, /history\.pushState/);
+  // 首页返回守卫：轻滑/第一次返回打开左侧栏，守卫消耗后再次返回原生退出；长滑与手势侧栏上
+  // 再次左→右滑直接退出（独立 PWA 窗口 window.close，普通标签页按历史返回离开）。
+  assert.match(script, /function armHomeGuard/);
+  assert.match(script, /cxHomeGuard: true/);
+  assert.match(script, /function requestHomeExit/);
+  assert.match(script, /window\.close\(\)/);
+  assert.match(script, /openSidebarDrawer\(\{fromBackGesture: true\}\)/);
+  assert.match(script, /function setupHomeSwipeGesture/);
+  assert.match(script, /const HOME_SWIPE_LIGHT_PX = 56;/);
+  assert.match(script, /const HOME_SWIPE_EDGE_PX = 28;/);
+  assert.match(script, /再返回一次退出页面/);
+  assert.match(script, /drawerOpenedByBackGesture/);
   assert.match(script, /function renderDetailLoading/);
   assert.match(script, /function trackOverlayOpen/);
   assert.match(script, /function trackOverlayClosed/);
@@ -3567,6 +3921,46 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /html\[data-zoom-ultra="1"\] \.cx-modal-foot \.cx-btn \{ flex: 1 1 100%; \}/);
   assert.match(css, /\.cx-modal-title \{[^}]*text-overflow: ellipsis;/);
   assert.match(css, /\.cx-session\.is-swiped \.cx-swipe-actions \{ display: flex; \}/);
+  // 消息操作：一键复制、长按/右键菜单、编辑重发、检查点、创建分支会话
+  assert.match(page, /id="messageSheet"/);
+  assert.match(page, /id="messageSheetActions"/);
+  assert.match(page, /id="messageSheetPreview"/);
+  assert.match(page, /id="messageSheetTitle"/);
+  assert.match(page, /id="messageEditModal"/);
+  assert.match(page, /id="messageEditInput"/);
+  assert.match(page, /id="messageEditRestoreFiles"/);
+  assert.match(page, /id="messageEditNote"/);
+  assert.match(page, /id="messageEditSubmit"/);
+  assert.match(page, /id="messageEditCancel"/);
+  assert.match(script, /function copyTextToClipboard/);
+  assert.match(script, /function copyMessageText/);
+  assert.match(script, /function messageSheetActions/);
+  assert.match(script, /function openMessageSheet/);
+  assert.match(script, /function closeMessageSheet/);
+  assert.match(script, /function openMessageEdit/);
+  assert.match(script, /function submitMessageEdit/);
+  assert.match(script, /function forkFromStep/);
+  assert.match(script, /function setupMessageGestures/);
+  assert.match(script, /trackOverlayOpen\('messageSheet', closeMessageSheet\)/);
+  assert.match(script, /api\/execution\/message\/edit/);
+  assert.match(script, /api\/execution\/sessions\/fork/);
+  assert.match(script, /restoreFiles: Boolean\(\$\('messageEditRestoreFiles'\)\?\.checked\)/);
+  assert.match(script, /label: '复制消息'/);
+  assert.match(script, /label: '编辑并重新发送'/);
+  assert.match(script, /label: isUser \? '从此消息创建分支' : '从此回复创建分支'/);
+  assert.match(script, /\}, 520\);/);
+  assert.match(script, /checkpoint\.className = 'cx-user-checkpoint'/);
+  assert.match(script, /more\.className = 'cx-msg-action cx-msg-more'/);
+  assert.match(script, /more\.className = 'cx-msg-action cx-round-more'/);
+  assert.match(script, /step\.checkpointIndex/);
+  assert.match(script, /step\.userMessageId/);
+  assert.match(css, /\.cx-user-head-main \{/);
+  assert.match(css, /\.cx-user-checkpoint \{/);
+  assert.match(css, /\.cx-msg-actions \{/);
+  assert.match(css, /\.cx-msg-sheet \{/);
+  assert.match(css, /\.cx-msg-sheet-item \{/);
+  assert.match(css, /\.cx-msg-edit-input \{/);
+  assert.match(css, /\.cx-check-row \{/);
 });
 
 test('execution state carries a custom host label and falls back to the OS hostname', {skip: SKIP}, async (t) => {

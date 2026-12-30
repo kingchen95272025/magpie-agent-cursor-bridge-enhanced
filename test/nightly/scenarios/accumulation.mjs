@@ -227,10 +227,20 @@ export default {
       CURSOR_BRIDGE_ROOT: process.env.CURSOR_BRIDGE_ROOT,
       CURSOR_BRIDGE_SETTINGS: process.env.CURSOR_BRIDGE_SETTINGS,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-      XDG_DATA_HOME: process.env.XDG_DATA_HOME
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+      APPDATA: process.env.APPDATA,
+      LOCALAPPDATA: process.env.LOCALAPPDATA
     };
     for (const key of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME']) delete process.env[key];
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-accum-'));
+    if (process.platform === 'win32') {
+      // pathsFor() reads APPDATA on Windows; point it into the temp home so
+      // the scenario never writes the real %APPDATA% bridge root.
+      process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+      process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+      fs.mkdirSync(process.env.APPDATA, {recursive: true});
+      fs.mkdirSync(process.env.LOCALAPPDATA, {recursive: true});
+    }
     const layout = platform.pathsFor(home);
     const root = layout.config;
     const settingsFile = path.join(home, 'settings.json');

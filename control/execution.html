@@ -290,6 +290,42 @@
     </footer>
   </section>
 </div>
+<div class="cx-msg-sheet" id="messageSheet" hidden>
+  <div class="cx-msg-sheet-backdrop" id="messageSheetBackdrop"></div>
+  <div class="cx-msg-sheet-panel" role="dialog" aria-modal="true" aria-labelledby="messageSheetTitle">
+    <div class="cx-msg-sheet-grabber" aria-hidden="true"></div>
+    <div class="cx-msg-sheet-head">
+      <strong class="cx-msg-sheet-title" id="messageSheetTitle">消息</strong>
+      <span class="cx-msg-sheet-meta" id="messageSheetMeta"></span>
+    </div>
+    <div class="cx-msg-sheet-preview" id="messageSheetPreview" hidden></div>
+    <div class="cx-msg-sheet-actions" id="messageSheetActions"></div>
+  </div>
+</div>
+<div class="cx-modal" id="messageEditModal" hidden>
+  <div class="cx-modal-backdrop" id="messageEditBackdrop"></div>
+  <section class="cx-modal-card" role="dialog" aria-modal="true" aria-labelledby="messageEditTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="messageEditTitle">编辑消息</span>
+      <button id="messageEditClose" class="cx-icon-btn" type="button" aria-label="关闭"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-field">
+        <label class="cx-field-label" for="messageEditInput">消息内容</label>
+        <textarea id="messageEditInput" class="cx-msg-edit-input" rows="5" placeholder="输入消息内容…"></textarea>
+      </div>
+      <label class="cx-check-row" for="messageEditRestoreFiles">
+        <input type="checkbox" id="messageEditRestoreFiles">
+        <span class="cx-check-copy"><strong>同时还原工作区文件</strong><small>撤销自该回合以来智能体和你对文件所做的更改（如可用）</small></span>
+      </label>
+      <p class="cx-inline-note" id="messageEditNote">重新发送后，此消息之后的内容将被丢弃并重新执行。</p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="messageEditCancel" class="cx-btn" type="button">取消</button>
+      <button id="messageEditSubmit" class="cx-btn cx-btn-primary" type="button">重新发送</button>
+    </footer>
+  </section>
+</div>
 <div class="cx-modal" id="composerSettingsModal" hidden>
   <div class="cx-modal-backdrop" id="composerSettingsBackdrop"></div>
   <section class="cx-modal-card" role="dialog" aria-modal="true" aria-labelledby="composerSettingsTitle">

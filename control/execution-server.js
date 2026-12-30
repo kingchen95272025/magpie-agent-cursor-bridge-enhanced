@@ -10,6 +10,7 @@ import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform, {localNetworkUrls} from '../lib/platform.js';
 import {read as readBridgeSettings, readForEnforcement, hostIdentity, EXECUTION_AUTH_MODES} from '../lib/bridge-settings.js';
+import {atomic} from '../lib/settings.js';
 import {readExecutionTotpStore, totpFingerprintFor, verifyExecutionTotp} from '../lib/execution-totp.js';
 import {
   readExecutionState,
@@ -24,6 +25,9 @@ import {
   readModelConfigsSignature,
   fingerprintRevision,
   conversationExists,
+  readRunningTurnId,
+  resolveUserTurnTarget,
+  cutTraceForFork,
   lightenTrace,
   sliceTraceWindow,
   traceCallDetail,
@@ -733,6 +737,97 @@ export function createExecutionServer({
   const files = {database, databaseWal: `${database}-wal`, databaseShm: `${database}-shm`};
   const settingsStore = createExecutionUiSettingsStore({root, now});
   const control = agentHost || createAgentHostControl({home: homeDir, log});
+  // Forked sessions exist only in Agent Host until the first message lands in
+  // bridge.db. Remember the fork cut point so the page can open the new
+  // session immediately and preview the inherited history from the parent.
+  const FORK_STORE_FILE = 'execution-forks.json';
+  const FORK_PREVIEW_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+  let forkPreviews = null;
+  function loadForkPreviews() {
+    if (forkPreviews) return forkPreviews;
+    forkPreviews = new Map();
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(root, FORK_STORE_FILE), 'utf8'));
+      const list = Array.isArray(raw?.forks) ? raw.forks : [];
+      const stamp = now();
+      for (const entry of list) {
+        const forkId = String(entry?.forkId || '').trim();
+        const parentId = String(entry?.parentId || '').trim();
+        const throughTurnId = String(entry?.throughTurnId || '').trim();
+        if (!CONVERSATION_ID.test(forkId) || !CONVERSATION_ID.test(parentId) || !throughTurnId) continue;
+        const createdAt = Number(entry.createdAt) || 0;
+        if (createdAt && stamp - createdAt > FORK_PREVIEW_TTL_MS) continue;
+        forkPreviews.set(forkId, {forkId, parentId, throughTurnId, title: String(entry.title || '').slice(0, 200), createdAt});
+      }
+    } catch { /* no forks recorded yet */ }
+    return forkPreviews;
+  }
+  function persistForkPreviews() {
+    try {
+      const stamp = now();
+      const forks = [...loadForkPreviews().values()]
+        .filter((entry) => !entry.createdAt || stamp - entry.createdAt < FORK_PREVIEW_TTL_MS);
+      atomic(path.join(root, FORK_STORE_FILE), `${JSON.stringify({version: 1, forks}, null, 2)}\n`);
+    } catch { /* preview persistence is best effort */ }
+  }
+  function rememberForkPreview(entry) {
+    loadForkPreviews().set(entry.forkId, entry);
+    persistForkPreviews();
+  }
+  function forgetForkPreview(forkId) {
+    forkPreviewTraces.delete(forkId);
+    if (!loadForkPreviews().delete(forkId)) return;
+    persistForkPreviews();
+  }
+  function forkPreviewFor(conversationId) {
+    return loadForkPreviews().get(conversationId) || null;
+  }
+  function forkPreviewRevision(preview) {
+    return shortHash({fork: preview.forkId, parent: preview.parentId, turn: preview.throughTurnId});
+  }
+  const forkPreviewTraces = new Map();
+  const FORK_PREVIEW_CACHE_MS = 60 * 1000;
+  async function readForkPreviewTrace(conversationId) {
+    const preview = forkPreviewFor(conversationId);
+    if (!preview) return null;
+    let existsInDb = false;
+    try { existsInDb = await conversationExists(database, conversationId); } catch { existsInDb = false; }
+    if (existsInDb) {
+      forgetForkPreview(conversationId);
+      return null;
+    }
+    const cached = forkPreviewTraces.get(conversationId);
+    if (cached && cached.throughTurnId === preview.throughTurnId && cached.parentId === preview.parentId
+      && now() - cached.at < FORK_PREVIEW_CACHE_MS) {
+      return cached.value;
+    }
+    let parentTrace = null;
+    try {
+      parentTrace = (await ensureTraceEntry(preview.parentId))?.entry?.trace || null;
+    } catch { parentTrace = null; }
+    if (!parentTrace) {
+      try { parentTrace = await readExecutionTrace(database, {conversationId: preview.parentId}); } catch { parentTrace = null; }
+    }
+    if (!parentTrace) return null;
+    const trace = cutTraceForFork(parentTrace, {
+      forkId: conversationId,
+      title: preview.title,
+      throughTurnId: preview.throughTurnId
+    });
+    if (!trace) return null;
+    const lightResult = lightenTrace(trace);
+    const light = lightResult.trace;
+    const revision = forkPreviewRevision(preview);
+    const value = {trace, light, revision};
+    forkPreviewTraces.set(conversationId, {
+      at: now(), parentId: preview.parentId, throughTurnId: preview.throughTurnId, value
+    });
+    if (forkPreviewTraces.size > 16) {
+      const oldest = [...forkPreviewTraces.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (oldest) forkPreviewTraces.delete(oldest[0]);
+    }
+    return value;
+  }
   // Voice Input / Voice Chat for the remote page (docs/remote-voice-design.md).
   // Routes reuse the /api/ auth guard; credentials stay inside this service.
   // 语音任务发送：已有会话直接发送；首页没有会话时按所选工作目录自动创建新会话，
@@ -1839,11 +1934,14 @@ export function createExecutionServer({
 
   function streamSnapshotNow(conversationId, auth = null) {
     const meta = traceMeta.get(conversationId) || null;
-    const exists = meta ? meta.exists !== false : true;
+    // 分支会话在首条消息落库前只存在于 Agent Host：按预览结构（继承父会话
+    // 截至分支点的历史）报告为已就绪，避免首屏被当成 pending 新会话。
+    const forkPreview = (!meta || meta.exists === false || meta.pending) ? forkPreviewFor(conversationId) : null;
+    const exists = forkPreview ? true : (meta ? meta.exists !== false : true);
     // 尚未有指纹缓存的会话无法同步判定是否已落库：先按 pending 发送 hello，
     // 异步 init 会立刻用真实指纹/状态推 live 纠正；pending 新会话因此天然满足契约。
-    const pending = meta ? Boolean(meta.pending) : true;
-    const traceRevision = meta?.exists ? (meta?.revision || '') : '';
+    const pending = forkPreview ? false : (meta ? Boolean(meta.pending) : true);
+    const traceRevision = forkPreview ? forkPreviewRevision(forkPreview) : (meta?.exists ? (meta?.revision || '') : '');
     const mode = readMode();
     const entry = traceCache.get(conversationId);
     let live = {state: 'idle'};
@@ -1885,9 +1983,10 @@ export function createExecutionServer({
   async function readStreamConversation(conversationId, {forceRevision = false, forceQueue = false} = {}) {
     const meta = await ensureRevision(conversationId, {force: forceRevision});
     const mode = readMode();
-    const traceRevision = meta?.exists ? (meta?.revision || '') : '';
-    const exists = meta?.exists !== false;
-    const pending = Boolean(meta?.pending);
+    const forkPreview = (meta?.exists === false || meta?.pending) ? forkPreviewFor(conversationId) : null;
+    const traceRevision = forkPreview ? forkPreviewRevision(forkPreview) : (meta?.exists ? (meta?.revision || '') : '');
+    const exists = forkPreview ? true : meta?.exists !== false;
+    const pending = forkPreview ? false : Boolean(meta?.pending);
     let live = {state: 'idle'};
     let interactions = [];
     let interactionError = '';
@@ -3292,6 +3391,34 @@ export function createExecutionServer({
           const result = await ensureTraceEntry(conversation);
           const entry = result?.entry || null;
           if (!entry) {
+            const preview = await readForkPreviewTrace(conversation);
+            if (preview) {
+              const light = preview.light;
+              const revision = preview.revision;
+              const sliced = sliceTraceWindow(light, {conversationId: conversation, before, minRounds, maxSteps});
+              const responseCore = {
+                conversationId: conversation,
+                revision,
+                mode,
+                conversation: light.conversation || null,
+                navigation: light.navigation || null,
+                live: light.live || {state: 'idle'},
+                steps: sliced.steps,
+                window: sliced.window
+              };
+              const etag = shortHash(responseCore);
+              if (etagParam && etagParam === etag) {
+                return sendJson(res, 200, {
+                  ok: true, unchanged: true, etag, now: stamp, mode, settingsVersion, host,
+                  conversationId: conversation, revision, detailMode: 'lazy', exists: true, pending: false
+                });
+              }
+              return sendJson(res, 200, {
+                ok: true, etag, now: stamp, mode, settingsVersion, host,
+                exists: true, pending: false, detailMode: 'lazy',
+                ...responseCore
+              });
+            }
             const exists = Boolean(result?.exists);
             const pending = Boolean(result?.pending);
             const etag = shortHash({conversationId: conversation, exists, pending, mode});
@@ -3366,11 +3493,19 @@ export function createExecutionServer({
         const host = hostIdentity(enforcement.settings);
         try {
           const result = await ensureTraceEntry(conversation);
-          const entry = result?.entry || null;
+          let entry = result?.entry || null;
+          let fileChanges = entry?.fileChanges || null;
+          if (!entry) {
+            const preview = await readForkPreviewTrace(conversation).catch(() => null);
+            if (preview?.trace) {
+              entry = {id: conversation, trace: preview.trace};
+              fileChanges = preview.fileChanges || null;
+            }
+          }
           if (!entry) {
             return sendJson(res, 404, {ok: false, code: 'step_not_found', error: '步骤不存在或已更新'});
           }
-          const detail = traceCallDetail(entry.trace, entry.fileChanges, {roundId, index, callId: callParam});
+          const detail = traceCallDetail(entry.trace, fileChanges, {roundId, index, callId: callParam});
           if (!detail) {
             return sendJson(res, 404, {ok: false, code: 'step_not_found', error: '步骤不存在或已更新'});
           }
@@ -3418,6 +3553,12 @@ export function createExecutionServer({
             revision = meta?.revision || '';
             exists = meta?.exists !== false;
             pending = Boolean(meta?.pending);
+            const forkPreview = (!meta || meta.exists === false || meta.pending) ? forkPreviewFor(conversation) : null;
+            if (forkPreview) {
+              exists = true;
+              pending = false;
+              revision = forkPreviewRevision(forkPreview);
+            }
             const entry = traceCache.get(conversation);
             if (entry && entry.revision === revision && entry.mode === mode) {
               live = entry.live || {state: 'idle'};
@@ -3832,7 +3973,11 @@ export function createExecutionServer({
         const requested = String(url.searchParams.get('path') || '').trim();
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         try {
-          const workspace = await readExecutionWorkspace(database, conversation);
+          let workspace = await readExecutionWorkspace(database, conversation);
+          if (!workspace) {
+            const forkPreview = await readForkPreviewTrace(conversation).catch(() => null);
+            workspace = String(forkPreview?.trace?.conversation?.workspace || '').trim();
+          }
           const preview = readWorkspacePreview(workspace, requested, {homeDir});
           return sendJson(res, 200, {ok: true, ...preview});
         } catch (error) {
@@ -4131,6 +4276,52 @@ export function createExecutionServer({
         }
       }
 
+      if (req.method === 'POST' && url.pathname === '/api/execution/message/edit') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        const text = String(body.text || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!text) return sendJson(res, 400, {ok: false, error: '请输入消息内容'});
+        if (text.length > 100000) return sendJson(res, 400, {ok: false, error: '消息过长（最多 10 万字符）'});
+        const messageId = String(body.messageId || '').trim();
+        const turnId = String(body.turnId || '').trim();
+        if (!messageId && !turnId) return sendJson(res, 400, {ok: false, error: '缺少要编辑的消息'});
+        if (typeof control.editUserMessage !== 'function' || typeof control.conversationStateBeforeTurn !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持编辑历史消息'});
+        }
+        try {
+          const target = await resolveUserTurnTarget(database, conversation, {messageId, turnId});
+          if (!target?.turnId) {
+            return sendJson(res, 409, {ok: false, code: 'no_checkpoint', error: '无法定位这条消息的检查点（会话历史已被清理或不可用）'});
+          }
+          const state = typeof control.sessionState === 'function'
+            ? await control.sessionState({sessionId: conversation})
+            : null;
+          if (state?.runningTurnId) {
+            return sendJson(res, 409, {ok: false, code: 'running', error: '会话正在运行，请先停止当前回合后再编辑重发'});
+          }
+          const captured = await control.conversationStateBeforeTurn({sessionId: conversation, turnId: target.turnId});
+          if (!captured?.baseHistory) {
+            return sendJson(res, 409, {ok: false, code: 'no_checkpoint', error: '无法定位这条消息的检查点（会话历史已被清理或不可用）'});
+          }
+          const result = await control.editUserMessage({
+            sessionId: conversation,
+            text,
+            messageId: target.messageId || '',
+            baseHistory: captured.baseHistory,
+            restoreFileCheckpoints: body.restoreFiles === true
+          });
+          invalidateConversationCaches([conversation]);
+          noteSessionTouched(conversation);
+          log(`execution message edited conversation=${conversation} turn=${target.turnId} restoreFiles=${body.restoreFiles === true}`);
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          if (error?.code === 'SESSION_RUNNING') return sendJson(res, 409, {ok: false, code: 'running', error: error.message});
+          return sendJson(res, 502, {ok: false, error: `编辑消息失败：${error.message}`});
+        }
+      }
+
       if (req.method === 'POST' && url.pathname === '/api/execution/queue/edit') {
         let body;
         try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
@@ -4225,7 +4416,19 @@ export function createExecutionServer({
         const conversation = String(body.conversation || '').trim();
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         try {
-          const result = await control.interruptTurn({sessionId: conversation, turnId: String(body.turnId || '')});
+          const requestedTurnId = String(body.turnId || '').trim();
+          let result = await control.interruptTurn({sessionId: conversation, turnId: requestedTurnId});
+          if (!result?.interrupted && !requestedTurnId
+            && (result?.reason === 'not_running' || result?.reason === 'still_running')) {
+            // Agent Host 未报告运行中的回合（列表摘要缺 runningTurnId / 会话刚重载）
+            // 或报了一个无法打断的回合：用 bridge.db 里运行中 run 的 cursor_request_id
+            // 再试一次，它即 Agent Host 的 turnId。
+            const dbTurnId = await readRunningTurnId(database, conversation).catch(() => '');
+            if (dbTurnId && dbTurnId !== String(result?.turnId || '')) {
+              const retry = await control.interruptTurn({sessionId: conversation, turnId: dbTurnId});
+              if (retry?.interrupted) result = retry;
+            }
+          }
           invalidateQueueCache(conversation);
           noteSessionTouched(conversation);
           return sendJson(res, 200, {ok: true, ...result});
@@ -4272,6 +4475,55 @@ export function createExecutionServer({
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendJson(res, 502, {ok: false, error: `提交回答失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/sessions/fork') {
+        let body;
+        try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        const conversation = String(body.conversation || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        const turnId = String(body.turnId || '').trim();
+        const messageId = String(body.messageId || '').trim();
+        if (typeof control.forkSession !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持创建分支会话'});
+        }
+        try {
+          let targetTurnId = turnId;
+          if (!targetTurnId && messageId) {
+            const target = await resolveUserTurnTarget(database, conversation, {messageId});
+            targetTurnId = target?.turnId || '';
+          }
+          if (!targetTurnId) return sendJson(res, 400, {ok: false, error: '无法定位要创建分支的回合'});
+          const state = typeof control.sessionState === 'function'
+            ? await control.sessionState({sessionId: conversation})
+            : null;
+          if (state?.runningTurnId) {
+            return sendJson(res, 409, {ok: false, code: 'running', error: '会话正在运行，请先停止后再创建分支'});
+          }
+          let sourceTitle = state?.title || '';
+          if (!sourceTitle) {
+            try {
+              const cached = traceCache.get(conversation)?.trace;
+              const trace = cached || await readExecutionTrace(database, {conversationId: conversation});
+              sourceTitle = trace?.conversation?.title || '';
+            } catch { /* title is optional */ }
+          }
+          const requestedTitle = String(body.title || '').replace(/\s+/g, ' ').trim();
+          const title = (requestedTitle || (sourceTitle ? `${sourceTitle} · 分支` : '分支会话')).slice(0, 120);
+          const result = await control.forkSession({sessionId: conversation, throughTurnId: targetTurnId, title});
+          if (!result?.sessionId) return sendJson(res, 502, {ok: false, error: '创建分支会话失败：未返回新会话 ID'});
+          rememberForkPreview({
+            forkId: result.sessionId,
+            parentId: conversation,
+            throughTurnId: targetTurnId,
+            title,
+            createdAt: now()
+          });
+          log(`execution session forked parent=${conversation} turn=${targetTurnId} fork=${result.sessionId}`);
+          return sendJson(res, 200, {ok: true, ...result, title});
+        } catch (error) {
+          return sendJson(res, 502, {ok: false, error: `创建分支会话失败：${error.message}`});
         }
       }
 

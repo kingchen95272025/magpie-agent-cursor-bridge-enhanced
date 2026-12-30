@@ -866,20 +866,312 @@ export async function readExecutionWorkspace(dbPath, conversationId) {
   return String(rows[0]?.workspace_raw || '').split(/\r?\n/)[0].trim();
 }
 
+// Runtime user messages carry their input anchor in the message id:
+//   runtime:cursor:user:<userMessageId>:<eventHash>
+// input_anchors keys use cursor:user:<userMessageId>; the same userMessageId
+// is what Agent Host uses as the turn's UserMessage.messageId (bubble id).
+function userInputIdOf(messageId) {
+  const match = /cursor:user:([0-9a-fA-F-]{36})/.exec(String(messageId || ''));
+  return match ? `cursor:user:${match[1]}` : '';
+}
+
+function userMessageUuidOf(messageId) {
+  const match = /cursor:user:([0-9a-fA-F-]{36})/.exec(String(messageId || ''));
+  return match ? match[1] : '';
+}
+
+async function selectRunRows(dbPath, q) {
+  const extended = `SELECT run_id, status, created_at_ms, updated_at_ms,
+      substr(COALESCE(failure_summary,''), 1, ${SUMMARY_CAP}) AS failure_summary,
+      substr(COALESCE(failure_category,''), 1, 120) AS failure_category,
+      COALESCE(cursor_request_id,'') AS cursor_request_id,
+      COALESCE(base_checkpoint_id, 0) AS base_checkpoint_id,
+      COALESCE(head_checkpoint_id, 0) AS head_checkpoint_id
+    FROM runs WHERE conversation_id = ${q} ORDER BY created_at_ms, run_id;`;
+  try {
+    return await query(dbPath, extended);
+  } catch (error) {
+    if (!isMissingSchema(error)) throw error;
+    return query(dbPath, `SELECT run_id, status, created_at_ms, updated_at_ms,
+        substr(COALESCE(failure_summary,''), 1, ${SUMMARY_CAP}) AS failure_summary,
+        substr(COALESCE(failure_category,''), 1, 120) AS failure_category
+      FROM runs WHERE conversation_id = ${q} ORDER BY created_at_ms, run_id;`);
+  }
+}
+
+// Latest checkpoint branch of a conversation. Editing / rewinding a previous
+// message branches the checkpoint tree; rows from abandoned branches remain in
+// bridge.db, so the trace must follow the newest branch to avoid showing old
+// messages next to their edited replacements. Returns null for databases
+// without the checkpoint tables (older/lightweight schemas: no filtering).
+async function readActiveBranch(dbPath, q) {
+  const chainSql = `WITH RECURSIVE chain(id) AS (
+      SELECT checkpoint_id FROM conversation_checkpoints
+        WHERE conversation_id = ${q}
+          AND checkpoint_id = (SELECT MAX(checkpoint_id) FROM conversation_checkpoints WHERE conversation_id = ${q})
+      UNION
+      SELECT c.parent_checkpoint_id FROM conversation_checkpoints c
+        JOIN chain ON c.checkpoint_id = chain.id
+        WHERE c.conversation_id = ${q} AND c.parent_checkpoint_id IS NOT NULL
+    )`;
+  try {
+    const chainRows = await query(dbPath, `${chainSql} SELECT id FROM chain;`);
+    const checkpointIds = new Set(chainRows.map((row) => Number(row.id) || 0).filter(Boolean));
+    if (!checkpointIds.size) return null;
+    const msgRows = await query(dbPath, `${chainSql} SELECT DISTINCT cm.message_id AS message_id
+      FROM checkpoint_messages cm JOIN chain ON cm.checkpoint_id = chain.id
+      WHERE cm.conversation_id = ${q};`);
+    const messageIds = new Set(msgRows.map((row) => String(row.message_id || '')).filter(Boolean));
+    if (!messageIds.size) return null;
+    return {checkpointIds, messageIds};
+  } catch {
+    return null;
+  }
+}
+
+async function readInputAnchors(dbPath, q) {
+  try {
+    const rows = await query(dbPath, `SELECT input_id, base_checkpoint_id, created_at_ms
+      FROM input_anchors WHERE conversation_id = ${q};`);
+    const map = new Map();
+    for (const row of rows) {
+      const id = String(row.input_id || '');
+      if (!id) continue;
+      map.set(id, {
+        baseCheckpointId: Number(row.base_checkpoint_id) || 0,
+        at: Number(row.created_at_ms) || 0
+      });
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+// Map the newest branch's user turns to their engine runs (daemon turn id =
+// runs.cursor_request_id). Anchored rows are matched first so imported history
+// of a forked session cannot claim the run of the new turn; legacy databases
+// without input_anchors fall back to timestamp proximity.
+function resolveActiveBranch({branch, anchors, runs, userRows}) {
+  if (!branch || !branch.messageIds?.size) return null;
+  const activeMessageIds = branch.messageIds;
+  const activeRows = userRows.filter((row) => activeMessageIds.has(String(row.message_id || '')));
+  if (!activeRows.length) return null;
+  const runInfos = runs.map((row) => ({
+    id: String(row.run_id || ''),
+    turnId: String(row.cursor_request_id || ''),
+    baseCheckpointId: Number(row.base_checkpoint_id) || 0,
+    headCheckpointId: Number(row.head_checkpoint_id) || 0,
+    createdAt: Number(row.created_at_ms) || 0
+  }));
+  const anchorMap = anchors instanceof Map ? anchors : new Map();
+  const claimed = new Set();
+  const rowTurnId = new Map();
+  const orderedRows = activeRows.slice().sort((a, b) => {
+    const aAnchored = anchorMap.has(userInputIdOf(a.message_id)) ? 0 : 1;
+    const bAnchored = anchorMap.has(userInputIdOf(b.message_id)) ? 0 : 1;
+    return aAnchored - bAnchored || (Number(a.created_at_ms) || 0) - (Number(b.created_at_ms) || 0);
+  });
+  for (const row of orderedRows) {
+    const inputId = userInputIdOf(row.message_id);
+    const anchor = inputId ? anchorMap.get(inputId) : null;
+    const rowAt = Number(row.created_at_ms) || 0;
+    let best = null;
+    let bestScore = Infinity;
+    for (const run of runInfos) {
+      if (!run.id || claimed.has(run.id)) continue;
+      const delta = Math.abs((run.createdAt || 0) - rowAt);
+      if (anchor) {
+        if (!anchor.baseCheckpointId || run.baseCheckpointId !== anchor.baseCheckpointId) continue;
+        if (delta < bestScore) { best = run; bestScore = delta; }
+      } else if (inputId && anchorMap.size) {
+        // The conversation records anchors yet none for this message: it is
+        // inherited history (fork), not a turn of this conversation.
+        continue;
+      } else if (delta <= 20000 && delta < bestScore) {
+        best = run;
+        bestScore = delta;
+      }
+    }
+    if (!best) continue;
+    claimed.add(best.id);
+    if (best.turnId) rowTurnId.set(String(row.message_id || ''), best.turnId);
+  }
+  const activeRuns = new Set();
+  for (const run of runInfos) {
+    if (run.headCheckpointId && branch.checkpointIds.has(run.headCheckpointId)) activeRuns.add(run.id);
+  }
+  for (const id of claimed) activeRuns.add(id);
+  if (!activeRuns.size) return null;
+  return {activeMessageIds, activeRuns, rowTurnId, runInfos};
+}
+
+// Resolve a user message row (or daemon turn id) to the identifiers the Agent
+// Host edit / fork endpoints need. Only the active branch is considered.
+export async function resolveUserTurnTarget(dbPath, conversationId, {messageId = '', turnId = ''} = {}) {
+  if (!validConversationId(conversationId) || !fs.existsSync(dbPath)) return null;
+  const q = quoteText(conversationId);
+  const wantedMessage = String(messageId || '').trim();
+  const wantedTurn = String(turnId || '').trim();
+  const wantedUuid = userMessageUuidOf(wantedMessage)
+    || (/^[0-9a-fA-F-]{36}$/.test(wantedMessage) ? wantedMessage : '');
+  try {
+    const [runRows, userRows, branch, anchors] = await Promise.all([
+      selectRunRows(dbPath, q),
+      query(dbPath, `SELECT message_id, created_at_ms FROM messages
+        WHERE conversation_id = ${q} AND role='user' AND origin='runtime'
+        ORDER BY created_at_ms, message_id;`),
+      readActiveBranch(dbPath, q),
+      readInputAnchors(dbPath, q)
+    ]);
+    const active = resolveActiveBranch({branch, anchors, runs: runRows, userRows});
+    const rows = active
+      ? userRows.filter((row) => active.activeMessageIds.has(String(row.message_id || '')))
+      : userRows;
+    const turns = rows.map((row) => {
+      const rowId = String(row.message_id || '');
+      return {
+        rowId,
+        messageId: userMessageUuidOf(rowId),
+        inputId: userInputIdOf(rowId),
+        turnId: active?.rowTurnId?.get(rowId) || '',
+        at: Number(row.created_at_ms) || 0
+      };
+    });
+    let picked = null;
+    if (wantedMessage) {
+      picked = turns.find((turn) => turn.rowId === wantedMessage
+        || (wantedUuid && turn.messageId === wantedUuid)) || null;
+      if (picked && wantedTurn && picked.turnId && picked.turnId !== wantedTurn) picked = null;
+    } else if (wantedTurn) {
+      picked = turns.find((turn) => turn.turnId === wantedTurn) || null;
+    }
+    if (!picked && wantedTurn) {
+      const run = runRows.find((row) => String(row.cursor_request_id || '') === wantedTurn);
+      if (run) {
+        picked = {
+          rowId: '', messageId: wantedUuid, inputId: wantedUuid ? `cursor:user:${wantedUuid}` : '',
+          turnId: wantedTurn, at: Number(run.created_at_ms) || 0
+        };
+      }
+    }
+    if (!picked) return null;
+    if (picked.turnId) return picked;
+    // Fallback when branch mapping was unavailable (legacy schema): anchor base
+    // checkpoint + closest run timestamp.
+    const anchor = picked.inputId ? anchors.get(picked.inputId) : null;
+    let best = null;
+    let bestDelta = Infinity;
+    for (const run of runRows) {
+      const runTurn = String(run.cursor_request_id || '');
+      if (!runTurn) continue;
+      const base = Number(run.base_checkpoint_id) || 0;
+      const delta = Math.abs((Number(run.created_at_ms) || 0) - picked.at);
+      if (anchor) {
+        if (!anchor.baseCheckpointId || base !== anchor.baseCheckpointId) continue;
+        if (delta < bestDelta) { best = run; bestDelta = delta; }
+      } else if (!anchors.size && delta <= 20000 && delta < bestDelta) {
+        best = run;
+        bestDelta = delta;
+      }
+    }
+    if (!best) return null;
+    picked.turnId = String(best.cursor_request_id || '');
+    return picked;
+  } catch {
+    return null;
+  }
+}
+
+// Cut a conversation trace into the preview of a forked session: keep the
+// active history up to and including `throughTurnId` (the turn's complete
+// reply), drop everything after it and detach subagent links that belong to
+// the parent session.
+export function cutTraceForFork(trace, {forkId = '', title = '', throughTurnId = ''} = {}) {
+  if (!trace || !trace.conversation) return null;
+  const conversation = trace.conversation;
+  const runs = Array.isArray(conversation.runs) ? conversation.runs : [];
+  const ordered = runs.filter((run) => run.cursorRequestId).slice()
+    .sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
+  const targetIndex = ordered.findIndex((run) => run.cursorRequestId === throughTurnId);
+  const allowedTurns = new Set(targetIndex >= 0
+    ? ordered.slice(0, targetIndex + 1).map((run) => run.cursorRequestId)
+    : []);
+  const cutRun = targetIndex >= 0 ? ordered[targetIndex] : null;
+  const cutAt = cutRun
+    ? Math.max(Number(cutRun.updatedAt) || 0, Number(cutRun.createdAt) || 0)
+    : Infinity;
+  const keepStep = (step) => {
+    if (step.turnId) {
+      if (!allowedTurns.size) return true;
+      return allowedTurns.has(step.turnId);
+    }
+    return Number(step.at) <= cutAt;
+  };
+  const steps = (trace.steps || []).filter(keepStep).map((step) => {
+    if (step.kind !== 'round') return {...step};
+    const calls = (step.calls || []).map((call) => (call.subagent ? {...call, subagent: null} : call));
+    return {...step, calls};
+  });
+  const keptRuns = targetIndex < 0
+    ? runs
+    : runs.filter((run) => !run.cursorRequestId
+      || allowedTurns.has(run.cursorRequestId)
+      || (Number(run.createdAt) || 0) <= cutAt);
+  let lastAt = 0;
+  const usage = {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0};
+  const models = [];
+  for (const step of steps) {
+    lastAt = Math.max(lastAt, Number(step.at) || 0, Number(step.updatedAt) || 0);
+    if (step.kind !== 'round' || !step.llm) continue;
+    usage.inputTokens += Number(step.llm.inputTokens) || 0;
+    usage.outputTokens += Number(step.llm.outputTokens) || 0;
+    usage.cacheReadTokens += Number(step.llm.cacheReadTokens) || 0;
+    usage.reasoningTokens += Number(step.llm.reasoningTokens) || 0;
+    if (step.llm.model && !models.includes(step.llm.model)) models.push(step.llm.model);
+  }
+  const updatedAt = Number.isFinite(cutAt)
+    ? Math.max(cutAt, lastAt)
+    : Math.max(Number(conversation.updatedAt) || 0, lastAt);
+  const startedAt = Number(conversation.startedAt) || updatedAt;
+  const status = cutRun
+    ? (cutRun.status === 'running' ? 'completed' : cutRun.status)
+    : (conversation.status === 'running' ? 'completed' : conversation.status);
+  const nextId = forkId || conversation.id;
+  return {
+    conversation: {
+      ...conversation,
+      id: nextId,
+      title: title || conversation.title,
+      status,
+      activeRunId: null,
+      runningSince: null,
+      updatedAt,
+      lastActivityAt: Math.max(updatedAt, lastAt),
+      durationMs: Math.max(0, updatedAt - startedAt),
+      completedDurationMs: Math.max(0, updatedAt - startedAt),
+      rounds: steps.filter((step) => step.kind === 'round').length,
+      runs: keptRuns,
+      usage,
+      models: models.length ? models : conversation.models
+    },
+    navigation: {mode: 'main', currentId: nextId, parent: null, subagents: []},
+    steps,
+    live: {state: 'idle'}
+  };
+}
+
 export async function readExecutionTrace(dbPath, {conversationId} = {}) {
   if (!validConversationId(conversationId)) return null;
   const q = quoteText(conversationId);
-  const [metaRows, workspaceRows, runRows, userRows, roundRows, assistantRows, callRows, llmRows, modelConfigRows] = await Promise.all([
+  const [metaRows, workspaceRows, rawRunRows, allUserRows, rawRoundRows, rawAssistantRows, rawCallRows, rawLlmRows, modelConfigRows, branch, anchors] = await Promise.all([
     query(dbPath, `SELECT c.conversation_id, c.active_run_id, c.updated_at_ms,
       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.conversation_id AND m.role='user' AND m.origin='runtime' AND instr(m.payload_json,'Task subagent')>0) AS subagent_hits
       FROM conversations c WHERE c.conversation_id = ${q};`),
     query(dbPath, `SELECT substr(text, instr(text,'Workspace Path: ')+16, 300) AS workspace_raw
       FROM (SELECT ${TEXT_EXPR} AS text FROM messages WHERE conversation_id = ${q} AND role='user' AND origin='prompt' ORDER BY created_at_ms, message_id)
       WHERE instr(text,'Workspace Path: ')>0 LIMIT 1;`),
-    query(dbPath, `SELECT run_id, status, created_at_ms, updated_at_ms,
-        substr(COALESCE(failure_summary,''), 1, ${SUMMARY_CAP}) AS failure_summary,
-        substr(COALESCE(failure_category,''), 1, 120) AS failure_category
-      FROM runs WHERE conversation_id = ${q} ORDER BY created_at_ms, run_id;`),
+    selectRunRows(dbPath, q),
     query(dbPath, `SELECT message_id, created_at_ms, substr(text, instr(text,'<user_query>'), ${QUERY_CAP}) AS query_raw, images_json
       FROM (SELECT message_id, created_at_ms, ${TEXT_EXPR} AS text,
           (SELECT json_group_array(COALESCE(json_extract(p.value,'$.mime_type'), json_extract(p.value,'$.mimeType'), 'image/png'))
@@ -936,16 +1228,47 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
         return await query(dbPath, select(false));
       }
     })(),
-    readModelConfigs(dbPath)
+    readModelConfigs(dbPath),
+    readActiveBranch(dbPath, q),
+    readInputAnchors(dbPath, q)
   ]);
   const meta = metaRows[0];
   if (!meta) return null;
+  // Follow the newest checkpoint branch: messages/runs from abandoned branches
+  // (after editing or rewinding an earlier message) stay in bridge.db but must
+  // not appear in the current conversation timeline.
+  const activeBranch = resolveActiveBranch({branch, anchors, runs: rawRunRows, userRows: allUserRows});
+  let runRows = rawRunRows;
+  let userRows = allUserRows;
+  let roundRows = rawRoundRows;
+  let assistantRows = rawAssistantRows;
+  let callRows = rawCallRows;
+  let llmRows = rawLlmRows;
+  let rowTurnId = new Map();
+  const runTurnId = new Map();
+  if (activeBranch) {
+    runRows = rawRunRows.filter((row) => activeBranch.activeRuns.has(String(row.run_id || '')));
+    userRows = allUserRows.filter((row) => activeBranch.activeMessageIds.has(String(row.message_id || '')));
+    roundRows = rawRoundRows.filter((row) => activeBranch.activeRuns.has(String(row.run_id || '')));
+    const activeRoundIds = new Set(roundRows.map((row) => String(row.round_id || '')));
+    callRows = rawCallRows.filter((row) => activeRoundIds.has(String(row.round_id || '')));
+    llmRows = rawLlmRows.filter((row) => !row.run_id || activeBranch.activeRuns.has(String(row.run_id || '')));
+    assistantRows = rawAssistantRows.filter((row) => {
+      const mid = String(row.message_id || '');
+      if (activeBranch.activeMessageIds.has(mid)) return true;
+      const match = /^(.*):assistant:(\d+)$/.exec(mid);
+      return Boolean(match && activeBranch.activeRuns.has(match[1]));
+    });
+    rowTurnId = activeBranch.rowTurnId || new Map();
+    for (const run of activeBranch.runInfos) if (run.id && run.turnId) runTurnId.set(run.id, run.turnId);
+  }
 
   const workspaceRaw = String(workspaceRows[0]?.workspace_raw || '');
   const workspace = workspaceRaw.split(/\r?\n/)[0].trim();
 
   const runs = runRows.map((row) => ({
     id: String(row.run_id || ''),
+    cursorRequestId: String(row.cursor_request_id || ''),
     status: String(row.status || 'unknown'),
     createdAt: Number(row.created_at_ms) || 0,
     updatedAt: Number(row.updated_at_ms) || 0,
@@ -1020,10 +1343,13 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
       index,
       mimeType: MESSAGE_IMAGE_MIMES.has(mimeType.toLowerCase()) ? mimeType.toLowerCase() : 'image/png'
     }));
+    const rowMessageId = String(row.message_id || '');
     steps.push({
       kind: 'user',
-      id: String(row.message_id || ''),
+      id: rowMessageId,
       at: Number(row.created_at_ms) || 0,
+      turnId: rowTurnId.get(rowMessageId) || '',
+      userMessageId: userMessageUuidOf(rowMessageId),
       text: {text, truncated, length: text.length},
       ...(images.length ? {images} : {})
     });
@@ -1040,10 +1366,12 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     const llm = llmById.get(modelCallId) || null;
     const indexMatch = /:(\d+)$/.exec(roundId) || /:(\d+)$/.exec(modelCallId);
     const llmRef = llmRefOf(llm);
+    const roundRunId = String(row.run_id || '');
     steps.push({
       kind: 'round',
       id: roundId,
-      runId: String(row.run_id || ''),
+      runId: roundRunId,
+      turnId: runTurnId.get(roundRunId) || '',
       index: indexMatch ? Number(indexMatch[1]) : fallbackIndex,
       at,
       updatedAt: Number(row.updated_at_ms) || at,
@@ -1074,6 +1402,7 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
       kind: 'round',
       id: messageId,
       runId,
+      turnId: runId ? (runTurnId.get(runId) || '') : '',
       index,
       at,
       updatedAt: at,
@@ -1110,6 +1439,12 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
   steps.sort((a, b) => a.at - b.at
     || (a.kind === b.kind ? 0 : (a.kind === 'user' ? -1 : 1))
     || String(a.id).localeCompare(String(b.id)));
+  let checkpointIndex = 0;
+  for (const step of steps) {
+    if (step.kind !== 'user') continue;
+    checkpointIndex += 1;
+    step.checkpointIndex = checkpointIndex;
+  }
 
   let lastActivityAt = Number(meta.updated_at_ms) || 0;
   for (const run of runs) lastActivityAt = Math.max(lastActivityAt, run.updatedAt, run.createdAt);
@@ -1446,6 +1781,21 @@ export async function conversationExists(dbPath, conversationId) {
   if (!validConversationId(conversationId) || !fs.existsSync(dbPath)) return false;
   const rows = await query(dbPath, `SELECT 1 AS ok FROM conversations WHERE conversation_id = ${quoteText(conversationId)} LIMIT 1;`);
   return rows.length > 0;
+}
+
+// Latest running run's cursor request id for a conversation. Agent Host turns
+// use the Cursor request id as their turn id, so this lets the stop path name
+// the running turn even when ListSessions omits runningTurnId.
+export async function readRunningTurnId(dbPath, conversationId) {
+  if (!validConversationId(conversationId) || !fs.existsSync(dbPath)) return '';
+  try {
+    const rows = await query(dbPath, `SELECT COALESCE(cursor_request_id, '') AS turn_id FROM runs
+      WHERE conversation_id = ${quoteText(conversationId)} AND status = 'running'
+      ORDER BY created_at_ms DESC, run_id DESC LIMIT 1;`);
+    return String(rows[0]?.turn_id || '').trim();
+  } catch {
+    return '';
+  }
 }
 
 // ---------- voice chat: cross-conversation message search ----------
@@ -1917,6 +2267,7 @@ export function lightenTrace(fullTrace) {
       kind: 'round',
       id: step.id,
       runId: step.runId,
+      turnId: step.turnId || '',
       index: step.index,
       at: step.at,
       updatedAt: step.updatedAt,

@@ -57,12 +57,30 @@ export default {
   title: 'Concurrent execution pages drive queue actions without loss (A5 bridge)',
   async run() {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-nightly-control-'));
-    const previousHome = process.env.CURSOR_BRIDGE_HOME;
+    const savedEnv = {
+      CURSOR_BRIDGE_HOME: process.env.CURSOR_BRIDGE_HOME,
+      CURSOR_BRIDGE_ROOT: process.env.CURSOR_BRIDGE_ROOT,
+      CURSOR_BRIDGE_SETTINGS: process.env.CURSOR_BRIDGE_SETTINGS,
+      APPDATA: process.env.APPDATA,
+      LOCALAPPDATA: process.env.LOCALAPPDATA,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME
+    };
     process.env.CURSOR_BRIDGE_HOME = home;
+    if (process.platform === 'win32') {
+      process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+      process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+      fs.mkdirSync(process.env.APPDATA, {recursive: true});
+      fs.mkdirSync(process.env.LOCALAPPDATA, {recursive: true});
+    } else {
+      process.env.XDG_CONFIG_HOME = path.join(home, 'xdg-config');
+      process.env.XDG_DATA_HOME = path.join(home, 'xdg-data');
+    }
     let first = null;
     let second = null;
     try {
       const root = platform.pathsFor(home).config;
+      process.env.CURSOR_BRIDGE_ROOT = root;
       const dataDir = path.join(root, 'data');
       fs.mkdirSync(dataDir, {recursive: true});
       const dbPath = path.join(dataDir, 'bridge.db');
@@ -249,8 +267,10 @@ export default {
     } finally {
       if (first) await new Promise((resolve) => first.server.close(resolve));
       if (second) await new Promise((resolve) => second.server.close(resolve));
-      if (previousHome === undefined) delete process.env.CURSOR_BRIDGE_HOME;
-      else process.env.CURSOR_BRIDGE_HOME = previousHome;
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
       fs.rmSync(home, {recursive: true, force: true, maxRetries: 6, retryDelay: 50});
     }
   }

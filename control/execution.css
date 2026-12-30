@@ -2674,3 +2674,47 @@ body:has(.cx-app[data-pane="home"]) { background: var(--cx-home-bg); overscroll-
 #displaySettingsModal .cx-settings-link { color: var(--cx-fg); }
 #displaySettingsModal .cx-settings-link:hover:not(:disabled) { background: var(--card-2); border-color: var(--line-strong); color: var(--cx-fg); }
 #displaySettingsModal .cx-settings-link:active:not(:disabled) { background: var(--surface-3); }
+
+/* ==========================================================================
+ * 消息操作（长按 / 更多）：复制、编辑并重新发送、创建分支；用户消息检查点标识
+ * ========================================================================== */
+.cx-user-head { flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.cx-user-head-main { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.cx-user-checkpoint { appearance: none; display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 1px solid var(--cx-accent-line); border-radius: 999px; background: var(--cx-card); color: var(--cx-accent); font: inherit; font-size: 10.5px; font-weight: 700; line-height: 1.5; cursor: pointer; white-space: nowrap; }
+.cx-user-checkpoint svg { width: 11px; height: 11px; }
+.cx-user-checkpoint:hover { background: var(--cx-accent-wash); }
+.cx-msg-actions { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; flex-shrink: 0; }
+.cx-msg-action { appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 26px; padding: 3px 6px; border: 0; border-radius: 8px; background: transparent; color: var(--muted-2); font: inherit; font-size: 11px; line-height: 1; cursor: pointer; white-space: nowrap; }
+.cx-msg-action svg { width: 13px; height: 13px; }
+.cx-msg-action:hover, .cx-msg-action:active { background: var(--cx-accent-wash); color: var(--cx-accent); }
+.cx-round-head .cx-msg-action { margin-left: auto; }
+.cx-msg-sheet { position: fixed; inset: 0; z-index: 146; display: flex; align-items: flex-end; justify-content: center; }
+.cx-msg-sheet[hidden] { display: none !important; }
+.cx-msg-sheet-backdrop { position: absolute; inset: 0; background: rgba(12, 17, 28, .38); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
+.cx-msg-sheet-panel { position: relative; z-index: 1; width: min(440px, 100%); margin: 0 12px calc((14px + env(safe-area-inset-bottom, 0px)) / var(--cx-zoom, 1)); padding: 8px 8px 10px; border: 1px solid var(--line); border-radius: 22px; background: var(--cx-card); box-shadow: var(--sh-pop); display: flex; flex-direction: column; gap: 2px; max-height: min(72dvh, 560px); overflow: auto; }
+.cx-msg-sheet-grabber { width: 38px; height: 4px; border-radius: 999px; background: var(--line); margin: 2px auto 6px; flex-shrink: 0; }
+.cx-msg-sheet-head { display: flex; align-items: baseline; gap: 8px; padding: 0 12px 6px; }
+.cx-msg-sheet-title { font-size: 14px; font-weight: 800; color: var(--cx-fg); }
+.cx-msg-sheet-meta { font-size: 11.5px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
+.cx-msg-sheet-preview { margin: 0 8px 6px; padding: 8px 10px; border-radius: 12px; background: var(--card-2); color: var(--muted); font-size: 12px; line-height: 1.5; max-height: 84px; overflow: hidden; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cx-msg-sheet-item { appearance: none; display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 12px; border: 0; border-radius: 16px; background: transparent; color: var(--cx-fg); font: inherit; text-align: left; cursor: pointer; }
+.cx-msg-sheet-item:hover:not(:disabled), .cx-msg-sheet-item:active:not(:disabled) { background: var(--card-2); }
+.cx-msg-sheet-item:disabled { opacity: .48; cursor: default; }
+.cx-msg-sheet-icon { flex-shrink: 0; width: 38px; height: 38px; border-radius: 12px; background: var(--cx-accent-wash); color: var(--cx-accent); display: inline-flex; align-items: center; justify-content: center; }
+.cx-msg-sheet-icon svg { width: 18px; height: 18px; }
+.cx-msg-sheet-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cx-msg-sheet-copy strong { font-size: 13.5px; font-weight: 600; }
+.cx-msg-sheet-copy small { font-size: 11.5px; color: var(--muted-2); }
+#messageEditModal .cx-modal-card { max-width: 540px; }
+.cx-msg-edit-input { width: 100%; min-height: 120px; max-height: 44dvh; resize: vertical; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--card-2); color: var(--cx-fg); font: inherit; font-size: 14px; line-height: 1.6; }
+.cx-msg-edit-input:focus { outline: none; border-color: var(--cx-accent-line); box-shadow: 0 0 0 3px var(--cx-accent-wash); }
+.cx-check-row { display: flex; align-items: flex-start; gap: 10px; padding: 12px 2px 0; cursor: pointer; }
+.cx-check-row input { margin: 3px 0 0; width: 16px; height: 16px; accent-color: var(--accent-solid); flex-shrink: 0; }
+.cx-check-copy { display: flex; flex-direction: column; gap: 2px; font-size: 13px; color: var(--cx-fg); }
+.cx-check-copy small { font-size: 11.5px; color: var(--muted-2); line-height: 1.45; }
+.cx-inline-note.is-error { color: var(--red-ink); }
+@media (max-width: 860px) {
+  .cx-user-text, .cx-assistant .cx-md { -webkit-touch-callout: none; }
+  .cx-msg-action { min-height: 30px; padding: 4px 7px; }
+  .cx-msg-sheet-panel { margin-left: 10px; margin-right: 10px; }
+}

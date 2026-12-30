@@ -416,14 +416,21 @@ async function checkConcurrentSettings() {
     CURSOR_BRIDGE_ROOT: process.env.CURSOR_BRIDGE_ROOT,
     CURSOR_BRIDGE_SETTINGS: process.env.CURSOR_BRIDGE_SETTINGS,
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-    XDG_DATA_HOME: process.env.XDG_DATA_HOME
+    XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+    APPDATA: process.env.APPDATA,
+    LOCALAPPDATA: process.env.LOCALAPPDATA
   };
   let started = null;
   try {
     const home = path.join(base, 'home');
     process.env.CURSOR_BRIDGE_HOME = home;
     process.env.CURSOR_BRIDGE_SETTINGS = path.join(home, 'settings.json');
-    if (process.platform !== 'win32') {
+    if (process.platform === 'win32') {
+      process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+      process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+      fs.mkdirSync(process.env.APPDATA, {recursive: true});
+      fs.mkdirSync(process.env.LOCALAPPDATA, {recursive: true});
+    } else {
       process.env.XDG_CONFIG_HOME = path.join(home, 'xdg-config');
       process.env.XDG_DATA_HOME = path.join(home, 'xdg-data');
     }

@@ -375,6 +375,218 @@ test('agent host control creates sessions, sends modes/attachments, interrupts a
   await assert.rejects(() => control.setSessionTitle({sessionId: '  ', title: 'x'}), /会话 ID 无效/);
 });
 
+test('agent host interruptTurn does not fall back to another session turn id', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const daemon = startFakeDaemon(t, {
+    ListSessions: ({stream}) => respondJson(stream, {
+      sessions: [{sessionId: 'other', status: 'AGENT_HOST_SESSION_STATUS_RUNNING', runningTurnId: 'turn-other'}]
+    }),
+    InterruptTurn: ({stream}) => respondJson(stream, {interrupted: true})
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const result = await control.interruptTurn({sessionId: 's2'});
+  assert.deepEqual(result, {interrupted: false, reason: 'not_running'});
+  assert.equal(daemon.calls.filter((call) => call.method === 'InterruptTurn').length, 0);
+});
+
+test('agent host interruptTurn retries on a transient connection failure and reports still_running', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  let interrupts = 0;
+  const daemon = startFakeDaemon(t, {
+    ListSessions: ({stream}) => respondJson(stream, {
+      sessions: [{sessionId: 's2', status: 'AGENT_HOST_SESSION_STATUS_RUNNING', runningTurnId: 'turn-9'}]
+    }),
+    InterruptTurn: ({stream}) => {
+      interrupts += 1;
+      if (interrupts === 1) {
+        stream.session?.destroy();
+        return;
+      }
+      respondJson(stream, {interrupted: true});
+    }
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const result = await control.interruptTurn({sessionId: 's2'});
+  assert.deepEqual(result, {interrupted: true, turnId: 'turn-9'});
+  assert.equal(interrupts, 2);
+
+  const stubborn = startFakeDaemon(t, {
+    ListSessions: ({stream}) => respondJson(stream, {
+      sessions: [{sessionId: 's9', status: 'AGENT_HOST_SESSION_STATUS_RUNNING', runningTurnId: 'turn-stuck'}]
+    }),
+    InterruptTurn: ({stream}) => respondJson(stream, {interrupted: false})
+  });
+  await stubborn.ready;
+  const control2 = createAgentHostControl({home, environment: {}, socketPath: stubborn.socket});
+  t.after(() => control2.close());
+  const stuck = await control2.interruptTurn({sessionId: 's9'});
+  assert.deepEqual(stuck, {interrupted: false, reason: 'still_running', turnId: 'turn-stuck'});
+  assert.equal(stubborn.calls.filter((call) => call.method === 'InterruptTurn').length, 1);
+});
+
+test('agent host interruptTurn retries once with a refreshed running turn id', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  let lookups = 0;
+  const daemon = startFakeDaemon(t, {
+    ListSessions: ({stream}) => {
+      lookups += 1;
+      respondJson(stream, {
+        sessions: [{sessionId: 's3', status: 'AGENT_HOST_SESSION_STATUS_RUNNING', runningTurnId: lookups === 1 ? 'turn-old' : 'turn-new'}]
+      });
+    },
+    InterruptTurn: ({body, stream}) => respondJson(stream, {interrupted: body.turnId === 'turn-new'})
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const result = await control.interruptTurn({sessionId: 's3'});
+  assert.deepEqual(result, {interrupted: true, turnId: 'turn-new'});
+  assert.deepEqual(daemon.calls.filter((call) => call.method === 'InterruptTurn').map((call) => call.body.turnId), ['turn-old', 'turn-new']);
+});
+
+test('agent host sessionState reads running turn, title and requested model', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const daemon = startFakeDaemon(t, {
+    ListSessions: ({body, stream}) => respondJson(stream, {
+      sessions: body.sessionId === 's2' ? [{
+        sessionId: 's2',
+        status: 'AGENT_HOST_SESSION_STATUS_RUNNING',
+        runningTurnId: 'turn-9',
+        title: '会话标题',
+        requestedModel: {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]},
+        forkedFromSessionId: 'parent-1'
+      }] : [{sessionId: 'other'}]
+    })
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const state = await control.sessionState({sessionId: 's2'});
+  assert.deepEqual(state, {
+    found: true,
+    sessionId: 's2',
+    runningTurnId: 'turn-9',
+    status: 'AGENT_HOST_SESSION_STATUS_RUNNING',
+    title: '会话标题',
+    requestedModel: {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]},
+    forkedFromSessionId: 'parent-1'
+  });
+  assert.deepEqual(daemon.calls.at(-1).body, {allWorkspaces: true, sessionId: 's2'});
+  const missing = await control.sessionState({sessionId: 's-missing'});
+  assert.deepEqual(missing, {found: false, sessionId: 's-missing', runningTurnId: '', title: '', requestedModel: null, forkedFromSessionId: ''});
+});
+
+test('agent host conversationStateBeforeTurn captures the state at the requested checkpoint', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const stateA = {mode: 'AGENT_MODE_AGENT', turns: [{id: 't1'}]};
+  const stateB = {mode: 'AGENT_MODE_AGENT', turns: [{id: 't1'}, {id: 't2'}]};
+  const stateC = {mode: 'AGENT_MODE_AGENT', turns: [{id: 't1'}, {id: 't2'}, {id: 't3'}]};
+  const daemon = startFakeDaemon(t, {
+    AttachSession: ({stream}) => {
+      stream.respond({':status': 200, 'content-type': 'application/connect+json'});
+      stream.write(frame({eventId: 1, conversationState: stateA}));
+      stream.write(frame({eventId: 2, turnStarted: {turnId: 'turn-1'}}));
+      stream.write(frame({eventId: 3, conversationState: stateB}));
+      stream.write(frame({eventId: 4, turnStarted: {turnId: 'turn-2'}}));
+      stream.write(frame({eventId: 5, conversationState: stateC}));
+      stream.write(frame({eventId: 6, turnStarted: {turnId: 'turn-3'}}));
+      stream.write(frame({}, 0x02));
+      stream.end();
+    }
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const beforeTurn2 = await control.conversationStateBeforeTurn({sessionId: 's2', turnId: 'turn-2'});
+  assert.deepEqual(beforeTurn2, {baseHistory: stateB});
+  const attach = daemon.calls.find((call) => call.method === 'AttachSession');
+  assert.equal(attach.body.sessionId, 's2');
+  assert.equal(attach.body.lastEventId, '0');
+  assert.equal(attach.body.includeSavedConversationState, true);
+  const beforeTurn1 = await control.conversationStateBeforeTurn({sessionId: 's2', turnId: 'turn-1'});
+  assert.deepEqual(beforeTurn1, {baseHistory: stateA});
+  const missing = await control.conversationStateBeforeTurn({sessionId: 's2', turnId: 'turn-404'});
+  assert.equal(missing, null);
+});
+
+test('agent host editUserMessage sends truncated baseHistory with the original message id', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  let runningTurnId = '';
+  const daemon = startFakeDaemon(t, {
+    ListSessions: ({stream}) => respondJson(stream, {
+      sessions: [{
+        sessionId: 's2',
+        status: runningTurnId ? 'AGENT_HOST_SESSION_STATUS_RUNNING' : 'AGENT_HOST_SESSION_STATUS_IDLE',
+        runningTurnId,
+        requestedModel: {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]}
+      }]
+    }),
+    SendAction: ({stream}) => respondJson(stream, {turnId: 'turn-edit', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'})
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const baseHistory = {mode: 'AGENT_MODE_PLAN', turns: [{id: 't1'}]};
+  const result = await control.editUserMessage({
+    sessionId: 's2',
+    text: '  改后的输入  ',
+    messageId: 'msg-original',
+    baseHistory,
+    restoreFileCheckpoints: true
+  });
+  assert.deepEqual(result, {turnId: 'turn-edit', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE', messageId: 'msg-original'});
+  const action = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  assert.equal(action.body.sessionId, 's2');
+  assert.deepEqual(action.body.action.userMessageAction.userMessage, {text: '改后的输入', messageId: 'msg-original', mode: 3});
+  assert.deepEqual(action.body.baseHistory, baseHistory);
+  assert.deepEqual(action.body.requestedModel, {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]});
+  assert.equal(action.body.restoreFileCheckpoints, true);
+
+  await assert.rejects(() => control.editUserMessage({sessionId: 's2', text: 'x', baseHistory: null}), /缺少该消息的检查点状态/);
+  runningTurnId = 'turn-running';
+  const before = daemon.calls.filter((call) => call.method === 'SendAction').length;
+  await assert.rejects(
+    () => control.editUserMessage({sessionId: 's2', text: 'x', messageId: 'msg-original', baseHistory}),
+    (error) => error.code === 'SESSION_RUNNING' && /正在运行/.test(error.message)
+  );
+  assert.equal(daemon.calls.filter((call) => call.method === 'SendAction').length, before);
+});
+
+test('agent host forkSession creates a fork through the requested turn without retrying', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const daemon = startFakeDaemon(t, {
+    ForkSession: ({body, stream}) => respondJson(stream, {
+      sessionId: body.forkSessionId,
+      copied: {messages: 3, replayableUpdates: 2},
+      seedTurnCount: 2
+    })
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const forked = await control.forkSession({sessionId: 's2', throughTurnId: 'turn-2', title: '分支会话'});
+  assert.match(forked.sessionId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(forked.copied, {messages: 3, replayableUpdates: 2});
+  assert.equal(forked.seedTurnCount, 2);
+  const call = daemon.calls.filter((item) => item.method === 'ForkSession').at(-1);
+  assert.equal(call.body.sessionId, 's2');
+  assert.equal(call.body.throughTurnId, 'turn-2');
+  assert.equal(call.body.title, '分支会话');
+  assert.equal(call.body.forkSessionId, forked.sessionId);
+  await assert.rejects(() => control.forkSession({sessionId: 's2', throughTurnId: ''}), /缺少要分支的回合/);
+});
+
 test('agent host interactions watcher parses pending AskQuestion snapshots', {skip: SKIP}, async (t) => {
   const daemon = startFakeDaemon(t, {
     WatchSessionInteractions: ({stream}) => {

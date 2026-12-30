@@ -28,6 +28,7 @@ const WINDOWS_PIPE_ROOT = '\\\\.\\pipe\\';
 const WINDOWS_PIPE_PREFIXES = ['grok-build-desktop', 'molten-glass', 'cursor-agents'];
 const WINDOWS_PIPE_NAME = /^(?:grok-build-desktop|molten-glass|cursor-agents)-.+-[0-9a-f]{12}$/;
 const MODE_ENUM = {agent: 1, ask: 2, plan: 3, debug: 4, multitask: 7};
+const MODE_ENUM_BY_STATE = {AGENT: 1, ASK: 2, PLAN: 3, DEBUG: 4, TRIAGE: 5, MULTITASK: 7, CUSTOM: 8};
 const SKILL_CONTENT_LIMIT = 256 * 1024;
 const COMMAND_CONTENT_LIMIT = 128 * 1024;
 const COMMAND_DESCRIPTION_LIMIT = 140;
@@ -108,6 +109,21 @@ function releaseRpcSession(session) {
 function closeRpcSessions() {
   for (const session of [...rpcPool.values()]) dropRpcSession(session.socketPath, session);
   rpcPool.clear();
+}
+
+// Drop the pooled connection for one socket so the next call reconnects on a
+// fresh stream. Used after a transport-level failure (socket/pipe reset,
+// GOAWAY) where retrying on the same wedged session would fail again.
+function resetRpcSession(socketPath) {
+  const session = rpcPool.get(socketPath);
+  if (session) dropRpcSession(socketPath, session);
+}
+
+function isTransientRpcFailure(error) {
+  const code = String(error?.code || error?.rpcCode || '');
+  if (['ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ERR_HTTP2_GOAWAY_SESSION', 'ERR_HTTP2_INVALID_SESSION',
+    'ERR_HTTP2_STREAM_ERROR', 'ERR_HTTP2_INVALID_STREAM'].includes(code)) return true;
+  return /Agent Host 连接已断开|socket hang up|ECONNRESET|ECONNREFUSED|GOAWAY/i.test(String(error?.message || ''));
 }
 
 function watchRetryDelay(failures) {
@@ -1578,23 +1594,193 @@ export function createAgentHostControl({
     return {title: next};
   }
 
+  function stopRpc(sock, method, body, timeoutMs) {
+    // A single retry on a fresh connection covers daemon pipe/socket resets
+    // while leaving timeouts alone (they already consumed the caller's budget).
+    return rpcCall(sock, method, body, {timeoutMs}).catch((error) => {
+      if (!isTransientRpcFailure(error)) throw error;
+      resetRpcSession(sock);
+      return rpcCall(sock, method, body, {timeoutMs});
+    });
+  }
+
+  async function runningTurnIdOf(sock, sessionId) {
+    const listed = await stopRpc(sock, 'ListSessions', {allWorkspaces: true, sessionId}, 5000);
+    const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+    // Only trust the requested session: falling back to another session's
+    // runningTurnId would interrupt an unrelated turn.
+    const session = sessions.find((item) => textOf(item?.sessionId) === sessionId) || null;
+    return textOf(session?.runningTurnId).trim();
+  }
+
   async function interruptTurn({sessionId, turnId = ''}) {
     const sock = requireSocket();
-    let activeTurnId = textOf(turnId).trim();
-    if (!activeTurnId) {
-      const listed = await rpcCall(sock, 'ListSessions', {allWorkspaces: true, sessionId}, {timeoutMs: 8000});
-      const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
-      const session = sessions.find((item) => item.sessionId === sessionId) || sessions[0] || null;
-      activeTurnId = textOf(session?.runningTurnId).trim();
-    }
+    const id = textOf(sessionId).trim();
+    if (!id) throw new Error('会话 ID 无效');
+    const requestedTurnId = textOf(turnId).trim();
+    let activeTurnId = requestedTurnId || await runningTurnIdOf(sock, id);
     if (!activeTurnId) return {interrupted: false, reason: 'not_running'};
-    const response = await rpcCall(sock, 'InterruptTurn', {
-      sessionId,
+    const sendInterrupt = () => stopRpc(sock, 'InterruptTurn', {
+      sessionId: id,
       turnId: activeTurnId,
       reason: '用户从实时执行页停止会话',
       initiatedBy: 1
-    }, {timeoutMs: 12000});
-    return {interrupted: Boolean(response?.interrupted), turnId: activeTurnId};
+    }, 8000);
+    let response = await sendInterrupt();
+    if (!response?.interrupted && !requestedTurnId) {
+      // The running turn may have been replaced between ListSessions and
+      // InterruptTurn (new generation / queued turn started); re-read the
+      // current id once and retry so a single stop tap still lands.
+      const refreshed = await runningTurnIdOf(sock, id).catch(() => '');
+      if (refreshed && refreshed !== activeTurnId) {
+        activeTurnId = refreshed;
+        response = await sendInterrupt();
+      }
+    }
+    if (!response?.interrupted) {
+      const stillRunning = await runningTurnIdOf(sock, id).catch(() => '');
+      return {interrupted: false, reason: stillRunning ? 'still_running' : 'not_running', turnId: activeTurnId};
+    }
+    return {interrupted: true, turnId: activeTurnId};
+  }
+
+  async function sessionState({sessionId}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    if (!id) throw new Error('会话 ID 无效');
+    const listed = await stopRpc(sock, 'ListSessions', {allWorkspaces: true, sessionId: id}, 8000);
+    const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+    const session = sessions.find((item) => textOf(item?.sessionId) === id) || null;
+    if (!session) return {found: false, sessionId: id, runningTurnId: '', title: '', requestedModel: null, forkedFromSessionId: ''};
+    const model = session.requestedModel?.modelId ? {
+      modelId: textOf(session.requestedModel.modelId),
+      parameters: (session.requestedModel.parameters || []).map((item) => ({id: textOf(item.id), value: textOf(item.value)}))
+    } : null;
+    return {
+      found: true,
+      sessionId: id,
+      runningTurnId: textOf(session.runningTurnId).trim(),
+      status: textOf(session.status),
+      title: textOf(session.title),
+      requestedModel: model,
+      forkedFromSessionId: textOf(session.forkedFromSessionId)
+    };
+  }
+
+  // Replay the session's turn history through AttachSession and capture the
+  // conversation state right before `turnId` started. The daemon emits a
+  // conversationState snapshot at each checkpoint; editing a previous message
+  // needs that exact pre-turn state as SendAction.baseHistory.
+  function conversationStateBeforeTurn({sessionId, turnId, timeoutMs = 3500} = {}) {
+    return new Promise((resolve) => {
+      const sock = socket();
+      const id = textOf(sessionId).trim();
+      const wantedTurn = textOf(turnId).trim();
+      if (!sock || !id || !wantedTurn) { resolve(null); return; }
+      let settled = false;
+      let stream = null;
+      let current = null;
+      let timer = null;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        try { stream?.close(); } catch { /* ignore */ }
+        resolve(value);
+      };
+      timer = setTimeout(() => finish(null), Math.max(500, Number(timeoutMs) || 3500));
+      timer.unref?.();
+      try {
+        stream = openConnectStream(sock, 'AttachSession', {
+          sessionId: id,
+          lastEventId: '0',
+          backgroundTaskCompletionsOnly: false,
+          clientInstanceId: `magpie-edit-state-${process.pid}-${Date.now().toString(36)}`,
+          includeMessageReactions: false,
+          includeSavedConversationState: true
+        }, {
+          onEvent: (event) => {
+            if (settled) return;
+            if (event?.conversationState && typeof event.conversationState === 'object') {
+              current = event.conversationState;
+            }
+            if (textOf(event?.turnStarted?.turnId).trim() === wantedTurn) {
+              finish({baseHistory: current || {}});
+            }
+          },
+          onError: () => finish(null),
+          onEnd: () => finish(null)
+        });
+      } catch {
+        finish(null);
+      }
+    });
+  }
+
+  function editModeEnum(mode, baseHistory) {
+    const explicit = textOf(mode).trim().toLowerCase();
+    if (explicit && Object.hasOwn(MODE_ENUM, explicit)) return MODE_ENUM[explicit];
+    const stateMode = textOf(baseHistory?.mode).trim().toUpperCase();
+    const match = /^AGENT_MODE_([A-Z_]+)$/.exec(stateMode);
+    if (match && Object.hasOwn(MODE_ENUM_BY_STATE, match[1])) return MODE_ENUM_BY_STATE[match[1]];
+    return MODE_ENUM.agent;
+  }
+
+  // Edit a previous user message and re-run from its checkpoint: SendAction
+  // with the pre-turn baseHistory truncates later turns; reusing the original
+  // messageId matches Cursor's edit-resend (same user_message_id, new text,
+  // new runtime event).
+  async function editUserMessage({sessionId, text, messageId = '', baseHistory = null, restoreFileCheckpoints = false, mode = ''}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    if (!id) throw new Error('会话 ID 无效');
+    const content = textOf(text).trim();
+    if (!content) throw new Error('消息内容不能为空');
+    if (!baseHistory || typeof baseHistory !== 'object' || Array.isArray(baseHistory)) {
+      throw new Error('缺少该消息的检查点状态');
+    }
+    const state = await sessionState({sessionId: id});
+    if (state.runningTurnId) {
+      const error = new Error('会话正在运行，请先停止当前回合后再编辑重发');
+      error.code = 'SESSION_RUNNING';
+      throw error;
+    }
+    const userMessage = {
+      text: content,
+      messageId: textOf(messageId).trim() || randomUUID(),
+      mode: editModeEnum(mode, baseHistory)
+    };
+    const request = {
+      sessionId: id,
+      action: {userMessageAction: {userMessage}},
+      baseHistory
+    };
+    if (state.requestedModel?.modelId) request.requestedModel = state.requestedModel;
+    if (restoreFileCheckpoints === true) request.restoreFileCheckpoints = true;
+    const sent = await rpcCall(sock, 'SendAction', request, {timeoutMs: 20000});
+    return {turnId: textOf(sent?.turnId), deliveredAs: textOf(sent?.deliveredAs), messageId: userMessage.messageId};
+  }
+
+  // Fork a new Agent Host session containing the source history through the
+  // given turn (inclusive of that turn's reply). A client-minted forkSessionId
+  // keeps the new session id deterministic; the call itself is not retried to
+  // avoid creating duplicates.
+  async function forkSession({sessionId, throughTurnId = '', title = ''}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    const turnId = textOf(throughTurnId).trim();
+    if (!id) throw new Error('会话 ID 无效');
+    if (!turnId) throw new Error('缺少要分支的回合');
+    const forkSessionId = randomUUID();
+    const request = {sessionId: id, throughTurnId: turnId, forkSessionId};
+    const nextTitle = textOf(title).trim();
+    if (nextTitle) request.title = nextTitle;
+    const response = await rpcCall(sock, 'ForkSession', request, {timeoutMs: 20000});
+    return {
+      sessionId: textOf(response?.sessionId) || forkSessionId,
+      copied: response?.copied || null,
+      seedTurnCount: Number(response?.seedTurnCount) || 0
+    };
   }
 
   async function respondAskQuestion({sessionId, interactionId, queryId, answers}) {
@@ -1920,6 +2106,10 @@ export function createAgentHostControl({
     sessionTitle,
     setSessionTitle,
     interruptTurn,
+    sessionState,
+    conversationStateBeforeTurn,
+    editUserMessage,
+    forkSession,
     respondAskQuestion,
     respondExecApproval,
     interactionsFor,

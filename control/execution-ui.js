@@ -396,33 +396,43 @@
   }
 
   // 手机端左侧栏抽屉（首页左上角打开，右→左滑动 / 遮罩 / 返回键关闭）
+  // 由首页系统返回手势打开时（fromBackGesture）不占浮层历史条目：历史停在首页基线条目上，
+  // 下一次返回由浏览器/PWA 原生退出页面（见「首页返回守卫」）。
+  let drawerOpenedByBackGesture = false;
+
   function sidebarDrawerOpen() {
     return isMobileView() && $('app')?.dataset.drawer === 'shown';
   }
 
-  function openSidebarDrawer() {
+  function openSidebarDrawer({fromBackGesture = false} = {}) {
     if (!isMobileView()) return;
     const app = $('app');
     if (!app || app.dataset.drawer === 'shown') return;
     cancelSessionSwipe();
     closeSwipedSessions();
+    if (!fromBackGesture) armHomeGuard();
+    drawerOpenedByBackGesture = fromBackGesture === true;
     app.dataset.drawer = 'shown';
     const backdrop = $('sidebarBackdrop');
     if (backdrop) backdrop.hidden = false;
     document.body.classList.add('cx-drawer-open');
     updateCloseListButton();
-    trackOverlayOpen('sidebarDrawer', closeSidebarDrawer);
+    if (!fromBackGesture) trackOverlayOpen('sidebarDrawer', closeSidebarDrawer);
   }
 
   function closeSidebarDrawer() {
     const app = $('app');
     if (!app || app.dataset.drawer !== 'shown') return;
+    const tracked = overlays.some((entry) => entry.id === 'sidebarDrawer');
     delete app.dataset.drawer;
     const backdrop = $('sidebarBackdrop');
     if (backdrop) backdrop.hidden = true;
     document.body.classList.remove('cx-drawer-open');
+    drawerOpenedByBackGesture = false;
     updateCloseListButton();
     trackOverlayClosed('sidebarDrawer');
+    // 返回手势打开的抽屉不占历史条目：关闭后重新压入首页守卫，下一次返回仍先开侧栏。
+    if (!tracked) scheduleArmHomeGuard();
   }
 
   function saveDisplayLocal() {
@@ -776,6 +786,12 @@
       add('path', {d: 'M3.2 8h9.6'});
     } else if (name === 'link') {
       add('path', {d: 'M6.8 9.2a2.3 2.3 0 0 0 3.2 0l2-2a2.3 2.3 0 0 0-3.2-3.2l-.7.7M9.2 6.8a2.3 2.3 0 0 0-3.2 0l-2 2a2.3 2.3 0 0 0 3.2 3.2l.7-.7'});
+    } else if (name === 'copy') {
+      add('rect', {x: '5.4', y: '5.4', width: '8.2', height: '8.2', rx: '1.7'});
+      add('path', {d: 'M10.6 5.4V4.5c0-.9-.7-1.6-1.6-1.6H4.5c-.9 0-1.6.7-1.6 1.6V9c0 .9.7 1.6 1.6 1.6h.9'});
+    } else if (name === 'edit') {
+      add('path', {d: 'M10.6 2.8l2.6 2.6-7.6 7.6H3v-2.6z'});
+      add('path', {d: 'M9.1 4.3l2.6 2.6'});
     } else {
       add('circle', {cx: '8', cy: '8', r: '4.5'});
     }
@@ -1154,6 +1170,9 @@
     approvalResults: new Map(),
     composerSending: false,
     interrupting: false,
+    interruptTarget: '',
+    interruptStartedAt: 0,
+    interruptRequest: null,
     composerNote: '',
     composerNoteKind: 'info',
     newSessionOpen: false,
@@ -3225,6 +3244,7 @@
     if (app) app.dataset.pane = state.pane;
     updateCloseListButton();
     updateWorkspaceEntry();
+    scheduleArmHomeGuard();
   }
 
   // ---------- mobile navigation history: system back gesture steps through in-page panes ----------
@@ -3244,15 +3264,18 @@
 
   function paneHistoryState(depth) {
     const base = history.state && typeof history.state === 'object' ? history.state : {};
-    // Overlay markers belong to overlay entries only; pane entries must never
-    // inherit them (a modal submit can close an overlay and navigate at once).
-    const {cxOverlay, cxOverlayDepth, ...rest} = base;
-    return {
+    // Overlay / guard markers belong to their own entries only; pane entries must
+    // never inherit them (a modal submit can close an overlay and navigate at once).
+    const {cxOverlay, cxOverlayDepth, cxHomeGuard, ...rest} = base;
+    const next = {
       ...rest,
       cxPane: state.pane,
       cxConversation: state.pane === 'detail' && !state.newSessionDraft ? (state.conversation || '') : '',
       cxDepth: Number.isFinite(depth) ? depth : (Number(rest.cxDepth) || 0)
     };
+    // 首页守卫条目原地更新（URL / 草稿同步）时保留守卫标记。
+    if (cxHomeGuard === true && (state.pane === 'home' || state.pane === 'list')) next.cxHomeGuard = true;
+    return next;
   }
 
   function syncUrl() {
@@ -3294,7 +3317,8 @@
     try {
       const base = history.state && typeof history.state === 'object' ? history.state : {};
       const histDepth = Math.max(0, Number(base.cxOverlayDepth) || 0);
-      const nextState = {...base, cxOverlay: id, cxOverlayDepth: overlays.length};
+      const {cxHomeGuard, ...rest} = base;
+      const nextState = {...rest, cxOverlay: id, cxOverlayDepth: overlays.length};
       // Reuse the current entry when it already sits at this overlay depth
       // (e.g. a menu closes and a modal opens within the same gesture).
       if (histDepth === overlays.length) history.replaceState(nextState, '', location.href);
@@ -3342,6 +3366,227 @@
         }
       } catch { /* history is optional */ }
     });
+  }
+
+  // ---------- 首页返回守卫与全面屏手势 ----------
+  // 手机端在首页（无浮层、侧栏关闭）额外压入一条同页「守卫」历史条目：
+  // - 系统返回（全面屏左→右滑）先落在守卫上：第一次返回（轻滑）打开左侧栏而不是退出页面；
+  //   守卫被消耗后当前停留在首页基线条目，第二次返回（或长滑触发多次返回）由浏览器/PWA
+  //   原生退出页面。
+  // - 首页上手指左→右滑（页面内触摸）：轻滑等同一次返回（打开左侧栏）；滑动距离 ≥ 半屏
+  //   （重滑/长滑）直接退出页面；由返回手势打开的侧栏上再次左→右滑视为第二次滑动，同样退出。
+  // - 退出页面：独立 PWA 窗口优先 window.close()（Chromium 内核 standalone/fullscreen 可用）；
+  //   普通标签页/不支持的壳按历史返回离开，没有上一页时停在首页基线条目，下一次系统返回即原生退出。
+  const HOME_SWIPE_LIGHT_PX = 56;
+  const HOME_SWIPE_EDGE_PX = 28;
+  let homeGuardArmed = false;
+  let homeGuardTimer = null;
+  let homeExitPending = false;
+  let homeSwipeUi = null;
+  let lastHomeTouchSwipe = null;
+  let lastHomeTouchTimer = null;
+  let mobileViewportWas = isMobileView();
+
+  function homeGuardEligible() {
+    if (!isMobileView()) return false;
+    if (state.pane !== 'home' && state.pane !== 'list') return false;
+    if (overlays.length) return false;
+    if (sidebarDrawerOpen()) return false;
+    return true;
+  }
+
+  function armHomeGuard() {
+    if (!homeGuardEligible()) return;
+    const base = history.state && typeof history.state === 'object' ? history.state : {};
+    if (base.cxHomeGuard === true) {
+      homeGuardArmed = true;
+      return;
+    }
+    if (homeGuardArmed) return;
+    try {
+      const {cxOverlay, cxOverlayDepth, ...rest} = base;
+      history.pushState({...rest, cxPane: 'home', cxConversation: '', cxDepth: 0, cxHomeGuard: true}, '', paneUrlFor('home', ''));
+      homeGuardArmed = true;
+    } catch { /* history is optional */ }
+  }
+
+  function scheduleArmHomeGuard() {
+    if (homeGuardTimer) return;
+    homeGuardTimer = setTimeout(() => {
+      homeGuardTimer = null;
+      armHomeGuard();
+    }, 0);
+  }
+
+  function disarmHomeGuard() {
+    homeGuardArmed = false;
+    if (homeGuardTimer) {
+      clearTimeout(homeGuardTimer);
+      homeGuardTimer = null;
+    }
+  }
+
+  function homeSwipeHeavyPx() {
+    const width = Number(window.innerWidth) || 360;
+    return Math.max(160, Math.round(width * 0.5));
+  }
+
+  function takeRecentHomeTouchSwipe() {
+    const swipe = lastHomeTouchSwipe;
+    if (lastHomeTouchTimer) {
+      clearTimeout(lastHomeTouchTimer);
+      lastHomeTouchTimer = null;
+    }
+    lastHomeTouchSwipe = null;
+    if (!swipe || swipe.handled) return null;
+    if (Date.now() - swipe.at > 700) return null;
+    swipe.handled = true;
+    return swipe;
+  }
+
+  function requestHomeExit() {
+    homeSwipeUi = null;
+    lastHomeTouchSwipe = null;
+    if (lastHomeTouchTimer) {
+      clearTimeout(lastHomeTouchTimer);
+      lastHomeTouchTimer = null;
+    }
+    const standalone = isStandaloneDisplay();
+    if (standalone) {
+      // 独立 PWA 窗口：Chromium 内核（Chrome / Edge 网页应用）允许脚本关闭自身窗口。
+      try { window.close(); } catch { /* ignore */ }
+    }
+    const leave = () => {
+      if (homeGuardArmed || history.state?.cxHomeGuard === true) {
+        // 先消耗首页守卫（等同系统返回一步），handlePopState 会继续返回离开本页。
+        homeExitPending = true;
+        disarmHomeGuard();
+        try { history.back(); } catch { homeExitPending = false; }
+        return;
+      }
+      try { history.back(); } catch { /* ignore */ }
+      setTimeout(() => {
+        if (isMobileView() && (state.pane === 'home' || state.pane === 'list') && !overlays.length) {
+          showCenterTip('再返回一次退出页面', 'info');
+        }
+      }, 260);
+    };
+    if (standalone) setTimeout(leave, 80);
+    else leave();
+  }
+
+  function handleHomeBackGesture() {
+    homeSwipeUi = null;
+    const swipe = takeRecentHomeTouchSwipe();
+    if (swipe && swipe.dx >= homeSwipeHeavyPx()) {
+      requestHomeExit();
+      return;
+    }
+    if (state.awaitingAccess) return;
+    openSidebarDrawer({fromBackGesture: true});
+    showCenterTip('再返回一次退出页面', 'info');
+  }
+
+  function triggerHomeBackGesture() {
+    homeSwipeUi = null;
+    lastHomeTouchSwipe = null;
+    if (lastHomeTouchTimer) {
+      clearTimeout(lastHomeTouchTimer);
+      lastHomeTouchTimer = null;
+    }
+    if (history.state?.cxHomeGuard === true) {
+      // 与系统返回同一条路径：消耗守卫后由 handlePopState 打开左侧栏并提示。
+      homeGuardArmed = true;
+      try { history.back(); return; } catch { /* fall through */ }
+    }
+    disarmHomeGuard();
+    if (state.awaitingAccess) return;
+    openSidebarDrawer({fromBackGesture: true});
+    showCenterTip('再返回一次退出页面', 'info');
+  }
+
+  function applyHomeSwipe(swipe) {
+    if (!isMobileView() || state.awaitingAccess) return;
+    if (overlays.length) return;
+    if (sidebarDrawerOpen()) {
+      // 由返回手势打开的侧栏上再次左→右滑：视为第二次滑动 → 退出页面。
+      if (drawerOpenedByBackGesture === true) requestHomeExit();
+      return;
+    }
+    if (state.pane !== 'home' && state.pane !== 'list') return;
+    if (swipe.dx >= homeSwipeHeavyPx()) {
+      requestHomeExit();
+      return;
+    }
+    triggerHomeBackGesture();
+  }
+
+  function homeSwipeAllowed(target) {
+    if (!isMobileView() || state.awaitingAccess) return false;
+    if (overlays.length) return false;
+    const blocked = 'input, textarea, select, .cx-composer, .cx-modal, .cx-attach-sheet, .cx-fullscreen';
+    const interactive = 'button, a, [contenteditable="true"], .cx-sidebar';
+    if (sidebarDrawerOpen()) {
+      if (drawerOpenedByBackGesture !== true) return false;
+      return !(target && typeof target.closest === 'function' && target.closest(blocked));
+    }
+    if (state.pane !== 'home' && state.pane !== 'list') return false;
+    return !(target && typeof target.closest === 'function' && target.closest(`${blocked}, ${interactive}`));
+  }
+
+  function setupHomeSwipeGesture() {
+    document.addEventListener('touchstart', (event) => {
+      homeSwipeUi = null;
+      lastHomeTouchSwipe = null;
+      if (!event.touches || event.touches.length !== 1) return;
+      const touch = event.touches[0];
+      if (!homeSwipeAllowed(event.target)) return;
+      homeSwipeUi = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        x: touch.clientX,
+        y: touch.clientY,
+        edge: !sidebarDrawerOpen() && touch.clientX <= HOME_SWIPE_EDGE_PX,
+        active: true
+      };
+    }, {passive: true, capture: true});
+    document.addEventListener('touchmove', (event) => {
+      const ui = homeSwipeUi;
+      if (!ui || !ui.active) return;
+      if (!event.touches || event.touches.length !== 1) { homeSwipeUi = null; return; }
+      const touch = event.touches[0];
+      ui.x = touch.clientX;
+      ui.y = touch.clientY;
+      const dx = ui.x - ui.startX;
+      const dy = ui.y - ui.startY;
+      if (dy > 0 && Math.abs(dy) > 48 && Math.abs(dy) > Math.abs(dx)) ui.active = false;
+    }, {passive: true, capture: true});
+    const finish = (event) => {
+      const ui = homeSwipeUi;
+      homeSwipeUi = null;
+      if (!ui || !ui.active) return;
+      const dx = ui.x - ui.startX;
+      const dy = ui.y - ui.startY;
+      if (dx < HOME_SWIPE_LIGHT_PX || Math.abs(dy) > Math.abs(dx) * 0.8) return;
+      const swipe = {dx, dy, at: Date.now(), edge: ui.edge, handled: false};
+      lastHomeTouchSwipe = swipe;
+      if (event.type === 'touchcancel') return; // 系统接管边缘手势：交给随后的 popstate 判断轻/重
+      if (ui.edge) {
+        // 边缘起手可能同时触发系统返回：稍候由 popstate 统一处理，避免重复计数。
+        if (lastHomeTouchTimer) clearTimeout(lastHomeTouchTimer);
+        lastHomeTouchTimer = setTimeout(() => {
+          lastHomeTouchTimer = null;
+          if (swipe.handled) return;
+          swipe.handled = true;
+          applyHomeSwipe(swipe);
+        }, 220);
+        return;
+      }
+      swipe.handled = true;
+      applyHomeSwipe(swipe);
+    };
+    document.addEventListener('touchend', finish, {passive: true, capture: true});
+    document.addEventListener('touchcancel', finish, {passive: true, capture: true});
   }
 
   function rememberDetailScroll() {
@@ -3416,7 +3661,21 @@
   function handlePopState(event) {
     if (!isMobileView()) return;
     const st = event.state && typeof event.state === 'object' ? event.state : {};
+    if (homeExitPending) {
+      homeExitPending = false;
+      // 退出请求的第一步返回（守卫 → 首页基线条目）：不打开侧栏，继续返回离开本页；
+      // 若已没有更早的历史条目，页面停在首页，下一次系统返回即原生退出。
+      try { history.back(); } catch { /* ignore */ }
+      setTimeout(() => {
+        if (isMobileView() && (state.pane === 'home' || state.pane === 'list') && !overlays.length) {
+          showCenterTip('再返回一次退出页面', 'info');
+        }
+      }, 260);
+      return;
+    }
+    const wasGuardArmed = homeGuardArmed;
     const wantOverlayDepth = Math.max(0, Number(st.cxOverlayDepth) || 0);
+    if (st.cxHomeGuard === true && !wantOverlayDepth) homeGuardArmed = true;
     if (overlayReconcilePending) {
       overlayReconcilePending = false;
       // A UI close already removed the overlay(s); this traversal only drops
@@ -3458,6 +3717,15 @@
         const top = overlays[overlays.length - 1];
         history.replaceState({...st, cxOverlay: top ? top.id : '', cxOverlayDepth: overlays.length}, '', location.href);
       } catch { /* ignore */ }
+    }
+    if (wasGuardArmed && !st.cxHomeGuard && !st.cxOverlay && !wantOverlayDepth
+      && (st.cxPane === 'home' || st.cxPane === 'list' || !st.cxPane)
+      && (state.pane === 'home' || state.pane === 'list') && !overlays.length && !sidebarDrawerOpen()) {
+      // 首页守卫被系统返回消耗：第一次返回打开左侧栏并停留在首页基线条目，
+      // 再次返回（两次滑动 / 长滑触发的多次返回）由浏览器/PWA 原生退出页面。
+      disarmHomeGuard();
+      handleHomeBackGesture();
+      return;
     }
     // 从会话页返回历史页浮层条目：重新显示历史会话页（保留搜索/滚动）
     if (st.cxOverlay === 'sessionHistory' && state.sessionHistory.underDetail && overlays.some((entry) => entry.id === 'sessionHistory')) {
@@ -3502,7 +3770,8 @@
   function initPaneHistory() {
     if (!isMobileView()) return;
     try {
-      const base = history.state && typeof history.state === 'object' ? history.state : {};
+      const raw = history.state && typeof history.state === 'object' ? history.state : {};
+      const {cxOverlay, cxOverlayDepth, cxHomeGuard, ...base} = raw;
       if (state.pane === 'detail' && state.conversation) {
         // Deep link: keep home as the base entry and push the detail on top,
         // so the back gesture returns to home instead of exiting.
@@ -3510,6 +3779,7 @@
         pushPaneHistory();
       } else {
         history.replaceState({...base, cxPane: 'home', cxConversation: '', cxDepth: 0}, '', paneUrlFor());
+        armHomeGuard();
       }
     } catch { /* history is optional */ }
   }
@@ -3645,6 +3915,8 @@
     if (close && !close.firstChild) close.append(svgIcon('close'));
     const modalClose = $('newSessionClose');
     if (modalClose && !modalClose.firstChild) modalClose.append(svgIcon('close'));
+    const messageEditCloseIcon = $('messageEditClose');
+    if (messageEditCloseIcon && !messageEditCloseIcon.firstChild) messageEditCloseIcon.append(svgIcon('close'));
     const composerSettingsClose = $('composerSettingsClose');
     if (composerSettingsClose && !composerSettingsClose.firstChild) composerSettingsClose.append(svgIcon('close'));
     const composerPlus = $('composerPlus');
@@ -3740,11 +4012,12 @@
   }
 
   // ---------- control API: options / slash menu / composer / new session ----------
-  async function apiJson(pathname, {method = 'GET', body} = {}) {
+  async function apiJson(pathname, {method = 'GET', body, signal} = {}) {
     const response = await apiFetch(pathname, {
       method,
       headers: authHeaders(),
-      body: body === undefined ? undefined : JSON.stringify(body)
+      body: body === undefined ? undefined : JSON.stringify(body),
+      ...(signal ? {signal} : {})
     });
     let data = null;
     try { data = await response.json(); } catch { /* handled below */ }
@@ -7961,14 +8234,17 @@
     const running = Boolean(context && !context.subagent && traceIsRunning(context.trace));
     const hasDraft = Boolean(String($('composerInput')?.value || '').trim())
       || Boolean(context && attachmentList(context.conversationId).length > 0);
+    const stopping = Boolean(state.interrupting && context && state.interruptTarget === context.conversationId);
     const stop = $('composerStop');
     if (stop) {
       stop.hidden = !(running && !hasDraft);
-      stop.disabled = state.interrupting;
-      stop.classList.toggle('is-busy', Boolean(state.interrupting));
-      stop.textContent = state.interrupting ? '停止中…' : '';
-      stop.setAttribute('aria-label', state.interrupting ? '停止中…' : '停止当前执行');
-      stop.title = state.interrupting ? '停止中…' : '停止当前执行';
+      // 不再 disabled：停止请求可能卡在移动网络/隧道上，保持可点以便超时前重试
+      // （重复点击在 stopConversation 内按最短间隔去抖，并中止上一个挂起的请求）。
+      stop.disabled = false;
+      stop.classList.toggle('is-busy', stopping);
+      stop.textContent = stopping ? '停止中…' : '';
+      stop.setAttribute('aria-label', stopping ? '停止中…' : '停止当前执行');
+      stop.title = stopping ? '停止中…' : '停止当前执行';
     }
     const send = $('composerSend');
     if (send) {
@@ -8160,25 +8436,82 @@
     }
   }
 
+  // 停止请求的超时与重试间隔：移动网络 / 隧道偶发丢连接时，fetch 可能长时间不返回；
+  // 此前这里没有超时且 `if (state.interrupting) return` 会永久忽略后续点击（切换会话/侧栏
+  // 是 SPA 跳转，状态仍在），导致「点了显示停止中但实际没停，刷新后还是活跃中」。
+  // 现在：单次请求最多等 STOP_REQUEST_TIMEOUT_MS，超时/网络失败自动重试一次；进行中
+  // 再次点击（间隔超过 STOP_RETRY_MIN_INTERVAL_MS）会中止旧请求并立即重新发起。
+  const STOP_REQUEST_TIMEOUT_MS = 10000;
+  const STOP_RETRY_MIN_INTERVAL_MS = 800;
+  const STOP_AUTO_RETRIES = 1;
+  const STOP_AUTO_RETRY_DELAY_MS = 1000;
+
+  function clearInterruptRequest(request) {
+    if (state.interruptRequest !== request) return;
+    state.interruptRequest = null;
+    state.interrupting = false;
+    state.interruptTarget = '';
+    state.interruptStartedAt = 0;
+    updateComposer();
+  }
+
+  function isTransientStopFailure(error) {
+    // 网络中断（TypeError: Failed to fetch）或超时中止（AbortError）；服务端明确报错不重试。
+    return error?.name === 'AbortError' || error?.name === 'TypeError';
+  }
+
   async function stopConversation() {
-    if (state.interrupting) return;
     const context = composerContext();
     if (!context) return;
+    const conversationId = context.conversationId;
+    const stamp = Date.now();
+    const sameTarget = state.interrupting && state.interruptTarget === conversationId;
+    if (sameTarget && stamp - state.interruptStartedAt < STOP_RETRY_MIN_INTERVAL_MS) return;
+    // 同一会话再次点击：中止可能卡住的上一个停止请求，重新发起。
+    const previous = sameTarget ? state.interruptRequest?.controller : null;
+    if (previous) {
+      try { previous.abort(); } catch { /* ignore */ }
+    }
+    const request = {controller: null};
+    state.interruptRequest = request;
     state.interrupting = true;
+    state.interruptTarget = conversationId;
+    state.interruptStartedAt = stamp;
     updateComposer();
+    let lastError = null;
     try {
-      const result = await apiJson('api/execution/interrupt', {
-        method: 'POST',
-        body: {conversation: context.conversationId}
-      });
-      if (result.interrupted) setComposerNote('已请求停止当前回合');
-      else setComposerNote(result.reason === 'not_running' ? '当前没有运行中的回合' : '未能停止当前回合', 'error');
-      refreshNow({overview: true, live: true, trace: true});
-    } catch (error) {
-      setComposerNote(String(error?.message || error), 'error');
+      for (let attempt = 0; attempt <= STOP_AUTO_RETRIES; attempt += 1) {
+        if (state.interruptRequest !== request) return; // 已被更新的点击/重试取代
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        request.controller = controller;
+        const timer = controller ? setTimeout(() => {
+          try { controller.abort(); } catch { /* ignore */ }
+        }, STOP_REQUEST_TIMEOUT_MS) : null;
+        try {
+          const result = await apiJson('api/execution/interrupt', {
+            method: 'POST',
+            body: {conversation: conversationId},
+            ...(controller ? {signal: controller.signal} : {})
+          });
+          if (timer) clearTimeout(timer);
+          if (state.interruptRequest !== request) return;
+          if (result.interrupted) setComposerNote('已请求停止当前回合');
+          else if (result.reason === 'not_running') setComposerNote('当前没有运行中的回合', 'info');
+          else if (result.reason === 'still_running') setComposerNote('停止请求未生效，请稍后重试', 'error');
+          else setComposerNote('未能停止当前回合', 'error');
+          refreshNow({overview: true, live: true, trace: true});
+          return;
+        } catch (error) {
+          if (timer) clearTimeout(timer);
+          if (state.interruptRequest !== request) return;
+          lastError = error;
+          if (!isTransientStopFailure(error) || attempt >= STOP_AUTO_RETRIES) break;
+          await new Promise((resolve) => setTimeout(resolve, STOP_AUTO_RETRY_DELAY_MS));
+        }
+      }
+      setComposerNote(lastError?.name === 'AbortError' ? '停止请求超时，请重试' : String(lastError?.message || lastError || '停止请求失败'), 'error');
     } finally {
-      state.interrupting = false;
-      updateComposer();
+      clearInterruptRequest(request);
     }
   }
 
@@ -13894,13 +14227,426 @@ ${session.projectName}` : ''}`;
     });
   }
 
+  // ---------- 消息操作：复制 / 编辑并重新发送 / 创建分支 / 检查点 ----------
+  let messageSheetStep = null;
+  let messageSheetConversationId = '';
+  let messageEditStep = null;
+  let messageEditConversationId = '';
+  let messageEditBusy = false;
+  let messagePress = {timer: 0, node: null, x: 0, y: 0, pointerId: null, key: ''};
+  let messageClickSuppressUntil = 0;
+
+  function messageStepText(step) {
+    return String(step?.text?.text || '');
+  }
+
+  function currentTraceConversationId() {
+    return String(state.data?.trace?.conversation?.id || state.conversation || state.activeConversationId || state.activeUiId || '').trim();
+  }
+
+  function timelineStepByKey(key) {
+    const wanted = String(key || '');
+    if (!wanted) return null;
+    const steps = state.data?.trace?.steps || [];
+    return steps.find((step) => stepNodeKey(step) === wanted) || null;
+  }
+
+  async function copyTextToClipboard(text) {
+    const value = String(text ?? '');
+    if (!value) return false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch { /* fall through to execCommand */ }
+    try {
+      const area = document.createElement('textarea');
+      area.value = value;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.left = '-9999px';
+      area.style.top = '0';
+      document.body.appendChild(area);
+      try { area.focus({preventScroll: true}); } catch { area.focus(); }
+      area.select();
+      area.setSelectionRange(0, value.length);
+      const ok = document.execCommand('copy');
+      area.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyMessageText(text) {
+    const ok = await copyTextToClipboard(text);
+    showCenterTip(ok ? '已复制' : '复制失败，请重试', ok ? 'info' : 'error');
+    return ok;
+  }
+
+  function messageSheetActions(step) {
+    const running = traceIsRunning(state.data?.trace);
+    const busy = Boolean(state.composerSending);
+    const isUser = step.kind === 'user';
+    const text = messageStepText(step);
+    const actions = [];
+    if (text) {
+      actions.push({
+        icon: 'copy',
+        label: '复制消息',
+        note: '',
+        disabled: false,
+        run: async () => {
+          closeMessageSheet();
+          await copyMessageText(text);
+        }
+      });
+    }
+    if (isUser) {
+      actions.push({
+        icon: 'edit',
+        label: '编辑并重新发送',
+        note: running || busy ? '聊天空闲时可用' : (!step.turnId ? '此消息没有可用的检查点' : '修改后从这里重新执行'),
+        disabled: running || busy || !step.turnId,
+        run: () => {
+          const conversationId = messageSheetConversationId;
+          closeMessageSheet();
+          openMessageEdit(step, conversationId);
+        }
+      });
+    }
+    actions.push({
+      icon: 'branch',
+      label: isUser ? '从此消息创建分支' : '从此回复创建分支',
+      note: running || busy ? '聊天空闲时可用' : (!step.turnId ? '此消息没有可用的回合' : '新会话将包含到这条回复为止的完整内容'),
+      disabled: running || busy || !step.turnId,
+      run: async () => {
+        const conversationId = messageSheetConversationId;
+        closeMessageSheet();
+        await forkFromStep(step, conversationId);
+      }
+    });
+    return actions;
+  }
+
+  function closeMessageSheet() {
+    const sheet = $('messageSheet');
+    if (!sheet || sheet.hidden) {
+      messageSheetStep = null;
+      trackOverlayClosed('messageSheet');
+      return;
+    }
+    sheet.hidden = true;
+    messageSheetStep = null;
+    trackOverlayClosed('messageSheet');
+  }
+
+  function openMessageSheet(step, conversationId = '') {
+    const sheet = $('messageSheet');
+    const convId = String(conversationId || currentTraceConversationId()).trim();
+    if (!sheet || !step || !convId) return;
+    messageSheetStep = step;
+    messageSheetConversationId = convId;
+    const isUser = step.kind === 'user';
+    const checkpoint = Number(step.checkpointIndex) > 0 ? ` · 检查点 #${step.checkpointIndex}` : '';
+    const title = $('messageSheetTitle');
+    if (title) title.textContent = `${isUser ? '用户消息' : '助手回复'}${isUser ? checkpoint : ''}`;
+    const meta = $('messageSheetMeta');
+    if (meta) meta.textContent = clockText(step.at);
+    const text = messageStepText(step).trim();
+    const preview = $('messageSheetPreview');
+    if (preview) {
+      if (text) {
+        preview.hidden = false;
+        preview.textContent = text.length > 180 ? `${text.slice(0, 180)}…` : text;
+      } else {
+        preview.hidden = true;
+        preview.textContent = '';
+      }
+    }
+    const box = $('messageSheetActions');
+    if (box) {
+      box.textContent = '';
+      for (const action of messageSheetActions(step)) {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'cx-msg-sheet-item';
+        item.disabled = Boolean(action.disabled);
+        const icon = el('span', 'cx-msg-sheet-icon');
+        icon.append(svgIcon(action.icon));
+        const copy = el('span', 'cx-msg-sheet-copy');
+        copy.append(el('strong', '', action.label));
+        if (action.note) copy.append(el('small', '', action.note));
+        item.append(icon, copy);
+        item.addEventListener('click', () => { if (!item.disabled) void action.run(); });
+        box.append(item);
+      }
+    }
+    sheet.hidden = false;
+    void sheet.offsetWidth;
+    trackOverlayOpen('messageSheet', closeMessageSheet);
+  }
+
+  function setMessageEditNote(text, isError = false) {
+    const note = $('messageEditNote');
+    if (!note) return;
+    note.textContent = text;
+    note.classList.toggle('is-error', Boolean(isError));
+  }
+
+  function syncMessageEditHeight() {
+    const input = $('messageEditInput');
+    if (!input || !input.offsetParent) return;
+    input.style.height = 'auto';
+    const max = Math.max(120, Math.round(window.innerHeight * 0.42));
+    input.style.height = `${Math.min(Math.max(input.scrollHeight, 120), max)}px`;
+    input.style.overflowY = input.scrollHeight > max ? 'auto' : 'hidden';
+  }
+
+  function closeMessageEdit({immediate = false} = {}) {
+    const modal = $('messageEditModal');
+    if (!modal || modal.hidden) {
+      messageEditStep = null;
+      messageEditConversationId = '';
+      trackOverlayClosed('messageEditModal');
+      return;
+    }
+    if (messageEditBusy && !immediate) return;
+    modal.hidden = true;
+    messageEditStep = null;
+    messageEditConversationId = '';
+    trackOverlayClosed('messageEditModal');
+  }
+
+  function openMessageEdit(step, conversationId = '') {
+    if (!step || step.kind !== 'user') return;
+    if (!step.turnId) {
+      showCenterTip('该消息没有可用的检查点，无法编辑重发', 'error');
+      return;
+    }
+    const modal = $('messageEditModal');
+    if (!modal) return;
+    messageEditStep = step;
+    messageEditConversationId = String(conversationId || currentTraceConversationId()).trim();
+    messageEditBusy = false;
+    const input = $('messageEditInput');
+    if (input) {
+      input.value = messageStepText(step);
+      input.disabled = false;
+    }
+    const restore = $('messageEditRestoreFiles');
+    if (restore) {
+      restore.checked = false;
+      restore.disabled = false;
+    }
+    const hasImages = Array.isArray(step.images) && step.images.length > 0;
+    setMessageEditNote(hasImages
+      ? '重新发送后，此消息之后的内容将被丢弃并重新执行；原消息中的图片不会保留。'
+      : '重新发送后，此消息之后的内容将被丢弃并重新执行。');
+    const submit = $('messageEditSubmit');
+    if (submit) {
+      submit.disabled = false;
+      submit.textContent = '重新发送';
+    }
+    const close = $('messageEditClose');
+    if (close && !close.firstChild) close.append(svgIcon('close'));
+    modal.hidden = false;
+    void modal.offsetWidth;
+    syncMessageEditHeight();
+    trackOverlayOpen('messageEditModal', closeMessageEdit);
+    setTimeout(() => {
+      try {
+        input?.focus();
+        input?.setSelectionRange(input.value.length, input.value.length);
+      } catch { /* focus is best effort */ }
+    }, 30);
+  }
+
+  async function submitMessageEdit() {
+    if (messageEditBusy) return;
+    const step = messageEditStep;
+    const conversationId = messageEditConversationId;
+    if (!step || !conversationId) return;
+    const text = String($('messageEditInput')?.value || '').trim();
+    if (!text) {
+      setMessageEditNote('请输入消息内容', true);
+      return;
+    }
+    messageEditBusy = true;
+    const submit = $('messageEditSubmit');
+    if (submit) {
+      submit.disabled = true;
+      submit.textContent = '重新发送中…';
+    }
+    const input = $('messageEditInput');
+    if (input) input.disabled = true;
+    setMessageEditNote('正在重新发送…');
+    try {
+      await apiJson('api/execution/message/edit', {
+        method: 'POST',
+        body: {
+          conversation: conversationId,
+          messageId: step.userMessageId || step.id || '',
+          turnId: step.turnId || '',
+          text,
+          restoreFiles: Boolean($('messageEditRestoreFiles')?.checked)
+        }
+      });
+      messageEditBusy = false;
+      if (input) input.disabled = false;
+      closeMessageEdit({immediate: true});
+      showCenterTip('已重新发送', 'info');
+      refreshNow({overview: true, live: true, trace: true});
+    } catch (error) {
+      messageEditBusy = false;
+      if (submit) {
+        submit.disabled = false;
+        submit.textContent = '重新发送';
+      }
+      if (input) input.disabled = false;
+      setMessageEditNote(String(error?.message || error), true);
+    }
+  }
+
+  async function forkFromStep(step, conversationId) {
+    if (!step?.turnId || !conversationId) {
+      showCenterTip('该消息没有可用的回合，无法创建分支', 'error');
+      return;
+    }
+    showCenterTip('正在创建分支会话…', 'info');
+    try {
+      const result = await apiJson('api/execution/sessions/fork', {
+        method: 'POST',
+        body: {
+          conversation: conversationId,
+          turnId: step.turnId,
+          messageId: step.userMessageId || ''
+        }
+      });
+      if (!result?.sessionId) throw new Error('未返回新会话');
+      showCenterTip('已创建分支会话', 'info');
+      state.follow = false;
+      navigateTo(result.sessionId);
+      refreshNow({overview: true, live: true, trace: true});
+    } catch (error) {
+      showCenterTip(String(error?.message || error), 'error');
+    }
+  }
+
+  function messageGestureTarget(event) {
+    const target = event?.target;
+    if (!target || typeof target.closest !== 'function') return null;
+    if (target.closest('button, a, summary, input, textarea, select, img, video, .cx-user-images, .cx-file-viewer, .cx-modal, .cx-msg-sheet, .cx-attach-sheet')) return null;
+    const node = target.closest('[data-step-key]');
+    if (!node) return null;
+    if (!target.closest('.cx-user-text, .cx-user-head-main, .cx-assistant .cx-md, .cx-round-head')) return null;
+    return node;
+  }
+
+  function openMessageSheetForNode(node) {
+    const step = timelineStepByKey(node?.dataset?.stepKey || '');
+    const conversationId = currentTraceConversationId();
+    if (!step || !conversationId) return false;
+    openMessageSheet(step, conversationId);
+    messageClickSuppressUntil = Date.now() + 420;
+    return true;
+  }
+
+  function setupMessageGestures() {
+    const timeline = $('timeline');
+    if (!timeline) return;
+    timeline.addEventListener('contextmenu', (event) => {
+      const node = messageGestureTarget(event);
+      if (!node) return;
+      if (openMessageSheetForNode(node)) event.preventDefault();
+    });
+    timeline.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      const node = messageGestureTarget(event);
+      if (!node) return;
+      clearTimeout(messagePress.timer);
+      messagePress = {timer: 0, node, x: event.clientX, y: event.clientY, pointerId: event.pointerId, key: node.dataset.stepKey || ''};
+      messagePress.timer = setTimeout(() => {
+        messagePress.timer = 0;
+        if (!messagePress.node || !messagePress.node.isConnected) return;
+        if (openMessageSheetForNode(messagePress.node)) {
+          try { window.getSelection?.()?.removeAllRanges?.(); } catch { /* ignore */ }
+        }
+      }, 520);
+    }, {passive: true});
+    const cancelPress = (event) => {
+      if (!messagePress.timer) return;
+      if (event && event.pointerId !== undefined && messagePress.pointerId !== undefined
+        && event.pointerId !== messagePress.pointerId) return;
+      clearTimeout(messagePress.timer);
+      messagePress.timer = 0;
+      messagePress.node = null;
+    };
+    timeline.addEventListener('pointermove', (event) => {
+      if (!messagePress.timer) return;
+      if (Math.hypot((event.clientX || 0) - messagePress.x, (event.clientY || 0) - messagePress.y) > 10) cancelPress(event);
+    }, {passive: true});
+    timeline.addEventListener('pointerup', cancelPress, {passive: true});
+    timeline.addEventListener('pointercancel', cancelPress, {passive: true});
+    timeline.addEventListener('scroll', cancelPress, {passive: true, capture: true});
+    timeline.addEventListener('click', (event) => {
+      if (Date.now() < messageClickSuppressUntil) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }, true);
+  }
+
   function renderUserStep(step, conversationId = '') {
     const card = el('article', 'cx-user');
     const head = el('div', 'cx-user-head');
-    head.append(el('span', 'cx-user-role', '用户'));
-    head.append(el('time', 'cx-user-time', clockText(step.at)));
-    card.append(head);
+    const main = el('div', 'cx-user-head-main');
+    main.append(el('span', 'cx-user-role', '用户'));
+    if (Number.isInteger(step.checkpointIndex) && step.checkpointIndex > 0) {
+      const checkpoint = document.createElement('button');
+      checkpoint.type = 'button';
+      checkpoint.className = 'cx-user-checkpoint';
+      checkpoint.title = `检查点 #${step.checkpointIndex} · 点击回溯、编辑或创建分支`;
+      checkpoint.append(svgIcon('flag'), el('span', '', `检查点 #${step.checkpointIndex}`));
+      checkpoint.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openMessageSheet(step, conversationId || currentTraceConversationId());
+      });
+      main.append(checkpoint);
+    }
+    main.append(el('time', 'cx-user-time', clockText(step.at)));
     const text = step.text?.text || '';
+    const actions = el('div', 'cx-msg-actions');
+    if (text) {
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'cx-msg-action cx-user-copy';
+      copy.title = '复制消息';
+      copy.setAttribute('aria-label', '复制消息');
+      copy.append(svgIcon('copy'), el('span', '', '复制'));
+      copy.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void copyMessageText(text);
+      });
+      actions.append(copy);
+    }
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'cx-msg-action cx-msg-more';
+    more.title = '消息操作';
+    more.setAttribute('aria-label', '消息操作');
+    more.append(svgIcon('more'));
+    more.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openMessageSheet(step, conversationId || currentTraceConversationId());
+    });
+    actions.append(more);
+    head.append(main, actions);
+    card.append(head);
     const images = Array.isArray(step.images) ? step.images : [];
     if (!text && !images.length) {
       card.append(el('div', 'cx-user-text', '（空输入）'));
@@ -13999,6 +14745,18 @@ ${session.projectName}` : ''}`;
       chip.dataset.state = round.status === 'pending' ? 'waiting' : 'error';
       head.append(chip);
     }
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'cx-msg-action cx-round-more';
+    more.title = '消息操作';
+    more.setAttribute('aria-label', '消息操作');
+    more.append(svgIcon('more'));
+    more.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openMessageSheet(round, currentTraceConversationId());
+    });
+    head.append(more);
     wrap.append(head);
     if (llm?.error) wrap.append(el('div', 'cx-round-error', `模型调用错误：${llm.error}`));
 
@@ -19117,6 +19875,8 @@ ${session.projectName}` : ''}`;
     setupPinchZoom();
     setupPullGestures();
     setupDrawerSwipeClose();
+    setupMessageGestures();
+    setupHomeSwipeGesture();
     $('displayLogout')?.addEventListener('click', logoutConnection);
     try { for (const key of LEGACY_JUMP_POSITION_STORAGE) localStorage.removeItem(key); } catch { /* storage is optional */ }
     state.jumpPosition = loadJumpPosition();
@@ -19374,6 +20134,21 @@ ${session.projectName}` : ''}`;
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') closeNewSession();
     });
+    $('messageEditModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeMessageEdit();
+      }
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const sheet = $('messageSheet');
+      if (sheet && !sheet.hidden) {
+        event.preventDefault();
+        closeMessageSheet();
+      }
+    }, true);
     const composerInput = $('composerInput');
     setupComposerVoiceLongPress(composerInput);
     const composerWorkspace = $('composerWorkspace');
@@ -19446,6 +20221,18 @@ ${session.projectName}` : ''}`;
     $('composerPlus')?.addEventListener('click', () => openAttachSheet());
     $('composerFullscreenAttach')?.addEventListener('click', () => openAttachSheet());
     $('attachSheetBackdrop')?.addEventListener('click', closeAttachSheet);
+    $('messageSheetBackdrop')?.addEventListener('click', closeMessageSheet);
+    $('messageEditBackdrop')?.addEventListener('click', () => closeMessageEdit());
+    $('messageEditClose')?.addEventListener('click', () => closeMessageEdit());
+    $('messageEditCancel')?.addEventListener('click', () => closeMessageEdit());
+    $('messageEditSubmit')?.addEventListener('click', () => { void submitMessageEdit(); });
+    $('messageEditInput')?.addEventListener('input', syncMessageEditHeight);
+    $('messageEditInput')?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        void submitMessageEdit();
+      }
+    });
     for (const item of document.querySelectorAll('#attachSheet [data-attach-action]')) {
       item.addEventListener('click', (event) => {
         const action = item.dataset.attachAction || '';
@@ -19657,6 +20444,9 @@ ${session.projectName}` : ''}`;
       scheduleJump();
       syncWorkspaceLayoutOnResize();
       syncOverlayHistoryForViewport();
+      const mobileNow = isMobileView();
+      if (mobileNow && mobileViewportWas === false) scheduleArmHomeGuard();
+      mobileViewportWas = mobileNow;
     });
   }
 
