@@ -367,8 +367,7 @@ footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center
         <tbody>
           <tr><td>定位</td><td data-col="magpie" data-col-label="Magpie">套餐汇入本机网关，在任意 agent 里复用，用完自动换</td><td data-col="cc-switch" data-col-label="cc-switch">一键在多个 API 供应商配置之间切换，不用手改 JSON / TOML / YAML</td></tr>
           <tr><td>工作方式</td><td data-col="magpie" data-col-label="Magpie">本机 HTTP 网关（<code>127.0.0.1:3425/v1</code>）+ Agents 页面分配模型 / 路由组</td><td data-col="cc-switch" data-col-label="cc-switch">为每个应用保存多套供应商配置（base URL + Key），点一下写入对应客户端</td></tr>
-          <tr><td>额度调度</td><td data-col="magpie" data-col-label="Magpie">多套餐 / 多 Key 池化：额度耗尽、限流时自动 failover，按回合选模型</td><td data-col="cc-switch" data-col-label="cc-switch">手动切换整套配置（同一应用同一时间生效一套）</td></tr>
-          <tr><td>个人订阅</td><td data-col="magpie" data-col-label="Magpie">内置个人订阅反代（Qoder、WorkBuddy、CodeBuddy、GLM Coding Plan、Kimi Code 等）与登录态接管</td><td data-col="cc-switch" data-col-label="cc-switch">以 API 供应商配置（base URL + Key 等）的切换为主</td></tr>
+          <tr><td>订阅与调度</td><td data-col="magpie" data-col-label="Magpie">多套餐 / 多 Key 池化并自动 failover；内置个人订阅反代（Qoder、WorkBuddy、CodeBuddy、GLM Coding Plan、Kimi Code 等）与登录态接管</td><td data-col="cc-switch" data-col-label="cc-switch">以 API 供应商配置（base URL + Key 等）的切换为主，手动切换整套配置</td></tr>
           <tr><td>与本项目</td><td data-col="magpie" data-col-label="Magpie"><strong>必需</strong>：本桥接把 Magpie 的模型目录与网关接进 Grok Build（Cursor）</td><td data-col="cc-switch" data-col-label="cc-switch">可并存：给其它 CLI 换 Key 很方便，但不能替代 Magpie 的网关与插件能力</td></tr>
         </tbody>
       </table>
