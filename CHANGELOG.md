@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.78（引擎 0.2.75 不变：远程控制在线演示静态站、文档与截图全面更新、控制台远程控制卡片新增「在线体验」入口）
+
+- **远程控制在线演示（`demo/`，GitHub Pages：<https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/>）**：复用真实远程控制页前端（`control/execution.html` / `execution.css` / `execution-ui.js` 原样拷贝），在浏览器内加一层 Mock 请求层（`demo/demo/mock.js` 拦截全部 `/api/execution/*` 与 SSE）和演示数据世界（`demo/demo/data.js`、`conversations.js`），纯静态、不连接任何服务器、无真实用户数据。覆盖 16 个业务场景入口（运行中实时执行 / 等待提问 AskQuestion / 等待工具授权 / 消息队列与待办 / 子代理会话 / 已完成子代理树 / 图片消息 / 失败会话 / 工作区源代码控制 / 文件树与预览 / 历史会话 / 长会话加载更早 / MySQL 报表 MCP / 语音记录 / 首页新建会话 / 登录页），完整交互状态机（发送消息后模拟一轮 Agent 执行、停止、AskQuestion 作答、授权允许/拒绝、队列编辑/立即发送/重排/删除、新建会话、重命名、删除、fork、Git 暂存/提交/推送/分支切换、显示设置、三种登录模式 + 恢复码）；移动端优先（演示条吸顶、侧栏抽屉、底部输入岛），桌面端双栏；`demo/index.html` 为演示首页（亮点、截图、场景直达、凭据提示、GitHub 链接），顶部「在线演示」控制条可随时切换场景。`.github/workflows/pages.yml` 在 `master` 更新 `demo/` 时自动发布 GitHub Pages（`build_type: workflow`），仓库 homepage 指向该在线演示（官网）地址；`demo/sync-from-control.sh` 用于同步真实前端到演示站。
+- **控制台远程控制卡片新增「在线体验」入口**（`control/ui.html`、`control/ui.js`、`control/server.js`）：卡片标题栏新增「在线体验」按钮，调用 `POST /api/open {target:'demo'}` 在浏览器打开在线演示地址（`/api/open` 白名单新增固定 `demo` 目标，与 `docs-remote` / `release` 同风格）。
+- **文档与截图全面更新（全部使用演示数据重截，零隐私）**：`README.md`「手机远程控制（Beta）」改写为亮点章节（在线体验、亮点列表、四步上手、8 张新截图）；`docs/remote-control.md` 新增「0. 亮点与在线体验」（能力矩阵 + 12 张新截图）并替换登录遮罩 / 手机详情 / 列表旧图；`docs/README.md` 索引新增在线体验行；截图经 ego 浏览器从演示站重截——执行页 19 张（`docs/images/remote-control/execution-mobile-*.png` / `execution-desktop-*.png` / 登录三种模式）与控制台 9 张（`console-overview/models/diagnostics.png`、`remote-control/console-remote-card/totp-dialog/totp-recovery/docs-dialog.png`，以 `CURSOR_BRIDGE_HOME` 隔离的演示控制台 + 假 supervisor/引擎/health 桩生成，主机名 / 局域网 IP 均为演示值）。
+- **测试与验证**：`node --test test/control.test.js` 61 项全部通过；本地 8765 静态服务与线上 GitHub Pages 均用 ego 浏览器实测：`app.html` 场景加载、发消息模拟执行、停止、AskQuestion 作答、两次工具授权、Git 暂存→提交→推送、历史会话、语音记录、登录遮罩一键登录均正常，控制台 0 页面错误。
+- 版本号升至 0.3.78（引擎 0.2.75 不变，引擎资产仍指向 v0.3.76）。
+
 ## 0.3.77（引擎 0.2.75 不变：issue #52 停用/移除插件后模型列表残留与官方模型不可用——断开时清理 Cursor Agent Host 守护进程、执行服务与隧道随连接启停）
 
 - **修复（issue #52 最新回复 WindFree-spec：Magpie 停用/移除插件后重启 Cursor 仍残留 Magpie 模型列表、Cursor 自带套餐 GPT 模型报错找不到模型）**：

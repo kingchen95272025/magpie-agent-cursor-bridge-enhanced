@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-cursor-bridge",
-  "version": "0.3.77",
+  "version": "0.3.78",
   "type": "module",
   "description": "No Grok Build (Cursor) account needed — phone remote control included; Magpie models in Grok Build, cross-platform, with console, subagents and virtual/real account switching.",
   "license": "MIT",
@@ -84,7 +84,7 @@
     "type": "git",
     "url": "git+https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced.git"
   },
-  "homepage": "https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced#readme",
+  "homepage": "https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/",
   "bugs": {
     "url": "https://github.com/nodlles/magpie-agent-cursor-bridge/issues"
   }

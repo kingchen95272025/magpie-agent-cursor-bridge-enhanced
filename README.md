@@ -1,5 +1,7 @@
 # Grok Build（Cursor）· Magpie Bridge（增强版）
 
+> **官网 / 在线演示**：<https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/> —— 不用安装即可在线体验手机远程控制（真实界面 + 虚构演示数据）
+
 **无需 Grok Build（Cursor）账号或订阅，自由接入 Magpie 模型，还能用手机扫码远程控制会话。**
 
 **它是什么**：「Grok Build（Cursor）· Magpie Bridge」是一个 Magpie 插件：把 **Magpie** 中配置的模型与路由组接进 **Grok Build（Cursor）** 的模型菜单，并在本机完成协议转译——Grok Build 以为自己在和官方后端对话，实际请求全部走 Magpie。同时附带内置控制台与**手机 / 浏览器远程控制（Beta）**。
@@ -15,13 +17,13 @@
 - **多任务子代理与虚拟账号** —— Multitask 后台子代理；虚拟账号免登录 / 真实账号一键切换
 - **跨平台** —— macOS（Apple Silicon / Intel x64）、Windows x64、Linux x64 / arm64
 
-> 当前版本 `0.3.77`（引擎 `0.2.75`）· 适配 Grok Build（Cursor）3.28.x ～ 3.36.4 · 变更记录见 [CHANGELOG.md](CHANGELOG.md)
+> 当前版本 `0.3.78`（引擎 `0.2.75`）· 适配 Grok Build（Cursor）3.28.x ～ 3.36.4 · 变更记录见 [CHANGELOG.md](CHANGELOG.md)
 
 ## 快速开始
 
 1. **安装插件** —— Magpie → Plugins，添加固定版本地址：
    ```text
-   github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.77
+   github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.78
    ```
 2. **连接模型** —— 安装后自动初始化并启动后台；在 **Magpie → Agents** 选择 **Grok Build（Cursor）· Magpie Bridge** 并分配模型或路由组，重启 Grok Build 即可在模型菜单选择 Magpie 模型
 3. **打开控制台** —— 在该 Agent 行菜单选择「桥接控制台」（本机 `127.0.0.1:3580`）；也可以在控制台「连接模型」卡片直接选择并连接模型，无需重启 Grok Build
@@ -255,7 +257,7 @@ Grok Build ◀──POST /agent.v1.AgentService/RunSSE────── 桥接
 推荐在 **Magpie → Plugins** 添加固定版本地址：
 
 ```text
-github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.77
+github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.78
 ```
 
 本机源码安装：
@@ -380,7 +382,7 @@ bash setup.command uninstall
 
 基于 [nodlles/magpie-agent-cursor-bridge](https://github.com/nodlles/magpie-agent-cursor-bridge) `v0.2.2` 与本机 fork 增补；底层引擎直接使用 [kingchen95272025/cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced)（其本身基于 [leookun/cursor-byok v1.0.1](https://github.com/leookun/cursor-byok/tree/v1.0.1) 归档版的独立分支），构建时固定克隆其对应引擎标签（当前 `engine-0.2.75`），不再对上游打补丁；Linux 适配参考 [Ice0828/magpie-agent-cursor-bridge-linux](https://github.com/Ice0828/magpie-agent-cursor-bridge-linux)。
 
-本仓库是公开增强版，GitHub topic 已标记 `magpie-plugin`；可从 Magpie 插件页安装（`github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.77`），也支持本机源码安装。
+本仓库是公开增强版，GitHub topic 已标记 `magpie-plugin`；可从 Magpie 插件页安装（`github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.78`），也支持本机源码安装。
 
 ### 致谢
 

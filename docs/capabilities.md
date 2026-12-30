@@ -133,6 +133,7 @@
 | 远程控制页操作反馈：移除页内提示条，改为全局遮罩 loading（`#globalBusy`，「正在获取…」等）+ 居中 toast 结果（错误红色），慢 git 操作统一遮罩+toast，暂存等毫秒级操作不弹遮罩 | ✅ 0.3.76（引擎 0.2.75） |
 | fork 内容与删除保护：Agent Host fork 为独立拷贝，父会话已删/不在 bridge.db 时用 fork 自己的 Agent Host 历史（`sessionMessages` + `traceFromAgentHostMessages`）兜底预览，旧 fork 工作区自动回填；删除父会话先检查子 fork，无 `acknowledgeForks` 返回 409 二次确认，不连带删除分支、分支保留历史内容 | ✅ 0.3.76（引擎 0.2.75） |
 | 停用/移除插件后模型列表残留与官方模型不可用（issue #52）：断开持续 20 秒后清理仍带着桥接代理环境的 Cursor Agent Host 守护进程（`grok-agents`，POSIX 读环境/启动时间兜底，Windows 按 Cursor 创建时间规则），控制台停止与卸载立即清理；`bridgeProxyFromRoot` 不再使用 `lastProxy`；执行服务与 Cloudflare 隧道随连接启停（断开即停、重连恢复）；诊断包新增 `agentHostDaemon` 与 `stale-agent-daemon` 提示 | ✅ 0.3.77（引擎 0.2.75 不变） |
+| 远程控制在线演示（GitHub Pages）+ 控制台「在线体验」入口：`demo/` 复用真实前端 + Mock 请求层（含 SSE）与演示数据世界，16 个业务场景 + 完整交互状态机；控制台远程控制卡片「在线体验」经 `/api/open` 白名单 `demo` 目标打开在线演示；文档与截图（执行页 19 张 + 控制台 9 张）以演示数据重截 | ✅ 0.3.78（引擎 0.2.75 不变） |
 
 ## 平台、客户端接入与官方功能
 
