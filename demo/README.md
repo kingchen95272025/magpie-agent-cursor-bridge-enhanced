@@ -8,14 +8,14 @@
 
 | 文件 | 说明 |
 |---|---|
-| `index.html` | 演示首页：亮点介绍、截图预览、场景直达与凭据提示（移动端优先） |
+| `index.html` | 官网式首页：项目介绍（参考 README）、工作原理、核心能力、搭配 Magpie 配置步骤、远程控制亮点、截图预览、场景直达与凭据提示（移动端优先） |
 | `app.html` | 真实 `control/execution.html` 的拷贝（资源相对路径 + 注入 `demo/*` 脚本） |
 | `execution.css` / `execution-ui.js` | 真实前端代码的原样拷贝（`control/sync-from-control.sh` 可同步） |
 | `demo/data.js` | 演示世界骨架：项目、工作区文件、Git、模型选项、设置 |
 | `demo/conversations.js` | 全部业务场景的会话时间线（trace） |
 | `demo/mock.js` | Mock 请求层：fetch/SSE 拦截 + 认证 + 状态机 + 全部接口 |
 | `demo/bar.js` / `demo/demo.css` | 顶部「在线演示」控制条（场景切换 / 登录页 / 重置）与登录凭据提示 |
-| `assets/` | 演示首页截图 |
+| `assets/` | 演示首页素材：架构图、控制台截图与远程控制演示截图 |
 
 ## 功能覆盖（100%）
 

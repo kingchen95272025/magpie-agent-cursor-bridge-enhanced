@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>远程控制 · 在线演示 · Grok Build（Cursor）· Magpie Bridge</title>
-<meta name="description" content="Grok Build（Cursor）· Magpie Bridge 手机远程控制在线演示：真实界面 + 模拟数据，体验实时执行流、接手发消息、工具授权、工作区源代码控制、语音对话等全部功能。">
+<title>Grok Build（Cursor）· Magpie Bridge（增强版）· 官网 / 在线演示</title>
+<meta name="description" content="无需 Grok Build（Cursor）账号或订阅，自由接入 Magpie 模型：本地协议转译桥接、内置控制台、多任务子代理、虚拟账号，以及手机扫码远程控制会话。附带远程控制在线演示。">
 <meta name="theme-color" content="#2b5bff">
 <link rel="icon" type="image/png" sizes="192x192" href="pwa/icon-192.png">
 <link rel="apple-touch-icon" href="pwa/icon-192.png">
@@ -26,93 +26,114 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0e1016;
-    --card: #171b24;
-    --fg: #e8ebf2;
-    --muted: #96a0b5;
-    --line: rgba(232, 235, 242, .12);
-    --accent: #7c9bff;
-    --accent-2: #b2a4ff;
-    --wash: rgba(124, 155, 255, .12);
-    --ok: #4ade80;
-    --warn: #fbbf24;
+    --bg: #0e1016; --card: #171b24; --fg: #e8ebf2; --muted: #96a0b5;
+    --line: rgba(232, 235, 242, .12); --accent: #7c9bff; --accent-2: #b2a4ff;
+    --wash: rgba(124, 155, 255, .12); --ok: #4ade80; --warn: #fbbf24;
     --shadow: 0 1px 2px rgba(0, 0, 0, .2), 0 18px 40px -20px rgba(0, 0, 0, .6);
   }
 }
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--fg);
-  font: 15px/1.65 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif;
-}
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.65 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .wrap { max-width: 1060px; margin: 0 auto; padding: 0 18px; }
 
 /* 顶栏 */
-.top {
-  position: sticky; top: 0; z-index: 20;
-  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
-  background: color-mix(in srgb, var(--bg) 82%, transparent);
-  border-bottom: 1px solid var(--line);
-}
+.top { position: sticky; top: 0; z-index: 20; backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); background: color-mix(in srgb, var(--bg) 82%, transparent); border-bottom: 1px solid var(--line); }
 .top-inner { display: flex; align-items: center; gap: 12px; height: 58px; }
-.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .01em; color: var(--fg); }
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 800; letter-spacing: .01em; color: var(--fg); white-space: nowrap; }
 .brand img { width: 30px; height: 30px; border-radius: 9px; }
 .brand .beta { font-size: 10px; font-weight: 800; letter-spacing: .04em; padding: 1px 6px; border-radius: 999px; background: var(--accent); color: #fff; }
 .top-links { margin-left: auto; display: flex; align-items: center; gap: 14px; font-size: 13px; }
 .top-links a { color: var(--muted); font-weight: 600; white-space: nowrap; }
 .top-links a:hover { color: var(--accent); text-decoration: none; }
-@media (max-width: 720px) { .top-links .hide-sm { display: none; } }
+.top-links .cta { color: var(--accent); font-weight: 800; }
+@media (max-width: 860px) { .top-links .hide-md { display: none; } }
+.brand .short { display: none; }
+@media (max-width: 620px) { .brand .full { display: none; } .brand .short { display: inline; } .top-links .hide-sm { display: none; } }
 
 /* Hero */
-.hero { padding: 42px 0 10px; text-align: center; }
-.hero .pill {
-  display: inline-flex; align-items: center; gap: 6px;
-  font-size: 12px; font-weight: 700; color: var(--accent);
-  background: var(--wash); padding: 5px 12px; border-radius: 999px;
-}
-.hero h1 { margin: 16px 0 10px; font-size: clamp(28px, 6vw, 46px); line-height: 1.16; letter-spacing: -.02em; }
+.hero { padding: 46px 0 8px; text-align: center; }
+.hero .pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--accent); background: var(--wash); padding: 5px 12px; border-radius: 999px; }
+.hero h1 { margin: 16px 0 12px; font-size: clamp(28px, 6vw, 46px); line-height: 1.16; letter-spacing: -.02em; }
 .hero h1 em { font-style: normal; background: linear-gradient(100deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
-.hero p.sub { margin: 0 auto; max-width: 640px; color: var(--muted); font-size: clamp(14px, 3.6vw, 17px); }
-.hero .ctas { margin: 26px 0 8px; display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
-.btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-  height: 48px; padding: 0 22px; border-radius: 14px;
-  font-weight: 700; font-size: 15px; border: 1px solid transparent; cursor: pointer;
-}
+.hero p.sub { margin: 0 auto; max-width: 700px; color: var(--muted); font-size: clamp(14px, 3.6vw, 17px); }
+.hero .ctas { margin: 26px 0 10px; display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 48px; padding: 0 22px; border-radius: 14px; font-weight: 700; font-size: 15px; border: 1px solid transparent; cursor: pointer; }
 .btn-primary { background: var(--accent); color: #fff; box-shadow: 0 10px 24px -12px var(--accent); }
 .btn-primary:hover { text-decoration: none; filter: brightness(1.06); }
 .btn-ghost { background: var(--card); color: var(--fg); border-color: var(--line); }
 .btn-ghost:hover { text-decoration: none; border-color: var(--accent); color: var(--accent); }
+.hero .tags { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.tag { font-size: 12px; color: var(--muted); background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 4px 11px; }
+.tag strong { color: var(--fg); }
 .hero .note { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
 
-/* 功能亮点 */
-.section { padding: 34px 0 6px; }
-.section h2 { font-size: clamp(20px, 4.6vw, 26px); margin: 0 0 6px; letter-spacing: -.01em; }
+/* 分区 */
+.section { padding: 40px 0 6px; }
+.section h2 { font-size: clamp(20px, 4.6vw, 27px); margin: 0 0 6px; letter-spacing: -.01em; }
 .section .lead { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
+.prose { max-width: 760px; }
+.prose p { margin: 0 0 12px; color: var(--muted); }
+.prose p strong { color: var(--fg); }
 .grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 @media (min-width: 760px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-.feature {
-  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
-  padding: 16px 16px 14px; box-shadow: var(--shadow);
-}
+.feature { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 16px 14px; box-shadow: var(--shadow); }
 .feature .ico { font-size: 20px; }
 .feature h3 { margin: 8px 0 4px; font-size: 15.5px; }
 .feature p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); }
+.card h3 { margin: 0 0 8px; font-size: 15.5px; }
+.card p { margin: 0; color: var(--muted); font-size: 13.5px; }
+.card ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 13.5px; }
+.card li { margin: 3px 0; }
+.two-col { display: grid; gap: 12px; grid-template-columns: 1fr; }
+@media (min-width: 760px) { .two-col { grid-template-columns: 1fr 1fr; } }
+.img-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; box-shadow: var(--shadow); }
+.img-card img { display: block; width: 100%; height: auto; border-radius: 12px; }
+.img-card figcaption { margin-top: 6px; font-size: 12px; color: var(--muted); text-align: center; }
+
+/* 工作原理步骤 */
+.steps { counter-reset: st; margin: 16px 0 0; padding: 0; list-style: none; display: grid; gap: 10px; grid-template-columns: 1fr; }
+@media (min-width: 760px) { .steps { grid-template-columns: 1fr 1fr; } }
+.steps li { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px 12px 46px; box-shadow: var(--shadow); color: var(--muted); font-size: 13.5px; }
+.steps li::before { counter-increment: st; content: counter(st); position: absolute; left: 12px; top: 12px; width: 24px; height: 24px; border-radius: 8px; background: var(--wash); color: var(--accent); font-weight: 800; font-size: 12px; display: flex; align-items: center; justify-content: center; }
+.steps li strong { color: var(--fg); }
+
+/* 与 Magpie 搭配 */
+.flow { counter-reset: fl; margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; grid-template-columns: 1fr; }
+@media (min-width: 760px) { .flow { grid-template-columns: 1fr 1fr; } }
+.flow li { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 13px 14px 13px 48px; box-shadow: var(--shadow); }
+.flow li::before { counter-increment: fl; content: counter(fl); position: absolute; left: 12px; top: 12px; width: 26px; height: 26px; border-radius: 9px; background: var(--accent); color: #fff; font-weight: 800; font-size: 13px; display: flex; align-items: center; justify-content: center; }
+.flow strong { display: block; font-size: 14px; margin-bottom: 2px; }
+.flow span { color: var(--muted); font-size: 13px; }
+.codepipe { margin: 14px 0 0; background: #101322; color: #dbe3ff; border-radius: 14px; padding: 12px 16px; font: 12.5px/1.8 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-x: auto; white-space: nowrap; }
+.codepipe .dim { color: #8b95b8; }
+.codepipe .hi { color: #9db5ff; }
+.notes { margin-top: 12px; display: grid; gap: 10px; grid-template-columns: 1fr; }
+@media (min-width: 760px) { .notes { grid-template-columns: 1fr 1fr 1fr; } }
+.note-card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; box-shadow: var(--shadow); font-size: 13px; color: var(--muted); }
+.note-card strong { display: block; color: var(--fg); font-size: 13.5px; margin-bottom: 2px; }
+
+/* 远程控制亮点 */
+.hl-banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: linear-gradient(120deg, var(--wash), transparent 70%); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 14px; }
+.hl-banner .fire { font-size: 22px; }
+.hl-banner strong { font-size: 15.5px; }
+.hl-banner span { color: var(--muted); font-size: 13px; }
+
+/* 截图横条 */
+.shots { display: flex; gap: 12px; overflow-x: auto; padding: 4px 2px 14px; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; }
+.shots figure { margin: 0; flex: 0 0 auto; scroll-snap-align: start; }
+.shots img { display: block; height: 380px; width: auto; max-width: 78vw; object-fit: cover; border-radius: 16px; border: 1px solid var(--line); box-shadow: var(--shadow); background: var(--card); }
+.shots figcaption { margin-top: 6px; font-size: 12px; color: var(--muted); text-align: center; }
 
 /* 场景直达 */
 .scene-grid { display: grid; gap: 10px; grid-template-columns: 1fr; }
 @media (min-width: 640px) { .scene-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (min-width: 960px) { .scene-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-.scene {
-  display: flex; align-items: center; gap: 12px;
-  background: var(--card); border: 1px solid var(--line); border-radius: 16px;
-  padding: 12px 14px; color: var(--fg); box-shadow: var(--shadow);
-  transition: transform .12s ease, border-color .12s ease;
-}
+.scene { display: flex; align-items: center; gap: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; color: var(--fg); box-shadow: var(--shadow); transition: transform .12s ease, border-color .12s ease; }
 .scene:hover { text-decoration: none; border-color: var(--accent); transform: translateY(-1px); }
 .scene .emoji { width: 36px; height: 36px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; font-size: 18px; border-radius: 11px; background: var(--wash); }
 .scene .copy { min-width: 0; }
@@ -127,22 +148,18 @@ a:hover { text-decoration: underline; }
 .cov-card h3 { margin: 0 0 8px; font-size: 15px; }
 .cov-card ul { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px; }
 .cov-card li { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--wash); color: var(--fg); border: 1px solid var(--line); }
-
-/* 凭据提示 */
-.cred {
-  margin-top: 12px; background: var(--card); border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line));
-  border-radius: 16px; padding: 14px 16px; font-size: 13px; color: var(--muted);
-}
-.cred code { padding: 1px 7px; border-radius: 7px; background: var(--wash); color: var(--fg); font: 600 12.5px ui-monospace, Menlo, Consolas, monospace; }
+.cred { margin-top: 12px; background: var(--card); border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: 16px; padding: 14px 16px; font-size: 13px; color: var(--muted); }
+.cred code { padding: 1px 7px; border-radius: 7px; background: var(--wash); color: var(--fg); font-size: 12.5px; font-weight: 600; }
 .cred strong { color: var(--fg); }
 
-/* 截图预览（滚动横条） */
-.shots { display: flex; gap: 12px; overflow-x: auto; padding: 4px 2px 14px; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; }
-.shots figure { margin: 0; flex: 0 0 auto; scroll-snap-align: start; }
-.shots img { display: block; height: 380px; width: auto; max-width: 78vw; object-fit: cover; border-radius: 16px; border: 1px solid var(--line); box-shadow: var(--shadow); background: var(--card); }
-.shots figcaption { margin-top: 6px; font-size: 12px; color: var(--muted); text-align: center; }
+/* 快速上手 & 文档 */
+.quick { display: grid; gap: 12px; grid-template-columns: 1fr; }
+@media (min-width: 760px) { .quick { grid-template-columns: 1fr 1fr; } }
+.docs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.docs a { display: inline-flex; align-items: center; gap: 6px; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 7px 14px; font-size: 13px; font-weight: 600; color: var(--fg); }
+.docs a:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
 
-footer { margin-top: 34px; padding: 22px 0 40px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+footer { margin-top: 36px; padding: 22px 0 40px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
 footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; justify-content: space-between; }
 .badge-live { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
 </style>
@@ -152,53 +169,134 @@ footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center
   <div class="wrap top-inner">
     <a class="brand" href="index.html">
       <img src="pwa/icon-192.png" alt="">
-      <span>远程控制</span><span class="beta">BETA</span>
+      <span class="full">Grok Build（Cursor）· Magpie Bridge</span><span class="short">Magpie Bridge</span><span class="beta">增强版</span>
     </a>
     <nav class="top-links">
-      <a class="hide-sm" href="#scenes">场景直达</a>
-      <a class="hide-sm" href="#coverage">功能全景</a>
+      <a class="hide-md" href="#features">核心能力</a>
+      <a class="hide-sm" href="#magpie">搭配 Magpie</a>
+      <a class="hide-md" href="#remote">远程控制亮点</a>
+      <a class="hide-sm" href="#quickstart">快速上手</a>
       <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced" target="_blank" rel="noopener">GitHub</a>
-      <a href="app.html?scene=running&amp;conversation=demo-nebula-running">立即体验 →</a>
+      <a class="cta" href="app.html?scene=running&amp;conversation=demo-nebula-running">体验演示 →</a>
     </nav>
   </div>
 </header>
 
 <main class="wrap">
   <section class="hero">
-    <span class="pill"><span class="badge-live"></span>在线演示 · 真实界面 · 虚构数据</span>
-    <h1>在手机上，<em>远程控制</em>你的<br>Grok Build（Cursor）会话</h1>
+    <span class="pill">开源 Magpie 插件 · 跨平台 · 当前版本 v0.3.78（引擎 0.2.75）</span>
+    <h1>无需 Grok Build（Cursor）账号或订阅<br><em>自由接入 Magpie 模型</em></h1>
     <p class="sub">
-      不用守在电脑前：手机扫码即可查看实时执行流、继续发消息、回答提问、批准工具授权、管理消息队列，
-      还能打开工作区看源代码控制、翻历史会话、用语音对话。本页是<strong>纯前端静态演示</strong>——
-      界面与真实远程控制页完全一致，数据全部虚构、不连接任何服务器。
+      <strong>Grok Build（Cursor）· Magpie Bridge（增强版）</strong>是一个 Magpie 插件：把 <strong>Magpie</strong> 里配置的模型与路由组接进
+      <strong>Grok Build（Cursor）</strong>的模型菜单，并在本机完成协议转译——Grok Build 以为自己在和官方后端对话，实际请求全部走 Magpie，
+      计费与路由都由 Magpie 负责。同时附带内置控制台、多任务子代理与虚拟账号切换，以及<strong>手机扫码远程控制会话</strong>。
     </p>
     <div class="ctas">
-      <a class="btn btn-primary" href="app.html?scene=running&amp;conversation=demo-nebula-running">立即体验（运行中会话）</a>
-      <a class="btn btn-ghost" href="app.html?scene=login">看登录遮罩（连接密钥 / 动态密码）</a>
+      <a class="btn btn-primary" href="app.html?scene=running&amp;conversation=demo-nebula-running">立即体验在线演示（远程控制）</a>
+      <a class="btn btn-ghost" href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced" target="_blank" rel="noopener">查看 GitHub 仓库</a>
+      <a class="btn btn-ghost" href="#quickstart">快速上手 ↓</a>
     </div>
-    <p class="note">建议用手机打开体验；桌面端宽屏可看到双栏布局。演示数据均为虚构，不包含任何真实用户信息。
+    <div class="tags">
+      <span class="tag">适配 Grok Build（Cursor）<strong>3.28.x ～ 3.36.4</strong></span>
+      <span class="tag">macOS · Windows · Linux <strong>全平台</strong></span>
+      <span class="tag">无需 Cursor BYOK · 无需 Rust</span>
+      <span class="tag">复用 Magpie 自带 Bun 运行时</span>
+    </div>
+    <p class="note">本页同时是在线演示入口：<strong>远程控制</strong>部分可不用安装直接体验（真实界面 + 虚构演示数据）。
       <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced" target="_blank" rel="noopener">查看项目 GitHub →</a>
     </p>
   </section>
 
-  <section class="section">
-    <h2>亮点能力</h2>
-    <p class="lead">以下每一项都可以在演示里真实点击体验（由浏览器内的模拟状态机驱动）。</p>
-    <div class="grid">
-      <div class="feature"><div class="ico">⚡</div><h3>实时执行流</h3><p>思考、正文、Read / Write / StrReplace / Shell / Grep / Task 子代理 / MySQL 工具卡全部还原，支持折叠展开、diff、全屏终端与文件查看。</p></div>
-      <div class="feature"><div class="ico">💬</div><h3>随时接手发消息</h3><p>在手机上继续对话：发送一条消息看它模拟跑完一轮（思考 → 读文件 → 改代码 → 跑测试 → 回复）。运行中再发会自动进消息队列。</p></div>
-      <div class="feature"><div class="ico">🛡️</div><h3>提问与工具授权</h3><p>AskQuestion 选择题面板、删除 / 命令执行的工具授权面板，都能像真实环境一样作答与允许 / 拒绝，并推进会话继续执行。</p></div>
-      <div class="feature"><div class="ico">🌿</div><h3>工作区与源代码控制</h3><p>顶栏进入工作区：未提交 / 已暂存分区、文件 diff、暂存 / 提交 / 推送、提交记录、分支切换、PR 与 CI 检查项、文件树与代码预览。</p></div>
-      <div class="feature"><div class="ico">🎙️</div><h3>语音输入与语音对话</h3><p>设置里可开关麦克风与语音对话按钮；Voice Chat 面板、29 种音色配置、语音记录回看，都在演示中保留。</p></div>
-      <div class="feature"><div class="ico">🗂️</div><h3>历史会话与子代理</h3><p>历史会话整页（分页 / 搜索）、项目组与钉住、会话长按改名、复制 / 分支、删除确认、子代理树与子代理会话页一应俱全。</p></div>
-      <div class="feature"><div class="ico">📱</div><h3>移动端优先</h3><p>侧栏抽屉、底部输入岛、下拉刷新、返回手势栈、双指缩放、长按与左滑操作；桌面宽屏自动切换双栏布局。</p></div>
-      <div class="feature"><div class="ico">🔐</div><h3>三种登录方式</h3><p>登录遮罩支持「连接密钥」「动态密码」「连接密钥 + 动态密码」与一次性恢复码；在演示里可以完整走一遍。</p></div>
-      <div class="feature"><div class="ico">🧩</div><h3>多模型与设置同步</h3><p>多模型 / 上下文 / 推理深度 / Fast 参数、主题（浅色 / 深色）、对话密度、字号与缩放、显示设置跨设备同步。</p></div>
+  <section class="section" id="intro">
+    <h2>它解决什么问题</h2>
+    <p class="lead">Grok Build（Cursor）的 Agent / Composer 默认只认自家订阅与官方后端；通过 Magpie 虽然可以接入多家模型提供商，但 Grok Build 客户端并不读 Magpie 的模型目录。</p>
+    <div class="prose">
+      <p>本桥接在两者之间加了一层<strong>本地协议转译</strong>：Grok Build 以为自己在和官方后端对话；实际请求被本机代理截获，转成 Magpie 网关的 OpenAI 兼容请求；模型的返回再被翻译回 Grok Build 的流式协议，渲染成正常的回复、工具调用与思考过程。</p>
+      <p>最终效果：在 Grok Build 里直接选择 <strong>Opus、Sonnet、Fable 或任意 Magpie 模型</strong>，计费与路由全部走 Magpie；同样的模型也可以用在 Cursor CLI（<code>cursor-agent</code>）与 Grok CLI（<code>grok</code>）中。</p>
+    </div>
+    <div class="notes" style="margin-top:16px">
+      <div class="note-card"><strong>不修改安装包</strong>不注入代码，不绕过登录；断开或卸载即恢复原代理设置。</div>
+      <div class="note-card"><strong>不复制密钥</strong>只使用 Magpie 的本地网关（<code>127.0.0.1:3425</code>）与 Agent Key，供应商 Key 由 Magpie 保存。</div>
+      <div class="note-card"><strong>不替代 Tab 补全</strong>补全仍走 Grok Build 原路径；官方模型可与 Magpie 模型共存（默认关闭）。</div>
     </div>
   </section>
 
-  <section class="section">
-    <h2>截图预览</h2>
+  <section class="section" id="how">
+    <h2>工作原理</h2>
+    <p class="lead">本地 MITM 代理 + Cursor Connect/protobuf 协议转译 + 本地 Agent 引擎，全部在本机完成，不经过任何第三方服务器。</p>
+    <figure class="img-card" style="margin:0">
+      <img src="assets/architecture.svg" alt="总体架构：Magpie → 后台监视器 → 原生桥接 → Grok Build">
+      <figcaption>总体架构：Magpie 写入连接信息 → 后台监视器每 15 秒同步模型目录并启停原生桥接 → 本地 TLS 代理转译协议 → Grok Build 正常对话</figcaption>
+    </figure>
+    <ol class="steps">
+      <li><strong>接管</strong> —— 后台监视器把 <code>http.proxy</code> 写入 Grok Build 的 <code>settings.json</code>，并在 <code>settings-journal.json</code> 记录原始值。</li>
+      <li><strong>MITM</strong> —— Grok Build 的 HTTPS 请求经 <code>127.0.0.1:58160</code> 到达桥接，用本机生成的 CA 终止 TLS。</li>
+      <li><strong>路由判定</strong> —— 模型目录 / Statsig / Composer 专属 RPC 本地生成；<code>BidiAppend</code> / <code>RunSSE</code> 走本地 Agent 引擎；其它非 AI 请求原样转发官方。</li>
+      <li><strong>转译</strong> —— 本地 Agent 引擎把 <code>AgentRunRequest</code> 编译成 OpenAI Chat Completions 请求，发往 Magpie 网关。</li>
+      <li><strong>回流</strong> —— Magpie 的流式响应翻译成 <code>AgentServerMessage</code>（文本增量、思考增量、工具调用）沿 <code>RunSSE</code> 流回 Grok Build。</li>
+      <li><strong>恢复</strong> —— 断开或退出时按 journal 还原代理设置；期间对 <code>settings.json</code> 的其他修改会被保留。</li>
+    </ol>
+  </section>
+
+  <section class="section" id="features">
+    <h2>核心能力</h2>
+    <p class="lead">模型、对话、工具循环、控制台、远程控制与跨平台接入，逐项能力与引入版本见文档 <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/capabilities.md" target="_blank" rel="noopener">docs/capabilities.md</a>。</p>
+    <div class="grid">
+      <div class="feature"><div class="ico">🧠</div><h3>模型与菜单</h3><p>Magpie 模型目录（每 15 秒同步）与路由组；模型显示名、顺序、菜单显示、请求格式与默认 Context / Effort / Fast 预设；官方模型与 Magpie 模型共存（默认关闭，Magpie 模型带 <code>MAGPIE</code> 角标）。</p></div>
+      <div class="feature"><div class="ico">💬</div><h3>对话与工具</h3><p>Agent / Composer 对话（流式文本、思考过程）与工具调用循环（读写文件、执行命令、MCP）；Multitask 后台子代理、Task 子代理继承推理强度 / Fast / 上下文档位。</p></div>
+      <div class="feature"><div class="ico">🖥️</div><h3>内置控制台</h3><p>启停与强制重置、分层自检与诊断包、日志归类与脱敏、数据库清理与自动保留、Grok Build 存储浏览与清理、模型管理与版本更新（本机 <code>127.0.0.1:3580</code>）。</p></div>
+      <div class="feature"><div class="ico">📱</div><h3>手机远程控制（Beta）</h3><p>独立执行服务 + 连接密钥 + 局域网 / Cloudflare 公网隧道；手机扫码查看实时执行流、发消息、停止、回答提问、管理会话与工作区，偏好跨设备同步。<a href="#remote">展开 ↓</a></p></div>
+      <div class="feature"><div class="ico">🧩</div><h3>多任务子代理与虚拟账号</h3><p>Multitask 并行后台子代理；虚拟账号免登录 / 真实账号一键切换，保留 Grok Build 原有 Tab 补全。</p></div>
+      <div class="feature"><div class="ico">🌍</div><h3>运行与平台</h3><p>默认 / 轻量（SQLite 不落盘）两种运行模式；macOS / Windows / Linux；Cursor CLI、Grok CLI、Orca、Agents Window、Remote-SSH 接入。</p></div>
+    </div>
+  </section>
+
+  <section class="section" id="magpie">
+    <h2>怎么搭配 Magpie 使用</h2>
+    <p class="lead">供应商 Key 与计费都留在 Magpie；本插件只负责把 Magpie 的本地网关与模型目录接进 Grok Build（Cursor）。</p>
+    <ol class="flow">
+      <li><strong>① 在 Magpie 添加供应商</strong><span>Magpie → 供应商，添加并测试 API Key；供应商 Key 由 Magpie 保存，本插件不会接触。</span></li>
+      <li><strong>② 在 Magpie → Agents 分配模型</strong><span>选择「Grok Build（Cursor）· Magpie Bridge」行，分配一个模型或路由组；Magpie 中当前选中的模型会排在 Grok Build 菜单首位。</span></li>
+      <li><strong>③ 安装插件</strong><span>Magpie → Plugins 添加固定版本地址（见下方命令）；首次安装或版本变化会自动初始化并启动后台，无需手动点「启动」。</span></li>
+      <li><strong>④ 连接模型</strong><span>重启 Grok Build 即可在模型菜单看到 Magpie 模型；也可以在控制台「连接模型」卡片直接从 Magpie 模型目录选择并连接（引擎已在运行，无需重启）。</span></li>
+      <li><strong>⑤ 在 Grok Build 中使用</strong><span>模型菜单选择带 <code>MAGPIE</code> 角标的模型（Opus、Sonnet、Fable 或任意已接入模型），对话、思考与工具调用全部正常；新增模型 15 秒内同步。</span></li>
+      <li><strong>⑥ 控制台与管理</strong><span>Magpie → Agents 行菜单「桥接控制台」或侧栏插件组打开 <code>http://127.0.0.1:3580</code>：启停、模型显示名/排序/隐藏、数据库清理、日志诊断、远程控制与版本更新。</span></li>
+    </ol>
+    <div class="codepipe"><span class="dim"># 在 Magpie → Plugins 添加固定版本地址</span>
+github:kingchen95272025/magpie-agent-cursor-bridge-enhanced<span class="hi">#v0.3.78</span>
+
+<span class="dim"># 命令行连接 / 断开（断开后 Grok Build 恢复原代理）</span>
+magpie cursor-bridge group/opus
+magpie cursor-bridge default</div>
+    <div class="notes">
+      <div class="note-card"><strong>路由与计费</strong>全部走 Magpie：请求由本机桥接转成 OpenAI 兼容格式发往 Magpie 网关 <code>127.0.0.1:3425/v1</code>，模型目录每 15 秒同步。</div>
+      <div class="note-card"><strong>模型管理</strong>控制台可改显示名、拖动排序、勾选隐藏、设置请求格式与默认 Context / Effort / Fast 预设；可开启「显示官方模型」与 Magpie 模型共存。</div>
+      <div class="note-card"><strong>前置条件</strong>macOS（Apple Silicon / Intel x64）、Windows 10/11 x64、Linux x64 / arm64；Magpie 中已配置至少一个可用模型；无需安装 Cursor BYOK 或 Rust。</div>
+    </div>
+    <figure class="img-card" style="margin-top:14px">
+      <img src="assets/console-overview.png" alt="桥接控制台总览（演示数据）" loading="lazy">
+      <figcaption>内置控制台（演示数据截图）：运行状态 / 连接与模型 / 版本与环境，可编辑参数、模型、远程控制、日志诊断等卡片</figcaption>
+    </figure>
+  </section>
+
+  <section class="section" id="remote">
+    <h2>亮点：手机远程控制（Beta）</h2>
+    <div class="hl-banner">
+      <span class="fire">📱</span>
+      <div><strong>在全部能力里，手机远程控制是最突出的亮点</strong><br><span>不用守在电脑前：手机扫码就能看实时执行流、继续发消息、回答提问、批准工具授权、管理队列，还能打开工作区做源代码控制、翻历史会话、用语音对话。</span></div>
+    </div>
+    <p class="lead">远程控制页是独立的本机服务（默认端口 <code>3590</code>），链接与二维码<strong>不含连接密钥</strong>，打开后在登录页输入密钥或动态密码即可。下面这部分可以<strong>直接在线体验</strong>——界面与真实版本一致，数据全部虚构。</p>
+
+    <div class="grid">
+      <div class="feature"><div class="ico">⚡</div><h3>实时执行流</h3><p>思考、正文、Read / Write / StrReplace / Shell / Grep / Task 子代理 / AskQuestion / TodoWrite / MySQL 工具卡全部还原，支持折叠展开、diff、全屏终端与文件查看。</p></div>
+      <div class="feature"><div class="ico">💬</div><h3>随时接手发消息</h3><p>在手机上继续对话：发送消息后模拟跑完一轮（思考 → 读文件 → 改代码 → 跑测试 → 回复）；运行中再发会自动进消息队列。</p></div>
+      <div class="feature"><div class="ico">🛡️</div><h3>提问与工具授权</h3><p>AskQuestion 选择题面板、删除 / 命令执行的工具授权面板，都能像真实环境一样作答与允许 / 拒绝，并推进会话继续执行。</p></div>
+      <div class="feature"><div class="ico">🌿</div><h3>工作区与源代码控制</h3><p>未提交 / 已暂存分区、文件 diff、暂存 / 提交 / 推送、提交记录、分支切换、PR 与 CI 检查项、文件树与代码预览；桌面宽屏自动双栏。</p></div>
+      <div class="feature"><div class="ico">🎙️</div><h3>语音输入与语音对话</h3><p>设置里可开关麦克风与语音对话按钮；Voice Chat 面板、29 种音色配置、语音记录回看。</p></div>
+      <div class="feature"><div class="ico">🔐</div><h3>三种登录方式</h3><p>连接密钥 / 动态密码（TOTP）/ 连接密钥 + 动态密码，一次性恢复码；公网支持 Cloudflare 快速隧道与固定域名。</p></div>
+    </div>
+
+    <h2 style="margin-top:26px">截图预览</h2>
     <p class="lead">以下截图直接截自本演示（界面与真实远程控制页一致）。</p>
     <div class="shots">
       <figure><img src="assets/shot-mobile-running.png" alt="移动端 · 运行中会话" loading="lazy"><figcaption>移动端 · 运行中会话</figcaption></figure>
@@ -208,10 +306,8 @@ footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center
       <figure><img src="assets/shot-desktop-workspace.png" alt="桌面端 · 工作区源代码控制" loading="lazy"><figcaption>桌面端 · 工作区源代码控制</figcaption></figure>
       <figure><img src="assets/shot-mobile-login.png" alt="移动端 · 登录遮罩" loading="lazy"><figcaption>移动端 · 登录遮罩</figcaption></figure>
     </div>
-  </section>
 
-  <section class="section" id="scenes">
-    <h2>场景直达</h2>
+    <h2 style="margin-top:10px" id="scenes">场景直达（在线体验）</h2>
     <p class="lead">每个入口对应一套完整的业务场景数据与状态；进入后可在页面顶部「在线演示」控制条里随时切换。</p>
     <div class="scene-grid">
       <a class="scene" href="app.html?scene=running&amp;conversation=demo-nebula-running"><span class="emoji">▶</span><span class="copy"><span class="name">运行中 · 实时执行</span><span class="desc">思考中、工具卡、待办清单、子代理、实时状态</span></span><span class="go">→</span></a>
@@ -237,10 +333,8 @@ footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center
       动态密码：任意 6 位数字（如 <code>123456</code>）·
       恢复码 <code>DEMO-2026</code>
     </div>
-  </section>
 
-  <section class="section" id="coverage">
-    <h2>功能全景（100% 覆盖）</h2>
+    <h2 style="margin-top:26px" id="coverage">演示功能全景（100% 覆盖）</h2>
     <p class="lead">演示复用了真实的远程控制页前端代码，只把后端请求替换成浏览器内的模拟层，因此下面是真实产品里的全部界面能力。</p>
     <div class="coverage">
       <div class="cov-card">
@@ -282,16 +376,37 @@ footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center
       </div>
     </div>
   </section>
+
+  <section class="section" id="quickstart">
+    <h2>快速上手</h2>
+    <p class="lead">三分钟装上并连接 Magpie 模型；完整初始化流程与平台差异见 <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/install.md" target="_blank" rel="noopener">docs/install.md</a>。</p>
+    <div class="quick">
+      <div class="card"><h3>1. 安装插件</h3><p>Magpie → Plugins 添加固定版本地址：</p><div class="codepipe" style="margin-top:8px">github:kingchen95272025/magpie-agent-cursor-bridge-enhanced<span class="hi">#v0.3.78</span></div><p style="margin-top:8px">安装或升级后自动初始化并启动后台；尚未配置模型时引擎以「等待模型」就绪运行，之后在 Magpie 添加供应商并连接模型会自动热同步。</p></div>
+      <div class="card"><h3>2. 连接模型</h3><p>在 <strong>Magpie → Agents</strong> 选择「Grok Build（Cursor）· Magpie Bridge」并分配模型或路由组，然后重启 Grok Build；也可以在控制台「连接模型」卡片直接从 Magpie 模型目录选择并连接（无需重启）。</p></div>
+      <div class="card"><h3>3. 打开控制台</h3><p>在 Magpie 的 Agents 行菜单选择「桥接控制台」（本机 <code>127.0.0.1:3580</code>），或直接访问该地址。控制台提供启停、强制重置、可编辑参数、模型管理、日志诊断、数据库清理、远程控制与版本更新。</p></div>
+      <div class="card"><h3>4. 手机远程控制（可选）</h3><p>控制台「远程控制」卡片 → 新增连接密钥 → 启动执行服务（默认端口 <code>3590</code>）→ 手机扫码打开链接，在登录页输入密钥或动态密码。公网访问可选快速隧道（免账号）或固定域名。</p></div>
+    </div>
+    <div class="docs">
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced#readme" target="_blank" rel="noopener">README 总览</a>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/remote-control.md" target="_blank" rel="noopener">远程控制使用文档</a>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/console.md" target="_blank" rel="noopener">控制台说明</a>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/install.md" target="_blank" rel="noopener">安装与平台差异</a>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/faq.md" target="_blank" rel="noopener">常见问题与排障</a>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/capabilities.md" target="_blank" rel="noopener">当前能力清单</a>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md" target="_blank" rel="noopener">版本变更记录</a>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/README.md" target="_blank" rel="noopener">全部文档</a>
+    </div>
+  </section>
 </main>
 
 <footer>
   <div class="wrap row">
-    <span>© <span id="year"></span> Grok Build（Cursor）· Magpie Bridge · 远程控制在线演示</span>
+    <span>© <span id="year"></span> Grok Build（Cursor）· Magpie Bridge（增强版）· 开源 Magpie 插件</span>
     <span>
       <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced" target="_blank" rel="noopener">项目 GitHub 仓库</a>
       ·
       <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/remote-control.md" target="_blank" rel="noopener">使用文档</a>
-      · 纯静态前端演示：所有数据均为虚构，不连接任何服务器；界面代码与真实远程控制页一致。
+      · 远程控制演示部分为纯静态前端：所有数据均为虚构，不连接任何服务器；界面代码与真实远程控制页一致。
     </span>
   </div>
 </footer>
