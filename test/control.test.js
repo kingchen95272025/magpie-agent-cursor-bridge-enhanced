@@ -564,7 +564,7 @@ test('control settings validate and are written to the bridge root', async (t) =
   assert.equal(badAutoReview.status, 400);
   assert.match(badAutoReview.body, /必须指定模型/);
 
-  const expected = {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'off', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 20, gatewayGraceSeconds: 90, logLimitMB: 6, logsMaxMB: 4, diagnosticsKeep: 20, diagnosticsMaxMB: 50, databaseSoftLimitMB: 4096, tracesRetentionDays: 14, sessionsRetentionDays: 30, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', executionNotifyEmail: 'off', executionNotifyEmailTo: '', executionNotifySmtpHost: '', executionNotifySmtpPort: 465, executionNotifySmtpUser: '', hostLabel: '', modelNames: {'group/opus': 'Opus 4.5'}, modelOrder: ['group/sonnet', 'group/opus'], modelHidden: ['group/sonnet'], modelEndpoints: {'group/opus': 'chat'}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}};
+  const expected = {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'off', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 20, gatewayGraceSeconds: 90, logLimitMB: 6, logsMaxMB: 4, diagnosticsKeep: 20, diagnosticsMaxMB: 50, databaseSoftLimitMB: 4096, tracesRetentionDays: 14, sessionsRetentionDays: 30, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', executionNotifyEmail: 'off', executionNotifyEmailTo: '', executionNotifySmtpHost: '', executionNotifySmtpPort: 465, executionNotifySmtpUser: '', hostLabel: '', modelNames: {'group/opus': 'Opus 4.5'}, modelOrder: ['group/sonnet', 'group/opus'], modelHidden: ['group/sonnet'], modelEndpoints: {'group/opus': 'chat'}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, aiAssist: {promptOptimize: '', commitMessage: ''}, remoteSsh: {hosts: [], port: 18672}};
   const good = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify(expected)});
   assert.equal(good.status, 200);
   assert.deepEqual(JSON.parse(good.body).settings, expected);
@@ -625,6 +625,33 @@ test('control settings validate and are written to the bridge root', async (t) =
     backup: {enabled: true, model: 'group/backup'},
     plainApprovalOnFailure: true
   });
+
+  // AI 辅助提示词：保存自定义提示词、拒绝超长文本，并把内置默认文本下发给控制台。
+  const aiAssist = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({aiAssist: {promptOptimize: 'custom optimize', commitMessage: 'custom commit'}})});
+  assert.equal(aiAssist.status, 200);
+  assert.deepEqual(JSON.parse(aiAssist.body).settings.aiAssist, {promptOptimize: 'custom optimize', commitMessage: 'custom commit'});
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).refreshSeconds, 25, 'unrelated settings survive an AI assist save');
+  const badAiAssist = await request(port, {method: 'POST', path: '/api/settings', headers, body: JSON.stringify({aiAssist: {promptOptimize: 'x'.repeat(16001)}})});
+  assert.equal(badAiAssist.status, 400);
+  assert.match(badAiAssist.body, /优化提示词不能超过/);
+  const savedAiAssist = JSON.parse((await request(port, {path: '/api/settings', headers})).body);
+  assert.deepEqual(savedAiAssist.settings.aiAssist, {promptOptimize: 'custom optimize', commitMessage: 'custom commit'});
+  assert.match(savedAiAssist.promptDefaults.promptOptimize, /You are a prompt optimizer/);
+  assert.match(savedAiAssist.promptDefaults.commitMessage, /Conventional Commits/);
+  const overview = JSON.parse((await request(port, {path: '/api/status', headers})).body);
+  assert.match(overview.overview.settings.promptDefaults.promptOptimize, /You are a prompt optimizer/);
+  assert.match(overview.overview.settings.promptDefaults.commitMessage, /Conventional Commits/);
+});
+
+test('console includes the AI assist prompts card and hooks', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/ui.html'), 'utf8');
+  const ui = fs.readFileSync(path.join(repoRoot, 'control/ui.js'), 'utf8');
+  for (const id of ['aiAssistCard', 'aiAssistPromptOptimize', 'aiAssistCommitMessage', 'aiAssistReset', 'saveAiAssist']) {
+    assert.match(html, new RegExp(`id="${id}"`), `AI assist element: ${id}`);
+  }
+  assert.match(ui, /function fillAiAssist\(/);
+  assert.match(ui, /function saveAiAssistSettings\(/);
+  assert.match(ui, /promptDefaults/);
 });
 
 test('remote ssh endpoints list hosts, save intent and request resync', async (t) => {

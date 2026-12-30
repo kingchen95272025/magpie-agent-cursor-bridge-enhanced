@@ -5250,3 +5250,246 @@ test('source control view follows the Orca mobile screen: header menu, sections 
   assert.equal(js.includes('setWsNotice'), false);
   assert.equal(js.includes('renderWsNotice'), false);
 });
+
+test('execution AI assist routes use custom prompts and the staged diff', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ws-ai-'));
+  t.after(() => fs.rmSync(repoRoot, {recursive: true, force: true}));
+  const repo = path.join(repoRoot, 'repo');
+  initWorkspaceGitRepo(repo);
+  fs.writeFileSync(path.join(repo, 'base.txt'), 'base\nchanged\n');
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-ws', NULL, ${T(800000)});
+INSERT INTO messages VALUES ('conv-ws', 'ws-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${repo}\n</user_info>`))}, NULL, ${T(799900)});
+`);
+  fs.writeFileSync(path.join(layout.root, 'bridge-settings.json'), JSON.stringify({
+    aiAssist: {promptOptimize: 'custom optimize prompt', commitMessage: 'custom commit prompt'}
+  }));
+  const calls = [];
+  const ai = {
+    async optimizePrompt({prompt, instructions, context}) {
+      calls.push({kind: 'optimize', prompt, instructions, context});
+      return `优化后：${prompt.trim()}`;
+    },
+    async generateCommitMessage({diff, instructions}) {
+      calls.push({kind: 'commit', diff, instructions});
+      if (!String(diff || '').trim()) {
+        const error = new Error('没有可提交的已暂存更改');
+        error.code = 'nothing_staged';
+        error.statusCode = 409;
+        throw error;
+      }
+      return 'feat: 支持提交信息生成';
+    }
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, ai});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const json = async (pathname, opts = {}) => {
+    const response = await request(port, {path: pathname, headers: {...headers, ...(opts.headers || {})}, method: opts.method || 'GET', body: opts.body});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+
+  // The /api/* guard (token + content type) still applies to the new routes.
+  assert.equal((await request(port, {method: 'POST', path: '/api/execution/prompt/optimize', headers: {'content-type': 'application/json'}, body: '{}'})).status, 403);
+  const skipType = await request(port, {method: 'POST', path: '/api/execution/prompt/optimize', headers: {[TOKEN_HEADER_NAME]: token}, body: JSON.stringify({prompt: 'x'})});
+  assert.equal(skipType.status, 415);
+
+  const empty = await json('/api/execution/prompt/optimize', {method: 'POST', body: JSON.stringify({prompt: '   '})});
+  assert.equal(empty.status, 400);
+  assert.equal(empty.data.code, 'invalid_request');
+
+  const optimized = await json('/api/execution/prompt/optimize', {method: 'POST', body: JSON.stringify({prompt: '修复登录'})});
+  assert.equal(optimized.status, 200);
+  assert.equal(optimized.data.ok, true);
+  assert.equal(optimized.data.prompt, '优化后：修复登录');
+  assert.deepEqual(calls.at(-1), {kind: 'optimize', prompt: '修复登录', instructions: 'custom optimize prompt', context: ''});
+
+  // Empty custom prompts are passed through as '' so lib/ai-assist applies defaults.
+  // (checked after the commit-message case so the custom commit prompt stays visible)
+
+  // commit-message: nothing staged yet → falls back to all uncommitted changes.
+  const unstaged = await json('/api/execution/git/commit-message', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws'})});
+  assert.equal(unstaged.status, 200);
+  assert.equal(unstaged.data.message, 'feat: 支持提交信息生成');
+  assert.equal(calls.at(-1).kind, 'commit');
+  assert.equal(calls.at(-1).instructions, 'custom commit prompt');
+  assert.match(calls.at(-1).diff, /diff --git a\/base\.txt b\/base\.txt/);
+  assert.match(calls.at(-1).diff, /\+changed/);
+
+  // Untracked files are listed in the fallback input too.
+  fs.writeFileSync(path.join(repo, 'new-file.txt'), 'hello world\n');
+  const withUntracked = await json('/api/execution/git/commit-message', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws'})});
+  assert.equal(withUntracked.status, 200);
+  assert.match(calls.at(-1).diff, /new file: new-file\.txt/);
+  assert.match(calls.at(-1).diff, /--- new file: new-file\.txt\n\+hello world/);
+
+  // Staging switches the input to the staged diff only (untracked file excluded).
+  await json('/api/execution/git/stage', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', paths: ['base.txt']})});
+  const generated = await json('/api/execution/git/commit-message', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws'})});
+  assert.equal(generated.status, 200);
+  assert.equal(generated.data.ok, true);
+  assert.equal(generated.data.message, 'feat: 支持提交信息生成');
+  const last = calls.at(-1);
+  assert.equal(last.kind, 'commit');
+  assert.equal(last.instructions, 'custom commit prompt');
+  assert.match(last.diff, /diff --git a\/base\.txt b\/base\.txt/);
+  assert.match(last.diff, /\+changed/);
+  assert.doesNotMatch(last.diff, /new-file\.txt/);
+
+  // No changes at all → 409 nothing_staged with a status snapshot.
+  const committed = await json('/api/execution/git/commit', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws', message: 'feat: 提交测试'})});
+  assert.equal(committed.status, 200);
+  fs.rmSync(path.join(repo, 'new-file.txt'));
+  const nothing = await json('/api/execution/git/commit-message', {method: 'POST', body: JSON.stringify({conversation: 'conv-ws'})});
+  assert.equal(nothing.status, 409);
+  assert.equal(nothing.data.code, 'nothing_staged');
+  assert.ok(nothing.data.status);
+  assert.equal(calls.at(-1).kind, 'commit');
+  assert.equal(calls.at(-1).diff, '');
+
+  const badId = await json('/api/execution/git/commit-message', {method: 'POST', body: JSON.stringify({conversation: 'bad id'})});
+  assert.equal(badId.status, 400);
+  assert.equal(badId.data.code, 'invalid_request');
+
+  // A conversation id makes the optimizer read workspace state, global User
+  // Rules and project Cursor Rules before rewriting the draft.
+  fs.mkdirSync(path.join(layout.home, '.claude'), {recursive: true});
+  fs.writeFileSync(path.join(layout.home, '.claude', 'CLAUDE.md'), 'GLOBAL_TEST_MARKER 输出使用简体中文\n');
+  fs.mkdirSync(path.join(repo, '.cursor', 'rules'), {recursive: true});
+  fs.writeFileSync(path.join(repo, 'AGENTS.md'), '# Demo\nDEMO_AGENTS_MARKER 使用 Laravel 分层\n');
+  fs.writeFileSync(path.join(repo, '.cursor', 'rules', 'demo-conventions.mdc'), '---\ndescription: Demo 演示规范\nalwaysApply: true\n---\n# Demo 规范\nDEMO_RULE_BODY 必须使用简体中文\n');
+  const withContext = await json('/api/execution/prompt/optimize', {method: 'POST', body: JSON.stringify({prompt: '修复登录', conversation: 'conv-ws'})});
+  assert.equal(withContext.status, 200);
+  const contextual = calls.at(-1);
+  assert.equal(contextual.kind, 'optimize');
+  assert.equal(contextual.prompt, '修复登录');
+  assert.equal(contextual.instructions, 'custom optimize prompt');
+  assert.match(contextual.context, /## Workspace status/);
+  assert.match(contextual.context, /branch main/);
+  assert.match(contextual.context, /AGENTS\.md/);
+  assert.match(contextual.context, /feat: 提交测试/);
+  assert.match(contextual.context, /## Global User Rules/);
+  assert.match(contextual.context, /GLOBAL_TEST_MARKER/);
+  assert.match(contextual.context, /## Project instructions/);
+  assert.match(contextual.context, /DEMO_AGENTS_MARKER/);
+  assert.match(contextual.context, /## Project rules index/);
+  assert.match(contextual.context, /\.cursor\/rules\/demo-conventions\.mdc/);
+  assert.match(contextual.context, /DEMO_RULE_BODY/);
+
+  fs.writeFileSync(path.join(layout.root, 'bridge-settings.json'), JSON.stringify({}));
+  const defaulted = await json('/api/execution/prompt/optimize', {method: 'POST', body: JSON.stringify({prompt: 'x'})});
+  assert.equal(defaulted.status, 200);
+  assert.equal(calls.at(-1).instructions, '');
+});
+
+test('execution AI assist routes have their own rate-limit bucket', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const ai = {
+    async optimizePrompt({prompt}) { return prompt; },
+    async generateCommitMessage() { return 'feat: x'; }
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, ai,
+    workspaceRateLimits: {read: 100, write: 100, ai: 2}
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const post = (body) => request(port, {method: 'POST', path: '/api/execution/prompt/optimize', headers, body: JSON.stringify(body)});
+  assert.equal((await post({prompt: 'a'})).status, 200);
+  assert.equal((await post({prompt: 'b'})).status, 200);
+  const limited = await post({prompt: 'c'});
+  assert.equal(limited.status, 429);
+  assert.equal(JSON.parse(limited.body).code, 'rate_limited');
+});
+
+test('remote page wires the prompt optimizer and commit message generator controls', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
+  for (const id of ['composerOptimize', 'composerOptimizeUndo', 'composerFullscreenOptimize', 'composerFullscreenOptimizeUndo', 'commitFullscreenOptimize', 'commitFullscreenOptimizeUndo']) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html element: ${id}`);
+  }
+  assert.match(js, /api\/execution\/prompt\/optimize/);
+  assert.match(js, /function promptOptimizeRequestBody\(/);
+  assert.match(js, /body\.conversation = id/);
+  assert.match(js, /api\/execution\/git\/commit-message/);
+  assert.match(js, /function promptOptimizeRun\(/);
+  assert.match(js, /function promptOptimizeUndo\(/);
+  assert.match(js, /function wsCommitOptimizeRun\(/);
+  assert.match(js, /function wsCommitOptimizeUndo\(/);
+  assert.match(js, /name === 'undo'/);
+  assert.match(js, /wsCommitOptimize/);
+  assert.match(js, /is-loading/);
+  assert.match(css, /\.cx-optimize-btn \{/);
+  assert.match(css, /\.cx-fullscreen-optimize-btn \{/);
+  assert.match(css, /\.cx-sc-composer-optimize \{/);
+  assert.match(css, /\.cx-sc-composer-optimize\.is-loading::after/);
+});
+
+test('workspace routes resolve fork previews and Agent Host sessions without a bridge.db workspace row', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ws-fork-'));
+  t.after(() => fs.rmSync(repoRoot, {recursive: true, force: true}));
+  const repo = path.join(repoRoot, 'repo');
+  initWorkspaceGitRepo(repo);
+  fs.writeFileSync(path.join(repo, 'base.txt'), 'base\nchanged\n');
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('parent-ws', NULL, ${T(1000)});
+INSERT INTO messages VALUES ('parent-ws', 'p-0', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${repo}\n</user_info>`))}, NULL, ${T(0)});
+`);
+  // A fork preview newer than the DB session: it is listed in the overview
+  // (execution-forks.json) but has no bridge.db conversation/messages yet.
+  fs.writeFileSync(path.join(layout.root, 'execution-forks.json'), JSON.stringify({version: 1, forks: [{
+    forkId: 'fork-preview-1', parentId: 'parent-ws', throughTurnId: '', title: '测试(copy)', workspace: repo, createdAt: Date.now()
+  }]}));
+  const control = {
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    sessionState: async ({sessionId}) => (sessionId === 'agent-pending-1'
+      ? {found: true, sessionId, runningTurnId: '', title: '', requestedModel: null, forkedFromSessionId: '', workspace: repo}
+      : {found: false, sessionId, runningTurnId: '', title: '', requestedModel: null, forkedFromSessionId: '', workspace: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, agentHost: control});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const json = async (pathname) => {
+    const response = await request(port, {path: pathname, headers});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+
+  // The overview lists the fork preview under the workspace; picking it for
+  // the home workspace panel used to fail with 404 未找到会话工作区.
+  const overview = await json('/api/execution/overview');
+  const project = overview.data.projects.find((item) => item.path === repo || item.key === repo);
+  assert.ok(project, 'project for the repo is listed');
+  assert.ok(project.sessions.some((item) => item.id === 'fork-preview-1' && item.status === 'forked'));
+
+  const forkStatus = await json('/api/execution/git/status?conversation=fork-preview-1');
+  assert.equal(forkStatus.status, 200);
+  assert.equal(forkStatus.data.workspace, fs.realpathSync(repo));
+  assert.equal(forkStatus.data.files.unstaged.some((item) => item.path === 'base.txt'), true);
+  const forkTree = await json('/api/execution/workspace/tree?conversation=fork-preview-1');
+  assert.equal(forkTree.status, 200);
+  assert.equal(forkTree.data.entries.some((item) => item.name === 'base.txt'), true);
+  const forkFile = await json('/api/execution/file?conversation=fork-preview-1&path=base.txt');
+  assert.equal(forkFile.status, 200);
+  assert.equal(forkFile.data.text, 'base\nchanged\n');
+  const forkFiles = await json('/api/execution/workspace-files?conversation=fork-preview-1&q=base');
+  assert.equal(forkFiles.status, 200);
+  assert.ok(forkFiles.data.items.some((item) => item.path === 'base.txt'));
+
+  // A conversation known only to the Agent Host daemon (pending first message)
+  // resolves through control.sessionState.
+  const pendingStatus = await json('/api/execution/git/status?conversation=agent-pending-1');
+  assert.equal(pendingStatus.status, 200);
+  assert.equal(pendingStatus.data.workspace, fs.realpathSync(repo));
+
+  // Unknown ids still return the original 404.
+  const unknown = await json('/api/execution/git/status?conversation=unknown-session');
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.data.code, 'workspace_not_found');
+});

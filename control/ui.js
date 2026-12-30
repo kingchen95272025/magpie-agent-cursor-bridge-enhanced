@@ -100,6 +100,11 @@ Rules:
 - Prefer a few high-confidence findings over many weak ones.
 - Use an empty issues array when you find nothing. Do not wrap the JSON in markdown fences.`;
   const AGENT_REVIEW_INSTRUCTIONS_LIMIT = 16000;
+  // Remote control AI helper prompts (优化提示词 / 生成提交信息). The built-in
+  // defaults are supplied by the control server (`settings.promptDefaults`) so
+  // this file never duplicates them; an empty saved value means "use default".
+  const AI_ASSIST_INSTRUCTIONS_LIMIT = 16000;
+  let aiAssistPromptDefaults = null;
 
   // Two different locks: `busy` is this page's own request, `serverBusy` is
   // the control server's exclusive job. The server lock is authoritative and
@@ -861,6 +866,7 @@ Rules:
     );
 
     const savedSettings = overview.settings?.values;
+    aiAssistPromptDefaultsFrom(overview.settings);
     if (!settingsFilled && savedSettings) {
       fillSettings(savedSettings);
       settingsFilled = true;
@@ -885,6 +891,7 @@ Rules:
     if (values?.showOfficialModels !== undefined) $('showOfficialModels').value = values.showOfficialModels ? 'on' : 'off';
     fillAgentReview(values?.agentReview);
     fillAutoReview(values?.autoReview);
+    fillAiAssist(values?.aiAssist);
     for (const key of ['refreshSeconds', 'gatewayGraceSeconds', 'logLimitMB', 'logsMaxMB', 'diagnosticsKeep', 'diagnosticsMaxMB', 'databaseSoftLimitMB', 'tracesRetentionDays', 'sessionsRetentionDays']) {
       if (values?.[key] !== undefined) $(key).value = values[key];
     }
@@ -2282,6 +2289,98 @@ Rules:
     } catch (error) {
       if (hint) hint.textContent = `保存失败：${error.message}`;
     }
+  }
+
+  function aiAssistPromptDefaultsFrom(source) {
+    const value = source?.promptDefaults;
+    if (value && typeof value.promptOptimize === 'string' && typeof value.commitMessage === 'string') {
+      aiAssistPromptDefaults = {promptOptimize: value.promptOptimize, commitMessage: value.commitMessage};
+    }
+    return aiAssistPromptDefaults;
+  }
+
+  function aiAssistBoxCustom(boxId, key) {
+    const box = $(boxId);
+    const defaults = aiAssistPromptDefaults || {};
+    if (!box) return false;
+    const text = box.value.trim();
+    return Boolean(text) && text !== String(defaults[key] || '').trim();
+  }
+
+  function updateAiAssistHints() {
+    const defaults = aiAssistPromptDefaults || {};
+    for (const [boxId, hintId, key] of [
+      ['aiAssistPromptOptimize', 'aiAssistPromptOptimizeHint', 'promptOptimize'],
+      ['aiAssistCommitMessage', 'aiAssistCommitMessageHint', 'commitMessage']
+    ]) {
+      const box = $(boxId);
+      const hint = $(hintId);
+      if (!box || !hint) continue;
+      const text = box.value.trim();
+      if (!text) hint.textContent = '已清空：保存后使用默认提示词';
+      else if (text !== String(defaults[key] || '').trim()) hint.textContent = '已自定义提示词（保存后生效）';
+      else hint.textContent = '当前使用默认提示词';
+    }
+    const state = $('aiAssistState');
+    if (state) {
+      const custom = aiAssistBoxCustom('aiAssistPromptOptimize', 'promptOptimize')
+        || aiAssistBoxCustom('aiAssistCommitMessage', 'commitMessage');
+      state.textContent = `${custom ? '已自定义提示词' : '默认提示词'} · 展开编辑`;
+    }
+  }
+
+  function fillAiAssist(value) {
+    const defaults = aiAssistPromptDefaults || {};
+    const custom = (key) => (typeof value?.[key] === 'string' && value[key].trim() ? value[key] : '');
+    const optBox = $('aiAssistPromptOptimize');
+    const commitBox = $('aiAssistCommitMessage');
+    if (optBox) optBox.value = custom('promptOptimize') || defaults.promptOptimize || '';
+    if (commitBox) commitBox.value = custom('commitMessage') || defaults.commitMessage || '';
+    updateAiAssistHints();
+  }
+
+  function resetAiAssistInstructions() {
+    const defaults = aiAssistPromptDefaults || {};
+    const optBox = $('aiAssistPromptOptimize');
+    const commitBox = $('aiAssistCommitMessage');
+    if (optBox) optBox.value = defaults.promptOptimize || '';
+    if (commitBox) commitBox.value = defaults.commitMessage || '';
+    updateAiAssistHints();
+  }
+
+  async function saveAiAssistSettings() {
+    const hint = $('aiAssistHint');
+    const optBox = $('aiAssistPromptOptimize');
+    const commitBox = $('aiAssistCommitMessage');
+    if (!optBox || !commitBox) return;
+    if (optBox.value.length > AI_ASSIST_INSTRUCTIONS_LIMIT || commitBox.value.length > AI_ASSIST_INSTRUCTIONS_LIMIT) {
+      if (hint) hint.textContent = `提示词不能超过 ${AI_ASSIST_INSTRUCTIONS_LIMIT} 个字符`;
+      return;
+    }
+    const defaults = aiAssistPromptDefaults || {};
+    const promptOptimize = optBox.value.trim() === String(defaults.promptOptimize || '').trim() ? '' : optBox.value;
+    const commitMessage = commitBox.value.trim() === String(defaults.commitMessage || '').trim() ? '' : commitBox.value;
+    try {
+      await api('/api/settings', {method: 'POST', body: {aiAssist: {promptOptimize, commitMessage}}});
+      updateAiAssistHints();
+      if (hint) {
+        hint.textContent = promptOptimize || commitMessage
+          ? '已保存自定义提示词，下一次点击生效'
+          : '已恢复默认提示词，下一次点击生效';
+      }
+      loadStatus({quiet: true});
+    } catch (error) {
+      if (hint) hint.textContent = `保存失败：${error.message}`;
+    }
+  }
+
+  async function loadAiAssistDefaults() {
+    if (aiAssistPromptDefaults) return aiAssistPromptDefaults;
+    try {
+      const data = await api('/api/settings');
+      aiAssistPromptDefaultsFrom(data);
+    } catch { /* keep the card usable even if the settings call fails */ }
+    return aiAssistPromptDefaults;
   }
 
   async function ensureAgentModels() {
@@ -5876,6 +5975,18 @@ Rules:
     $('agentReviewInstructionsReset')?.addEventListener('click', resetAgentReviewInstructions);
     $('agentReviewInstructions')?.addEventListener('input', updateAgentReviewInstructionsHint);
     $('saveAgentReview')?.addEventListener('click', saveAgentReviewSettings);
+    $('aiAssistPromptOptimize')?.addEventListener('input', updateAiAssistHints);
+    $('aiAssistCommitMessage')?.addEventListener('input', updateAiAssistHints);
+    $('aiAssistReset')?.addEventListener('click', resetAiAssistInstructions);
+    $('saveAiAssist')?.addEventListener('click', saveAiAssistSettings);
+    $('aiAssistCard')?.addEventListener('toggle', () => {
+      if ($('aiAssistCard')?.open && !aiAssistPromptDefaults) {
+        void loadAiAssistDefaults().then((defaults) => {
+          if (!defaults || !lastOverview?.settings?.values) return;
+          fillAiAssist(lastOverview.settings.values.aiAssist);
+        });
+      }
+    });
     $('autoReviewMode')?.addEventListener('change', syncAutoReviewControls);
     $('autoReviewBackupEnabled')?.addEventListener('change', syncAutoReviewControls);
     $('saveAutoReview')?.addEventListener('click', saveAutoReviewSettings);

@@ -208,6 +208,79 @@ test('diff: binary files and bounded truncation of large blobs', {skip: SKIP}, a
   await svc.unstage(repo, {paths: ['big.txt']});
 });
 
+test('stagedDiff returns the staged patch, scopes to the workspace and truncates', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  writeFile(path.join(repo, 'base.txt'), 'base\nchanged\n');
+  assert.equal(await svc.stagedDiff(repo), '', 'unstaged changes are not part of the staged diff');
+  await svc.stage(repo, {paths: ['base.txt']});
+  const diff = await svc.stagedDiff(repo);
+  assert.match(diff, /diff --git a\/base\.txt b\/base\.txt/);
+  assert.match(diff, /\+changed/);
+  const clipped = await svc.stagedDiff(repo, {maxChars: 20});
+  assert.ok(clipped.startsWith(diff.slice(0, 20)));
+  assert.ok(clipped.endsWith('\n\n... (diff truncated)'));
+
+  // Subdirectory workspaces only see staged files inside their prefix.
+  const root = tempDir(t);
+  const subRepo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(subRepo, 'sub', 'a.txt'), 'a\n');
+  writeFile(path.join(subRepo, 'other.txt'), 'other\n');
+  commitAll(subRepo, 'base');
+  writeFile(path.join(subRepo, 'sub', 'a.txt'), 'a2\n');
+  writeFile(path.join(subRepo, 'other.txt'), 'other2\n');
+  gitIn(subRepo, ['add', 'sub/a.txt', 'other.txt']);
+  const subDiff = await svc.stagedDiff(path.join(subRepo, 'sub'));
+  assert.match(subDiff, /sub\/a\.txt/);
+  assert.doesNotMatch(subDiff, /other\.txt/);
+
+  // Unborn repositories have no HEAD; the first staged file still diffs.
+  const unborn = initRepo(path.join(root, 'unborn'));
+  writeFile(path.join(unborn, 'first.txt'), 'hello\n');
+  gitIn(unborn, ['add', 'first.txt']);
+  const firstDiff = await svc.stagedDiff(unborn);
+  assert.match(firstDiff, /new file mode/);
+  assert.match(firstDiff, /\+hello/);
+});
+
+test('changesDiff covers unstaged tracked changes, untracked files and previews', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  assert.equal(await svc.changesDiff(repo), '');
+  writeFile(path.join(repo, 'base.txt'), 'base\nchanged\n');
+  writeFile(path.join(repo, 'fresh.txt'), 'hello world\n');
+  writeFile(path.join(repo, '.gitignore'), '*.log\n');
+  writeFile(path.join(repo, 'ignored.log'), 'ignored\n');
+  const diff = await svc.changesDiff(repo);
+  assert.match(diff, /diff --git a\/base\.txt b\/base\.txt/);
+  assert.match(diff, /\+changed/);
+  assert.match(diff, /Untracked files:/);
+  assert.match(diff, /new file: fresh\.txt/);
+  assert.match(diff, /new file: \.gitignore/);
+  assert.doesNotMatch(diff, /ignored\.log/);
+  assert.match(diff, /--- new file: fresh\.txt\n\+hello world/);
+  const clipped = await svc.changesDiff(repo, {maxChars: 30});
+  assert.ok(clipped.endsWith('\n\n... (diff truncated)'));
+
+  // Subdirectory workspaces only include their own changes.
+  const root = tempDir(t);
+  const subRepo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(subRepo, 'sub', 'a.txt'), 'a\n');
+  writeFile(path.join(subRepo, 'other.txt'), 'other\n');
+  commitAll(subRepo, 'base');
+  writeFile(path.join(subRepo, 'sub', 'a.txt'), 'a2\n');
+  writeFile(path.join(subRepo, 'other.txt'), 'other2\n');
+  const subDiff = await svc.changesDiff(path.join(subRepo, 'sub'));
+  assert.match(subDiff, /sub\/a\.txt/);
+  assert.doesNotMatch(subDiff, /other\.txt/);
+
+  // Unborn repositories have no HEAD; untracked files still show up.
+  const unborn = initRepo(path.join(root, 'unborn'));
+  writeFile(path.join(unborn, 'first.txt'), 'hello\n');
+  const firstDiff = await svc.changesDiff(unborn);
+  assert.match(firstDiff, /new file: first\.txt/);
+});
+
 test('stage/unstage accept bracketed filenames like Next.js [id] routes', {skip: SKIP}, async (t) => {
   const {repo} = makeRepo(t);
   const svc = makeSvc();

@@ -21,6 +21,15 @@ export const GIT_REPO_CACHE_MS = 30000;
 export const GIT_PR_CACHE_MS = 60000;
 export const GIT_PR_FRESH_MIN_MS = 10000;
 export const GIT_DIFF_MAX_BYTES = 128 * 1024;
+// Upper bound for the staged diff read before commit-message generation. The
+// text is clipped to 8,000 characters afterwards, so a bounded read is enough.
+export const GIT_STAGED_DIFF_MAX_BYTES = 256 * 1024;
+// Bounds for the fallback commit-message input when nothing is staged yet:
+// list untracked paths and preview a few small text files.
+const GIT_UNTRACKED_LIST_LIMIT = 200;
+const GIT_UNTRACKED_SNIPPET_FILES = 6;
+const GIT_UNTRACKED_SNIPPET_LINES = 12;
+const GIT_UNTRACKED_SNIPPET_BYTES = 64 * 1024;
 export const GIT_LOCAL_TIMEOUT_MS = 8000;
 export const GIT_COMMIT_TIMEOUT_MS = 15000;
 export const GIT_NETWORK_TIMEOUT_MS = 45000;
@@ -1000,6 +1009,72 @@ export function createGitService({
     };
   }
 
+  // Whole staged diff text for the commit-message generator. Scoped to the
+  // workspace prefix (same in-scope rule as commit()) and clipped to maxChars
+  // with an Alma-style truncation marker. Empty when nothing is staged.
+  async function stagedDiff(workspace, {maxChars = 8000} = {}) {
+    const repo = await resolveRepo(workspace);
+    const args = ['diff', '--cached', '--no-color', '--no-ext-diff', '--no-textconv'];
+    if (repo.prefix) args.push('--', repo.prefix);
+    const res = await gitExec(repo.repoRoot, args, {timeout: 15000, maxBuffer: GIT_STAGED_DIFF_MAX_BYTES});
+    if (res.code !== 0 && res.failure !== 'max_buffer') throw mapGitFailure(args, res);
+    const text = String(res.stdout || '').trim();
+    if (!text) return '';
+    const cap = Math.max(1, Math.floor(Number(maxChars)) || 8000);
+    return text.length > cap ? `${text.slice(0, cap)}\n\n... (diff truncated)` : text;
+  }
+
+  // Fallback commit-message input when nothing is staged yet: tracked changes
+  // against HEAD plus the untracked file list and a few content previews. The
+  // workspace prefix scopes every command, matching stagedDiff/commit().
+  async function changesDiff(workspace, {maxChars = 8000} = {}) {
+    const repo = await resolveRepo(workspace);
+    const scope = repo.prefix ? ['--', repo.prefix] : [];
+    const diffArgs = ['diff', '--no-color', '--no-ext-diff', '--no-textconv'];
+    const head = await gitExec(repo.repoRoot, ['rev-parse', '--verify', 'HEAD'], {timeout: 5000});
+    let tracked = '';
+    if (head.code === 0) {
+      const res = await gitExec(repo.repoRoot, [...diffArgs, 'HEAD', ...scope], {timeout: 15000, maxBuffer: GIT_STAGED_DIFF_MAX_BYTES});
+      if (res.code !== 0 && res.failure !== 'max_buffer') throw mapGitFailure([...diffArgs, 'HEAD'], res);
+      tracked = String(res.stdout || '').trim();
+    } else {
+      // Unborn repository: no HEAD yet — combine the index and worktree diffs.
+      const [cached, worktree] = await Promise.all([
+        gitExec(repo.repoRoot, [...diffArgs, '--cached', ...scope], {timeout: 12000, maxBuffer: GIT_STAGED_DIFF_MAX_BYTES}),
+        gitExec(repo.repoRoot, [...diffArgs, ...scope], {timeout: 12000, maxBuffer: GIT_STAGED_DIFF_MAX_BYTES})
+      ]);
+      tracked = [String(cached.stdout || '').trim(), String(worktree.stdout || '').trim()].filter(Boolean).join('\n');
+    }
+    const ls = await gitExec(repo.repoRoot, ['ls-files', '--others', '--exclude-standard', '-z', ...scope], {timeout: 10000, maxBuffer: GIT_STAGED_DIFF_MAX_BYTES});
+    const files = String(ls.stdout || '').split('\0').filter(Boolean).sort();
+    const parts = [];
+    if (tracked) parts.push(tracked);
+    if (files.length) {
+      const listed = files.slice(0, GIT_UNTRACKED_LIST_LIMIT).map((rel) => `new file: ${rel}`);
+      if (files.length > listed.length) listed.push(`... (${files.length - listed.length} more new files)`);
+      parts.push(`Untracked files:\n${listed.join('\n')}`);
+      const snippets = [];
+      for (const rel of files.slice(0, GIT_UNTRACKED_SNIPPET_FILES)) {
+        try {
+          const full = path.resolve(repo.repoRoot, rel);
+          if (!(full === repo.repoRoot || full.startsWith(repo.repoRoot + path.sep))) continue;
+          const stat = await fs.promises.stat(full);
+          if (!stat.isFile() || stat.size > GIT_UNTRACKED_SNIPPET_BYTES) continue;
+          const buf = await fs.promises.readFile(full);
+          if (buf.subarray(0, Math.min(buf.length, 4096)).includes(0)) continue;
+          const lines = buf.toString('utf8').replace(/\r\n/g, '\n').split('\n').slice(0, GIT_UNTRACKED_SNIPPET_LINES);
+          if (!lines.some((line) => line.trim())) continue;
+          snippets.push(`--- new file: ${rel}\n${lines.map((line) => `+${line}`).join('\n')}`);
+        } catch { /* unreadable untracked file: keep its path only */ }
+      }
+      if (snippets.length) parts.push(`Untracked file previews:\n${snippets.join('\n')}`);
+    }
+    const text = parts.join('\n\n').trim();
+    if (!text) return '';
+    const cap = Math.max(1, Math.floor(Number(maxChars)) || 8000);
+    return text.length > cap ? `${text.slice(0, cap)}\n\n... (diff truncated)` : text;
+  }
+
   // ---------- reads: log / commit detail / branches ----------
 
   async function log(workspace, {limit = 20, skip = 0} = {}) {
@@ -1607,6 +1682,8 @@ export function createGitService({
     resolveRepo,
     status,
     diff,
+    stagedDiff,
+    changesDiff,
     log,
     commitDetail,
     branches,

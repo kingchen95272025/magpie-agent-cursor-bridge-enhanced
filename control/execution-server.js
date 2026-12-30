@@ -57,6 +57,8 @@ import {
   createUploadStore
 } from './execution-uploads.js';
 import {createGitService} from './execution-git.js';
+import {createAiAssist} from '../lib/ai-assist.js';
+import {buildWorkspaceContext} from '../lib/ai-context.js';
 import {version} from '../version.js';
 
 // Standalone HTTP service for the 执行过程（实时） page.
@@ -734,7 +736,8 @@ export function createExecutionServer({
   streamMaxGlobal = 64,
   streamBacklogLimitBytes = 256 * 1024,
   streamBacklogMaxMs = 10000,
-  voice = null
+  voice = null,
+  ai = null
 } = {}) {
   const homeDir = home || process.env.CURSOR_BRIDGE_HOME || os.homedir();
   const root = platform.current.paths(homeDir).config;
@@ -1189,7 +1192,7 @@ export function createExecutionServer({
     const id = String(sessionId || '').trim();
     if (id && CONVERSATION_ID.test(id)) {
       try {
-        const found = await readExecutionWorkspace(database, id);
+        const found = await resolveConversationWorkspace(id);
         if (found) {
           const real = fs.realpathSync(found);
           if (fs.statSync(real).isDirectory()) return real;
@@ -1625,6 +1628,9 @@ export function createExecutionServer({
   // the existing auth/origin/token guards; command execution lives in
   // control/execution-git.js so it can be unit-tested with injected runners.
   const git = createGitService({gitRunner, ghRunner, now, log});
+  // Prompt optimization / commit-message generation: calls the Magpie gateway
+  // with the connected model (see lib/ai-assist.js). Tests inject a stub.
+  const aiAssist = ai || createAiAssist({home: homeDir});
 
   function normalizeAttachmentIds(raw) {
     if (raw === undefined || raw === null) return {ids: []};
@@ -3241,11 +3247,14 @@ export function createExecutionServer({
   // so a phone stuck in a retry loop cannot spawn unbounded git processes.
   const WORKSPACE_WRITE_RATE_LIMIT = Math.max(1, Number(workspaceRateLimits?.write) || 60);
   const WORKSPACE_READ_RATE_LIMIT = Math.max(1, Number(workspaceRateLimits?.read) || 180);
+  // Model-backed helpers get their own bucket so a burst of AI calls never
+  // consumes the git read/write budget (and vice versa).
+  const WORKSPACE_AI_RATE_LIMIT = Math.max(1, Number(workspaceRateLimits?.ai) || 20);
   const WORKSPACE_RATE_WINDOW_MS = 60 * 1000;
   const workspaceRateBuckets = new Map();
 
   function rateLimitAllow(kind, client) {
-    const limit = kind === 'write' ? WORKSPACE_WRITE_RATE_LIMIT : WORKSPACE_READ_RATE_LIMIT;
+    const limit = kind === 'ai' ? WORKSPACE_AI_RATE_LIMIT : (kind === 'write' ? WORKSPACE_WRITE_RATE_LIMIT : WORKSPACE_READ_RATE_LIMIT);
     const key = `${kind}:${client || 'unknown'}`;
     const stamp = now();
     const list = (workspaceRateBuckets.get(key) || []).filter((at) => stamp - at < WORKSPACE_RATE_WINDOW_MS);
@@ -3279,11 +3288,57 @@ export function createExecutionServer({
     return error;
   }
 
+  // Resolves a conversation's workspace from server-side sources only (never
+  // from a client-supplied path):
+  //   1. bridge.db first user prompt (`<user_info>` Workspace Path)
+  //   2. fork preview record (`execution-forks.json`, incl. its parent chain) —
+  //      forks listed in the overview before their first message lands in DB
+  //   3. Agent Host `sessionState` — pending / not-yet-flushed sessions
+  const CONVERSATION_WORKSPACE_CACHE_MS = 30 * 1000;
+  const conversationWorkspaceCache = new Map();
+
+  async function resolveConversationWorkspace(conversationId, seen = new Set()) {
+    const id = String(conversationId || '').trim();
+    if (!CONVERSATION_ID.test(id) || seen.has(id)) return '';
+    seen.add(id);
+    let workspace = '';
+    try { workspace = await readExecutionWorkspace(database, id); } catch { workspace = ''; }
+    if (workspace) return workspace;
+    const preview = forkPreviewFor(id);
+    if (preview) {
+      workspace = cleanWorkspace(String(preview.workspace || '')).trim();
+      if (workspace) return workspace;
+      if (preview.parentId) {
+        workspace = await resolveConversationWorkspace(preview.parentId, seen);
+        if (workspace) return workspace;
+      }
+    }
+    const cached = conversationWorkspaceCache.get(id);
+    if (cached && now() - cached.at < CONVERSATION_WORKSPACE_CACHE_MS) return cached.workspace;
+    if (typeof control.sessionState === 'function'
+      && (typeof control.available !== 'function' || control.available())) {
+      try {
+        const state = await control.sessionState({sessionId: id});
+        workspace = cleanWorkspace(String(state?.workspace || '')).trim();
+        if (workspace) {
+          conversationWorkspaceCache.set(id, {at: now(), workspace});
+          if (conversationWorkspaceCache.size > 200) {
+            for (const [key, item] of conversationWorkspaceCache) {
+              if (conversationWorkspaceCache.size <= 100) break;
+              if (now() - item.at >= CONVERSATION_WORKSPACE_CACHE_MS) conversationWorkspaceCache.delete(key);
+            }
+          }
+          return workspace;
+        }
+      } catch { /* Agent Host unavailable or session unknown */ }
+    }
+    return '';
+  }
+
   async function resolveGitWorkspace(conversation) {
     const id = String(conversation || '').trim();
     if (!CONVERSATION_ID.test(id)) throw workspaceRouteError('会话 ID 无效', 400, 'invalid_request');
-    let workspace = '';
-    try { workspace = await readExecutionWorkspace(database, id); } catch { workspace = ''; }
+    const workspace = await resolveConversationWorkspace(id);
     if (!workspace) throw workspaceRouteError('未找到会话工作区', 404, 'workspace_not_found');
     try {
       const real = fs.realpathSync(workspace);
@@ -3302,6 +3357,57 @@ export function createExecutionServer({
       try { payload.status = await git.status(workspace); } catch { /* best effort */ }
     }
     return sendJson(res, statusCode, payload);
+  }
+
+  // Custom prompts saved from the console (bridge-settings.json). Empty means
+  // "use the built-in default" (lib/ai-assist.js). A damaged file falls back
+  // to the defaults instead of failing the AI route.
+  function aiAssistPrompts() {
+    try {
+      const value = readBridgeSettings(root)?.aiAssist;
+      return {
+        promptOptimize: typeof value?.promptOptimize === 'string' ? value.promptOptimize : '',
+        commitMessage: typeof value?.commitMessage === 'string' ? value.commitMessage : ''
+      };
+    } catch {
+      return {promptOptimize: '', commitMessage: ''};
+    }
+  }
+
+  // Abort the upstream model call as soon as the client disconnects (button
+  // cancel or a dropped network); a finished response keeps writableEnded true.
+  function aiRouteAbort(res) {
+    const controller = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) controller.abort(); });
+    return controller;
+  }
+
+  // Context for the prompt optimizer: workspace state + global User Rules +
+  // project Cursor Rules, resolved from the conversation (server-side paths
+  // only). Best effort — an unavailable workspace/repo simply yields no context.
+  async function promptOptimizeContextFor(conversation, draft) {
+    const id = String(conversation || '').trim();
+    if (!id || !CONVERSATION_ID.test(id)) return '';
+    try {
+      const workspace = await resolveConversationWorkspace(id);
+      if (!workspace) return '';
+      let root = workspace;
+      try { root = (await git.resolveRepo(workspace)).repoRoot || workspace; } catch { /* not a git repo */ }
+      let status = null;
+      try { status = await git.status(workspace); } catch { status = null; }
+      let commits = [];
+      try { commits = (await git.log(workspace, {limit: 6}))?.commits || []; } catch { commits = []; }
+      return buildWorkspaceContext({workspace, root, home: homeDir, draft, status, commits});
+    } catch {
+      return '';
+    }
+  }
+
+  function sendAiRouteError(res, error) {
+    if (res.writableEnded) return;
+    const status = Number(error?.statusCode) || 502;
+    const payload = {ok: false, code: typeof error?.code === 'string' && error.code ? error.code : 'ai_failed', error: String(error?.message || error)};
+    return sendJson(res, status, payload);
   }
 
   async function readWorkspaceJsonBody(req) {
@@ -4270,11 +4376,7 @@ export function createExecutionServer({
         const requested = String(url.searchParams.get('path') || '').trim();
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         try {
-          let workspace = await readExecutionWorkspace(database, conversation);
-          if (!workspace) {
-            const forkPreview = await readForkPreviewTrace(conversation).catch(() => null);
-            workspace = String(forkPreview?.trace?.conversation?.workspace || '').trim();
-          }
+          const workspace = await resolveConversationWorkspace(conversation);
           const preview = readWorkspacePreview(workspace, requested, {homeDir});
           return sendJson(res, 200, {ok: true, ...preview});
         } catch (error) {
@@ -4290,7 +4392,7 @@ export function createExecutionServer({
         if (conversation && !CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         try {
           let workspace = requestedWorkspace;
-          if (conversation && !workspace) workspace = await readExecutionWorkspace(database, conversation);
+          if (conversation && !workspace) workspace = await resolveConversationWorkspace(conversation);
           const listed = listWorkspaceEntries(workspace, query, {limit: WORKSPACE_LIST_LIMIT});
           return sendJson(res, 200, {ok: true, ...listed});
         } catch (error) {
@@ -4431,6 +4533,61 @@ export function createExecutionServer({
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           log(`workspace git ${action} failed conversation=${conversation} code=${error?.code || ''}`);
+          return sendGitRouteError(res, error, workspace);
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/prompt/optimize') {
+        if (!enforceWorkspaceRate(res, 'ai', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        const prompt = typeof body.prompt === 'string' ? body.prompt : '';
+        const conversation = typeof body.conversation === 'string' ? body.conversation.trim() : '';
+        if (!prompt.trim()) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '请输入要优化的提示词'});
+        const controller = aiRouteAbort(res);
+        const started = now();
+        try {
+          const context = controller.signal.aborted ? '' : await promptOptimizeContextFor(conversation, prompt);
+          if (controller.signal.aborted) {
+            log(`prompt optimize cancelled chars=${prompt.length}`);
+            return;
+          }
+          const optimized = await aiAssist.optimizePrompt({prompt, instructions: aiAssistPrompts().promptOptimize, context, signal: controller.signal});
+          log(`prompt optimize ok chars=${prompt.length} result=${optimized.length} context=${context.length} ms=${now() - started}`);
+          return sendJson(res, 200, {ok: true, prompt: optimized});
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            log(`prompt optimize cancelled chars=${prompt.length}`);
+            return;
+          }
+          log(`prompt optimize failed code=${error?.code || ''} ms=${now() - started}`);
+          return sendAiRouteError(res, error);
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/execution/git/commit-message') {
+        if (!enforceWorkspaceRate(res, 'ai', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendGitRouteError(res, error); }
+        const conversation = String(body.conversation || '').trim();
+        const controller = aiRouteAbort(res);
+        const started = now();
+        let workspace = '';
+        try {
+          workspace = await resolveGitWorkspace(conversation);
+          let diff = await git.stagedDiff(workspace);
+          // Nothing staged yet: summarize every uncommitted change (tracked
+          // diff + untracked file list) so the ✨ button works before staging.
+          if (!diff) diff = await git.changesDiff(workspace);
+          const message = await aiAssist.generateCommitMessage({diff, instructions: aiAssistPrompts().commitMessage, signal: controller.signal});
+          log(`workspace git commit-message ok conversation=${conversation} diff=${diff.length} ms=${now() - started}`);
+          return sendJson(res, 200, {ok: true, message});
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            log(`workspace git commit-message cancelled conversation=${conversation}`);
+            return;
+          }
+          log(`workspace git commit-message failed conversation=${conversation} code=${error?.code || ''}`);
           return sendGitRouteError(res, error, workspace);
         }
       }

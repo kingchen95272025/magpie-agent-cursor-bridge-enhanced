@@ -31,6 +31,25 @@ test('agent review instructions default to empty and are length limited', (t) =>
   assert.equal(saved.agentReview.instructions, 'custom');
 });
 
+test('ai assist prompts default to empty, override, and are length limited', (t) => {
+  const root = setup(t);
+  assert.deepEqual(defaults.aiAssist, {promptOptimize: '', commitMessage: ''});
+  assert.deepEqual(normalize({}).aiAssist, {promptOptimize: '', commitMessage: ''});
+  assert.deepEqual(normalize({aiAssist: {promptOptimize: 'custom optimize', commitMessage: 'custom commit'}}).aiAssist, {
+    promptOptimize: 'custom optimize',
+    commitMessage: 'custom commit'
+  });
+  // Non-string fields fall back on read and reject strictly.
+  assert.deepEqual(normalize({aiAssist: {promptOptimize: 42, commitMessage: null}}).aiAssist, {promptOptimize: '', commitMessage: ''});
+  assert.throws(() => write(root, {aiAssist: {promptOptimize: 42}}), /优化提示词需为文本/);
+  assert.throws(() => write(root, {aiAssist: {commitMessage: 'y'.repeat(16001)}}), /提交信息提示词不能超过/);
+  const saved = write(root, {aiAssist: {promptOptimize: 'custom optimize', commitMessage: 'custom commit'}});
+  assert.deepEqual(saved.aiAssist, {promptOptimize: 'custom optimize', commitMessage: 'custom commit'});
+  assert.deepEqual(read(root).aiAssist, {promptOptimize: 'custom optimize', commitMessage: 'custom commit'});
+  // Empty strings clear the customization back to the built-in defaults.
+  assert.deepEqual(write(root, {aiAssist: {promptOptimize: '', commitMessage: ''}}).aiAssist, {promptOptimize: '', commitMessage: ''});
+});
+
 test('auto review classifier defaults to official and validates mode, model, timeouts and backup', (t) => {
   const root = setup(t);
   const defaultsAutoReview = {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false};
@@ -87,7 +106,7 @@ test('missing or malformed bridge settings fall back to defaults', (t) => {
 test('out-of-range values fall back per key when read', (t) => {
   const root = setup(t);
   fs.writeFileSync(settingsFile(root), JSON.stringify({refreshSeconds: 30, gatewayGraceSeconds: 9999, logLimitMB: 8}));
-  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', executionNotifyEmail: 'off', executionNotifyEmailTo: '', executionNotifySmtpHost: '', executionNotifySmtpPort: 465, executionNotifySmtpUser: '', hostLabel: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(read(root), {runMode: 'default', subagentMode: 'async', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: defaults.gatewayGraceSeconds, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', executionNotifyEmail: 'off', executionNotifyEmailTo: '', executionNotifySmtpHost: '', executionNotifySmtpPort: 465, executionNotifySmtpUser: '', hostLabel: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, aiAssist: {promptOptimize: '', commitMessage: ''}, remoteSsh: {hosts: [], port: 18672}});
 });
 
 test('official models are off by default and validated strictly', (t) => {
@@ -143,7 +162,7 @@ test('writes validate strictly, round-trip and keep the file private', (t) => {
   const root = setup(t);
   assert.throws(() => write(root, {refreshSeconds: 1}), /5–300/);
   const saved = write(root, {runMode: 'lite', subagentMode: 'sync', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8});
-  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', executionNotifyEmail: 'off', executionNotifyEmailTo: '', executionNotifySmtpHost: '', executionNotifySmtpPort: 465, executionNotifySmtpUser: '', hostLabel: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, remoteSsh: {hosts: [], port: 18672}});
+  assert.deepEqual(saved, {runMode: 'lite', subagentMode: 'sync', orcaTakeover: 'on', grokTakeover: 'on', showOfficialModels: false, httpProtocol: 'auto', refreshSeconds: 30, gatewayGraceSeconds: 120, logLimitMB: 8, logsMaxMB: defaults.logsMaxMB, diagnosticsKeep: defaults.diagnosticsKeep, diagnosticsMaxMB: defaults.diagnosticsMaxMB, databaseSoftLimitMB: defaults.databaseSoftLimitMB, tracesRetentionDays: defaults.tracesRetentionDays, sessionsRetentionDays: defaults.sessionsRetentionDays, executionPort: 3590, executionRemoteUrl: '', executionService: 'off', executionAccessKeys: [], executionAccessRequired: false, executionDefaultKeyId: '', executionTunnel: 'off', executionTunnelProvider: 'quick', executionTunnelHostname: '', executionTunnelConfigPath: '', executionTunnelBinary: '', executionNotifyEmail: 'off', executionNotifyEmailTo: '', executionNotifySmtpHost: '', executionNotifySmtpPort: 465, executionNotifySmtpUser: '', hostLabel: '', modelNames: {}, modelOrder: [], modelHidden: [], modelEndpoints: {}, modelPresets: {}, agentReview: {mode: 'official', model: '', budget: 'standard', instructions: ''}, autoReview: {mode: 'official', model: '', officialTimeoutSeconds: 15, magpieTimeoutSeconds: 15, retryOnce: true, backup: {enabled: false, model: ''}, plainApprovalOnFailure: false}, aiAssist: {promptOptimize: '', commitMessage: ''}, remoteSsh: {hosts: [], port: 18672}});
   assert.deepEqual(read(root), saved);
   if (process.platform !== 'win32') assert.equal(fs.statSync(settingsFile(root)).mode & 0o777, 0o600);
   assert.deepEqual(normalize({}), defaults);

@@ -134,6 +134,7 @@
 | fork 内容与删除保护：Agent Host fork 为独立拷贝，父会话已删/不在 bridge.db 时用 fork 自己的 Agent Host 历史（`sessionMessages` + `traceFromAgentHostMessages`）兜底预览，旧 fork 工作区自动回填；删除父会话先检查子 fork，无 `acknowledgeForks` 返回 409 二次确认，不连带删除分支、分支保留历史内容 | ✅ 0.3.76（引擎 0.2.75） |
 | 停用/移除插件后模型列表残留与官方模型不可用（issue #52）：断开持续 20 秒后清理仍带着桥接代理环境的 Cursor Agent Host 守护进程（`grok-agents`，POSIX 读环境/启动时间兜底，Windows 按 Cursor 创建时间规则），控制台停止与卸载立即清理；`bridgeProxyFromRoot` 不再使用 `lastProxy`；执行服务与 Cloudflare 隧道随连接启停（断开即停、重连恢复）；诊断包新增 `agentHostDaemon` 与 `stale-agent-daemon` 提示 | ✅ 0.3.77（引擎 0.2.75 不变） |
 | 远程控制在线演示（GitHub Pages）+ 控制台「在线体验」入口：`demo/` 复用真实前端 + Mock 请求层（含 SSE）与演示数据世界，16 个业务场景 + 完整交互状态机；控制台远程控制卡片「在线体验」经 `/api/open` 白名单 `demo` 目标打开在线演示；文档与截图（执行页 19 张 + 控制台 9 张）以演示数据重截 | ✅ 0.3.78（引擎 0.2.75 不变） |
+| 远程控制 AI 辅助：「优化提示词」（输入框上方工具栏模型信息之后 / 全屏输入底部 ✨ 按钮，重写草稿，保留 `@`/`/` 标记与语言，进行中可取消、一次撤销、连续编辑不覆盖）与「生成提交信息」（源代码控制提交信息框 / 全屏提交信息 ✨ 按钮，未暂存时也可编辑/全屏/生成，优先读取 staged diff，无暂存回退全部未提交更改含未跟踪文件清单，按 Conventional Commits 生成符合输入框规范（第一行标题、空行后 `- ` 要点正文）的简体中文提交信息，同样可取消与撤销）；默认提示词取自 Alma（MIT，最小适配；优化器重写前读取服务端按会话构建的 `<workspace_context>`：工作区分支/未提交文件/近期提交/目录布局 + 全局 User Rules + 项目 Cursor Rules 索引与相关规则片段，并要求实现类草稿按「对标与参考 / 功能点 / 需求范围」分点重写），控制台新增「AI 辅助提示词」卡片自定义（`bridge-settings.json` 的 `aiAssist`，空 = 默认）；模型跟随 Magpie 当前连接模型（`connection.json` → `/chat/completions`）；新增 `POST /api/execution/prompt/optimize`、`POST /api/execution/git/commit-message`（独立 `ai` 限流桶 20 次/分钟；`git stagedDiff` 前缀限定 + 8,000 字符截断） | ✅ 0.3.79（引擎 0.2.75 不变） |
 
 ## 平台、客户端接入与官方功能
 

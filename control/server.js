@@ -30,6 +30,15 @@ import platform from '../lib/platform.js';
 import {ensureEngine, engineAssetName, engineBinaryName, engineAssetCompression, engineCachePath} from '../lib/engine-assets.js';
 import {certificateThumbprint, machineRootTrusted, powershellExecutable, windowsCertutilExecutable, windowsMachineRootKey, windowsRegExecutable, windowsTrustElevationScript} from '../lib/install.js';
 import {discoverSshHosts, readRemoteState, normalizeRemoteSsh, validRemoteHost, validRemotePort, DEFAULT_REMOTE_PORT} from '../lib/remote-ssh.js';
+import {DEFAULT_PROMPT_OPTIMIZE_INSTRUCTIONS, DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS} from '../lib/ai-assist.js';
+
+// Built-in prompts for the remote control page's AI helpers. Sent beside the
+// editable settings so the console can show/reset the defaults without
+// duplicating their text in ui.js; an empty saved prompt means "use default".
+const AI_ASSIST_PROMPT_DEFAULTS = Object.freeze({
+  promptOptimize: DEFAULT_PROMPT_OPTIMIZE_INSTRUCTIONS,
+  commitMessage: DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS
+});
 
 // The control console is served from the Magpie plugin host. It runs the
 // same setup.command the user would type in a terminal, so the panel and
@@ -820,6 +829,7 @@ async function overview(repoRoot, port) {
     settings: {
       values: settings,
       defaults: bridgeDefaults,
+      promptDefaults: AI_ASSIST_PROMPT_DEFAULTS,
       rules: bridgeRules,
       modes: bridgeModes,
       subagentModes: bridgeSubagentModes,
@@ -2153,7 +2163,7 @@ export function createControlServer({
 
       if (req.method === 'GET' && url.pathname === '/api/settings') {
         const p = paths(repoRoot);
-        return sendJson(res, 200, {ok: true, settings: readBridgeSettings(p.root), defaults: bridgeDefaults, rules: bridgeRules, modes: bridgeModes, subagentModes: bridgeSubagentModes, takeoverModes: bridgeTakeoverModes, httpProtocols: bridgeHttpProtocols, file: p.settings});
+        return sendJson(res, 200, {ok: true, settings: readBridgeSettings(p.root), defaults: bridgeDefaults, promptDefaults: AI_ASSIST_PROMPT_DEFAULTS, rules: bridgeRules, modes: bridgeModes, subagentModes: bridgeSubagentModes, takeoverModes: bridgeTakeoverModes, httpProtocols: bridgeHttpProtocols, file: p.settings});
       }
 
       if (req.method === 'POST' && url.pathname === '/api/settings') {
