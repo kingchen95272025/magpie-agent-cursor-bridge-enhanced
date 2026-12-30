@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>远程控制 · 在线演示 · Grok Build（Cursor）· Magpie Bridge</title>
+<meta name="description" content="Grok Build（Cursor）· Magpie Bridge 手机远程控制在线演示：真实界面 + 模拟数据，体验实时执行流、接手发消息、工具授权、工作区源代码控制、语音对话等全部功能。">
+<meta name="theme-color" content="#2b5bff">
+<link rel="icon" type="image/png" sizes="192x192" href="pwa/icon-192.png">
+<link rel="apple-touch-icon" href="pwa/icon-192.png">
+<style>
+:root {
+  --bg: #f3f5fb;
+  --card: #ffffff;
+  --fg: #172033;
+  --muted: #5b6478;
+  --line: rgba(23, 32, 51, .10);
+  --accent: #2b5bff;
+  --accent-2: #6a58d6;
+  --wash: #eef2ff;
+  --ok: #12805b;
+  --warn: #b45309;
+  --radius: 20px;
+  --shadow: 0 1px 2px rgba(22, 34, 68, .04), 0 14px 34px -18px rgba(22, 34, 68, .18);
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1016;
+    --card: #171b24;
+    --fg: #e8ebf2;
+    --muted: #96a0b5;
+    --line: rgba(232, 235, 242, .12);
+    --accent: #7c9bff;
+    --accent-2: #b2a4ff;
+    --wash: rgba(124, 155, 255, .12);
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .2), 0 18px 40px -20px rgba(0, 0, 0, .6);
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 15px/1.65 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 1060px; margin: 0 auto; padding: 0 18px; }
+
+/* 顶栏 */
+.top {
+  position: sticky; top: 0; z-index: 20;
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  border-bottom: 1px solid var(--line);
+}
+.top-inner { display: flex; align-items: center; gap: 12px; height: 58px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .01em; color: var(--fg); }
+.brand img { width: 30px; height: 30px; border-radius: 9px; }
+.brand .beta { font-size: 10px; font-weight: 800; letter-spacing: .04em; padding: 1px 6px; border-radius: 999px; background: var(--accent); color: #fff; }
+.top-links { margin-left: auto; display: flex; align-items: center; gap: 14px; font-size: 13px; }
+.top-links a { color: var(--muted); font-weight: 600; white-space: nowrap; }
+.top-links a:hover { color: var(--accent); text-decoration: none; }
+@media (max-width: 720px) { .top-links .hide-sm { display: none; } }
+
+/* Hero */
+.hero { padding: 42px 0 10px; text-align: center; }
+.hero .pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 700; color: var(--accent);
+  background: var(--wash); padding: 5px 12px; border-radius: 999px;
+}
+.hero h1 { margin: 16px 0 10px; font-size: clamp(28px, 6vw, 46px); line-height: 1.16; letter-spacing: -.02em; }
+.hero h1 em { font-style: normal; background: linear-gradient(100deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.hero p.sub { margin: 0 auto; max-width: 640px; color: var(--muted); font-size: clamp(14px, 3.6vw, 17px); }
+.hero .ctas { margin: 26px 0 8px; display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 48px; padding: 0 22px; border-radius: 14px;
+  font-weight: 700; font-size: 15px; border: 1px solid transparent; cursor: pointer;
+}
+.btn-primary { background: var(--accent); color: #fff; box-shadow: 0 10px 24px -12px var(--accent); }
+.btn-primary:hover { text-decoration: none; filter: brightness(1.06); }
+.btn-ghost { background: var(--card); color: var(--fg); border-color: var(--line); }
+.btn-ghost:hover { text-decoration: none; border-color: var(--accent); color: var(--accent); }
+.hero .note { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+
+/* 功能亮点 */
+.section { padding: 34px 0 6px; }
+.section h2 { font-size: clamp(20px, 4.6vw, 26px); margin: 0 0 6px; letter-spacing: -.01em; }
+.section .lead { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (min-width: 760px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.feature {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 16px 16px 14px; box-shadow: var(--shadow);
+}
+.feature .ico { font-size: 20px; }
+.feature h3 { margin: 8px 0 4px; font-size: 15.5px; }
+.feature p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
+
+/* 场景直达 */
+.scene-grid { display: grid; gap: 10px; grid-template-columns: 1fr; }
+@media (min-width: 640px) { .scene-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (min-width: 960px) { .scene-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+.scene {
+  display: flex; align-items: center; gap: 12px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+  padding: 12px 14px; color: var(--fg); box-shadow: var(--shadow);
+  transition: transform .12s ease, border-color .12s ease;
+}
+.scene:hover { text-decoration: none; border-color: var(--accent); transform: translateY(-1px); }
+.scene .emoji { width: 36px; height: 36px; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; font-size: 18px; border-radius: 11px; background: var(--wash); }
+.scene .copy { min-width: 0; }
+.scene .name { display: block; font-weight: 700; font-size: 14px; }
+.scene .desc { display: block; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.scene .go { margin-left: auto; color: var(--accent); font-weight: 700; font-size: 13px; }
+
+/* 覆盖清单 */
+.coverage { display: grid; gap: 12px; grid-template-columns: 1fr; }
+@media (min-width: 760px) { .coverage { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.cov-card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; box-shadow: var(--shadow); }
+.cov-card h3 { margin: 0 0 8px; font-size: 15px; }
+.cov-card ul { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px; }
+.cov-card li { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--wash); color: var(--fg); border: 1px solid var(--line); }
+
+/* 凭据提示 */
+.cred {
+  margin-top: 12px; background: var(--card); border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line));
+  border-radius: 16px; padding: 14px 16px; font-size: 13px; color: var(--muted);
+}
+.cred code { padding: 1px 7px; border-radius: 7px; background: var(--wash); color: var(--fg); font: 600 12.5px ui-monospace, Menlo, Consolas, monospace; }
+.cred strong { color: var(--fg); }
+
+/* 截图预览（滚动横条） */
+.shots { display: flex; gap: 12px; overflow-x: auto; padding: 4px 2px 14px; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; }
+.shots figure { margin: 0; flex: 0 0 auto; scroll-snap-align: start; }
+.shots img { display: block; height: 380px; width: auto; max-width: 78vw; object-fit: cover; border-radius: 16px; border: 1px solid var(--line); box-shadow: var(--shadow); background: var(--card); }
+.shots figcaption { margin-top: 6px; font-size: 12px; color: var(--muted); text-align: center; }
+
+footer { margin-top: 34px; padding: 22px 0 40px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+footer .row { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; justify-content: space-between; }
+.badge-live { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-inner">
+    <a class="brand" href="index.html">
+      <img src="pwa/icon-192.png" alt="">
+      <span>远程控制</span><span class="beta">BETA</span>
+    </a>
+    <nav class="top-links">
+      <a class="hide-sm" href="#scenes">场景直达</a>
+      <a class="hide-sm" href="#coverage">功能全景</a>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced" target="_blank" rel="noopener">GitHub</a>
+      <a href="app.html?scene=running&amp;conversation=demo-nebula-running">立即体验 →</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <span class="pill"><span class="badge-live"></span>在线演示 · 真实界面 · 虚构数据</span>
+    <h1>在手机上，<em>远程控制</em>你的<br>Grok Build（Cursor）会话</h1>
+    <p class="sub">
+      不用守在电脑前：手机扫码即可查看实时执行流、继续发消息、回答提问、批准工具授权、管理消息队列，
+      还能打开工作区看源代码控制、翻历史会话、用语音对话。本页是<strong>纯前端静态演示</strong>——
+      界面与真实远程控制页完全一致，数据全部虚构、不连接任何服务器。
+    </p>
+    <div class="ctas">
+      <a class="btn btn-primary" href="app.html?scene=running&amp;conversation=demo-nebula-running">立即体验（运行中会话）</a>
+      <a class="btn btn-ghost" href="app.html?scene=login">看登录遮罩（连接密钥 / 动态密码）</a>
+    </div>
+    <p class="note">建议用手机打开体验；桌面端宽屏可看到双栏布局。演示数据均为虚构，不包含任何真实用户信息。
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced" target="_blank" rel="noopener">查看项目 GitHub →</a>
+    </p>
+  </section>
+
+  <section class="section">
+    <h2>亮点能力</h2>
+    <p class="lead">以下每一项都可以在演示里真实点击体验（由浏览器内的模拟状态机驱动）。</p>
+    <div class="grid">
+      <div class="feature"><div class="ico">⚡</div><h3>实时执行流</h3><p>思考、正文、Read / Write / StrReplace / Shell / Grep / Task 子代理 / MySQL 工具卡全部还原，支持折叠展开、diff、全屏终端与文件查看。</p></div>
+      <div class="feature"><div class="ico">💬</div><h3>随时接手发消息</h3><p>在手机上继续对话：发送一条消息看它模拟跑完一轮（思考 → 读文件 → 改代码 → 跑测试 → 回复）。运行中再发会自动进消息队列。</p></div>
+      <div class="feature"><div class="ico">🛡️</div><h3>提问与工具授权</h3><p>AskQuestion 选择题面板、删除 / 命令执行的工具授权面板，都能像真实环境一样作答与允许 / 拒绝，并推进会话继续执行。</p></div>
+      <div class="feature"><div class="ico">🌿</div><h3>工作区与源代码控制</h3><p>顶栏进入工作区：未提交 / 已暂存分区、文件 diff、暂存 / 提交 / 推送、提交记录、分支切换、PR 与 CI 检查项、文件树与代码预览。</p></div>
+      <div class="feature"><div class="ico">🎙️</div><h3>语音输入与语音对话</h3><p>设置里可开关麦克风与语音对话按钮；Voice Chat 面板、29 种音色配置、语音记录回看，都在演示中保留。</p></div>
+      <div class="feature"><div class="ico">🗂️</div><h3>历史会话与子代理</h3><p>历史会话整页（分页 / 搜索）、项目组与钉住、会话长按改名、复制 / 分支、删除确认、子代理树与子代理会话页一应俱全。</p></div>
+      <div class="feature"><div class="ico">📱</div><h3>移动端优先</h3><p>侧栏抽屉、底部输入岛、下拉刷新、返回手势栈、双指缩放、长按与左滑操作；桌面宽屏自动切换双栏布局。</p></div>
+      <div class="feature"><div class="ico">🔐</div><h3>三种登录方式</h3><p>登录遮罩支持「连接密钥」「动态密码」「连接密钥 + 动态密码」与一次性恢复码；在演示里可以完整走一遍。</p></div>
+      <div class="feature"><div class="ico">🧩</div><h3>多模型与设置同步</h3><p>多模型 / 上下文 / 推理深度 / Fast 参数、主题（浅色 / 深色）、对话密度、字号与缩放、显示设置跨设备同步。</p></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>截图预览</h2>
+    <p class="lead">以下截图直接截自本演示（界面与真实远程控制页一致）。</p>
+    <div class="shots">
+      <figure><img src="assets/shot-mobile-running.png" alt="移动端 · 运行中会话" loading="lazy"><figcaption>移动端 · 运行中会话</figcaption></figure>
+      <figure><img src="assets/shot-mobile-ask.png" alt="移动端 · AskQuestion" loading="lazy"><figcaption>移动端 · AskQuestion</figcaption></figure>
+      <figure><img src="assets/shot-mobile-approval.png" alt="移动端 · 工具授权" loading="lazy"><figcaption>移动端 · 工具授权</figcaption></figure>
+      <figure><img src="assets/shot-desktop-running.png" alt="桌面端 · 实时执行流" loading="lazy"><figcaption>桌面端 · 实时执行流</figcaption></figure>
+      <figure><img src="assets/shot-desktop-workspace.png" alt="桌面端 · 工作区源代码控制" loading="lazy"><figcaption>桌面端 · 工作区源代码控制</figcaption></figure>
+      <figure><img src="assets/shot-mobile-login.png" alt="移动端 · 登录遮罩" loading="lazy"><figcaption>移动端 · 登录遮罩</figcaption></figure>
+    </div>
+  </section>
+
+  <section class="section" id="scenes">
+    <h2>场景直达</h2>
+    <p class="lead">每个入口对应一套完整的业务场景数据与状态；进入后可在页面顶部「在线演示」控制条里随时切换。</p>
+    <div class="scene-grid">
+      <a class="scene" href="app.html?scene=running&amp;conversation=demo-nebula-running"><span class="emoji">▶</span><span class="copy"><span class="name">运行中 · 实时执行</span><span class="desc">思考中、工具卡、待办清单、子代理、实时状态</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=ask&amp;conversation=demo-nebula-ask"><span class="emoji">❓</span><span class="copy"><span class="name">等待提问 · AskQuestion</span><span class="desc">单选 / 多选 / 补充说明，提交后会话继续</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=approval&amp;conversation=demo-nebula-approval"><span class="emoji">🛡️</span><span class="copy"><span class="name">等待授权 · 工具审批</span><span class="desc">删除文件与命令执行审批，依次处理</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=queue&amp;conversation=demo-nebula-queue"><span class="emoji">📋</span><span class="copy"><span class="name">消息队列 · 待办清单</span><span class="desc">排队消息可编辑 / 立即发送 / 重排 / 删除</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=subagent&amp;conversation=demo-nebula-sub-code"><span class="emoji">🧩</span><span class="copy"><span class="name">子代理会话</span><span class="desc">「主代理 →」返回、子代理切换条</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=multilang&amp;conversation=demo-nebula-multilang"><span class="emoji">✨</span><span class="copy"><span class="name">已完成 · 子代理树</span><span class="desc">Task 子代理卡 + 侧栏子代理树</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=image&amp;conversation=demo-nebula-image"><span class="emoji">🖼️</span><span class="copy"><span class="name">图片消息 · 全屏查看</span><span class="desc">用户上传截图、点击放大、缩放拖动</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=failed&amp;conversation=demo-nebula-failed"><span class="emoji">⚠️</span><span class="copy"><span class="name">失败会话 · 错误卡片</span><span class="desc">失败信息、工具错误、模型错误</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=blog&amp;conversation=demo-blog-pr"><span class="emoji">🌿</span><span class="copy"><span class="name">工作区 · 源代码控制</span><span class="desc">更改分区、diff、暂存、提交、推送</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=files&amp;conversation=demo-blog-pr"><span class="emoji">📁</span><span class="copy"><span class="name">工作区 · 文件树与预览</span><span class="desc">目录展开、搜索、代码预览</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=history&amp;conversation=demo-blog-pr"><span class="emoji">🕘</span><span class="copy"><span class="name">历史会话整页</span><span class="desc">分页、搜索、置顶与状态标签</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=long&amp;conversation=demo-blog-toc"><span class="emoji">⏳</span><span class="copy"><span class="name">长会话 · 加载更早</span><span class="desc">滚动到顶部或点按钮加载更早步骤</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=report&amp;conversation=demo-board-report"><span class="emoji">🧮</span><span class="copy"><span class="name">MySQL 报表 · MCP 工具</span><span class="desc">SQL 与查询结果表格卡片</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=voice&amp;conversation=demo-nebula-running"><span class="emoji">🎙️</span><span class="copy"><span class="name">语音对话与记录</span><span class="desc">设置内打开语音记录、语音按钮开关</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=home"><span class="emoji">🏠</span><span class="copy"><span class="name">首页 · 新建会话</span><span class="desc">工作区切换、草稿态、首条消息创建会话</span></span><span class="go">→</span></a>
+      <a class="scene" href="app.html?scene=login"><span class="emoji">🔐</span><span class="copy"><span class="name">登录页 · 三种模式</span><span class="desc">连接密钥 / 动态密码 / 双因素 / 恢复码</span></span><span class="go">→</span></a>
+    </div>
+    <div class="cred">
+      <strong>演示凭据</strong>（登录页会提示并可一键填入）：
+      连接密钥 <code>nebula-demo-key-2026</code>（双因素设备）·
+      动态密码：任意 6 位数字（如 <code>123456</code>）·
+      恢复码 <code>DEMO-2026</code>
+    </div>
+  </section>
+
+  <section class="section" id="coverage">
+    <h2>功能全景（100% 覆盖）</h2>
+    <p class="lead">演示复用了真实的远程控制页前端代码，只把后端请求替换成浏览器内的模拟层，因此下面是真实产品里的全部界面能力。</p>
+    <div class="coverage">
+      <div class="cov-card">
+        <h3>侧栏 · 项目与会话</h3>
+        <ul>
+          <li>搜索会话 / 项目</li><li>跟随活跃</li><li>全部收起</li><li>新建会话</li><li>项目组</li>
+          <li>项目钉住 / 拖动 / 菜单</li><li>会话钉住</li><li>复制会话（fork）</li><li>删除确认</li>
+          <li>长按重命名</li><li>左滑操作</li><li>子代理树</li><li>钉住的会话</li><li>加载更多</li>
+          <li>侧栏宽度拖动</li><li>下拉刷新</li>
+        </ul>
+      </div>
+      <div class="cov-card">
+        <h3>时间线 · 执行过程</h3>
+        <ul>
+          <li>用户消息（检查点 / 复制 / 长文折叠）</li><li>思考折叠</li><li>Markdown 正文与文件引用</li>
+          <li>Read / Write / StrReplace / Delete</li><li>Shell 终端</li><li>Grep / Glob / WebSearch / WebFetch</li>
+          <li>Task 子代理卡</li><li>AskQuestion 卡</li><li>TodoWrite 待办清单</li><li>UpdateCurrentStep</li>
+          <li>MySQL / MCP 工具</li><li>图片消息与查看器</li><li>错误 / 失败卡片</li><li>加载更早分页</li>
+          <li>消息操作（复制 / 编辑重发 / 创建分支）</li>
+        </ul>
+      </div>
+      <div class="cov-card">
+        <h3>输入区 · Composer</h3>
+        <ul>
+          <li>运行模式 / 模型 / 上下文 / 推理 / Fast</li><li>上下文占用环</li><li>会话设置弹窗</li>
+          <li>斜杠 / 菜单</li><li>@ 工作区文件引用</li><li>附件面板（拍照 / 照片 / 文件 / 技能 / 命令 / 先做计划）</li>
+          <li>全屏输入</li><li>收起输入框</li><li>发送 / 停止</li><li>消息队列（编辑 / 取消 / 立即发送 / 重排）</li>
+          <li>待办清单 dock</li><li>AskQuestion dock</li><li>工具授权 dock</li><li>首页工作区切换</li>
+        </ul>
+      </div>
+      <div class="cov-card">
+        <h3>工作区 · 历史 · 设置 · 语音</h3>
+        <ul>
+          <li>源代码管理（更改 / PR）</li><li>文件树与搜索</li><li>文件预览 / 全屏查看器</li><li>检查项（PR + CI）</li>
+          <li>提交记录 / 提交详情</li><li>分支切换 / 分支对比</li><li>历史会话整页</li><li>显示设置（主题 / 密度 / 字号 / 缩放）</li>
+          <li>语音按钮开关</li><li>语音输入 / 语音对话</li><li>语音记录</li><li>退出当前连接</li>
+          <li>登录遮罩三种模式 + 恢复码</li><li>新建会话草稿态</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap row">
+    <span>© <span id="year"></span> Grok Build（Cursor）· Magpie Bridge · 远程控制在线演示</span>
+    <span>
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced" target="_blank" rel="noopener">项目 GitHub 仓库</a>
+      ·
+      <a href="https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/remote-control.md" target="_blank" rel="noopener">使用文档</a>
+      · 纯静态前端演示：所有数据均为虚构，不连接任何服务器；界面代码与真实远程控制页一致。
+    </span>
+  </div>
+</footer>
+<script>
+  (function () { var n = document.getElementById('year'); if (n) n.textContent = String(new Date().getFullYear()); })();
+</script>
+</body>
+</html>

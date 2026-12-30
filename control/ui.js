@@ -5525,6 +5525,16 @@ Rules:
       event.stopPropagation();
       openRemoteDocs();
     });
+    $('executionDemo')?.addEventListener('click', async (event) => {
+      // The button lives inside <summary>; stop the card from toggling.
+      event.preventDefault();
+      event.stopPropagation();
+      try {
+        await api('/api/open', {method: 'POST', body: {target: 'demo'}});
+      } catch (error) {
+        notice(`打开在线演示失败：${error.message}`, 'error');
+      }
+    });
     $('remoteDocsClose')?.addEventListener('click', () => $('remoteDocsDialog')?.close());
     $('remoteDocsOk')?.addEventListener('click', () => $('remoteDocsDialog')?.close());
     $('remoteDocsExternal')?.addEventListener('click', async () => {

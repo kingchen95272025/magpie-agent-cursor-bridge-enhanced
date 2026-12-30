@@ -10,6 +10,7 @@
 | 安装、初始化与 Windows / Linux 平台差异 | [安装与平台差异](install.md) |
 | 了解控制台各项功能 | [控制台说明](console.md) |
 | 使用远程控制（连接密钥、公网隧道、手机访问、排障） | [远程控制使用说明](remote-control.md) |
+| **在线体验远程控制**（真实界面 + 虚构演示数据） | [远程控制 · 在线演示](https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/)（源码：[demo/](../demo/)） |
 | 查看远程控制（公网访问、连接密钥、隧道）实现技术方案 | [远程控制实现技术方案](remote-control-design.md) |
 | 查看远程控制页语音能力（Voice Input / Voice Chat）调研与方案 | [远程控制页语音能力方案](remote-voice-design.md) |
 | 接管 Cursor CLI / Grok CLI、Agents Window、Remote-SSH | [客户端与平台接入](integrations.md) |

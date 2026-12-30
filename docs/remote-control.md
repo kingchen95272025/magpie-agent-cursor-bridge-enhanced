@@ -4,6 +4,39 @@
 >
 > 相关文档：[控制台说明](console.md) · [实现技术方案](remote-control-design.md) · [常见问题与排障](faq.md) · 返回 [文档中心](README.md)
 
+## 0. 亮点与在线体验
+
+> **在线体验**：[远程控制 · 在线演示](https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/) —— 真实界面 + 虚构演示数据，无需安装即可把下面所有能力点一遍（移动端优先，桌面端双栏；演示凭据与场景入口在演示首页）。
+
+| 能力 | 说明 |
+|---|---|
+| 实时执行流 | 思考 / 正文 / Read / Write / StrReplace / Delete / Shell / Grep / Glob / WebSearch / Task 子代理 / AskQuestion / TodoWrite / MySQL MCP 工具卡，文件 diff、全屏终端与文件查看器 |
+| 随时接手会话 | 发送消息继续执行；运行中再发自动进消息队列（编辑 / 立即发送 / 重排 / 删除）；停止并清理残留运行态 |
+| 提问与工具授权 | AskQuestion 单选 / 多选 / 补充说明；删除文件、执行命令等操作允许或拒绝 |
+| 工作区 · 源代码控制 | 更改分区、diff、暂存 / 提交 / 推送、提交记录、分支切换、PR 与 CI 检查项、文件树与预览；桌面宽屏双栏 |
+| 历史会话与子代理 | 历史会话整页（分页 / 搜索）、子代理树与子代理会话、返回主代理 |
+| 语音 | 语音输入（实时转写）、语音对话（29 种音色）与语音记录 |
+| 登录与动态密码 | 连接密钥 / 动态密码（TOTP）/ 连接密钥 + 动态密码三种模式与一次性恢复码 |
+| 移动端体验 | 侧栏抽屉、底部输入岛、下拉刷新、返回手势栈、双指缩放、长按重命名、左滑操作、PWA 安装 |
+
+| 手机端 · 运行中 | 手机端 · AskQuestion | 手机端 · 工具授权 | 登录遮罩（连接密钥模式） |
+|---|---|---|---|
+| ![手机端运行中](images/remote-control/execution-mobile-running.png) | ![手机端 AskQuestion](images/remote-control/execution-mobile-ask.png) | ![手机端工具授权](images/remote-control/execution-mobile-approval.png) | ![登录遮罩](images/remote-control/execution-access-gate.png) |
+
+| 手机端 · 消息队列 | 手机端 · 子代理 | 手机端 · 图片消息 | 手机端 · 失败会话 |
+|---|---|---|---|
+| ![消息队列](images/remote-control/execution-mobile-queue.png) | ![子代理](images/remote-control/execution-mobile-subagent.png) | ![图片消息](images/remote-control/execution-mobile-image.png) | ![失败](images/remote-control/execution-mobile-failed.png) |
+
+| 手机端 · 工作区源码控制 | 手机端 · 文件树 | 手机端 · 历史会话 | 手机端 · 语音记录 |
+|---|---|---|---|
+| ![工作区源代码控制](images/remote-control/execution-mobile-workspace-source.png) | ![文件树](images/remote-control/execution-mobile-workspace-files.png) | ![历史会话](images/remote-control/execution-mobile-history.png) | ![语音记录](images/remote-control/execution-mobile-voice-records.png) |
+
+| 桌面端 · 双栏执行流 | 桌面端 · 工作区 | 桌面端 · 文件树与预览 | 手机端 · 首页新建会话 |
+|---|---|---|---|
+| ![桌面端执行流](images/remote-control/execution-desktop-running.png) | ![桌面端工作区](images/remote-control/execution-desktop-workspace-source.png) | ![桌面端文件树](images/remote-control/execution-desktop-workspace-files.png) | ![首页](images/remote-control/execution-mobile-home.png) |
+
+---
+
 ## 1. 概览与安全模型
 
 远程控制页是独立的本机服务（`control/execution-server.js`），用于在手机或另一台电脑上查看执行过程、输入消息、停止与回答提问。
@@ -125,8 +158,6 @@
 
 ### 4.2 固定域名 · Token（Cloudflare 命名隧道，推荐固定地址）
 
-![固定域名 · Token 配置面板](images/remote-control/console-tunnel-named-token.png)
-
 1. 在 Cloudflare Zero Trust 后台创建命名隧道，复制 **Token**；
 2. 为该隧道添加 **Public Hostname**（例如 `cursor.example.com`），Service 填面板显示的**回源地址** `http://127.0.0.1:<执行端口>`，DNS 由 Cloudflare 托管；
 3. 控制台选择「固定域名 · Token」，填写主机名，粘贴 Token 点「保存 Token」（Token 只写入 0600 文件，不回显），再点「开启远程访问」。
@@ -136,8 +167,6 @@
 - Token 是账户级隧道凭据（可用该隧道），等同于密钥保护；可另外在 Cloudflare 后台叠加 Zero Trust Access（邮箱验证码等）作为额外一层。
 
 ### 4.3 固定域名 · 本地配置（`config.yml`）
-
-![固定域名 · 本地配置面板](images/remote-control/console-tunnel-named-config.png)
 
 1. 本机完成 Cloudflare 本地隧道准备（`cloudflared tunnel login` → `tunnel create` → `tunnel route dns`）；
 2. 准备 `config.yml`，示例：
@@ -166,9 +195,9 @@ ingress:
 
 ## 5. 手机端使用
 
-| 列表（一级页） | 详情（二级页） | 登录遮罩（连接密钥模式） |
+| 详情（运行中会话） | 首页 / 新建会话 | 登录遮罩（连接密钥模式） |
 |---|---|---|
-| ![执行页手机列表](images/remote-control/execution-mobile-list.png) | ![执行页手机详情](images/remote-control/execution-mobile-detail.png) | ![登录遮罩：连接密钥模式（顶部三种模式切换）](images/remote-control/execution-access-gate.png) |
+| ![执行页手机详情](images/remote-control/execution-mobile-running.png) | ![首页](images/remote-control/execution-mobile-home.png) | ![登录遮罩：连接密钥模式（顶部三种模式切换）](images/remote-control/execution-access-gate.png) |
 
 | 登录遮罩（动态密码模式） | 登录遮罩（连接密钥 + 动态密码模式） |
 |---|---|

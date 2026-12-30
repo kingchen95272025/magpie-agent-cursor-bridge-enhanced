@@ -3722,6 +3722,9 @@ export function createControlServer({
             return sendJson(res, 400, {ok: false, error: '无效的 Release 地址'});
           }
           target = urlText;
+        } else if (body.target === 'demo') {
+          // 在线演示（GitHub Pages 静态演示站）：固定地址，与 release / docs-remote 同为白名单
+          target = 'https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/';
         } else if (body.target === 'docs-remote') {
           // Fixed documentation page of this repository only (same allow-list
           // spirit as the release target): never an arbitrary URL.

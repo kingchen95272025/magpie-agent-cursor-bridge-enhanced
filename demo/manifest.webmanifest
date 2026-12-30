@@ -1,0 +1,33 @@
+{
+  "id": ".",
+  "name": "远程控制 · 在线演示 · Grok Build（Cursor）· Magpie Bridge",
+  "short_name": "远程控制演示",
+  "description": "Grok Build（Cursor）· Magpie Bridge 手机远程控制页 · 静态演示",
+  "lang": "zh-CN",
+  "start_url": "./app.html",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#F5F5F5",
+  "theme_color": "#F5F5F5",
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "pwa/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "pwa/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "pwa/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
