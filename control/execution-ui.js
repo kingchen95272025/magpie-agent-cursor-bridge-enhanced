@@ -700,6 +700,23 @@
       add('circle', {cx: '8', cy: '11.4', r: '.5', fill: 'currentColor', stroke: 'none'});
     } else if (name === 'chevron') {
       add('path', {d: 'M6 3.5L10.5 8 6 12.5'});
+    } else if (name === 'chevronDown') {
+      add('path', {d: 'M3.5 6L8 10.5 12.5 6'});
+    } else if (name === 'arrowUp') {
+      add('path', {d: 'M8 13V3.2M4.4 6.8L8 3.2l3.6 3.6'});
+    } else if (name === 'arrowDown') {
+      add('path', {d: 'M8 3v9.8M4.4 9.2L8 12.8l3.6-3.6'});
+    } else if (name === 'arrowUpDown') {
+      add('path', {d: 'M5.2 13.2V3.2M2.4 6L5.2 3.2 8 6M10.8 2.8v10M8 10L10.8 12.8 13.6 10'});
+    } else if (name === 'commit') {
+      add('circle', {cx: '8', cy: '8', r: '2.5'});
+      add('path', {d: 'M8 1.8v3.7M8 10.5v3.7'});
+    } else if (name === 'history') {
+      add('path', {d: 'M3.2 8a4.8 4.8 0 1 0 1.5-3.5'});
+      add('path', {d: 'M3 2.8v2.7h2.7M8 5.4V8l1.9 1.1'});
+    } else if (name === 'checkCircle') {
+      add('circle', {cx: '8', cy: '8', r: '5.6'});
+      add('path', {d: 'M5.4 8.2l1.8 1.8 3.4-3.8'});
     } else if (name === 'file') {
       add('path', {d: 'M4 2.2h5l3 3v8.6H4z'});
       add('path', {d: 'M9 2.2v3h3'});
@@ -1328,11 +1345,11 @@
       prLoading: false,
       prError: '',
       sourceTab: 'changes',
+      branchCompare: null,
+      branchCompareError: '',
+      actionsSheetOpen: false,
       commitMessage: '',
       busy: '',
-      notice: '',
-      noticeKind: 'info',
-      noticeTimer: null,
       pollTimer: null,
       lastSig: '',
       preview: null,
@@ -4083,6 +4100,7 @@
       const error = new Error(data?.error || `HTTP ${response.status}`);
       error.code = data?.code || '';
       error.status = response.status;
+      error.payload = data;
       throw error;
     }
     return data;
@@ -8137,6 +8155,20 @@
     }, duration);
   }
 
+  // 全局遮罩 loading：慢操作（git 获取/推送/变基/提交等）点击后立即覆盖页面，结束后用居中 toast 提示结果
+  function showGlobalBusy(text = '') {
+    const node = $('globalBusy');
+    if (!node) return;
+    const label = $('globalBusyText');
+    if (label) label.textContent = String(text || '处理中…');
+    node.hidden = false;
+  }
+
+  function hideGlobalBusy() {
+    const node = $('globalBusy');
+    if (node) node.hidden = true;
+  }
+
   function setComposerNote(text, kind = 'info') {
     state.composerNote = '';
     state.composerNoteKind = kind;
@@ -11540,10 +11572,11 @@ ${session.projectName}` : ''}`;
     const sessionId = session?.id;
     if (!sessionId) return;
     const title = session.title || '（无标题）';
+    let forksAcknowledged = false;
     const runDelete = async (force = false) => {
       const result = await apiJson('api/execution/sessions/delete', {
         method: 'POST',
-        body: {conversation: sessionId, confirm: true, ...(force ? {force: true} : {})}
+        body: {conversation: sessionId, confirm: true, ...(force ? {force: true} : {}), ...(forksAcknowledged ? {acknowledgeForks: true} : {})}
       });
       removeSessionFromLocalCache(sessionId);
       const cachedDeleted = state.caches.conversations.get(sessionId);
@@ -11575,8 +11608,10 @@ ${session.projectName}` : ''}`;
         closeFileViewer();
         syncUrl();
       }
+      const preservedForks = Number(result?.forkChildren) || 0;
+      const forkNote = preservedForks > 0 ? `，${preservedForks} 个分支会话已保留` : '';
       const warning = result?.agentHostWarning ? `（Grok Build 会话删除警告：${result.agentHostWarning}）` : '';
-      setComposerNote(`会话已删除${warning}`);
+      setComposerNote(`会话已删除${forkNote}${warning}`);
       refreshNow({overview: true, live: true});
     };
     openConfirmDialog({
@@ -11589,7 +11624,23 @@ ${session.projectName}` : ''}`;
         try {
           await runDelete(false);
         } catch (error) {
-          if (error?.code === 'running') {
+          if (error?.code === 'fork_children') {
+            // 有分支会话引用：明确告知分支会保留，再由用户确认一次才删除父会话。
+            forksAcknowledged = true;
+            const forks = Array.isArray(error.payload?.forks) ? error.payload.forks : [];
+            const names = forks.map((item) => item?.title || item?.id || '').filter(Boolean);
+            const shown = names.slice(0, 4).join('、');
+            const more = names.length > 4 ? ` 等 ${names.length} 个` : '';
+            confirmUi.action = async () => { await runDelete(false); };
+            confirmUi.label = '仍要删除父会话';
+            const messageNode = $('confirmMessage');
+            if (messageNode) messageNode.textContent = `该会话有 ${forks.length || 1} 个分支会话${shown ? `（${shown}${more}）` : ''}。删除父会话不会删除分支会话，分支会保留自己的历史内容。`;
+            const submit = $('confirmSubmit');
+            if (submit) { submit.textContent = '仍要删除父会话'; submit.disabled = false; }
+            const cancel = $('confirmCancel');
+            if (cancel) cancel.disabled = false;
+            error.message = '请确认是否仍要删除父会话。';
+          } else if (error?.code === 'running') {
             // 会话确实还在运行：把弹窗切换成「强制删除」的二次确认，由服务端先尽力
             // 中断当前回合、清理运行状态后再删除，不必先手动停止。
             confirmUi.action = async () => { await runDelete(true); };
@@ -15860,31 +15911,6 @@ ${session.projectName}` : ''}`;
     return data;
   }
 
-  function renderWsNotice() {
-    const node = $('wsNotice');
-    if (!node) return;
-    const ws = wsState();
-    node.hidden = !ws.notice;
-    node.textContent = ws.notice || '';
-    if (ws.notice) node.dataset.kind = ws.noticeKind || 'info';
-    else delete node.dataset.kind;
-  }
-
-  function setWsNotice(text, kind = 'info') {
-    const ws = wsState();
-    ws.notice = String(text || '');
-    ws.noticeKind = kind;
-    if (ws.noticeTimer) { clearTimeout(ws.noticeTimer); ws.noticeTimer = null; }
-    if (ws.notice) {
-      ws.noticeTimer = setTimeout(() => {
-        ws.noticeTimer = null;
-        ws.notice = '';
-        renderWsNotice();
-      }, kind === 'error' ? 7000 : 4000);
-    }
-    renderWsNotice();
-  }
-
   function wsLoadingNode(text) {
     const node = el('div', 'cx-ws-loading');
     node.append(spinnerSpan(), el('span', '', text));
@@ -15945,10 +15971,12 @@ ${session.projectName}` : ''}`;
     ws.prLoading = false;
     ws.prError = '';
     ws.sourceTab = 'changes';
+    ws.branchCompare = null;
+    ws.branchCompareError = '';
+    wsCompareKey = '';
+    ws.actionsSheetOpen = false;
     ws.commitMessage = wsLoadCommitDraft(conversationId);
     ws.busy = '';
-    ws.notice = '';
-    ws.noticeKind = 'info';
     ws.lastSig = '';
     ws.preview = null;
     ws.previewSeq += 1;
@@ -15958,7 +15986,7 @@ ${session.projectName}` : ''}`;
     panel.hidden = false;
     document.body.classList.add('cx-ws-panel-open');
     trackOverlayOpen('workspacePanel', closeWorkspacePanel);
-    renderWsNotice();
+    hideGlobalBusy();
     renderWorkspace();
     refreshWorkspaceStatus({silent: false});
     startWorkspacePoll();
@@ -15978,10 +16006,10 @@ ${session.projectName}` : ''}`;
     for (const entry of entries) trackOverlayClosed(entry.token);
     trackOverlayClosed('workspacePanel');
     ws.open = false;
+    ws.actionsSheetOpen = false;
     ws.busy = '';
+    hideGlobalBusy();
     stopWorkspacePoll();
-    if (ws.noticeTimer) { clearTimeout(ws.noticeTimer); ws.noticeTimer = null; }
-    ws.notice = '';
     if (ws.searchTimer) { clearTimeout(ws.searchTimer); ws.searchTimer = null; }
     ws.searchSeq += 1;
     ws.lastSig = '';
@@ -16001,7 +16029,7 @@ ${session.projectName}` : ''}`;
     ws.previewSeq += 1;
     ws.sideSig = '';
     document.body.classList.remove('cx-ws-panel-open');
-    renderWsNotice();
+    renderWsActionSheet();
   }
 
   function workspacePush(view, params = {}) {
@@ -16029,6 +16057,7 @@ ${session.projectName}` : ''}`;
     if (index < 0) return;
     const removed = ws.stack.splice(index);
     for (let i = removed.length - 1; i >= 0; i -= 1) trackOverlayClosed(removed[i].token);
+    ws.actionsSheetOpen = false;
     wsClearPreview();
     ws.lastSig = '';
     renderWorkspace();
@@ -16122,40 +16151,94 @@ ${session.projectName}` : ''}`;
         ws.statusLoading = false;
         ws.lastSig = '';
         renderWorkspace();
+        void loadWsBranchCompare();
       }
     }
+  }
+
+  // ---------- branch compare（此分支上 N 个文件 / 对比 origin/master） ----------
+  let wsCompareSeq = 0;
+  let wsCompareKey = '';
+  function wsBranchCompareKey() {
+    const ws = wsState();
+    const repo = ws.status?.repo;
+    if (!repo) return '';
+    return `${repo.branch || ''}|${repo.head || ''}|${repo.ahead || 0}|${repo.behind || 0}|${repo.upstream || ''}`;
+  }
+  async function loadWsBranchCompare({force = false} = {}) {
+    const ws = wsState();
+    if (!ws.open) return;
+    const key = wsBranchCompareKey();
+    if (!key) return;
+    if (!force && key === wsCompareKey) return;
+    wsCompareKey = key;
+    const conversationId = ws.conversationId;
+    const seq = ++wsCompareSeq;
+    try {
+      const data = await wsFetch(`api/execution/git/branch-compare?conversation=${encodeURIComponent(conversationId)}`);
+      if (!ws.open || ws.conversationId !== conversationId || seq !== wsCompareSeq) return;
+      ws.branchCompare = data;
+      ws.branchCompareError = '';
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId || seq !== wsCompareSeq) return;
+      ws.branchCompareError = wsApiError(error);
+    }
+    ws.lastSig = '';
+    renderWorkspace();
   }
 
   // 选中文件经暂存/取消暂存或外部改动离开当前分区后，清空右列内嵌预览（避免展示过时 diff）
   function wsPrunePreview(status) {
     const ws = wsState();
     const pv = ws.preview;
-    if (!pv || pv.kind !== 'diff' || !status?.files || pv.scope === 'commit') return;
+    if (!pv || pv.kind !== 'diff' || !status?.files || pv.scope === 'commit' || pv.scope === 'branch') return;
     const pool = pv.scope === 'staged' ? status.files.staged : status.files.unstaged;
     if (Array.isArray(pool) && !pool.some((item) => item.path === pv.path)) wsClearPreview();
   }
+
+  // 慢操作点击后显示的全局遮罩文案；未列出的（暂存/取消暂存）为毫秒级操作，不弹遮罩
+  const WS_BUSY_LABELS = {
+    fetch: '正在获取…',
+    push: '正在推送…',
+    publish: '正在发布分支…',
+    pull: '正在拉取…',
+    'fast-forward': '正在快进…',
+    sync: '正在同步…',
+    rebase: '正在变基…',
+    'force-push': '正在强制推送…',
+    checkout: '正在切换分支…',
+    commit: '正在提交…',
+    'commit-push': '正在提交…',
+    refresh: '正在刷新…'
+  };
 
   async function wsRunAction(action, fn, {successMessage = ''} = {}) {
     const ws = wsState();
     if (ws.busy) return null;
     ws.busy = action;
     ws.lastSig = '';
+    const busyText = WS_BUSY_LABELS[action] || '';
+    if (busyText) showGlobalBusy(busyText);
     renderWorkspace();
     try {
       const result = await fn();
       if (result?.status) ws.status = result.status;
       wsPrunePreview(result?.status);
       ws.busy = '';
-      if (successMessage) setWsNotice(successMessage, 'info');
+      hideGlobalBusy();
+      if (successMessage) showCenterTip(successMessage, 'info');
       ws.lastSig = '';
       renderWorkspace();
+      void loadWsBranchCompare();
       return result;
     } catch (error) {
       if (error?.payload?.status) ws.status = error.payload.status;
       ws.busy = '';
       ws.lastSig = '';
-      setWsNotice(wsApiError(error), 'error');
+      hideGlobalBusy();
+      showCenterTip(wsApiError(error), 'error');
       renderWorkspace();
+      void loadWsBranchCompare();
       return null;
     }
   }
@@ -16168,7 +16251,7 @@ ${session.projectName}` : ''}`;
       return base + JSON.stringify({status: ws.status ? {repo: ws.status.repo, totals: ws.status.totals} : null, err: ws.statusError, loading: ws.statusLoading, pr: ws.pr ? {available: ws.pr.available, number: ws.pr.pr?.number || 0, state: ws.pr.pr?.checks?.state || ''} : null});
     }
     if (entry.view === 'source') {
-      return base + `${ws.sourceTab}|${JSON.stringify(ws.status)}|${ws.statusError}|${ws.statusLoading}|${ws.prLoading ? 1 : 0}|${ws.pr ? JSON.stringify({a: ws.pr.available, r: ws.pr.reason, n: ws.pr.pr?.number || 0, s: ws.pr.pr?.checks?.state || '', e: ws.pr.message || ''}) : ''}|${ws.preview?.key || ''}`;
+      return base + `${ws.sourceTab}|${JSON.stringify(ws.status)}|${ws.statusError}|${ws.statusLoading}|${JSON.stringify(ws.branchCompare)}|${ws.branchCompareError}|${ws.prLoading ? 1 : 0}|${ws.pr ? JSON.stringify({a: ws.pr.available, r: ws.pr.reason, n: ws.pr.pr?.number || 0, s: ws.pr.pr?.checks?.state || '', e: ws.pr.message || ''}) : ''}|${ws.preview?.key || ''}`;
     }
     if (entry.view === 'files') {
       const treeState = [...ws.tree.entries()].map(([dir, node]) => [dir, Boolean(node.loading), node.error || '', node.entries.length]);
@@ -16202,7 +16285,7 @@ ${session.projectName}` : ''}`;
       title = branch || repoName || '工作区';
       subtitle = repoName || ws.workspace || '';
     } else if (view === 'source') {
-      title = '源代码管理';
+      title = '源代码控制';
       subtitle = branch || (status?.repo.detached ? '无分支' : '') || repoName;
     } else if (view === 'files') {
       title = '文件';
@@ -16227,7 +16310,15 @@ ${session.projectName}` : ''}`;
     const back = $('wsBack');
     if (back) back.setAttribute('aria-label', ws.stack.length ? '返回' : '关闭工作区');
     const refresh = $('wsRefresh');
-    if (refresh) refresh.disabled = Boolean(ws.busy);
+    if (refresh) {
+      refresh.hidden = view === 'source';
+      refresh.disabled = Boolean(ws.busy);
+    }
+    const more = $('wsMore');
+    if (more) {
+      more.hidden = view !== 'source';
+      more.disabled = Boolean(ws.busy);
+    }
   }
 
   function renderWorkspace() {
@@ -16243,10 +16334,9 @@ ${session.projectName}` : ''}`;
       panel.dataset.split = split ? '1' : '0';
     }
     const sig = wsViewSignature(entry);
-    if (sig === ws.lastSig) { updateWsHeader(entry); renderWsSide(); return; }
+    if (sig === ws.lastSig) { updateWsHeader(entry); renderWsActionSheet(); renderWsSide(); return; }
     ws.lastSig = sig;
     updateWsHeader(entry);
-    renderWsNotice();
     const body = $('wsBody');
     if (!body) return;
     const active = document.activeElement;
@@ -16266,6 +16356,7 @@ ${session.projectName}` : ''}`;
     else if (view === 'commit') renderWsCommitDetail(stack);
     else if (view === 'branches') renderWsBranches(stack);
     renderWsFoot();
+    renderWsActionSheet();
     if (focusInfo) {
       const node = $(focusInfo.id);
       if (node) {
@@ -16587,6 +16678,7 @@ ${session.projectName}` : ''}`;
     const params = new URLSearchParams({conversation: ws.conversationId, path: entry.path, scope});
     if (entry.origPath) params.set('origPath', entry.origPath);
     if (entry.commit) params.set('commit', entry.commit);
+    if (entry.base) params.set('base', entry.base);
     return wsFetch(`api/execution/git/diff?${params.toString()}`);
   }
 
@@ -16596,6 +16688,7 @@ ${session.projectName}` : ''}`;
     const metaParts = [`+${countText(stats.added)} -${countText(stats.removed)}`];
     if (data.scope === 'staged') metaParts.unshift('已暂存');
     if (data.scope === 'commit') metaParts.unshift('提交变更');
+    if (data.scope === 'branch') metaParts.unshift('已提交的更改');
     const resolvedPath = String(data.path || entry.path);
     const title = data.origPath ? `${splitPath(data.origPath).name} → ${splitPath(resolvedPath).name}` : splitPath(resolvedPath).name;
     const markdown = isMarkdownPath(resolvedPath);
@@ -16671,47 +16764,177 @@ ${session.projectName}` : ''}`;
     if (ws.open && ws.previewSeq === seq) renderWsSide();
   }
 
+  // ---------- 源代码控制（更改）：对齐 Orca 移动端 Source Control 页面 ----------
+  function wsScKind(letter, entry, conflicted) {
+    if (conflicted) return 'error';
+    if (entry?.untracked) return 'untracked';
+    const code = String(letter || '').toUpperCase();
+    if (code === 'A' || code === 'C') return 'added';
+    if (code === 'D') return 'deleted';
+    if (code === 'R') return 'renamed';
+    if (code === 'U') return 'untracked';
+    return 'modified';
+  }
+
+  function wsScSection(title, trailing, rows) {
+    const wrap = el('div', 'cx-sc-section');
+    const head = el('div', 'cx-sc-section-head');
+    head.append(el('span', 'cx-sc-section-title', title));
+    const trail = el('span', 'cx-sc-section-trail');
+    for (const node of trailing || []) if (node) trail.append(node);
+    if (trail.childNodes.length) head.append(trail);
+    wrap.append(head);
+    for (const row of rows) wrap.append(row);
+    return wrap;
+  }
+
+  function wsScRowActionButton(entry, icon, title, onClick) {
+    const button = el('button', 'cx-sc-row-btn');
+    button.type = 'button';
+    button.title = title;
+    button.setAttribute('aria-label', `${title} ${entry.path}`);
+    button.append(svgIcon(icon));
+    button.disabled = Boolean(wsState().busy);
+    button.addEventListener('click', (event) => { event.stopPropagation(); onClick(); });
+    return button;
+  }
+
+  // 文件行（Orca 风格）：状态字母 + 文件名/目录 + 统计 + 行尾操作；未暂存行左滑露出「放弃」。
+  function wsScRow(entry, scope, {conflicted = false} = {}) {
+    const ws = wsState();
+    const rowScope = scope === 'unstaged' && entry.untracked ? 'untracked' : scope;
+    const row = el('div', `cx-sc-row${conflicted ? ' is-conflict' : ''}${entry.unsupported ? ' is-disabled' : ''}`);
+    if (ws.preview && ws.preview.key === wsDiffPreviewKey(entry, rowScope)) row.classList.add('is-selected');
+    row.dataset.scope = scope;
+    const canDiscard = scope === 'unstaged' && !conflicted && !entry.unsupported && !entry.untrackedDir;
+    if (canDiscard) {
+      const swipe = el('div', 'cx-sc-row-swipe');
+      const discard = el('button', 'cx-sc-row-discard', '放弃');
+      discard.type = 'button';
+      discard.disabled = Boolean(ws.busy);
+      discard.setAttribute('aria-label', `放弃 ${entry.path} 的更改`);
+      discard.addEventListener('click', (event) => { event.stopPropagation(); wsDiscardEntry(entry); });
+      swipe.append(discard);
+      row.append(swipe);
+    }
+    const content = el('div', 'cx-sc-row-content');
+    const rawStatus = String(entry.status || 'M').toUpperCase();
+    const letter = conflicted || entry.untracked ? 'U' : (rawStatus === 'C' ? 'C' : rawStatus.slice(0, 1));
+    const glyph = el('span', 'cx-sc-glyph', letter);
+    glyph.dataset.kind = wsScKind(letter, entry, conflicted);
+    content.append(glyph);
+    const copy = el('div', 'cx-sc-row-copy');
+    const {name, dir} = splitPath(entry.path);
+    copy.append(el('span', 'cx-sc-row-name', name || entry.path));
+    let detail = '';
+    if (entry.origPath) detail = `原路径 ${entry.origPath}`;
+    else if (conflicted) detail = '未解决的冲突';
+    const metaParts = [detail, dir].filter(Boolean);
+    if (metaParts.length) copy.append(el('span', 'cx-sc-row-meta', metaParts.join(' · ')));
+    content.append(copy);
+    if (!entry.binary && (Number.isFinite(entry.additions) || Number.isFinite(entry.deletions))) {
+      const stats = el('span', 'cx-sc-stats');
+      if (Number.isFinite(entry.additions)) stats.append(el('span', 'cx-sc-stat-add', `+${countText(entry.additions)}`));
+      if (Number.isFinite(entry.deletions)) stats.append(el('span', 'cx-sc-stat-del', `-${countText(entry.deletions)}`));
+      if (stats.childNodes.length) content.append(stats);
+    }
+    if (!entry.unsupported && !conflicted) {
+      if (scope === 'unstaged') {
+        content.append(wsScRowActionButton(entry, 'plus', '暂存', () => wsStagePath(entry)));
+      } else if (scope === 'staged') {
+        content.append(wsScRowActionButton(entry, 'minus', '取消暂存', () => wsUnstagePath(entry)));
+      }
+      let resetSwipe = null;
+      if (canDiscard) {
+        let startX = 0;
+        let startY = 0;
+        let tracking = false;
+        let moved = false;
+        let swiped = false;
+        const setOffset = (value) => { content.style.transform = value ? `translateX(${value}px)` : ''; };
+        content.addEventListener('pointerdown', (event) => {
+          if (event.button !== undefined && event.button !== 0) return;
+          if (wsState().busy) return;
+          startX = event.clientX;
+          startY = event.clientY;
+          tracking = true;
+          moved = false;
+          try { content.setPointerCapture?.(event.pointerId); } catch { /* optional */ }
+        });
+        content.addEventListener('pointermove', (event) => {
+          if (!tracking) return;
+          const dx = event.clientX - startX;
+          const dy = event.clientY - startY;
+          if (!moved && Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 6) { tracking = false; return; }
+          if (!moved && Math.abs(dx) > 8) moved = true;
+          if (!moved) return;
+          const base = swiped ? -84 : 0;
+          setOffset(Math.max(-96, Math.min(0, base + dx)));
+        });
+        const finish = (event) => {
+          if (!tracking) return;
+          tracking = false;
+          if (!moved) return;
+          const base = swiped ? -84 : 0;
+          const pos = base + ((event.clientX ?? startX) - startX);
+          swiped = pos <= -42;
+          setOffset(swiped ? -84 : 0);
+          row.classList.toggle('is-swiped', swiped);
+          if (swiped) row.dataset.swipedAt = String(Date.now());
+        };
+        content.addEventListener('pointerup', finish);
+        content.addEventListener('pointercancel', finish);
+        resetSwipe = () => {
+          swiped = false;
+          setOffset(0);
+          row.classList.remove('is-swiped');
+        };
+      }
+      content.addEventListener('click', () => {
+        if (row.classList.contains('is-swiped')) {
+          if (resetSwipe) resetSwipe();
+          else { row.classList.remove('is-swiped'); content.style.transform = ''; }
+          return;
+        }
+        if (Date.now() - Number(row.dataset.swipedAt || 0) < 350) return;
+        wsOpenDiffTarget(entry, rowScope);
+      });
+    }
+    row.append(content);
+    return row;
+  }
+
+  function wsScSyncMeta(status) {
+    const repo = status?.repo;
+    if (!repo) return null;
+    const op = status.operation?.kind || '';
+    if (op === 'merge' || op === 'rebase' || op === 'cherry-pick') {
+      const label = op === 'merge' ? '正在合并' : op === 'rebase' ? '正在变基' : '正在挑选';
+      const unresolved = Number(status.totals?.conflicted) || 0;
+      return {kind: 'text', text: unresolved > 0 ? `${label} · 有 ${unresolved} 个待解决` : label};
+    }
+    if (repo.detached || repo.unborn) return null;
+    if (!repo.upstream) return {kind: 'text', text: '未发布'};
+    const ahead = Number(repo.ahead) || 0;
+    const behind = Number(repo.behind) || 0;
+    if (ahead > 0 || behind > 0) return {kind: 'counts', ahead, behind};
+    return {kind: 'text', text: '已是最新'};
+  }
+
+  function wsScTextAction(label, onClick, disabled = false) {
+    const button = el('button', 'cx-sc-section-action', label);
+    button.type = 'button';
+    button.disabled = Boolean(disabled);
+    button.addEventListener('click', onClick);
+    return button;
+  }
+
   function renderWsSource(container) {
     const ws = wsState();
-    const status = ws.status;
-    if (!status) {
-      if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
-      else container.append(wsLoadingCard('正在读取更改…'));
-      return;
-    }
-    const repo = status.repo;
-    const operation = status.operation || {};
-    const branchBar = el('div', 'cx-ws-branchbar');
-    const branchBtn = el('button', 'cx-ws-branch-btn');
-    branchBtn.type = 'button';
-    branchBtn.append(svgIcon('branch'));
-    const branchName = repo.detached ? '无分支' : (repo.branch || (repo.unborn ? '（尚未提交）' : '无分支'));
-    branchBtn.append(el('span', '', branchName));
-    const branchChev = el('span', 'cx-ws-branch-chevron');
-    branchChev.append(svgIcon('chevron'));
-    branchBtn.append(branchChev);
-    branchBtn.addEventListener('click', () => workspacePush('branches'));
-    branchBar.append(branchBtn);
-    branchBar.append(el('span', 'cx-ws-branch-state', wsRepoStateLabel(repo)));
-    const action = wsRepoAction(repo);
-    if (action) {
-      const btn = el('button', 'cx-ws-btn cx-ws-btn-primary cx-ws-branch-action', ws.busy === action.id ? '处理中…' : action.label);
-      btn.type = 'button';
-      btn.disabled = Boolean(ws.busy);
-      btn.addEventListener('click', () => wsRunRepoAction(action.id));
-      branchBar.append(btn);
-    }
-    container.append(branchBar);
-    if (repo.state === 'diverged') container.append(el('div', 'cx-ws-banner', '本地与远端已分叉，请在桌面端处理'));
-    if (operation.kind === 'merge' || operation.kind === 'rebase' || operation.kind === 'cherry-pick') {
-      const label = operation.kind === 'merge' ? '正在合并' : operation.kind === 'rebase' ? '正在变基' : '正在挑选';
-      container.append(el('div', 'cx-ws-banner', `${label} · ${status.totals.conflicted} 个待解决`));
-    } else if (status.totals.conflicted > 0) {
-      container.append(el('div', 'cx-ws-banner', `存在 ${status.totals.conflicted} 个冲突待解决`));
-    }
-    const tabs = el('div', 'cx-ws-tabs');
+    const busy = Boolean(ws.busy);
+    const tabs = el('div', 'cx-sc-seg');
     for (const [id, label] of [['changes', '更改'], ['pr', 'PR']]) {
-      const button = el('button', 'cx-ws-tab', label);
+      const button = el('button', 'cx-sc-seg-btn', label);
       button.type = 'button';
       button.setAttribute('aria-pressed', ws.sourceTab === id ? 'true' : 'false');
       button.addEventListener('click', () => {
@@ -16721,6 +16944,7 @@ ${session.projectName}` : ''}`;
         ws.lastSig = '';
         renderWorkspace();
         if (id === 'pr') loadWsPr();
+        if (id === 'changes') void loadWsBranchCompare({force: true});
       });
       tabs.append(button);
     }
@@ -16733,46 +16957,220 @@ ${session.projectName}` : ''}`;
       container.append(card);
       return;
     }
+    const status = ws.status;
+    if (!status) {
+      if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
+      else container.append(wsLoadingCard('正在读取更改…'));
+      return;
+    }
+    const repo = status.repo;
+    const operation = status.operation || {};
     if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
+    const branchLabel = repo.detached ? '无分支' : (repo.branch || (repo.unborn ? '（尚未提交）' : '无分支'));
+    const statusLine = el('div', 'cx-sc-statusline');
+    const branchBtn = el('button', 'cx-sc-branchbtn');
+    branchBtn.type = 'button';
+    branchBtn.disabled = busy;
+    branchBtn.setAttribute('aria-label', `从 ${branchLabel} 切换分支`);
+    branchBtn.append(svgIcon('branch'));
+    branchBtn.append(el('span', 'cx-sc-branch-name', branchLabel));
+    const chev = el('span', 'cx-sc-branch-chevron');
+    chev.append(svgIcon('chevronDown'));
+    branchBtn.append(chev);
+    branchBtn.addEventListener('click', () => workspacePush('branches'));
+    statusLine.append(branchBtn);
+    const meta = wsScSyncMeta(status);
+    if (meta?.kind === 'text') statusLine.append(el('span', 'cx-sc-sync-text', meta.text));
+    else if (meta?.kind === 'counts') {
+      const counts = el('span', 'cx-sc-sync-counts');
+      if (meta.ahead > 0) {
+        const item = el('span', 'cx-sc-sync-count');
+        item.append(svgIcon('arrowUp'), el('span', '', String(meta.ahead)));
+        counts.append(item);
+      }
+      if (meta.behind > 0) {
+        const item = el('span', 'cx-sc-sync-count');
+        item.append(svgIcon('arrowDown'), el('span', '', String(meta.behind)));
+        counts.append(item);
+      }
+      statusLine.append(counts);
+    }
+    container.append(statusLine);
+    if ((operation.kind === 'rebase' || operation.kind === 'cherry-pick') && !(Number(status.totals?.conflicted) > 0)) {
+      container.append(el('div', 'cx-sc-note', '请在电脑上继续完成'));
+    }
+    const compare = ws.branchCompare;
+    const commitsAhead = Number(compare?.commitsAhead) || 0;
+    if (commitsAhead > 0) {
+      const commitsRow = el('button', 'cx-sc-commits-row');
+      commitsRow.type = 'button';
+      commitsRow.append(svgIcon('commit'));
+      commitsRow.append(el('span', 'cx-sc-commits-text', `${commitsAhead} 个提交`));
+      const right = el('span', 'cx-sc-commits-chevron');
+      right.append(svgIcon('chevron'));
+      commitsRow.append(right);
+      commitsRow.addEventListener('click', () => workspacePush('commits'));
+      container.append(commitsRow);
+    }
     const conflicts = status.files.conflicted || [];
     const unstaged = status.files.unstaged || [];
     const staged = status.files.staged || [];
     if (!conflicts.length && !unstaged.length && !staged.length) {
-      const empty = el('div', 'cx-ws-section');
-      empty.append(el('div', 'cx-ws-empty', '没有更改'));
+      const empty = el('div', 'cx-sc-empty');
+      const icon = el('span', 'cx-sc-empty-icon');
+      icon.append(svgIcon('checkCircle'));
+      empty.append(icon, el('div', 'cx-sc-empty-title', '没有更改'));
       container.append(empty);
-      container.append(wsHistoryEntryButton());
+      appendWsBranchCompareSection(container);
       return;
     }
     if (conflicts.length) {
-      const section = el('div', 'cx-ws-section');
-      section.append(el('div', 'cx-ws-section-head', `冲突 ${conflicts.length}`));
-      for (const entry of conflicts) section.append(wsFileRow(entry, 'conflict', {conflicted: true}));
-      container.append(section);
+      const rows = conflicts.map((entry) => wsScRow(entry, 'conflict', {conflicted: true}));
+      container.append(wsScSection(`冲突 ${conflicts.length}`, [], rows));
     }
     if (unstaged.length) {
-      const section = el('div', 'cx-ws-section');
-      section.append(el('div', 'cx-ws-section-head', `未提交 ${unstaged.length}`));
-      for (const entry of unstaged) section.append(wsFileRow(entry, 'unstaged'));
-      container.append(section);
+      const stageAll = wsScTextAction(busy && ws.busy === 'stage-all' ? '暂存中…' : '全部暂存', () => {
+        const currentWs = wsState();
+        void wsRunAction('stage-all', () => wsFetch('api/execution/git/stage', {method: 'POST', body: {conversation: currentWs.conversationId, all: true}}));
+      }, busy || conflicts.length > 0);
+      container.append(wsScSection(`未提交 ${unstaged.length}`, [stageAll], unstaged.map((entry) => wsScRow(entry, 'unstaged'))));
     }
     if (staged.length) {
-      const section = el('div', 'cx-ws-section');
-      const head = el('div', 'cx-ws-section-head');
-      head.append(el('span', '', `已暂存 ${staged.length}`));
-      const unstageAll = el('button', 'cx-ws-btn', ws.busy === 'unstage-all' ? '处理中…' : '全部取消暂存');
-      unstageAll.type = 'button';
-      unstageAll.disabled = Boolean(ws.busy) || conflicts.length > 0;
-      unstageAll.addEventListener('click', () => {
+      const unstageAll = wsScTextAction(busy && ws.busy === 'unstage-all' ? '处理中…' : '全部取消暂存', () => {
         const currentWs = wsState();
-        wsRunAction('unstage-all', () => wsFetch('api/execution/git/unstage', {method: 'POST', body: {conversation: currentWs.conversationId, all: true}}));
-      });
-      head.append(unstageAll);
-      section.append(head);
-      for (const entry of staged) section.append(wsFileRow(entry, 'staged'));
-      container.append(section);
+        void wsRunAction('unstage-all', () => wsFetch('api/execution/git/unstage', {method: 'POST', body: {conversation: currentWs.conversationId, all: true}}));
+      }, busy || conflicts.length > 0);
+      container.append(wsScSection(`已暂存 ${staged.length}`, [unstageAll], staged.map((entry) => wsScRow(entry, 'staged'))));
     }
-    container.append(wsHistoryEntryButton());
+    appendWsBranchCompareSection(container);
+  }
+
+  function appendWsBranchCompareSection(container) {
+    const ws = wsState();
+    const compare = ws.branchCompare;
+    if (!compare) return;
+    if (compare.status !== 'ready') {
+      if (compare.message) container.append(el('div', 'cx-sc-note', compare.message));
+      return;
+    }
+    const files = Array.isArray(compare.files) ? compare.files : [];
+    if (!files.length) return;
+    const baseRef = String(compare.baseRef || '');
+    const baseShort = baseRef.replace(/^origin\//, '');
+    const rows = files.map((entry) => wsScRow({...entry, base: baseRef}, 'branch'));
+    container.append(wsScSection(
+      `此分支上 ${files.length}`,
+      baseShort ? [el('span', 'cx-sc-section-meta', `对比 ${baseShort}`)] : [],
+      rows
+    ));
+  }
+
+  // 「···」操作菜单（对齐 Orca 移动端 PullDownMenu 的中文动作与顺序）：
+  // 已发布分支始终展示 推送/获取/拉取/快进/同步/变基/切换分支/打开提交记录/刷新/强制推送；
+  // 未发布分支展示 推送 + 发布分支（拉取/快进/同步不适用时与 Orca 一样不列出）。
+  function wsActionItems() {
+    const ws = wsState();
+    const status = ws.status;
+    const repo = status?.repo;
+    if (!status || !repo) return [];
+    const busy = Boolean(ws.busy);
+    const hasBranch = !repo.detached && !repo.unborn;
+    const hasUpstream = Boolean(repo.upstream);
+    const baseRef = String(ws.branchCompare?.baseRef || '');
+    const shortBase = baseRef.replace(/^origin\//, '');
+    const items = [];
+    if (hasBranch) {
+      items.push({id: 'push', label: '推送', icon: 'arrowUp', disabled: busy, run: () => wsRunGitOp('push', 'push', '已推送')});
+      if (!hasUpstream) {
+        items.push({id: 'publish', label: '发布分支', icon: 'arrowUp', disabled: busy, run: () => wsRunGitOp('publish', 'push', '已发布分支')});
+      }
+    }
+    items.push({id: 'fetch', label: '获取', icon: 'refresh', disabled: busy, run: () => wsRunGitOp('fetch', 'fetch', '已获取')});
+    if (hasBranch && hasUpstream) {
+      items.push({id: 'pull', label: '拉取', icon: 'arrowDown', disabled: busy, run: () => wsRunGitOp('pull', 'pull', '已拉取')});
+      items.push({id: 'fast-forward', label: '快进', icon: 'arrowDown', disabled: busy, run: () => wsRunGitOp('fast-forward', 'fast-forward', '已快进')});
+      items.push({id: 'sync', label: '同步', icon: 'arrowUpDown', disabled: busy, run: () => wsRunGitOp('sync', 'sync', '已同步')});
+    }
+    if (hasBranch && baseRef) {
+      items.push({id: 'rebase', label: `从 ${shortBase} 变基`, icon: 'branch', disabled: busy, run: () => wsRunGitOp('rebase', 'rebase', '已变基', {baseRef})});
+    }
+    items.push({id: 'checkout', label: '切换分支', icon: 'branch', disabled: busy, run: () => workspacePush('branches')});
+    items.push({id: 'history', label: '打开提交记录', icon: 'history', disabled: busy, run: () => workspacePush('commits')});
+    items.push({id: 'refresh', label: '刷新源代码控制', icon: 'refresh', disabled: busy, run: () => { void wsRunRefresh(); }});
+    items.push({id: 'force-push', label: '强制推送', icon: 'arrowUp', destructive: true, disabled: busy || !hasBranch, run: () => wsRunGitOp('force-push', 'force-push', '已强制推送')});
+    return items;
+  }
+
+  function wsRunGitOp(actionId, endpoint, successMessage, bodyExtra = {}) {
+    const ws = wsState();
+    const body = {conversation: ws.conversationId, ...bodyExtra};
+    return wsRunAction(actionId, () => wsFetch(`api/execution/git/${endpoint}`, {method: 'POST', body}), {successMessage});
+  }
+
+  async function wsRunRefresh() {
+    const ws = wsState();
+    if (ws.busy) return;
+    const conversationId = ws.conversationId;
+    ws.busy = 'refresh';
+    ws.lastSig = '';
+    showGlobalBusy(WS_BUSY_LABELS.refresh);
+    renderWorkspace();
+    try {
+      await Promise.all([
+        refreshWorkspaceStatus({silent: false}),
+        loadWsBranchCompare({force: true})
+      ]);
+    } catch { /* 状态/对比错误各自写入 ws.statusError / ws.branchCompareError */ }
+    if (!ws.open || ws.conversationId !== conversationId) { hideGlobalBusy(); return; }
+    ws.busy = '';
+    ws.lastSig = '';
+    hideGlobalBusy();
+    renderWorkspace();
+    if (ws.statusError) showCenterTip(ws.statusError, 'error');
+    else showCenterTip('已刷新', 'info');
+  }
+
+  function renderWsActionSheet() {
+    const sheet = $('wsActionSheet');
+    const panel = $('wsActionSheetPanel');
+    if (!sheet || !panel) return;
+    const ws = wsState();
+    const open = Boolean(ws.open && ws.actionsSheetOpen && wsTopView() === 'source' && ws.sourceTab === 'changes');
+    sheet.hidden = !open;
+    panel.textContent = '';
+    if (!open) return;
+    for (const item of wsActionItems()) {
+      const button = el('button', 'cx-sc-sheet-item');
+      button.type = 'button';
+      button.setAttribute('role', 'menuitem');
+      if (item.destructive) button.classList.add('is-destructive');
+      button.disabled = Boolean(item.disabled);
+      button.dataset.action = item.id;
+      button.append(el('span', 'cx-sc-sheet-label', item.label));
+      const icon = el('span', 'cx-sc-sheet-icon');
+      icon.append(svgIcon(item.icon));
+      button.append(icon);
+      button.addEventListener('click', () => {
+        if (button.disabled) return;
+        closeWsActionSheet();
+        item.run();
+      });
+      panel.append(button);
+    }
+  }
+
+  function openWsActionSheet() {
+    const ws = wsState();
+    if (!ws.open || wsTopView() !== 'source' || ws.sourceTab !== 'changes') return;
+    ws.actionsSheetOpen = true;
+    renderWsActionSheet();
+  }
+
+  function closeWsActionSheet() {
+    const ws = wsState();
+    if (!ws.actionsSheetOpen) return;
+    ws.actionsSheetOpen = false;
+    renderWsActionSheet();
   }
 
   function wsHistoryEntryButton() {
@@ -16780,6 +17178,79 @@ ${session.projectName}` : ''}`;
     button.type = 'button';
     button.addEventListener('click', () => workspacePush('commits'));
     return button;
+  }
+
+  // 底部「下一步」操作条（对齐 Orca 移动端 Source Control NextStepBar）
+  function wsNextStepModel() {
+    const ws = wsState();
+    const status = ws.status;
+    const repo = status?.repo;
+    if (!status || !repo) return null;
+    const totals = status.totals || {};
+    const conflicts = (Number(status.operation?.conflicts) || 0) + (Number(totals.conflicted) || 0);
+    const busy = Boolean(ws.busy);
+    const staged = Number(totals.staged) || 0;
+    const unstaged = Number(totals.unstaged) || 0;
+    if (conflicts > 0) {
+      return {kind: 'composer', reason: '提交前解决冲突', inputDisabled: true, label: '提交', disabled: true, loading: false, action: 'commit'};
+    }
+    if (unstaged + staged > 0) {
+      if (staged > 0) {
+        const message = String(ws.commitMessage || '').trim();
+        const committing = ws.busy === 'commit' || ws.busy === 'commit-push';
+        return {
+          kind: 'composer',
+          reason: message ? '' : '请输入提交信息后再提交',
+          inputDisabled: busy,
+          label: committing ? '提交中…' : `提交 ${staged} 个文件`,
+          disabled: busy || !message,
+          loading: committing,
+          action: 'commit'
+        };
+      }
+      return {
+        kind: 'composer',
+        reason: '',
+        inputDisabled: true,
+        label: ws.busy === 'stage-all' ? '暂存中…' : '全部暂存',
+        disabled: busy || !unstaged,
+        loading: ws.busy === 'stage-all',
+        action: 'stage'
+      };
+    }
+    if (repo.detached || repo.unborn) return null;
+    const ahead = Number(repo.ahead) || 0;
+    const behind = Number(repo.behind) || 0;
+    if (!repo.upstream) {
+      return {kind: 'button', icon: 'arrowUp', label: ws.busy === 'push' ? '发布中…' : '发布分支', disabled: busy, loading: ws.busy === 'push', action: 'push'};
+    }
+    if (ahead > 0 && behind > 0) {
+      return {kind: 'button', icon: 'arrowUpDown', label: ws.busy === 'sync' ? '同步中…' : '同步', disabled: busy, loading: ws.busy === 'sync', action: 'sync'};
+    }
+    if (ahead > 0) {
+      return {kind: 'button', icon: 'arrowUp', label: ws.busy === 'push' ? '推送中…' : `推送 ${ahead} 个提交`, disabled: busy, loading: ws.busy === 'push', action: 'push'};
+    }
+    if (behind > 0) {
+      return {kind: 'button', icon: 'arrowDown', label: ws.busy === 'pull' ? '拉取中…' : `拉取 ${behind} 个提交`, disabled: busy, loading: ws.busy === 'pull', action: 'pull'};
+    }
+    return null;
+  }
+
+  function wsRunNextAction(action) {
+    if (action === 'stage') {
+      const ws = wsState();
+      void wsRunAction('stage-all', () => wsFetch('api/execution/git/stage', {method: 'POST', body: {conversation: ws.conversationId, all: true}}));
+    } else if (action === 'commit') {
+      wsCommitCurrent(false);
+    } else if (action === 'push') {
+      void wsRunGitOp('push', 'push', '已推送');
+    } else if (action === 'pull') {
+      void wsRunGitOp('pull', 'pull', '已拉取');
+    } else if (action === 'sync') {
+      void wsRunGitOp('sync', 'sync', '已同步');
+    } else if (action === 'force-push') {
+      void wsRunGitOp('force-push', 'force-push', '已强制推送');
+    }
   }
 
   function renderWsFoot() {
@@ -16792,102 +17263,94 @@ ${session.projectName}` : ''}`;
       foot.hidden = true;
       return;
     }
+    const model = wsNextStepModel();
+    if (!model) {
+      foot.hidden = true;
+      return;
+    }
     foot.hidden = false;
-    const status = ws.status;
-    const totals = status.totals;
-    const conflicts = (status.operation?.conflicts || 0) + (totals.conflicted || 0);
-    const hasChanges = (totals.unstaged + totals.staged + conflicts) > 0;
-    const box = el('div', 'cx-ws-commit-box');
-    const field = el('div', 'cx-ws-commit-field');
-    const input = document.createElement('textarea');
-    input.id = 'wsCommitInput';
-    input.className = 'cx-ws-commit-input';
-    input.rows = 3;
-    input.maxLength = 5000;
-    input.placeholder = hasChanges ? '提交信息（第一行是标题，空行后可写正文）' : '没有更改';
-    input.value = ws.commitMessage || '';
-    input.disabled = !hasChanges || conflicts > 0 || Boolean(ws.busy);
-    input.addEventListener('input', () => {
-      ws.commitMessage = input.value;
-      wsSaveCommitDraft();
-      syncWsCommitControls();
-    });
-    input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-        event.preventDefault();
-        wsPrimaryCommitAction();
-      }
-    });
-    field.append(input);
-    const expand = el('button', 'cx-icon-btn cx-ws-commit-expand');
-    expand.id = 'wsCommitExpand';
-    expand.type = 'button';
-    expand.title = '全屏输入';
-    expand.setAttribute('aria-label', '全屏输入提交信息');
-    expand.append(svgIcon('expand'));
-    expand.disabled = input.disabled;
-    expand.addEventListener('click', openCommitFullscreen);
-    field.append(expand);
-    box.append(field);
-    const row = el('div', 'cx-ws-commit-actions');
-    const primary = el('button', 'cx-ws-btn cx-ws-btn-primary', '全部暂存');
+    const bar = el('div', 'cx-sc-next');
+    const reason = el('div', 'cx-sc-next-reason');
+    reason.id = 'wsCommitHint';
+    bar.append(reason);
+    const row = el('div', 'cx-sc-next-row');
+    if (model.kind === 'composer') {
+      const field = el('div', 'cx-sc-composer-field');
+      const input = document.createElement('textarea');
+      input.id = 'wsCommitInput';
+      input.className = 'cx-sc-composer-input';
+      input.rows = 1;
+      input.maxLength = 5000;
+      input.placeholder = '提交信息';
+      input.value = ws.commitMessage || '';
+      input.disabled = Boolean(model.inputDisabled);
+      const grow = () => {
+        input.style.height = 'auto';
+        input.style.height = `${Math.min(120, Math.max(22, input.scrollHeight))}px`;
+      };
+      input.addEventListener('input', () => {
+        ws.commitMessage = input.value;
+        wsSaveCommitDraft();
+        grow();
+        syncWsCommitControls();
+      });
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          wsPrimaryCommitAction();
+        }
+      });
+      field.append(input);
+      const expand = el('button', 'cx-icon-btn cx-sc-composer-expand');
+      expand.id = 'wsCommitExpand';
+      expand.type = 'button';
+      expand.title = '全屏输入';
+      expand.setAttribute('aria-label', '全屏输入提交信息');
+      expand.append(svgIcon('expand'));
+      expand.disabled = Boolean(model.inputDisabled);
+      expand.addEventListener('click', openCommitFullscreen);
+      field.append(expand);
+      row.append(field);
+    }
+    const primary = el('button', 'cx-sc-next-btn');
     primary.id = 'wsCommitPrimary';
     primary.type = 'button';
-    primary.addEventListener('click', wsPrimaryCommitAction);
-    const pushBtn = el('button', 'cx-ws-btn', '提交并推送');
-    pushBtn.id = 'wsCommitPush';
-    pushBtn.type = 'button';
-    pushBtn.addEventListener('click', () => wsCommitCurrent(true));
-    row.append(primary, pushBtn);
-    box.append(row);
-    const hint = el('div', 'cx-ws-commit-hint');
-    hint.id = 'wsCommitHint';
-    box.append(hint);
-    foot.append(box);
+    if (model.icon) primary.append(svgIcon(model.icon));
+    primary.append(el('span', 'cx-sc-next-label', model.label));
+    primary.disabled = Boolean(model.disabled);
+    primary.addEventListener('click', () => {
+      const current = wsNextStepModel();
+      if (!current || current.disabled) return;
+      wsRunNextAction(current.action);
+    });
+    row.append(primary);
+    bar.append(row);
+    foot.append(bar);
     syncWsCommitControls();
+    if (model.kind === 'composer') {
+      const input = $('wsCommitInput');
+      if (input) {
+        input.style.height = 'auto';
+        input.style.height = `${Math.min(120, Math.max(22, input.scrollHeight))}px`;
+      }
+    }
   }
 
   function syncWsCommitControls() {
     const ws = wsState();
-    const status = ws.status;
-    const primary = $('wsCommitPrimary');
-    const pushBtn = $('wsCommitPush');
+    const model = wsNextStepModel();
     const hint = $('wsCommitHint');
     const input = $('wsCommitInput');
-    if (!primary || !pushBtn || !status) return;
-    const totals = status.totals;
-    const conflicts = (status.operation?.conflicts || 0) + (totals.conflicted || 0);
-    const busy = Boolean(ws.busy);
-    const message = String(ws.commitMessage || '').trim();
-    const hasChanges = (totals.unstaged + totals.staged + conflicts) > 0;
-    let hintText = '';
-    if (conflicts > 0) {
-      primary.textContent = '全部暂存';
-      primary.disabled = true;
-      pushBtn.hidden = true;
-      hintText = '请先在桌面端解决冲突';
-    } else if (!hasChanges) {
-      primary.textContent = '全部暂存';
-      primary.disabled = true;
-      pushBtn.hidden = true;
-      hintText = '没有更改';
-    } else if (!totals.staged) {
-      primary.textContent = ws.busy === 'stage-all' ? '暂存中…' : '全部暂存';
-      primary.disabled = busy || !totals.unstaged;
-      pushBtn.hidden = true;
-    } else {
-      primary.textContent = ws.busy === 'commit' || ws.busy === 'commit-push' ? '提交中…' : '提交';
-      primary.disabled = busy || !message;
-      pushBtn.hidden = false;
-      pushBtn.textContent = ws.busy === 'commit-push' ? '提交中…' : '提交并推送';
-      pushBtn.disabled = busy || !message;
-      if (!message) hintText = '请输入提交信息';
-      else if (message.length > 5000) hintText = '提交信息过长（最多 5000 字符）';
-    }
-    if (input) input.disabled = !hasChanges || conflicts > 0 || busy;
     const expand = $('wsCommitExpand');
-    if (expand) expand.disabled = !hasChanges || conflicts > 0 || busy;
-    if (hint) hint.textContent = hintText;
+    const primary = $('wsCommitPrimary');
+    if (hint) hint.textContent = model?.reason || '';
+    if (input) input.disabled = !model || model.kind !== 'composer' || Boolean(model.inputDisabled);
+    if (expand) expand.disabled = !model || model.kind !== 'composer' || Boolean(model.inputDisabled);
+    if (primary) {
+      primary.disabled = !model || Boolean(model.disabled);
+      const labelNode = primary.querySelector('.cx-sc-next-label');
+      if (labelNode && model) labelNode.textContent = model.label;
+    }
   }
 
   // ----- commit message fullscreen input -----
@@ -16955,12 +17418,13 @@ ${session.projectName}` : ''}`;
     if (ws.busy) return;
     const message = String(ws.commitMessage || '').trim();
     if (!message) {
-      setWsNotice('请输入提交信息', 'error');
+      showCenterTip('请输入提交信息', 'error');
       return;
     }
     ws.busy = andPush ? 'commit-push' : 'commit';
     ws.lastSig = '';
     syncWsCommitControls();
+    showGlobalBusy(WS_BUSY_LABELS.commit);
     renderWorkspace();
     let committed = null;
     try {
@@ -16969,34 +17433,40 @@ ${session.projectName}` : ''}`;
       if (result.status) ws.status = result.status;
       ws.commitMessage = '';
       wsSaveCommitDraft();
-      const sha = result.commit?.sha ? result.commit.sha.slice(0, 7) : '';
-      setWsNotice(sha ? `已提交 ${sha}${result.commit?.subject ? `（${result.commit.subject}）` : ''}` : '已提交', 'info');
     } catch (error) {
       if (error?.payload?.status) ws.status = error.payload.status;
       ws.busy = '';
       ws.lastSig = '';
-      setWsNotice(wsApiError(error), 'error');
+      hideGlobalBusy();
+      showCenterTip(wsApiError(error), 'error');
       renderWorkspace();
       return;
     }
+    const sha = committed?.commit?.sha ? committed.commit.sha.slice(0, 7) : '';
+    const subject = committed?.commit?.subject ? `（${committed.commit.subject}）` : '';
+    let tip = sha ? `已提交 ${sha}${subject}` : '已提交';
+    let tipKind = 'info';
     if (andPush) {
       ws.busy = 'push';
       ws.lastSig = '';
+      showGlobalBusy(WS_BUSY_LABELS.push);
       renderWorkspace();
       try {
         const pushed = await wsFetch('api/execution/git/push', {method: 'POST', body: {conversation: ws.conversationId}});
         if (pushed.status) ws.status = pushed.status;
-        const sha = committed?.commit?.sha ? committed.commit.sha.slice(0, 7) : '';
-        setWsNotice(`已提交 ${sha} 并推送`, 'info');
+        tip = sha ? `已提交 ${sha} 并推送` : '已提交并推送';
       } catch (error) {
         if (error?.payload?.status) ws.status = error.payload.status;
-        const sha = committed?.commit?.sha ? committed.commit.sha.slice(0, 7) : '';
-        setWsNotice(`已提交 ${sha}，推送失败：${wsApiError(error)}`, 'error');
+        tip = sha ? `已提交 ${sha}，推送失败：${wsApiError(error)}` : `已提交，推送失败：${wsApiError(error)}`;
+        tipKind = 'error';
       }
     }
     ws.busy = '';
     ws.lastSig = '';
+    hideGlobalBusy();
+    showCenterTip(tip, tipKind);
     renderWorkspace();
+    void loadWsBranchCompare();
   }
 
   // ----- files -----
@@ -17357,7 +17827,7 @@ ${session.projectName}` : ''}`;
       const more = (data.commits || []).filter((item) => !seen.has(item.sha));
       ws.commits = {commits: [...(ws.commits.commits || []), ...more], ahead: data.ahead, hasMore: data.hasMore};
     } catch (error) {
-      setWsNotice(wsApiError(error), 'error');
+      showCenterTip(wsApiError(error), 'error');
     }
     ws.commitsLoading = false;
     ws.lastSig = '';
@@ -17413,20 +17883,25 @@ ${session.projectName}` : ''}`;
     if (ws.busy) return;
     ws.busy = 'checkout';
     ws.lastSig = '';
+    showGlobalBusy(WS_BUSY_LABELS.checkout);
     renderWorkspace();
+    let result = null;
     try {
-      const result = await wsFetch('api/execution/git/checkout', {method: 'POST', body: {conversation: ws.conversationId, branch: name}});
-      if (result?.status) ws.status = result.status;
-      ws.busy = '';
-      setWsNotice(`已切换到 ${name}`, 'info');
-      workspaceBackToView('source');
+      result = await wsFetch('api/execution/git/checkout', {method: 'POST', body: {conversation: ws.conversationId, branch: name}});
     } catch (error) {
       if (error?.payload?.status) ws.status = error.payload.status;
       ws.busy = '';
       ws.lastSig = '';
-      setWsNotice(wsApiError(error), 'error');
+      hideGlobalBusy();
+      showCenterTip(wsApiError(error), 'error');
       renderWorkspace();
+      return;
     }
+    if (result?.status) ws.status = result.status;
+    ws.busy = '';
+    hideGlobalBusy();
+    showCenterTip(`已切换到 ${name}`, 'info');
+    workspaceBackToView('source');
   }
 
   function wsCheckoutBranch(name) {
@@ -19809,6 +20284,18 @@ ${session.projectName}` : ''}`;
       if (!wsRefreshBtn.firstChild) wsRefreshBtn.append(svgIcon('refresh'));
       wsRefreshBtn.addEventListener('click', refreshCurrentWorkspaceView);
     }
+    const wsMoreBtn = $('wsMore');
+    if (wsMoreBtn) {
+      if (!wsMoreBtn.firstChild) wsMoreBtn.append(svgIcon('more'));
+      wsMoreBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        const ws = wsState();
+        if (ws.actionsSheetOpen) closeWsActionSheet();
+        else openWsActionSheet();
+      });
+    }
+    const wsActionBackdrop = $('wsActionSheetBackdrop');
+    if (wsActionBackdrop) wsActionBackdrop.addEventListener('click', closeWsActionSheet);
     const commitFullscreenCloseBtn = $('commitFullscreenClose');
     if (commitFullscreenCloseBtn) {
       if (!commitFullscreenCloseBtn.firstChild) commitFullscreenCloseBtn.append(svgIcon('close'));
@@ -20234,6 +20721,8 @@ ${session.projectName}` : ''}`;
     });
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
+      const wsNow = wsState();
+      if (wsNow.open && wsNow.actionsSheetOpen) { event.preventDefault(); closeWsActionSheet(); return; }
       if (projectMenuUi.layer && !projectMenuUi.layer.hidden) closeProjectMenu();
     });
     $('newSessionClose').addEventListener('click', closeNewSession);

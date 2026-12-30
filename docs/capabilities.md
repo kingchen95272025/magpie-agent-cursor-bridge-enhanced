@@ -129,6 +129,9 @@
 | 远程会话同步进 Cursor IDE 历史：远程控制页新建 / fork 的会话自动镜像到 Cursor `state.vscdb`（`composerHeaders` + inline `composerData` + `bubbleId` 行，`conversationState` 经 connect+proto `AttachSession` 原样取得）；`sessions/new` / 语音新建 / `sessions/fork` 后 `schedule` 重试、每 25s `sweep` 回填与更新、改名同步、删除清理；原生会话不触碰、被 IDE 删除则 suppressed；`cursor-ide-sync.json` 注册表；IDE 需 Reload Window / 重启 Cursor 才显示 | ✅ 0.3.75（引擎 0.2.74 不变） |
 | 返回来源（从哪进就从哪返）：左侧栏抽屉进入的会话，顶部返回与系统返回均重新打开抽屉；手机详情页返回按钮 title「返回上一页」 | ✅ 0.3.75（引擎 0.2.74 不变） |
 | 首屏 / 加载 / 抽屉动效：`data-booting` 滑光加载条 + Logo 弹入呼吸 + shimmer 占位；首页 hero / 输入栏入场与 `cx-pane-in-left`；骨架屏 shimmer 错峰重做、列表首次入场 `.cx-list-enter`；抽屉关闭 `.cx-drawer-out` 滑出动画 | ✅ 0.3.75（引擎 0.2.74 不变） |
+| 远程控制页源代码控制（对齐 Orca 移动端）：标题「源代码控制」+「···」操作菜单（推送/获取/拉取/快进/同步/变基/切换分支/提交记录/刷新/强制推送；未发布分支含发布分支）、更改/PR 分段、分支状态行与分支对比（`此分支上 N` 对比 base）、分区与全部暂存/取消暂存、文件行状态字母/统计/暂存按钮/左滑放弃、底部下一步操作条（暂存/提交/推送/拉取/同步/发布）；后端新增 fast-forward、rebase、force-push、branch-compare 与 diff scope=branch | ✅ 0.3.76（引擎 0.2.75） |
+| 远程控制页操作反馈：移除页内提示条，改为全局遮罩 loading（`#globalBusy`，「正在获取…」等）+ 居中 toast 结果（错误红色），慢 git 操作统一遮罩+toast，暂存等毫秒级操作不弹遮罩 | ✅ 0.3.76（引擎 0.2.75） |
+| fork 内容与删除保护：Agent Host fork 为独立拷贝，父会话已删/不在 bridge.db 时用 fork 自己的 Agent Host 历史（`sessionMessages` + `traceFromAgentHostMessages`）兜底预览，旧 fork 工作区自动回填；删除父会话先检查子 fork，无 `acknowledgeForks` 返回 409 二次确认，不连带删除分支、分支保留历史内容 | ✅ 0.3.76（引擎 0.2.75） |
 
 ## 平台、客户端接入与官方功能
 

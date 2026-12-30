@@ -393,15 +393,15 @@ function decodeJsonStringPrefix(raw) {
   return out.trim();
 }
 
-function cleanWorkspace(raw) {
+export function cleanWorkspace(raw) {
   return decodeJsonStringPrefix(raw);
 }
 
-function projectKeyFor(workspace) {
+export function projectKeyFor(workspace) {
   return workspace || NO_PROJECT_KEY;
 }
 
-function projectNameFor(workspace) {
+export function projectNameFor(workspace) {
   if (!workspace) return '未识别项目';
   const parts = String(workspace).split(/[\\/]+/).filter(Boolean);
   if (!parts.length) return workspace;
@@ -1158,6 +1158,252 @@ export function cutTraceForFork(trace, {forkId = '', title = '', throughTurnId =
     navigation: {mode: 'main', currentId: nextId, parent: null, subagents: []},
     steps,
     live: {state: 'idle'}
+  };
+}
+
+// 把 Agent Host 会话消息（fork 自己的历史拷贝）折成与 bridge.db trace 同形的结构。
+// 来源：AttachSession.conversationState.rootPromptMessagesJson + GetSessionBlobs，
+// 只含消息本身（无 LLM 用量/耗时），用于父会话已删除或不在 bridge.db 时的 fork 预览兜底。
+function capTraceText(value, cap = FIELD_CAP) {
+  const text = value === null || value === undefined ? '' : String(value);
+  if (text.length <= cap) return {text, truncated: false, length: text.length};
+  return {text: text.slice(0, cap), truncated: true, length: text.length};
+}
+
+function agentHostBlocks(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content ? [{type: 'text', text: content}] : [];
+  return Array.isArray(content) ? content.filter((block) => block && typeof block === 'object') : [];
+}
+
+function agentHostUserRaw(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((block) => (typeof block?.text === 'string' ? block.text : '')).filter(Boolean).join('\n');
+}
+
+function agentHostToolResultText(block) {
+  if (typeof block?.result === 'string' && block.result) return block.result;
+  if (block?.result && typeof block.result === 'object') {
+    try { return JSON.stringify(block.result).slice(0, 4000); } catch { /* fall through */ }
+  }
+  for (const key of ['experimental_content', 'experimentalContent', 'content']) {
+    const list = block?.[key];
+    if (!Array.isArray(list)) continue;
+    const parts = list.map((item) => (typeof item?.text === 'string' ? item.text : '')).filter(Boolean);
+    if (parts.length) return parts.join('\n');
+  }
+  return '';
+}
+
+function agentHostCallFields(args) {
+  const src = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const plain = (value) => (typeof value === 'string' ? value : value === null || value === undefined ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value));
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const value = src[key];
+      if (typeof value === 'string' && value.trim()) return value;
+    }
+    return '';
+  };
+  const numeric = (value) => {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
+  return {
+    path: pick('path', 'file_path', 'target_file', 'targetFile'),
+    contents: capTraceText(pick('contents', 'content')),
+    oldString: capTraceText(pick('old_string', 'oldString')),
+    newString: capTraceText(pick('new_string', 'newString')),
+    command: capTraceText(pick('command')),
+    description: pick('description'),
+    prompt: capTraceText(pick('prompt')),
+    pattern: pick('pattern'),
+    globPattern: pick('glob_pattern', 'globPattern', 'glob'),
+    targetDirectory: pick('target_directory', 'targetDirectory'),
+    url: pick('url'),
+    searchTerm: pick('search_term', 'searchTerm'),
+    query: pick('query', 'pattern'),
+    offset: numeric(src.offset),
+    limit: numeric(src.limit),
+    replaceAll: Boolean(src.replace_all ?? src.replaceAll),
+    merge: Boolean(src.merge),
+    questionsRaw: plain(src.questions),
+    todosRaw: plain(src.todos),
+    sql: capTraceText(pick('sql')),
+    currentStep: pick('current_step'),
+    completedSubtitle: pick('completed_subtitle'),
+    finalSummary: capTraceText(pick('final_summary')),
+    title: pick('title'),
+    timezone: pick('timezone'),
+    database: pick('database'),
+    table: pick('table'),
+    contentsLines: Math.max(0, Math.round(Number(src.contentsLines) || 0))
+  };
+}
+
+function agentHostTimestampMs(text) {
+  const raw = String(text || '');
+  const match = /<timestamp>\s*[A-Za-z]+,\s*([A-Za-z]+)\s+(\d{1,2}),\s*(\d{4}),?\s*(\d{1,2}):(\d{2})\s*(AM|PM)?\s*(?:\(UTC([+-]\d{1,2})(?::(\d{2}))?\))?\s*<\/timestamp>/i.exec(raw);
+  if (!match) return 0;
+  const months = {jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11};
+  const month = months[String(match[1] || '').slice(0, 3).toLowerCase()];
+  if (month === undefined) return 0;
+  const day = Number(match[2]);
+  const year = Number(match[3]);
+  if (!(year >= 2000 && year <= 2100) || !(day >= 1 && day <= 31)) return 0;
+  let hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const ampm = String(match[6] || '').toUpperCase();
+  if (ampm) hour = (hour % 12) + (ampm === 'PM' ? 12 : 0);
+  const offsetHours = Number(match[7] || 0);
+  const offsetMinutes = (match[8] ? Number(match[8]) : 0) * (offsetHours < 0 ? -1 : 1);
+  const offset = offsetHours * 3600000 + Math.sign(offsetHours || 1) * offsetMinutes * 60000;
+  const ms = Date.UTC(year, month, day, hour, minute) - offset;
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function traceFromAgentHostMessages(messages, {conversationId = '', title = '', workspace = '', createdAt = 0} = {}) {
+  const list = Array.isArray(messages) ? messages.filter((item) => item && typeof item === 'object') : [];
+  if (!list.length) return null;
+  const toolResults = new Map();
+  for (const message of list) {
+    if (String(message.role || '').toLowerCase() !== 'tool') continue;
+    for (const block of agentHostBlocks(message)) {
+      const type = String(block.type || '').toLowerCase();
+      if (type !== 'tool-result' && type !== 'tool_result') continue;
+      const callId = String(block.toolCallId || block.tool_call_id || '').trim();
+      if (!callId) continue;
+      toolResults.set(callId, {
+        text: agentHostToolResultText(block),
+        isError: Boolean(block.isError ?? block.is_error)
+      });
+    }
+  }
+  const base = Number(createdAt) > 0 ? Number(createdAt) : Date.now();
+  let firstStamp = 0;
+  for (const message of list) {
+    if (String(message.role || '').toLowerCase() !== 'user') continue;
+    const stamp = agentHostTimestampMs(agentHostUserRaw(message));
+    if (stamp) { firstStamp = stamp; break; }
+  }
+  let lastAt = firstStamp ? firstStamp - 1000 : base - Math.max(1000, list.length * 2000);
+  const nextAt = (candidate = 0) => {
+    const stamp = Number(candidate);
+    lastAt = Number.isFinite(stamp) && stamp > lastAt ? stamp : lastAt + 1000;
+    return lastAt;
+  };
+  const steps = [];
+  let checkpointIndex = 0;
+  let roundSeq = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const message = list[i];
+    const role = String(message.role || '').toLowerCase();
+    const messageId = String(message.id || '').trim();
+    if (role === 'system') continue;
+    if (role === 'user') {
+      if (messageId.startsWith('request-context:')) continue;
+      const raw = agentHostUserRaw(message);
+      if (/<user_info>/.test(raw) && !/<user_query>/.test(raw)) continue;
+      const query = extractUserQuery(raw);
+      const text = query || raw.replace(/<system_reminder>[\s\S]*?<\/system_reminder>/g, '').replace(/<timestamp>[\s\S]*?<\/timestamp>/g, '').trim();
+      if (!text) continue;
+      checkpointIndex += 1;
+      const uuidMatch = /user:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(messageId);
+      steps.push({
+        kind: 'user',
+        id: messageId || `ah-user:${i}`,
+        at: nextAt(agentHostTimestampMs(raw)),
+        turnId: '',
+        userMessageId: uuidMatch ? uuidMatch[1] : '',
+        text: capTraceText(text, QUERY_CAP),
+        checkpointIndex
+      });
+      continue;
+    }
+    if (role !== 'assistant') continue;
+    const blocks = agentHostBlocks(message);
+    const thinkingParts = [];
+    const textParts = [];
+    const calls = [];
+    for (const block of blocks) {
+      const type = String(block.type || '').toLowerCase();
+      if (type === 'reasoning' || type === 'thinking') {
+        if (typeof block.text === 'string' && block.text) thinkingParts.push(block.text);
+      } else if (type === 'text') {
+        if (typeof block.text === 'string' && block.text) textParts.push(block.text);
+      } else if (type === 'tool-call' || type === 'tool_call' || type === 'tool_use' || type === 'tooluse') {
+        const name = String(block.toolName || block.tool_name || block.name || '').trim();
+        const callId = String(block.toolCallId || block.tool_call_id || block.id || '').trim() || `call-${calls.length}`;
+        const rawArgs = block.args && typeof block.args === 'object' ? block.args
+          : block.input && typeof block.input === 'object' ? block.input : {};
+        let argsText = '';
+        try { argsText = JSON.stringify(rawArgs); } catch { argsText = ''; }
+        const result = toolResults.get(callId) || null;
+        calls.push({
+          index: calls.length,
+          id: callId,
+          name,
+          summary: toolSummary(name, argsText),
+          status: result ? (result.isError ? 'error' : 'completed') : 'completed',
+          completedAt: 0,
+          durationMs: 0,
+          args: capTraceText(argsText, FIELD_CAP),
+          fields: agentHostCallFields(rawArgs),
+          result: {...capTraceText(result?.text || '', FIELD_CAP), isError: Boolean(result?.isError)}
+        });
+      }
+    }
+    const thinking = thinkingParts.join('\n\n').trim();
+    const text = textParts.join('\n\n').trim();
+    if (!thinking && !text && !calls.length) continue;
+    const at = nextAt();
+    for (const call of calls) call.completedAt = at;
+    roundSeq += 1;
+    steps.push({
+      kind: 'round',
+      id: `${conversationId || 'agent-host'}:ah:${roundSeq}:assistant:0`,
+      runId: `${conversationId || 'agent-host'}:ah-run:${roundSeq}`,
+      turnId: '',
+      index: 0,
+      at,
+      updatedAt: at,
+      status: 'completed',
+      modelCallId: '',
+      thinking: capTraceText(thinking, FIELD_CAP),
+      text: capTraceText(text, FIELD_CAP),
+      llm: null,
+      calls
+    });
+  }
+  if (!steps.length) return null;
+  const firstAt = Math.min(...steps.map((step) => Number(step.at) || 0));
+  const lastAtStep = Math.max(...steps.map((step) => Number(step.updatedAt || step.at) || 0));
+  const rounds = steps.filter((step) => step.kind === 'round').length;
+  return {
+    conversation: {
+      id: conversationId,
+      title: title || '分支会话',
+      workspace: workspace || '',
+      subagent: false,
+      activeRunId: null,
+      status: 'completed',
+      updatedAt: lastAtStep,
+      lastActivityAt: lastAtStep,
+      startedAt: firstAt,
+      durationMs: Math.max(0, lastAtStep - firstAt),
+      completedDurationMs: Math.max(0, lastAtStep - firstAt),
+      runningSince: null,
+      rounds,
+      models: [],
+      usage: {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0},
+      runs: []
+    },
+    navigation: {mode: 'main', currentId: conversationId, parent: null, subagents: []},
+    live: {state: 'idle'},
+    steps
   };
 }
 

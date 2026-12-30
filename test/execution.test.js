@@ -27,6 +27,9 @@ import {
   settleStaleRuns,
   resolveUserTurnTarget,
   cutTraceForFork,
+  traceFromAgentHostMessages,
+  lightenTrace,
+  traceCallDetail,
   sliceTraceWindow,
   executionEtag,
   deleteExecutionConversations,
@@ -2370,6 +2373,53 @@ test('cutTraceForFork keeps history through the requested turn and recomputes me
   assert.deepEqual(cut.live, {state: 'idle'});
 });
 
+test('traceFromAgentHostMessages turns fork history messages into renderable trace steps', () => {
+  const messages = [
+    {role: 'system', id: 'system', content: 'sys'},
+    {role: 'user', id: 'request-context:cursor:user:aaaa', content: [{type: 'text', text: '<user_info>ctx</user_info>'}]},
+    {role: 'user', id: 'runtime:cursor:user:11111111-2222-3333-4444-555555555555:ev1', content: [{type: 'text', text: '<system_reminder>mode</system_reminder>\n<timestamp>Wednesday, Dec 30, 2026, 2:10 PM (UTC+8)</timestamp>\n<user_query>\n你好\n</user_query>'}]},
+    {role: 'assistant', id: '1', content: [
+      {type: 'reasoning', text: '先查一下'},
+      {type: 'tool-call', toolName: 'Grep', toolCallId: 'call-1', args: {pattern: 'foo', path: '/repo/src'}}
+    ]},
+    {role: 'tool', id: 'call-1', content: [{type: 'tool-result', toolName: 'Grep', toolCallId: 'call-1', result: 'src/a.js', isError: false}]},
+    {role: 'assistant', id: '1', content: [{type: 'text', text: '找到了 src/a.js'}]}
+  ];
+  const trace = traceFromAgentHostMessages(messages, {
+    conversationId: 'fork-1', title: '原会话(copy)', workspace: '/repo', createdAt: Date.now()
+  });
+  assert.ok(trace);
+  assert.equal(trace.conversation.id, 'fork-1');
+  assert.equal(trace.conversation.title, '原会话(copy)');
+  assert.equal(trace.conversation.workspace, '/repo');
+  assert.equal(trace.conversation.status, 'completed');
+  assert.equal(trace.conversation.rounds, 2);
+  assert.deepEqual(trace.steps.map((step) => step.kind), ['user', 'round', 'round']);
+  const user = trace.steps[0];
+  assert.equal(user.text.text, '你好');
+  assert.equal(user.userMessageId, '11111111-2222-3333-4444-555555555555');
+  assert.equal(user.at, Date.UTC(2026, 11, 30, 14, 10) - 8 * 3600000);
+  const toolRound = trace.steps[1];
+  assert.equal(toolRound.thinking.text, '先查一下');
+  assert.equal(toolRound.calls.length, 1);
+  assert.equal(toolRound.calls[0].name, 'Grep');
+  assert.equal(toolRound.calls[0].status, 'completed');
+  assert.equal(toolRound.calls[0].summary, 'foo · /repo/src');
+  assert.equal(toolRound.calls[0].result.text, 'src/a.js');
+  assert.equal(toolRound.calls[0].fields.path, '/repo/src');
+  assert.equal(trace.steps[2].text.text, '找到了 src/a.js');
+  assert.ok(trace.steps[2].at > trace.steps[1].at);
+
+  const light = lightenTrace(trace);
+  const round = light.trace.steps[1];
+  assert.equal(round.calls[0].detailKey, `call:${encodeURIComponent(toolRound.id)}:0`);
+  const callDetail = traceCallDetail(trace, light.fileChanges, {roundId: toolRound.id, index: 0});
+  assert.equal(callDetail.result.text, 'src/a.js');
+  const roundDetail = traceCallDetail(trace, light.fileChanges, {roundId: toolRound.id});
+  assert.equal(roundDetail.thinking.text, '先查一下');
+  assert.equal(traceFromAgentHostMessages([], {conversationId: 'fork-1'}), null);
+});
+
 test('execution message edit endpoint resolves the checkpoint and forwards the edit to Agent Host', {skip: SKIP}, async (t) => {
   const layout = fakeRoot(t);
   seedDatabase(layout.dbPath);
@@ -4179,7 +4229,12 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(html, /<div class="cx-ws" id="workspacePanel" hidden>/);
   assert.match(html, /id="wsBack"/);
   assert.match(html, /id="wsTitle"/);
-  assert.match(html, /id="wsNotice" hidden/);
+  // 操作反馈不再使用页内提示条（改为全局遮罩 loading + 居中 toast）
+  assert.doesNotMatch(html, /wsNotice|cx-ws-notice/);
+  assert.doesNotMatch(css, /\.cx-ws-notice/);
+  assert.doesNotMatch(js, /setWsNotice|renderWsNotice/);
+  assert.match(html, /<div class="cx-global-busy" id="globalBusy" hidden/);
+  assert.match(html, /id="globalBusyText"/);
   assert.match(html, /id="wsBody"/);
   assert.match(html, /id="wsFoot" hidden/);
   // The topbar entry must not reuse .cx-display-toggle (that class opens display settings).
@@ -4750,6 +4805,126 @@ test('fork previews show up in the session list right after forking, follow rena
   assert.ok(calls.some((call) => call.kind === 'delete' && call.sessionIds.includes(forkId)));
 });
 
+test('fork previews stay listed after the source session is deleted and remember the workspace', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  seedBranchDatabase(layout.dbPath);
+  const forkId = 'fork-eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
+  const calls = [];
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    sessionState: async ({sessionId}) => ({
+      found: true, sessionId, runningTurnId: '', status: '', title: '原会话', requestedModel: null, forkedFromSessionId: '',
+      workspace: sessionId === forkId ? '/Users/demo/project' : ''
+    }),
+    forkSession: async () => ({sessionId: forkId, copied: {messages: 2}, seedTurnCount: 1}),
+    setSessionTitle: async ({title = ''}) => ({title}),
+    deleteSessions: async ({sessionIds}) => {
+      calls.push({kind: 'delete', sessionIds});
+      return {results: []};
+    },
+    // fork 自己的 Agent Host 历史拷贝（父会话删除后的兜底来源）
+    sessionMessages: async ({sessionId}) => {
+      calls.push({kind: 'messages', sessionId});
+      return {messages: [
+        {role: 'user', id: 'runtime:cursor:user:11111111-2222-3333-4444-555555555555:ev1', content: [{type: 'text', text: '<timestamp>Wednesday, Dec 30, 2026, 2:10 PM (UTC+8)</timestamp>\n<user_query>继承的问题</user_query>'}]},
+        {role: 'assistant', id: '1', content: [{type: 'text', text: '继承的回答'}]}
+      ]};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const overviewBefore = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  const projectBefore = overviewBefore.projects.find((project) => project.sessions.some((session) => session.id === 'conv-branch'));
+  assert.ok(projectBefore, 'seed source session visible');
+  const projectKey = projectBefore.key;
+
+  const forked = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/fork', headers,
+    body: JSON.stringify({conversation: 'conv-branch'})
+  });
+  assert.equal(forked.status, 200, forked.body);
+  assert.equal(JSON.parse(forked.body).title, '原会话(copy)');
+  const savedForks = JSON.parse(fs.readFileSync(path.join(path.dirname(path.dirname(layout.dbPath)), 'execution-forks.json'), 'utf8'));
+  assert.equal(savedForks.forks.find((item) => item.forkId === forkId)?.workspace, '/Users/demo/project');
+
+  // 删除父会话前先检查分支会话：不能直接删，必须带明确确认。
+  const blocked = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: 'conv-branch', confirm: true})
+  });
+  assert.equal(blocked.status, 409);
+  const blockedBody = JSON.parse(blocked.body);
+  assert.equal(blockedBody.code, 'fork_children');
+  assert.deepEqual(blockedBody.forks, [{id: forkId, title: '原会话(copy)'}]);
+  assert.equal(sql(layout.dbPath, "SELECT COUNT(*) FROM conversations WHERE conversation_id = 'conv-branch';").trim(), '1');
+  assert.equal(calls.some((call) => call.kind === 'delete'), false, 'unacknowledged delete must not touch any session');
+
+  // 显式确认后才删除父会话；分支会话不在删除范围内，并在 Agent Host 中保留。
+  const deleted = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/delete', headers,
+    body: JSON.stringify({conversation: 'conv-branch', confirm: true, acknowledgeForks: true})
+  });
+  assert.equal(deleted.status, 200, deleted.body);
+  assert.equal(JSON.parse(deleted.body).forkChildren, 1);
+  assert.ok(calls.some((call) => call.kind === 'delete' && call.sessionIds.includes('conv-branch') && !call.sessionIds.includes(forkId)));
+
+  const overview = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  const project = overview.projects.find((entry) => entry.key === projectKey);
+  assert.ok(project, 'project still listed');
+  assert.equal(project.sessions.some((session) => session.id === 'conv-branch'), false, 'source session removed');
+  const forkEntry = project.sessions.find((session) => session.id === forkId);
+  assert.ok(forkEntry, 'fork preview stays listed after the source session was deleted');
+  assert.equal(forkEntry.title, '原会话(copy)');
+  assert.equal(forkEntry.status, 'forked');
+
+  // 父会话的 bridge.db 记录已删：fork 仍能显示内容（用 Agent Host 中 fork 自己的历史拷贝）。
+  const forkTrace = JSON.parse((await request(port, {path: `/api/execution/trace?conversation=${forkId}`, headers})).body);
+  assert.equal(forkTrace.conversation.title, '原会话(copy)');
+  assert.equal(forkTrace.steps.length, 2);
+  assert.equal(forkTrace.steps[0].text.text, '继承的问题');
+  assert.equal(forkTrace.steps[1].text.text, '继承的回答');
+  assert.ok(calls.some((call) => call.kind === 'messages' && call.sessionId === forkId), 'fell back to Agent Host fork history');
+});
+
+test('legacy fork previews without a stored workspace are backfilled from the Agent Host session', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  const root = path.dirname(path.dirname(layout.dbPath));
+  const forkId = 'fork-ffffffff-ffff-ffff-ffff-ffffffffffff';
+  fs.writeFileSync(path.join(root, 'execution-forks.json'), JSON.stringify({
+    version: 1,
+    forks: [{forkId, parentId: 'conv-deleted-parent', throughTurnId: '', title: '原会话(copy)', createdAt: Date.now()}]
+  }));
+  const probed = [];
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: '', skills: [], commands: [], error: ''}),
+    sessionState: async ({sessionId}) => {
+      probed.push(sessionId);
+      return {found: true, sessionId, runningTurnId: '', status: '', title: '原会话(copy)', requestedModel: null, forkedFromSessionId: 'conv-deleted-parent', workspace: '/Users/demo/bulk'};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+
+  const overview = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  assert.ok(overview.projects.some((entry) => entry.key === '/Users/demo/bulk'), 'workspace project listed');
+  const listed = JSON.parse((await request(port, {path: `/api/execution/sessions?project=${encodeURIComponent('/Users/demo/bulk')}&limit=100&fresh=1`, headers})).body);
+  assert.ok(listed.sessions.some((session) => session.id === forkId), 'legacy fork preview listed under its workspace project');
+  assert.ok(probed.includes(forkId), 'fork workspace probed from Agent Host');
+  const savedForks = JSON.parse(fs.readFileSync(path.join(root, 'execution-forks.json'), 'utf8'));
+  assert.equal(savedForks.forks.find((item) => item.forkId === forkId)?.workspace, '/Users/demo/bulk');
+});
+
 test('landed fork sessions keep the fork title in the list and trace without duplicating rows', {skip: SKIP}, async (t) => {
   const layout = fakeRoot(t);
   seedDatabase(layout.dbPath);
@@ -4927,6 +5102,12 @@ test('session list exposes a quick fork copy button and home pull reloads the pa
   assert.match(js, /showPullHint\('松开刷新会话列表', 'reload'\)/);
   // 左侧栏抽屉本身是 overlay，不能阻塞下拉刷新。
   assert.match(js, /overlays\.some\(\(entry\) => entry\.id !== 'sidebarDrawer'\)/);
+  // 删除父会话前检查分支会话：二次确认后才带 acknowledgeForks 删除（不连带删除分支）。
+  assert.match(js, /error\?\.code === 'fork_children'/);
+  assert.match(js, /acknowledgeForks: true/);
+  assert.match(js, /仍要删除父会话/);
+  assert.match(js, /分支会保留自己的历史内容/);
+  assert.match(js, /error\.payload = data/);
 });
 
 test('mobile back returns to the sidebar drawer it came from and loading transitions are wired', () => {
@@ -4960,4 +5141,67 @@ test('mobile back returns to the sidebar drawer it came from and loading transit
   assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-home-logo \{ animation: cx-home-logo-pop/);
   assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-composer \{ animation: cx-composer-rise/);
   assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-main \{ animation: cx-pane-in-left/);
+});
+
+test('source control view follows the Orca mobile screen: header menu, sections and next-step bar', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // 顶栏：源代码控制标题、分支副标题、右侧「···」操作菜单
+  assert.match(html, /id="wsMore"/);
+  assert.match(html, /id="wsActionSheet"/);
+  assert.match(html, /id="wsActionSheetPanel"/);
+  assert.match(js, /title = '源代码控制'/);
+  assert.match(js, /more\.hidden = view !== 'source'/);
+  assert.match(js, /refresh\.hidden = view === 'source'/);
+  // 动作菜单：与 Orca 移动端一致的中文动作
+  assert.match(js, /function wsActionItems\(/);
+  for (const label of ["'推送'", "'获取'", "'拉取'", "'快进'", "'同步'", "'切换分支'", "'打开提交记录'", "'刷新源代码控制'", "'强制推送'"]) {
+    assert.ok(js.includes(label), `missing action label ${label}`);
+  }
+  assert.match(js, /从 \$\{shortBase\} 变基/);
+  assert.match(js, /is-destructive/);
+  assert.match(js, /'fast-forward'/);
+  assert.match(js, /'force-push'/);
+  assert.match(js, /'rebase'/);
+  assert.match(js, /api\/execution\/git\/branch-compare\?conversation=/);
+  // 更改 tab：分支状态行、N 个提交、分区、此分支上 N（对比 base）
+  assert.match(js, /function wsScSyncMeta\(/);
+  assert.match(js, /个提交/);
+  assert.match(js, /此分支上 \$\{files\.length\}/);
+  assert.match(js, /对比 \$\{baseShort\}/);
+  assert.match(js, /未提交 \$\{unstaged\.length\}/);
+  assert.match(js, /已暂存 \$\{staged\.length\}/);
+  assert.match(js, /冲突 \$\{conflicts\.length\}/);
+  assert.match(js, /全部暂存/);
+  assert.match(js, /全部取消暂存/);
+  assert.match(js, /没有更改/);
+  // 底部主操作条
+  assert.match(js, /function wsNextStepModel\(/);
+  assert.match(js, /推送 \$\{ahead\} 个提交/);
+  assert.match(js, /拉取 \$\{behind\} 个提交/);
+  assert.match(js, /提交 \$\{staged\} 个文件/);
+  assert.match(js, /发布分支/);
+  // 样式：状态字母配色、滑动放弃、菜单面板、胶囊输入与主按钮
+  assert.match(css, /\.cx-sc-glyph\[data-kind="added"\] \{ color: var\(--sc-green\); \}/);
+  assert.match(css, /\.cx-sc-glyph\[data-kind="deleted"\] \{ color: var\(--sc-red\); \}/);
+  assert.match(css, /\.cx-sc-row-discard \{ width: 84px;/);
+  assert.match(css, /\.cx-sc-next-btn \{/);
+  assert.match(css, /\.cx-sc-sheet-panel \{/);
+  assert.match(css, /\.cx-sc-sheet-item\.is-destructive \{ color: var\(--sc-red\); \}/);
+  // 操作反馈：点击后全局遮罩 loading，结束后居中 toast 提示结果，页面内不嵌提示条
+  assert.match(js, /function showGlobalBusy\(/);
+  assert.match(js, /function hideGlobalBusy\(/);
+  assert.match(js, /const WS_BUSY_LABELS = \{/);
+  assert.match(js, /fetch: '正在获取…'/);
+  assert.match(js, /if \(busyText\) showGlobalBusy\(busyText\)/);
+  assert.match(js, /showCenterTip\(successMessage, 'info'\)/);
+  assert.match(js, /showCenterTip\(wsApiError\(error\), 'error'\)/);
+  assert.match(js, /showCenterTip\('已刷新', 'info'\)/);
+  assert.match(js, /function wsRunRefresh\(/);
+  assert.match(css, /\.cx-global-busy \{\s+position: fixed; inset: 0; z-index: 160;/);
+  assert.match(css, /\.cx-global-busy-card \.cx-spinner \{/);
+  assert.match(css, /\.cx-global-busy\[hidden\] \{ display: none !important; \}/);
+  assert.equal(js.includes('setWsNotice'), false);
+  assert.equal(js.includes('renderWsNotice'), false);
 });

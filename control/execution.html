@@ -706,13 +706,23 @@
       <span class="cx-ws-subtitle" id="wsSubtitle"></span>
     </div>
     <button id="wsRefresh" class="cx-icon-btn cx-ws-refresh" type="button" aria-label="刷新" title="刷新"></button>
+    <button id="wsMore" class="cx-icon-btn cx-ws-more" type="button" aria-label="更多源代码控制操作" title="更多操作" hidden></button>
   </header>
-  <div class="cx-ws-notice" id="wsNotice" hidden></div>
   <div class="cx-ws-body" id="wsBody" aria-live="polite"></div>
   <aside class="cx-ws-side" id="wsSide" hidden aria-label="文件预览"></aside>
   <footer class="cx-ws-foot" id="wsFoot" hidden></footer>
 </div>
+<div class="cx-sc-sheet" id="wsActionSheet" hidden>
+  <div class="cx-sc-sheet-backdrop" id="wsActionSheetBackdrop"></div>
+  <div class="cx-sc-sheet-panel" id="wsActionSheetPanel" role="menu" aria-label="源代码控制操作"></div>
+</div>
 <div class="cx-pull-hint" id="pullHint" hidden role="status" aria-live="polite"></div>
+<div class="cx-global-busy" id="globalBusy" hidden role="status" aria-live="polite" aria-busy="true">
+  <div class="cx-global-busy-card">
+    <span class="cx-spinner" aria-hidden="true"></span>
+    <span class="cx-global-busy-text" id="globalBusyText"></span>
+  </div>
+</div>
 <div class="cx-toast" id="toast" hidden role="status" aria-live="polite"></div>
 <script src="execution-ui.js"></script>
 </body>

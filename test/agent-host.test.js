@@ -451,7 +451,7 @@ test('agent host interruptTurn retries once with a refreshed running turn id', {
   assert.deepEqual(daemon.calls.filter((call) => call.method === 'InterruptTurn').map((call) => call.body.turnId), ['turn-old', 'turn-new']);
 });
 
-test('agent host sessionState reads running turn, title and requested model', {skip: SKIP}, async (t) => {
+test('agent host sessionState reads running turn, title, requested model and workspace', {skip: SKIP}, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
   t.after(() => fs.rmSync(home, {recursive: true, force: true}));
   const daemon = startFakeDaemon(t, {
@@ -462,7 +462,8 @@ test('agent host sessionState reads running turn, title and requested model', {s
         runningTurnId: 'turn-9',
         title: '会话标题',
         requestedModel: {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]},
-        forkedFromSessionId: 'parent-1'
+        forkedFromSessionId: 'parent-1',
+        workspace: {workspacePaths: ['/Users/demo/project']}
       }] : [{sessionId: 'other'}]
     })
   });
@@ -477,11 +478,12 @@ test('agent host sessionState reads running turn, title and requested model', {s
     status: 'AGENT_HOST_SESSION_STATUS_RUNNING',
     title: '会话标题',
     requestedModel: {modelId: 'm-follow', parameters: [{id: 'context', value: '1m'}]},
-    forkedFromSessionId: 'parent-1'
+    forkedFromSessionId: 'parent-1',
+    workspace: '/Users/demo/project'
   });
   assert.deepEqual(daemon.calls.at(-1).body, {allWorkspaces: true, sessionId: 's2'});
   const missing = await control.sessionState({sessionId: 's-missing'});
-  assert.deepEqual(missing, {found: false, sessionId: 's-missing', runningTurnId: '', title: '', requestedModel: null, forkedFromSessionId: ''});
+  assert.deepEqual(missing, {found: false, sessionId: 's-missing', runningTurnId: '', title: '', requestedModel: null, forkedFromSessionId: '', workspace: ''});
 });
 
 test('agent host conversationStateBeforeTurn captures the state at the requested checkpoint', {skip: SKIP}, async (t) => {
@@ -591,6 +593,43 @@ test('agent host forkSession creates a fork through the requested turn without r
   assert.equal(allCall.body.sessionId, 's2');
   assert.equal(Object.hasOwn(allCall.body, 'throughTurnId'), false);
   assert.notEqual(allCall.body.forkSessionId, call.body.forkSessionId);
+});
+
+test('agent host sessionMessages reads fork history blobs from conversation state', {skip: SKIP}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-home-'));
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}));
+  const blobIds = [Buffer.from('blob-1').toString('base64'), Buffer.from('blob-2').toString('base64')];
+  const blobs = new Map([
+    [blobIds[0], {role: 'user', id: 'u1', content: [{type: 'text', text: '你好'}]}],
+    [blobIds[1], {role: 'assistant', id: '1', content: [{type: 'text', text: '回答'}]}]
+  ]);
+  const daemon = startFakeDaemon(t, {
+    AttachSession: ({body, stream}) => {
+      assert.equal(body.sessionId, 'fork-1');
+      stream.respond({':status': 200, 'content-type': 'application/connect+json'});
+      stream.write(frame({conversationState: {rootPromptMessagesJson: blobIds}}));
+      stream.write(frame({}, 0x02));
+      stream.end();
+    },
+    GetSessionBlobs: ({body, stream}) => {
+      respondJson(stream, {
+        blobs: (body.blobIds || []).map((id) => ({
+          blobId: id,
+          data: Buffer.from(JSON.stringify(blobs.get(id))).toString('base64')
+        }))
+      });
+    }
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home, environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+  const result = await control.sessionMessages({sessionId: 'fork-1'});
+  assert.equal(result.messages.length, 2);
+  assert.deepEqual(result.messages.map((message) => message.role), ['user', 'assistant']);
+  assert.equal(result.messages[1].content[0].text, '回答');
+  const call = daemon.calls.find((item) => item.method === 'GetSessionBlobs');
+  assert.equal(call.body.sessionId, 'fork-1');
+  assert.deepEqual(call.body.blobIds, blobIds);
 });
 
 test('agent host interactions watcher parses pending AskQuestion snapshots', {skip: SKIP}, async (t) => {

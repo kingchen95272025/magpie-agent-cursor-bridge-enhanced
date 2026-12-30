@@ -1917,11 +1917,13 @@ export function createAgentHostControl({
     const listed = await stopRpc(sock, 'ListSessions', {allWorkspaces: true, sessionId: id}, 8000);
     const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
     const session = sessions.find((item) => textOf(item?.sessionId) === id) || null;
-    if (!session) return {found: false, sessionId: id, runningTurnId: '', title: '', requestedModel: null, forkedFromSessionId: ''};
+    if (!session) return {found: false, sessionId: id, runningTurnId: '', title: '', requestedModel: null, forkedFromSessionId: '', workspace: ''};
     const model = session.requestedModel?.modelId ? {
       modelId: textOf(session.requestedModel.modelId),
       parameters: (session.requestedModel.parameters || []).map((item) => ({id: textOf(item.id), value: textOf(item.value)}))
     } : null;
+    const workspacePaths = Array.isArray(session.workspace?.workspacePaths) ? session.workspace.workspacePaths : [];
+    const workspace = textOf(workspacePaths[0] || session.workspace?.displayPath || session.workspace?.worktreeMainPath).trim();
     return {
       found: true,
       sessionId: id,
@@ -1929,7 +1931,8 @@ export function createAgentHostControl({
       status: textOf(session.status),
       title: textOf(session.title),
       requestedModel: model,
-      forkedFromSessionId: textOf(session.forkedFromSessionId)
+      forkedFromSessionId: textOf(session.forkedFromSessionId),
+      workspace
     };
   }
 
@@ -1946,6 +1949,97 @@ export function createAgentHostControl({
     } catch {
       return '';
     }
+  }
+
+  // 会话自己的对话消息（含 fork 复制到该会话的历史）：AttachSession 的
+  // conversationState.rootPromptMessagesJson 给出消息 blobId（base64），
+  // 再用 GetSessionBlobs（每次最多 64 个）取回 JSON 消息体。
+  // 失败返回 null / 空列表，调用方降级，不抛错。
+  function readSessionConversationStateJson(sock, sessionId, timeoutMs = 5000) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      let stream = null;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        try { stream?.close(); } catch { /* ignore */ }
+        resolve(value || null);
+      };
+      timer = setTimeout(() => finish(null), Math.max(300, Number(timeoutMs) || 5000));
+      timer.unref?.();
+      try {
+        stream = openConnectStream(sock, 'AttachSession', {
+          sessionId,
+          lastEventId: '0',
+          backgroundTaskCompletionsOnly: false,
+          clientInstanceId: `magpie-session-messages-${process.pid}-${Date.now().toString(36)}`,
+          includeMessageReactions: false,
+          includeSavedConversationState: true
+        }, {
+          onEvent: (event) => {
+            if (event?.conversationState && typeof event.conversationState === 'object') {
+              finish(event.conversationState);
+            }
+          },
+          onError: () => finish(null),
+          onEnd: () => finish(null)
+        });
+      } catch {
+        finish(null);
+      }
+    });
+  }
+
+  async function sessionMessages({sessionId, timeoutMs = 8000} = {}) {
+    const sock = requireSocket();
+    const id = textOf(sessionId).trim();
+    if (!id) return null;
+    const state = await readSessionConversationStateJson(sock, id);
+    if (!state) return null;
+    const blobIds = (Array.isArray(state.rootPromptMessagesJson) ? state.rootPromptMessagesJson : [])
+      .filter((item) => typeof item === 'string' && item.trim());
+    if (!blobIds.length) return {messages: []};
+    const messages = [];
+    const queue = blobIds.slice();
+    const seen = new Set();
+    const maxPerRequest = 32;
+    for (let page = 0; page < 64 && queue.length; page += 1) {
+      const batch = [];
+      while (queue.length && batch.length < maxPerRequest) {
+        const next = queue.shift();
+        if (!next || seen.has(next)) continue;
+        seen.add(next);
+        batch.push(next);
+      }
+      if (!batch.length) break;
+      let response = null;
+      try {
+        response = await rpcCall(sock, 'GetSessionBlobs', {
+          sessionId: id,
+          blobIds: batch,
+          maxResponseBytes: 32 * 1024 * 1024,
+          withoutLoading: false
+        }, {timeoutMs: Math.max(2000, Number(timeoutMs) || 8000)});
+      } catch {
+        break;
+      }
+      let progressed = false;
+      for (const blob of Array.isArray(response?.blobs) ? response.blobs : []) {
+        const data = typeof blob?.data === 'string' ? blob.data : '';
+        if (!data) continue;
+        progressed = true;
+        try {
+          const parsed = JSON.parse(Buffer.from(data, 'base64').toString('utf8'));
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) messages.push(parsed);
+        } catch { /* 非 JSON blob 是内部状态，不是消息 */ }
+      }
+      const remaining = Array.isArray(response?.remainingBlobIds) ? response.remainingBlobIds : [];
+      for (const item of remaining) if (typeof item === 'string' && !seen.has(item)) queue.push(item);
+      if (!progressed && !remaining.length) break;
+    }
+    return {messages};
   }
 
   // Replay the session's turn history through AttachSession and capture the
@@ -2396,6 +2490,7 @@ export function createAgentHostControl({
     interruptTurn,
     sessionState,
     sessionConversationState,
+    sessionMessages,
     conversationStateBeforeTurn,
     editUserMessage,
     forkSession,

@@ -29,6 +29,7 @@ import {
   settleStaleRuns,
   resolveUserTurnTarget,
   cutTraceForFork,
+  traceFromAgentHostMessages,
   lightenTrace,
   sliceTraceWindow,
   traceCallDetail,
@@ -36,7 +37,10 @@ import {
   executionEtag,
   deleteExecutionConversations,
   searchExecutionMessages,
-  computeDiffRows
+  computeDiffRows,
+  cleanWorkspace,
+  projectKeyFor,
+  projectNameFor
 } from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createExecutionVoice, VOICE_MAX_PCM_BYTES} from './execution-voice.js';
@@ -803,7 +807,7 @@ export function createExecutionServer({
           if (base) title = copyTitleFor(base, 1);
           normalized = true;
         }
-        entries.push({forkId, parentId, throughTurnId, title, createdAt});
+        entries.push({forkId, parentId, throughTurnId, title, workspace: cleanWorkspace(String(entry?.workspace || '')).trim(), createdAt});
       }
       // 按创建时间排序后给重名的 copy 标题依次编号（源(copy)、源(copy 2)…）。
       entries.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || String(a.forkId).localeCompare(String(b.forkId)));
@@ -847,12 +851,23 @@ export function createExecutionServer({
   function forkPreviewFor(conversationId) {
     return loadForkPreviews().get(conversationId) || null;
   }
+  // 以该会话为父的分支会话记录（删除父会话前必须检查并在 UI 上二次确认）。
+  function forkChildrenOf(parentId) {
+    const id = String(parentId || '').trim();
+    if (!id) return [];
+    const children = [];
+    for (const entry of loadForkPreviews().values()) {
+      if (!entry || entry.parentId !== id || entry.forkId === id) continue;
+      children.push(entry);
+    }
+    return children;
+  }
   function forkPreviewRevision(preview) {
     return shortHash({fork: preview.forkId, parent: preview.parentId, turn: preview.throughTurnId, title: preview.title || ''});
   }
   function forkPreviewsSignature() {
     const rows = [...loadForkPreviews().values()]
-      .map((entry) => [entry.forkId, entry.parentId, entry.throughTurnId, entry.title || '', Number(entry.createdAt) || 0])
+      .map((entry) => [entry.forkId, entry.parentId, entry.throughTurnId, entry.title || '', entry.workspace || '', Number(entry.createdAt) || 0])
       .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
     return shortHash(rows);
   }
@@ -879,19 +894,22 @@ export function createExecutionServer({
   // 把分支会话并进 overview：
   //   - 尚未落库的 fork：直接作为 forked 条目出现在父会话所在项目的会话列表里
   //     （标题「源(copy)」），不必等首条新消息落库；
+  //   - 原会话已删除（不在 bridge.db）时，用 fork 记录的工作区把它留在原项目，
+  //     不能因为找不到父会话就从列表消失（Grok Build 里它仍然存在）；
   //   - 已落库的 fork：不出新条目，但用 fork 记录里的标题覆盖 DB 推导出的标题
   //     （否则列表会显示源会话的首条消息内容）；改名前一直是「源(copy)」。
   function mergeForkPreviews(loaded, {limit = 5} = {}) {
     const previews = [...loadForkPreviews().values()].filter((entry) => entry && entry.forkId);
-    if (!previews.length) return loaded;
+    if (!previews.length || loaded?.exists === false) return loaded;
     const allProjects = (Array.isArray(loaded?.allProjects) ? loaded.allProjects : []).map((project) => ({
       ...project,
       sessions: Array.isArray(project.sessions) ? project.sessions.slice() : []
     }));
-    if (!allProjects.length) return loaded;
     const knownIds = new Set();
     const parentProject = new Map();
+    const projectByKey = new Map();
     for (const project of allProjects) {
+      if (!projectByKey.has(project.key)) projectByKey.set(project.key, project);
       for (const session of project.sessions) {
         if (!session?.id) continue;
         knownIds.add(session.id);
@@ -913,17 +931,26 @@ export function createExecutionServer({
     }
     for (const preview of previews) {
       if (knownIds.has(preview.forkId)) continue;
+      let workspace = cleanWorkspace(String(preview.workspace || '')).trim();
       let projectKey = parentProject.get(preview.parentId) || '';
       // 父会话本身可能是未落库的分支（预览）：沿 parent 链找到落在 DB 项目里的根。
       for (let hop = 0, cursor = preview; !projectKey && hop < 8 && cursor; hop += 1) {
         const parent = loadForkPreviews().get(cursor.parentId);
         if (!parent || parent === cursor) break;
         projectKey = parentProject.get(parent.parentId) || '';
+        if (!workspace) workspace = cleanWorkspace(String(parent.workspace || '')).trim();
+        if (!projectKey && workspace) projectKey = projectKeyFor(workspace);
         cursor = parent;
       }
+      // 原会话已删除（或从未经过桥接）：用 fork 自己的工作区定位项目。
+      if (!projectKey && workspace) projectKey = projectKeyFor(workspace);
       if (!projectKey) continue;
-      const project = allProjects.find((entry) => entry.key === projectKey);
-      if (!project) continue;
+      let project = projectByKey.get(projectKey) || null;
+      if (!project) {
+        project = {key: projectKey, path: workspace, name: projectNameFor(workspace), total: 0, running: false, updatedAt: 0, sessions: []};
+        allProjects.push(project);
+        projectByKey.set(projectKey, project);
+      }
       project.sessions.push({
         id: preview.forkId,
         title: preview.title || '分支会话',
@@ -958,8 +985,73 @@ export function createExecutionServer({
       active
     };
   }
+  // 旧的 fork 记录没有保存工作区：原会话不在 bridge.db 时按会话 id 向 Agent Host
+  // 查一次工作区并写回记录（每个 fork 一次，5 分钟内不重复探测）。
+  const forkWorkspaceProbes = new Map();
+  const FORK_WORKSPACE_PROBE_MS = 5 * 60 * 1000;
+  async function backfillForkWorkspaces(loaded) {
+    const previews = [...loadForkPreviews().values()].filter((entry) => entry && entry.forkId && !entry.workspace);
+    if (!previews.length) return false;
+    const knownIds = new Set();
+    for (const project of loaded?.allProjects || []) {
+      for (const session of project.sessions || []) {
+        if (session?.id) knownIds.add(session.id);
+      }
+    }
+    let updated = false;
+    for (const preview of previews) {
+      if (knownIds.has(preview.forkId) || knownIds.has(preview.parentId)) continue;
+      const parent = loadForkPreviews().get(preview.parentId);
+      const parentWorkspace = cleanWorkspace(String(parent?.workspace || '')).trim();
+      if (parentWorkspace) {
+        preview.workspace = parentWorkspace;
+        updated = true;
+        continue;
+      }
+      if (typeof control.sessionState !== 'function') continue;
+      const stamp = now();
+      if (stamp - (forkWorkspaceProbes.get(preview.forkId) || 0) < FORK_WORKSPACE_PROBE_MS) continue;
+      forkWorkspaceProbes.set(preview.forkId, stamp);
+      try {
+        const state = await control.sessionState({sessionId: preview.forkId});
+        const workspace = cleanWorkspace(String(state?.workspace || '')).trim();
+        if (workspace) {
+          preview.workspace = workspace;
+          updated = true;
+        }
+      } catch { /* probe is best effort */ }
+    }
+    if (updated) persistForkPreviews();
+    return updated;
+  }
   const forkPreviewTraces = new Map();
   const FORK_PREVIEW_CACHE_MS = 60 * 1000;
+  // 父会话已删除/不在 bridge.db 时的预览兜底：Agent Host 的 ForkSession 会把历史
+  // 拷贝进分支会话自己的存储，直接读该会话的消息（不依赖父会话）。
+  async function readForkAgentHostTrace(preview) {
+    if (!preview || typeof control.sessionMessages !== 'function') return null;
+    try {
+      const result = await control.sessionMessages({sessionId: preview.forkId});
+      const messages = Array.isArray(result?.messages) ? result.messages : [];
+      if (!messages.length) return null;
+      let workspace = cleanWorkspace(String(preview.workspace || '')).trim();
+      if (!workspace && typeof control.sessionState === 'function') {
+        try {
+          const state = await control.sessionState({sessionId: preview.forkId});
+          workspace = cleanWorkspace(String(state?.workspace || '')).trim();
+        } catch { /* workspace is optional for display */ }
+      }
+      return traceFromAgentHostMessages(messages, {
+        conversationId: preview.forkId,
+        title: preview.title || '',
+        workspace,
+        createdAt: Number(preview.createdAt) || 0
+      });
+    } catch {
+      return null;
+    }
+  }
+
   async function readForkPreviewTrace(conversationId) {
     const preview = forkPreviewFor(conversationId);
     if (!preview) return null;
@@ -981,16 +1073,19 @@ export function createExecutionServer({
     if (!parentTrace) {
       try { parentTrace = await readExecutionTrace(database, {conversationId: preview.parentId}); } catch { parentTrace = null; }
     }
-    if (!parentTrace) return null;
-    const trace = cutTraceForFork(parentTrace, {
-      forkId: conversationId,
-      title: preview.title,
-      throughTurnId: preview.throughTurnId
-    });
+    let trace = parentTrace
+      ? cutTraceForFork(parentTrace, {
+          forkId: conversationId,
+          title: preview.title,
+          throughTurnId: preview.throughTurnId
+        })
+      : null;
+    // 父会话不可用（已删除/从未落库）：用分支会话自己在 Agent Host 里的历史拷贝。
+    if (!trace) trace = await readForkAgentHostTrace(preview);
     if (!trace) return null;
     const lightResult = lightenTrace(trace);
     const light = lightResult.trace;
-    const value = {trace, light, revision};
+    const value = {trace, light, fileChanges: lightResult.fileChanges, revision};
     forkPreviewTraces.set(conversationId, {
       at: now(), parentId: preview.parentId, throughTurnId: preview.throughTurnId, value
     });
@@ -1692,6 +1787,7 @@ export function createExecutionServer({
       return overviewMemo;
     }
     const loaded = await readExecutionOverview(database, {limit: 5});
+    await backfillForkWorkspaces(loaded);
     const merged = mergeForkPreviews(loaded, {limit: 5});
     const data = {
       exists: merged.exists,
@@ -1707,7 +1803,8 @@ export function createExecutionServer({
       active: data.active,
       mode
     });
-    overviewMemo = {signature, mode, etag, at: stamp, data};
+    const finalSignature = `${executionFileSignature(files)}|forks:${forkPreviewsSignature()}`;
+    overviewMemo = {signature: finalSignature, mode, etag, at: stamp, data};
     return overviewMemo;
   }
 
@@ -4235,9 +4332,10 @@ export function createExecutionServer({
         const scope = String(url.searchParams.get('scope') || 'unstaged');
         const commit = String(url.searchParams.get('commit') || '');
         const origPath = String(url.searchParams.get('origPath') || '');
+        const base = String(url.searchParams.get('base') || '');
         try {
           const workspace = await resolveGitWorkspace(conversation);
-          const result = await git.diff(workspace, {path: filePath, scope, commit, origPath});
+          const result = await git.diff(workspace, {path: filePath, scope, commit, origPath, base});
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendGitRouteError(res, error);
@@ -4294,7 +4392,19 @@ export function createExecutionServer({
         }
       }
 
-      const gitWriteMatch = /^\/api\/execution\/git\/(stage|unstage|discard|commit|push|pull|sync|checkout|fetch)$/.exec(url.pathname);
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/branch-compare') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.branchCompare(workspace);
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      const gitWriteMatch = /^\/api\/execution\/git\/(stage|unstage|discard|commit|push|pull|sync|checkout|fetch|fast-forward|rebase|force-push)$/.exec(url.pathname);
       if (req.method === 'POST' && gitWriteMatch) {
         const action = gitWriteMatch[1];
         if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
@@ -4313,6 +4423,9 @@ export function createExecutionServer({
           else if (action === 'pull') result = await git.pull(workspace);
           else if (action === 'sync') result = await git.sync(workspace);
           else if (action === 'checkout') result = await git.checkout(workspace, {branch: body.branch});
+          else if (action === 'fast-forward') result = await git.fastForward(workspace);
+          else if (action === 'rebase') result = await git.rebase(workspace, {baseRef: body.baseRef});
+          else if (action === 'force-push') result = await git.forcePush(workspace);
           else result = await git.fetch(workspace);
           log(`workspace git ${action} ok conversation=${conversation}${body.branch ? ` branch=${String(body.branch).slice(0, 80)}` : ''}${Array.isArray(body.paths) ? ` paths=${body.paths.length}` : ''}`);
           return sendJson(res, 200, {ok: true, ...result});
@@ -4763,15 +4876,23 @@ export function createExecutionServer({
           }
           const result = await control.forkSession({sessionId: conversation, throughTurnId: targetTurnId, title});
           if (!result?.sessionId) return sendJson(res, 502, {ok: false, error: '创建分支会话失败：未返回新会话 ID'});
+          let forkWorkspacePath = cleanWorkspace(String(forkWorkspace || '')).trim();
+          if (!forkWorkspacePath && typeof control.sessionState === 'function') {
+            try {
+              const forkState = await control.sessionState({sessionId: result.sessionId});
+              forkWorkspacePath = cleanWorkspace(String(forkState?.workspace || '')).trim();
+            } catch { /* workspace lookup is best effort */ }
+          }
           rememberForkPreview({
             forkId: result.sessionId,
             parentId: conversation,
             throughTurnId: targetTurnId,
             title,
+            workspace: forkWorkspacePath,
             createdAt: now()
           });
           log(`execution session forked parent=${conversation} turn=${targetTurnId || 'all'} fork=${result.sessionId} title=${title}`);
-          ideSync.schedule({id: result.sessionId, title, workspace: forkWorkspace, createdAt: now()});
+          ideSync.schedule({id: result.sessionId, title, workspace: forkWorkspacePath, createdAt: now()});
           return sendJson(res, 200, {ok: true, ...result, title});
         } catch (error) {
           return sendJson(res, 502, {ok: false, error: `创建分支会话失败：${error.message}`});
@@ -4831,7 +4952,19 @@ export function createExecutionServer({
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         if (body.confirm !== true) return sendJson(res, 400, {ok: false, error: '删除会话需要二次确认'});
         const force = body.force === true;
+        const acknowledgeForks = body.acknowledgeForks === true;
         try {
+          // 删除父会话前检查分支会话：分支历史是 Agent Host 侧的独立拷贝，不会被连带
+          // 删除；但必须让用户明确知晓并二次确认，不能直接删。
+          const forkChildren = forkChildrenOf(conversation);
+          if (forkChildren.length && !acknowledgeForks) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'fork_children',
+              error: `该会话有 ${forkChildren.length} 个分支会话，请确认后再删除`,
+              forks: forkChildren.map((item) => ({id: item.forkId, title: item.title || ''}))
+            });
+          }
           let trace = null;
           try { trace = await readExecutionTrace(database, {conversationId: conversation}); } catch { trace = null; }
           const traceRunning = Boolean(trace && (trace.conversation?.status === 'running'
@@ -4889,7 +5022,7 @@ export function createExecutionServer({
           memo = null;
           invalidateConversationCaches(ids);
           sessionsMemo.clear();
-          return sendJson(res, 200, {ok: true, deleted: deleted?.deleted || ids, agentHostWarning});
+          return sendJson(res, 200, {ok: true, deleted: deleted?.deleted || ids, agentHostWarning, forkChildren: forkChildren.length});
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `删除会话失败：${error.message}`});
         }

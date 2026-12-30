@@ -907,9 +907,9 @@ export function createGitService({
     return files;
   }
 
-  async function diff(workspace, {path: displayPathRaw, origPath: origPathRaw = '', scope = 'unstaged', commit = ''} = {}) {
+  async function diff(workspace, {path: displayPathRaw, origPath: origPathRaw = '', scope = 'unstaged', commit = '', base = ''} = {}) {
     const displayPath = validateDisplayPathArg(displayPathRaw);
-    const scopeValue = ['unstaged', 'staged', 'untracked', 'commit'].includes(scope) ? scope : '';
+    const scopeValue = ['unstaged', 'staged', 'untracked', 'commit', 'branch'].includes(scope) ? scope : '';
     if (!scopeValue) throw gitError('diff 范围无效', 400, 'invalid_request');
     const repo = await resolveRepo(workspace);
     const repoPath = normalizeRepoPath(repo, displayPath);
@@ -918,7 +918,29 @@ export function createGitService({
     let worktreeAfter = false;
     let oldRepoPath = '';
     let resolvedOrigDisplay = '';
-    if (scopeValue === 'commit') {
+    if (scopeValue === 'branch') {
+      // 分支对比（此分支上的已提交改动）：merge-base(base, HEAD) → HEAD。
+      const baseRef = String(base || '').trim();
+      if (!baseRef || baseRef.startsWith('-') || /[\s\u0000-\u001f\u007f]/.test(baseRef)) {
+        throw gitError('基础分支无效', 400, 'invalid_request');
+      }
+      const baseShaRes = await gitExec(repo.repoRoot, ['merge-base', baseRef, 'HEAD'], {timeout: 5000});
+      const baseSha = baseShaRes.code === 0 ? String(baseShaRes.stdout || '').trim() : '';
+      if (!baseSha) throw gitError('无法解析用于比较的基础分支', 409, 'no_base_branch');
+      const namesRes = await gitExec(repo.repoRoot, ['diff', '--name-status', '-z', `${baseRef}...HEAD`], {timeout: 12000, encoding: 'buffer'});
+      const names = namesRes.code === 0 ? parseNameStatusZ(namesRes.stdout) : new Map();
+      const entry = names.get(repoPath);
+      if (!entry) throw gitError('分支对比中未找到该文件', 404, 'file_not_found');
+      if (entry.origPath) {
+        oldRepoPath = entry.origPath;
+        resolvedOrigDisplay = toDisplayPath(repo, entry.origPath) || '';
+        if (resolvedOrigDisplay && origPathRaw && normalizeDisplayPath(origPathRaw) !== resolvedOrigDisplay) {
+          throw gitError('重命名路径不匹配', 400, 'invalid_request');
+        }
+      }
+      beforeSpec = entry.status === 'A' ? null : `${baseSha}:${oldRepoPath || repoPath}`;
+      afterSpec = entry.status === 'D' ? null : `HEAD:${repoPath}`;
+    } else if (scopeValue === 'commit') {
       const sha = validateSha(commit);
       const parents = await commitParents(repo, sha);
       const files = await diffTreeFiles(repo, sha, parents);
@@ -1364,6 +1386,109 @@ export function createGitService({
     });
   }
 
+  // 快进拉取：只允许 --ff-only（本地有领先提交时会被拒绝）。
+  async function fastForward(workspace) {
+    const repo = await resolveRepo(workspace);
+    return runWrite(repo, {remote: true}, async () => {
+      const raw = await loadRawStatus(repo, {fresh: true});
+      if (raw.branch.detached || raw.branch.unborn || !raw.branch.head) throw gitError('当前没有可拉取的分支', 409, 'no_branch');
+      if (!raw.branch.upstream) throw gitError('当前分支没有关联远端', 409, 'no_upstream');
+      await gitRun(repo.repoRoot, ['pull', '--ff-only'], {timeout: GIT_NETWORK_TIMEOUT_MS});
+      return {status: await freshStatus(repo)};
+    });
+  }
+
+  // 远程基准分支：优先 origin/HEAD 指向的分支，其次 origin/main、origin/master。
+  async function resolveBaseRef(repo) {
+    const sym = await gitExec(repo.repoRoot, ['symbolic-ref', '--short', '--quiet', 'refs/remotes/origin/HEAD'], {timeout: 5000});
+    if (sym.code === 0) {
+      const value = String(sym.stdout || '').trim();
+      if (value) return value;
+    }
+    for (const candidate of ['origin/main', 'origin/master']) {
+      const check = await gitExec(repo.repoRoot, ['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {timeout: 5000});
+      if (check.code === 0) return candidate;
+    }
+    return '';
+  }
+
+  // 从基准分支变基：baseRef 省略时取 resolveBaseRef 的结果。
+  async function rebase(workspace, {baseRef: baseRefRaw = ''} = {}) {
+    const repo = await resolveRepo(workspace);
+    let baseRef = String(baseRefRaw || '').trim();
+    if (baseRef && (baseRef.startsWith('-') || /[\s\u0000-\u001f\u007f]/.test(baseRef))) {
+      throw gitError('基础分支名无效', 400, 'invalid_request');
+    }
+    return runWrite(repo, {}, async () => {
+      const raw = await loadRawStatus(repo, {fresh: true});
+      if (raw.branch.detached || raw.branch.unborn || !raw.branch.head) throw gitError('当前没有可变基的分支', 409, 'no_branch');
+      if (raw.conflicted.length) throw conflictsError();
+      const target = baseRef || (await resolveBaseRef(repo));
+      if (!target) throw gitError('没有可作为变基目标的基础分支', 409, 'no_base_branch');
+      const verify = await gitExec(repo.repoRoot, ['rev-parse', '--verify', '--quiet', `${target}^{commit}`], {timeout: 5000});
+      if (verify.code !== 0) throw gitError('基础分支不存在', 404, 'base_branch_not_found');
+      await gitRun(repo.repoRoot, ['rebase', target], {timeout: GIT_NETWORK_TIMEOUT_MS});
+      return {status: await freshStatus(repo)};
+    });
+  }
+
+  // 强制推送：--force-with-lease（没有上游时同时设置上游）。
+  async function forcePush(workspace) {
+    const repo = await resolveRepo(workspace);
+    return runWrite(repo, {remote: true}, async () => {
+      const raw = await loadRawStatus(repo, {fresh: true});
+      if (raw.branch.detached || raw.branch.unborn || !raw.branch.head) throw gitError('当前没有可推送的分支', 409, 'no_branch');
+      if (raw.branch.upstream) {
+        await gitRun(repo.repoRoot, ['push', '--no-verify', '--force-with-lease'], {timeout: GIT_NETWORK_TIMEOUT_MS});
+      } else {
+        const remote = validateRemoteName(await resolveRemote(repo, raw.branch.head));
+        await gitRun(repo.repoRoot, ['push', '--no-verify', '--force-with-lease', '-u', remote, 'HEAD'], {timeout: GIT_NETWORK_TIMEOUT_MS});
+      }
+      return {status: await freshStatus(repo)};
+    });
+  }
+
+  // 分支对比：相对远程基准分支（如 origin/master）领先的提交数与已提交改动文件列表。
+  async function branchCompare(workspace) {
+    const repo = await resolveRepo(workspace);
+    const baseRef = await resolveBaseRef(repo);
+    if (!baseRef) {
+      return {status: 'unavailable', baseRef: '', message: '无法解析用于比较的基础分支', commitsAhead: 0, files: [], total: 0};
+    }
+    const head = await gitExec(repo.repoRoot, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {timeout: 5000});
+    if (head.code !== 0) {
+      return {status: 'ready', baseRef, commitsAhead: 0, files: [], total: 0};
+    }
+    const [aheadRes, namesRes, numsRes] = await Promise.all([
+      gitExec(repo.repoRoot, ['rev-list', '--count', `${baseRef}..HEAD`], {timeout: 10000}),
+      gitExec(repo.repoRoot, ['diff', '--name-status', '-z', `${baseRef}...HEAD`], {timeout: 12000, encoding: 'buffer'}),
+      gitExec(repo.repoRoot, ['diff', '--numstat', '-z', `${baseRef}...HEAD`], {timeout: 12000})
+    ]);
+    const commitsAhead = aheadRes.code === 0 ? Number.parseInt(String(aheadRes.stdout || '').trim(), 10) || 0 : 0;
+    const names = namesRes.code === 0 ? parseNameStatusZ(namesRes.stdout) : new Map();
+    const nums = numsRes.code === 0 ? parseNumstatZ(numsRes.stdout) : new Map();
+    const files = [];
+    for (const [repoPath, meta] of names) {
+      const display = toDisplayPath(repo, repoPath);
+      if (!display) continue;
+      const stat = nums.get(repoPath);
+      const entry = {
+        path: display,
+        status: meta.status,
+        additions: stat ? stat.additions : 0,
+        deletions: stat ? stat.deletions : 0,
+        binary: Boolean(stat && stat.binary)
+      };
+      if (meta.origPath) {
+        const origDisplay = toDisplayPath(repo, meta.origPath);
+        if (origDisplay) entry.origPath = origDisplay;
+      }
+      files.push(entry);
+    }
+    files.sort((a, b) => a.path.localeCompare(b.path));
+    return {status: 'ready', baseRef, commitsAhead, files, total: files.length};
+  }
+
   // ---------- gitignore checks for the file tree ----------
 
   async function ignored(workspace, displayPaths) {
@@ -1494,6 +1619,10 @@ export function createGitService({
     sync,
     fetch: fetchRemote,
     checkout,
+    fastForward,
+    rebase,
+    forcePush,
+    branchCompare,
     ignored,
     pr,
     invalidate: invalidateRepoCaches

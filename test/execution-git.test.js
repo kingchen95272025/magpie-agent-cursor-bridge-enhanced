@@ -375,6 +375,66 @@ test('push publishes branches, fetch/pull fast-forward and divergence is rejecte
   await expectCode(svc.sync(repo), 'diverged', 409);
 });
 
+test('branch compare, fast-forward, rebase and force-with-lease push', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const remote = path.join(root, 'remote.git');
+  gitIn(root, ['init', '--bare', '-q', '-b', 'main', remote]);
+  const repo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(repo, 'base.txt'), 'base\n');
+  commitAll(repo, 'base');
+  gitIn(repo, ['remote', 'add', 'origin', remote]);
+  const svc = makeSvc();
+  await svc.push(repo);
+
+  gitIn(repo, ['switch', '-q', '-c', 'feature']);
+  writeFile(path.join(repo, 'feat.txt'), 'one\ntwo\n');
+  commitAll(repo, 'feature work');
+  await svc.push(repo);
+
+  let compare = await svc.branchCompare(repo);
+  assert.equal(compare.status, 'ready');
+  assert.equal(compare.baseRef, 'origin/main');
+  assert.equal(compare.commitsAhead, 1);
+  const added = compare.files.find((entry) => entry.path === 'feat.txt');
+  assert.ok(added, 'branch compare lists the committed file');
+  assert.equal(added.status, 'A');
+  assert.equal(added.additions, 2);
+
+  const branchDiff = await svc.diff(repo, {path: 'feat.txt', scope: 'branch', base: compare.baseRef});
+  assert.equal(branchDiff.before, '');
+  assert.equal(branchDiff.after, 'one\ntwo\n');
+
+  // Another clone advances main; fetch + fast-forward updates a checked-out main.
+  const other = path.join(root, 'other');
+  gitIn(root, ['clone', '-q', remote, other]);
+  gitIn(other, ['config', 'user.email', 't@t.io']);
+  gitIn(other, ['config', 'user.name', 'T']);
+  gitIn(other, ['switch', '-q', 'main']);
+  writeFile(path.join(other, 'main2.txt'), 'main\n');
+  commitAll(other, 'main advances');
+  gitIn(other, ['push', '-q']);
+  await svc.fetch(repo);
+  await svc.checkout(repo, {branch: 'main'});
+  const fastForwarded = await svc.fastForward(repo);
+  assert.equal(fastForwarded.status.repo.state, 'uptodate');
+  assert.equal(fs.existsSync(path.join(repo, 'main2.txt')), true);
+
+  // Rebase the feature branch onto the advanced origin/main and force-push with lease.
+  await svc.checkout(repo, {branch: 'feature'});
+  await svc.rebase(repo, {baseRef: 'origin/main'});
+  assert.equal(fs.existsSync(path.join(repo, 'main2.txt')), true);
+  assert.match(gitIn(repo, ['log', '--oneline', '-1']), /feature work/);
+  const forcePushed = await svc.forcePush(repo);
+  assert.equal(forcePushed.status.repo.ahead, 0);
+  assert.equal(gitIn(remote, ['rev-parse', 'refs/heads/feature']), gitIn(repo, ['rev-parse', 'HEAD']));
+
+  // Rebase without an explicit base refuses cleanly when no remote base exists.
+  const bare = initRepo(path.join(root, 'bare-repo'));
+  writeFile(path.join(bare, 'a.txt'), 'a\n');
+  commitAll(bare, 'a');
+  await expectCode(svc.rebase(bare, {baseRef: 'nope'}), 'base_branch_not_found', 404);
+});
+
 test('push without a remote fails cleanly; detached HEAD has no branch', {skip: SKIP}, async (t) => {
   const {repo} = makeRepo(t);
   const svc = makeSvc();
