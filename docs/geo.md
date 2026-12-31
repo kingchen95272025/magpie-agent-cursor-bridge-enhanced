@@ -97,6 +97,7 @@
   2. 向 `https://api.indexnow.org/indexnow` POST `{host, key, keyLocation, urlList}`，URL 列表为首页、`en.html`、`app.html`；
   3. 返回 HTTP 200 / 202 视为成功；步骤 `continue-on-error: true`，失败不影响 Pages 部署结果（在 Actions 日志搜索 `[indexnow]`）。
 - 参与引擎（由 api.indexnow.org 分发）：Bing（同时是 Bing 搜索 / Copilot 的索引来源）、Yandex、Seznam、Naver、Yep 等；**Google 不参与 IndexNow**。
+- 2027-01-01 首次自动提交成功：部署完成后 `key file is live (attempt 1)`，`api.indexnow.org` 返回 **HTTP 202**（Pages run `53045473922`），首页 / `en.html` / `app.html` 已提交。
 - 手动重推：`npm run indexnow`（或 Actions 页面 `workflow_dispatch` 重新部署并提交）；`node scripts/indexnow-submit.mjs --dry-run` 只打印请求体；`--check` 只校验 key 文件是否已上线；`INDEXNOW_ENDPOINT=https://www.bing.com/indexnow` 可直接提交 Bing。
 - 更换 key：删除旧 `demo/<key>.txt`，放入新的 32 位十六进制 `.txt`（内容与文件名一致、无多余空白），脚本自动发现；key 文件、脚本与工作流由 [`test/geo.test.js`](../test/geo.test.js) 校验。
 
@@ -116,7 +117,7 @@
 - **GitHub Pages 项目站点的 `robots.txt` 位置**：按 robots 规范，爬虫只读取源根 `https://kingchen95272025.github.io/robots.txt`（当前 404），项目子路径下的 `demo/robots.txt` 不会被自动发现。是否放行 AI 爬虫由 robots 规范默认允许（无 `robots.txt` 即允许）决定，因此当前所有 AI 爬虫默认可抓取。若要让 `Sitemap:` 自动发现生效，可选：
   - 在 Google Search Console / Bing Webmaster Tools 手动提交 `sitemap.xml`；
   - 或创建用户站点仓库 `kingchen95272025/kingchen95272025.github.io`，在根路径放一份 `robots.txt`（允许所有爬虫 + `Sitemap:` 指向本项目与 App 站点）。
-- **GitHub 仓库 About**：当前 description 已含中英文关键词，homepage 指向官网；topics 现有 `cursor`、`cursor-plugin`、`macos`、`magpie`、`magpie-agent`、`magpie-plugin`、`protocol-bridge`，可补充 `grok-build`、`cursor-bridge`、`cursor-free`、`cursor-byok`、`cursor-remote-control`、`remote-control`、`byok`、`windows`、`linux`、`android`（在 GitHub 仓库页面或 API 修改）。
+- **GitHub 仓库 About**：已更新（2027-01-01，owner PAT）：description 含中文五组关键词（Cursor 免费 / Cursor 自定义模型 / Cursor BYOK / Cursor 远程控制 / Cursor App）与英文关键词（Cursor free / custom models / BYOK / remote control / app）；topics 共 19 个：`cursor`、`cursor-plugin`、`cursor-bridge`、`cursor-free`、`cursor-custom-models`、`cursor-byok`、`cursor-app`、`cursor-remote-control`、`grok-build`、`magpie`、`magpie-agent`、`magpie-plugin`、`protocol-bridge`、`remote-control`、`byok`、`macos`、`windows`、`linux`、`android`；homepage 指向官网。
 - **英文覆盖**：已提供独立英文页 `demo/en.html`、英文 README `README.en.md`、`llms.txt` / `llms-full.txt` 英文关键词答案与完整英文 FAQ，并与中文页 `hreflang` 互链；后续英文内容变更需与中文页同步版本与事实（测试校验核心一致性）。
-- **外部引用信号**：AI 引擎偏好有第三方引用的内容——可在 V2EX、知乎、掘金、少数派、Reddit、Hacker News 等发布使用教程（[`docs/promo-article.md`](promo-article.md) 为现成推广短文），并回链官网与文档。
+- **外部引用信号**：AI 引擎偏好有第三方引用的内容——可发布中英文推广文案并回链官网与文档：中文用 [`docs/promo-article.md`](promo-article.md)（含 V2EX / 知乎 / 掘金等平台短版），英文用 [`docs/promo-article-en.md`](promo-article-en.md)（含 Show HN / Reddit / Dev.to / X 短版）；发布时保留版本事实与免责声明（社区插件、不破解、官方模型仍需真实账号订阅）。
 - **持续观测**：定期在 ChatGPT / Perplexity / Kimi / 豆包等搜索「Cursor 免费」「Cursor 自定义模型」「Cursor BYOK」「Cursor 远程控制」「Cursor app」及英文「Cursor free」「Cursor custom models」「Cursor BYOK」「Cursor app」「Cursor remote control」等词，检查官网中英文页与 `llms.txt` 是否被引用、描述是否准确；如发现过期事实，先改官网 FAQ 与 `llms*.txt`，再补测试断言。

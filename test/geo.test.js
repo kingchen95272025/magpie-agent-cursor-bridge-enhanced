@@ -481,6 +481,26 @@ test('IndexNow 主动推送收录：key 文件、脚本、Pages 工作流与文�
   assert.ok(read('demo/README.md').includes(keyFiles[0]), 'demo/README.md 应说明 IndexNow key 文件');
 });
 
+test('中英文推广文案：版本 / 安装地址 / 关键词 / 回链齐全', () => {
+  for (const [name, file, keywords] of [
+    ['中文推广文案', 'docs/promo-article.md', ['Cursor 免费', 'Cursor 自定义模型', 'Cursor BYOK', 'Cursor 远程控制', 'Cursor App']],
+    ['English promo copy', 'docs/promo-article-en.md', ['Cursor free', 'Cursor custom models', 'Cursor BYOK', 'Cursor remote control', 'Cursor app']]
+  ]) {
+    const doc = read(file);
+    assert.ok(doc.includes(`v${version}`), `${name} 缺少当前版本 v${version}`);
+    assert.ok(doc.includes(INSTALL), `${name} 缺少安装地址`);
+    assert.ok(doc.includes(BASE), `${name} 缺少官网链接`);
+    assert.ok(doc.includes(REPO), `${name} 缺少仓库链接`);
+    for (const kw of keywords) {
+      assert.ok(doc.toLowerCase().includes(kw.toLowerCase()), `${name} 缺少关键词：${kw}`);
+    }
+    assert.match(doc, /MIT|不修改|does not modify/, `${name} 应保留边界 / 免责声明`);
+  }
+  assert.ok(read('docs/README.md').includes('promo-article-en.md'), 'docs/README.md 应链接英文推广文案');
+  assert.ok(readme.includes('docs/promo-article-en.md'), 'README.md 文档导航应链接英文推广文案');
+  assert.ok(read('docs/geo.md').includes('promo-article-en.md'), 'docs/geo.md 应提及英文推广文案');
+});
+
 test('英文内容同步：llms.txt / llms-full.txt / README.en.md', () => {
   const llmsLower = llmsTxt.toLowerCase();
   const llmsFullLower = llmsFull.toLowerCase();

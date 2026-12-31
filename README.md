@@ -473,5 +473,5 @@ bash setup.command uninstall
 | 复核报告（2026-12-03） | [docs/review-2026-12-03.md](docs/review-2026-12-03.md) |
 | 全部文档索引（按目标查找） | [docs/README.md](docs/README.md) |
 | 版本变更记录 | [CHANGELOG.md](CHANGELOG.md) |
-| 推广短文 | [docs/promo-article.md](docs/promo-article.md) |
+| 推广短文（中英文外链 / GEO 文案） | [docs/promo-article.md](docs/promo-article.md) · [docs/promo-article-en.md](docs/promo-article-en.md) |
 | 官网 / 在线演示、AI 搜索（GEO）优化与维护 | [docs/geo.md](docs/geo.md) · 官网 <https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/>（`robots.txt` / `sitemap.xml` / `llms.txt` / `llms-full.txt`） |
