@@ -33,6 +33,12 @@
   const HISTORY_SEARCH_FILL_LIMIT = 600;
   const USER_CLAMP = 900;
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
+  // 壳模式（?shell=1）：远程控制页嵌入原生 / WebView 壳（如 Android 客户端）时，
+  // 跳过首页返回守卫与首页触摸退出，把首页的系统返回交还宿主（关闭 WebView 窗口 / 回机器列表）；
+  // 覆盖层返回栈保持不变（返回先逐层关弹窗）。不带该参数时网页端 / 浏览器 / PWA 行为完全不变。
+  const SHELL_MODE = (() => {
+    try { return new URLSearchParams(location.search).get('shell') === '1'; } catch { return false; }
+  })();
   const NEW_SESSION_STORAGE = 'bridge-execution-new-session';
   const NEW_SESSION_DRAFT_ID = '__new_session_draft__';
   const CONVERSATION_MODES_STORAGE = 'bridge-execution-conversation-modes';
@@ -3451,6 +3457,7 @@
   let mobileViewportWas = isMobileView();
 
   function homeGuardEligible() {
+    if (SHELL_MODE) return false;
     if (!isMobileView()) return false;
     if (state.pane !== 'home' && state.pane !== 'list') return false;
     if (overlays.length) return false;
@@ -3508,6 +3515,8 @@
   }
 
   function requestHomeExit() {
+    // 壳模式：首页返回交还宿主，页面自己不退出 / 不提示。
+    if (SHELL_MODE) return;
     homeSwipeUi = null;
     lastHomeTouchSwipe = null;
     if (lastHomeTouchTimer) {
@@ -3539,6 +3548,7 @@
   }
 
   function handleHomeBackGesture() {
+    if (SHELL_MODE) return;
     homeSwipeUi = null;
     const swipe = takeRecentHomeTouchSwipe();
     if (swipe && swipe.dx >= homeSwipeHeavyPx()) {
@@ -3551,6 +3561,7 @@
   }
 
   function triggerHomeBackGesture() {
+    if (SHELL_MODE) return;
     homeSwipeUi = null;
     lastHomeTouchSwipe = null;
     if (lastHomeTouchTimer) {
@@ -3569,6 +3580,7 @@
   }
 
   function applyHomeSwipe(swipe) {
+    if (SHELL_MODE) return;
     if (!isMobileView() || state.awaitingAccess) return;
     if (overlays.length) return;
     if (sidebarDrawerOpen()) {
@@ -3585,6 +3597,7 @@
   }
 
   function homeSwipeAllowed(target) {
+    if (SHELL_MODE) return false;
     if (!isMobileView() || state.awaitingAccess) return false;
     if (overlays.length) return false;
     const blocked = 'input, textarea, select, .cx-composer, .cx-modal, .cx-attach-sheet, .cx-fullscreen';

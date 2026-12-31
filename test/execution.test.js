@@ -3873,6 +3873,16 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /const HOME_SWIPE_EDGE_PX = 28;/);
   assert.match(script, /再返回一次退出页面/);
   assert.match(script, /drawerOpenedByBackGesture/);
+  // 壳模式（?shell=1）：嵌入 WebView 壳时跳过首页守卫与首页滑动退出，首页返回交还宿主；
+  // 覆盖层返回栈与默认（不带参数）行为不变。
+  assert.match(script, /const SHELL_MODE = \(\(\) => \{/);
+  assert.match(script, /new URLSearchParams\(location\.search\)\.get\('shell'\) === '1'/);
+  assert.match(script, /function homeGuardEligible\(\) \{\s+if \(SHELL_MODE\) return false;/);
+  assert.match(script, /function requestHomeExit\(\) \{\s+(?:\/\/[^\n]*\n\s+)?if \(SHELL_MODE\) return;/);
+  assert.match(script, /function handleHomeBackGesture\(\) \{\s+if \(SHELL_MODE\) return;/);
+  assert.match(script, /function triggerHomeBackGesture\(\) \{\s+if \(SHELL_MODE\) return;/);
+  assert.match(script, /function applyHomeSwipe\(swipe\) \{\s+if \(SHELL_MODE\) return;/);
+  assert.match(script, /function homeSwipeAllowed\(target\) \{\s+if \(SHELL_MODE\) return false;/);
   assert.match(script, /function renderDetailLoading/);
   assert.match(script, /function trackOverlayOpen/);
   assert.match(script, /function trackOverlayClosed/);
