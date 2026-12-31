@@ -3883,6 +3883,10 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /function triggerHomeBackGesture\(\) \{\s+if \(SHELL_MODE\) return;/);
   assert.match(script, /function applyHomeSwipe\(swipe\) \{\s+if \(SHELL_MODE\) return;/);
   assert.match(script, /function homeSwipeAllowed\(target\) \{\s+if \(SHELL_MODE\) return false;/);
+  // 壳模式页面提供 __bridgeShellBack()：宿主壳询问页面能否自行返回（弹窗/抽屉/详情），
+  // 返回 false 时由宿主回机器列表。
+  assert.match(script, /if \(SHELL_MODE\) \{\s+window\.__bridgeShellBack = function __bridgeShellBack\(\) \{/);
+  assert.match(script, /window\.__bridgeShellBack/);
   assert.match(script, /function renderDetailLoading/);
   assert.match(script, /function trackOverlayOpen/);
   assert.match(script, /function trackOverlayClosed/);

@@ -21652,6 +21652,36 @@ ${session.projectName}` : ''}`;
     } catch { /* ignore */ }
   }
 
+  // 壳模式（?shell=1）：宿主壳通过 Page.Eval 调用此函数询问「页面能否自行返回」。
+  // 返回 true 表示页面已处理（关闭顶层弹窗 / 抽屉，或从会话详情回到列表）；
+  // 返回 false 表示已在首页且无浮层，由宿主壳接管（关闭机器页回机器列表）。
+  if (SHELL_MODE) {
+    window.__bridgeShellBack = function __bridgeShellBack() {
+      try {
+        if (overlays.length) {
+          const top = overlays[overlays.length - 1];
+          if (top && typeof top.close === 'function') {
+            const before = overlays.length;
+            top.close();
+            if (overlays.length < before) return true;
+          }
+          return true;
+        }
+        if (typeof sidebarDrawerOpen === 'function' && sidebarDrawerOpen()) {
+          closeSidebarDrawer();
+          return true;
+        }
+        if (state.pane === 'detail') {
+          showHome();
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    };
+  }
+
   initSidebar();
   initLocationState();
   initDisplaySettings();
