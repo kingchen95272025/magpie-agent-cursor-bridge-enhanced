@@ -5069,18 +5069,31 @@ export function createExecutionServer({
         const commands = normalizeNameList(body.commands);
         try {
           let parameters = [];
-          if (modelId) {
+          let requestedModelId = modelId;
+          if (requestedModelId) {
             const listed = await control.options({workspace});
-            const model = (listed.models || []).find((item) => item.id === modelId);
-            if (!model) return sendJson(res, 400, {ok: false, error: `模型不可用：${modelId}`});
+            const model = (listed.models || []).find((item) => item.id === requestedModelId);
+            if (!model) return sendJson(res, 400, {ok: false, error: `模型不可用：${requestedModelId}`});
             parameters = resolveModelParameters(model, body.parameters);
+          } else {
+            // 调用方没带模型时自动取当前连接模型的默认项：否则 Agent Host 会回退到
+            // 它自己的官方默认模型（桥接不提供），新会话将无法进入执行、也不会落库。
+            try {
+              const listed = await control.options({workspace});
+              const models = Array.isArray(listed?.models) ? listed.models : [];
+              const model = models.find((item) => item.id === listed?.defaultModelId) || models[0] || null;
+              if (model) {
+                requestedModelId = model.id;
+                parameters = resolveModelParameters(model, body.parameters);
+              }
+            } catch { /* Agent Host 不可用时保持原行为 */ }
           }
           const created = await control.createSession({workspace});
           const sessionId = created.sessionId;
           const sendArgs = {
             sessionId,
             text: messageTextWithAttachments(text, prepared.notes),
-            mode, modelId, parameters, skills, commands, workspace
+            mode, modelId: requestedModelId, parameters, skills, commands, workspace
           };
           if (prepared.images.length) sendArgs.images = prepared.images;
           if (prepared.files.length) sendArgs.files = prepared.files;

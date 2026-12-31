@@ -5643,6 +5643,49 @@ test('new session gets an AI title and records it in the layout alias', {skip: S
   assert.deepEqual(setTitles[1].args, {sessionId: 'conv-ai-title', title: '修复登录页样式'});
 });
 
+test('sessions/new without modelId falls back to the connected default model', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-model-fallback-'));
+  t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
+  const calls = [];
+  const control = {
+    options: async () => ({
+      available: true, modes: AGENT_MODES, defaultModelId: 'm-def',
+      models: [{
+        id: 'm-def', name: 'Default',
+        parameters: [{id: 'context', name: 'Context', options: [{value: '200k', label: '200K'}]}],
+        defaults: [{id: 'context', value: '200k'}],
+        variants: []
+      }],
+      skills: [], commands: [], error: ''
+    }),
+    createSession: async () => ({sessionId: 'conv-model-fallback'}),
+    setSessionTitle: async ({title = ''}) => ({title}),
+    sendUserMessage: async (args) => {
+      calls.push(args);
+      return {turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUED'};
+    },
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    noteSessionChanged: () => {},
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, agentHost: control, newSessionWaitMs: 0});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const res = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/new', headers,
+    body: JSON.stringify({workspace, text: '继续之前的工作'})
+  });
+  assert.equal(res.status, 200, res.body);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].modelId, 'm-def', 'missing modelId falls back to the connected default model');
+  assert.deepEqual(calls[0].parameters, [{id: 'context', value: '200k'}]);
+  // 会话总结「在新会话中继续」显式带上模型与参数，不再裸传 workspace/text。
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  assert.match(script, /body: \{workspace, mode, modelId: model\.id, parameters, text\}/);
+});
+
 test('AI session title gives way to a manual rename made while the title is pending', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ai-title-race-'));

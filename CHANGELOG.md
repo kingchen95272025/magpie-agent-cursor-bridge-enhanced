@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.87（引擎 0.2.75 不变：修复「会话总结 → 在新会话中继续」新建会话无法启动）
+
+- **根因**：会话总结弹层的「在新会话中继续」调用 `POST /api/execution/sessions/new` 时只传了 `{workspace, mode, text}`、**没有传 `modelId`**。新会话还没有 `requestedModel`，Agent Host 的 `sendUserMessage` 在缺省模型时会回退到它自己的官方默认模型（桥接不提供该模型），于是会话既不进入执行也不写入 `bridge.db`——接口仍返回 200，页面先显示「新建会话启动中…」，等待超时后变成「尚无执行记录」空态。
+- **修复（前端）**：`continueFromSummary()` 按新建会话草稿相同的规则解析模型与参数——取当前 composer 已选模型（`state.composerModel`）→ 当前连接默认模型（`options.defaultModelId`）→ 首个可用模型；必要时按工作区重新 `loadOptions`；用 `buildModelParameters` 带上上下文 / 推理深度 / Fast 参数，并以当前模式调用 `sessions/new`（`{workspace, mode, modelId, parameters, text}`）；无可用模型时给出中文提示并恢复按钮。
+- **修复（服务端兜底）**：`POST /api/execution/sessions/new` 在调用方未带 `modelId` 时，自动从 `control.options({workspace})` 取当前连接的默认模型（`defaultModelId` → 首个模型）并解析默认参数，避免任何调用方再触发 Agent Host 的官方默认模型回退（Agent Host 不可用时保持原行为）。
+- **测试**：`test/execution.test.js` 新增「sessions/new 缺 modelId 回退到当前连接默认模型」用例（断言 `sendUserMessage` 收到回退的 `modelId` 与默认参数，并校验前端「在新会话中继续」请求体带 `modelId`/`parameters`）；全量 `npm test` 872 项 / 842 通过 / 30 跳过 / 0 失败；`demo/` 前端同步。
+
 ## 0.3.86（引擎 0.2.75 不变：远程控制页第一批 7 项功能——会话列表待处理提示 / AI 自动会话标题 / 快捷短语与置顶快捷按钮 / 消息引用回复 / 会话总结交接 / 收藏消息 + 桌面顶栏标题栏；侧栏返回图标最终样式）
 
 - **会话列表待授权/待提问提示**（`control/execution-server.js`、`control/execution-ui.js`、`control/execution.css`）：新增轻量接口 `GET /api/execution/interactions/pending`（位于既有 `/api/execution/*` 鉴权与令牌校验之后）——对运行中主会话调用 `interactionsWatchFor()`（含子代理冒泡），按目标会话聚合 `{conversationId, approval, question}`，`interactionId` 去重、非法 kind / id 忽略（纯函数 `pendingInteractionSummary`，有单测）。前端新增独立轮询 `polling.pending`（可见 4 秒 / 后台 15 秒，随侧栏与 overview 一起暂停/恢复），写入 `state.pendingInteractions`；侧栏会话行、顶部活跃会话与首页快捷卡片显示「待授权 N」「待提问 N」徽标（`.cx-pending-chip`：待授权琥珀、待提问蓝，多类并存并排），待处理状态纳入 `renderSessions` / `renderActiveSessions` / `renderHomeSections` 渲染签名，处理完成或撤回后下一次轮询（或授权/回答提交成功后立即）自动消失。

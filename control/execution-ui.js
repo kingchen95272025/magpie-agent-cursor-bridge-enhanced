@@ -10192,8 +10192,25 @@
     const button = $('sessionSummaryContinue');
     if (button) button.disabled = true;
     try {
+      // 新会话必须显式带模型：缺 modelId 时 Agent Host 会回退到官方默认模型
+      // （桥接不提供），会话不会进入执行也不会落库，页面只会停在「启动中」。
+      let options = state.composerOptions;
+      if (!options || !(options.models || []).length) {
+        try { options = await loadOptions({workspace}); } catch { options = null; }
+      }
+      const models = options?.models || [];
+      const model = models.find((item) => item.id === state.composerModel)
+        || models.find((item) => item.id === options?.defaultModelId)
+        || models[0]
+        || null;
+      if (!model) throw new Error('未读取到可用模型，请稍后重试');
+      const mode = state.composerMode || 'agent';
+      const parameters = buildModelParameters(model, readComposerParameterValues());
       const text = `接手之前会话，以下是之前会话的总结：\n\n${summary}\n\n请基于以上内容继续未完成的工作。`;
-      const result = await apiJson('api/execution/sessions/new', {method: 'POST', body: {workspace, mode: 'agent', text}});
+      const result = await apiJson('api/execution/sessions/new', {
+        method: 'POST',
+        body: {workspace, mode, modelId: model.id, parameters, text}
+      });
       closeSessionSummary();
       showCenterTip('已创建新会话', 'info');
       if (result?.ready === false) openPendingConversation(result.conversationId);
