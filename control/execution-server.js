@@ -726,6 +726,10 @@ const NOTIFY_MAX_EVENTS = 50;
 const NOTIFY_LOOKBACK_MS = 12 * 60 * 60 * 1000;
 const NOTIFY_OVERLAP_MS = 1000;
 const NOTIFY_COMMAND_CAP = 300;
+// Live-activity snapshot bounds (the App's ongoing "task running" notification).
+const NOTIFY_ACTIVE_MAX = 20;
+const NOTIFY_ACTIVE_TITLE_CAP = 40;
+const NOTIFY_ACTIVE_TOOLS_MAX = 3;
 
 function clipNoticeText(value, cap = 240) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -807,6 +811,44 @@ export function notificationPendingItem(item, {conversationId = '', conversation
     if (questions.length) out.questionCount = questions.length;
   }
   return out;
+}
+
+// One running main conversation as a live-activity feed item. `session` is an
+// overviewSnapshot().data.active entry ({id, title, projectName, updatedAt})
+// and `live` is readExecutionLiveState()'s result. This is a current-state
+// snapshot (no cursor): the App renders its own wording per state and drops
+// the live notification as soon as `active` is empty. An `idle` reading for a
+// still-running session falls back to `waiting` so the App never flickers
+// between two labels.
+export function notificationActiveItem(session, live) {
+  if (!session) return null;
+  const id = String(session.id || '').trim();
+  if (!id || !CONVERSATION_ID.test(id)) return null;
+  const rawState = String(live?.state || '').trim();
+  const state = rawState === 'model' || rawState === 'tool' ? rawState : 'waiting';
+  const label = state === 'model'
+    ? '模型生成中'
+    : state === 'tool' ? '等待客户端返回工具结果' : '等待客户端响应';
+  const model = state === 'model' ? clipNoticeText(live?.model, 60) : '';
+  const tools = [];
+  if (state === 'tool') {
+    for (const name of Array.isArray(live?.names) ? live.names : []) {
+      const text = clipNoticeText(name, 40);
+      if (text && !tools.includes(text)) tools.push(text);
+      if (tools.length >= NOTIFY_ACTIVE_TOOLS_MAX) break;
+    }
+  }
+  const startedAt = Number(live?.startedAt) || Number(session.updatedAt) || 0;
+  return {
+    conversationId: id,
+    conversationTitle: clipNoticeText(session.title, NOTIFY_ACTIVE_TITLE_CAP),
+    projectName: clipNoticeText(session.projectName, 120),
+    state,
+    label,
+    model,
+    tools,
+    startedAt
+  };
 }
 
 export function createExecutionServer({
@@ -3957,6 +3999,25 @@ export function createExecutionServer({
             }
             events.sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id)));
           }
+          // Live-activity snapshot: running main conversations and what each
+          // is doing right now (the App's ongoing "task running" notification).
+          // Not cursor-based — it is the current state and vanishes once no
+          // task runs. Only the 20 most recently updated sessions are sent; a
+          // session whose live state cannot be read counts as waiting.
+          const running = [];
+          for (const active of Array.isArray(data.active) ? data.active : []) {
+            const id = String(active?.id || '').trim();
+            if (!id || !CONVERSATION_ID.test(id) || !sessionMap.has(id)) continue;
+            running.push(active);
+          }
+          running.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0) || String(a.id).localeCompare(String(b.id)));
+          const liveStates = await Promise.all(running.slice(0, NOTIFY_ACTIVE_MAX).map((active) =>
+            readExecutionLiveState(database, String(active.id).trim()).catch(() => ({state: 'idle'}))));
+          const activeItems = [];
+          for (let i = 0; i < liveStates.length; i += 1) {
+            const entry = notificationActiveItem(running[i], liveStates[i]);
+            if (entry) activeItems.push(entry);
+          }
           return sendJson(res, 200, {
             ok: true,
             now: stamp,
@@ -3964,7 +4025,8 @@ export function createExecutionServer({
             host,
             settingsVersion,
             pending,
-            events
+            events,
+            active: activeItems
           });
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取通知事件失败：${error.message}`});

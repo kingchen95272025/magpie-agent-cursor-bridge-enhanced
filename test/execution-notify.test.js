@@ -11,7 +11,8 @@ import {
   createExecutionServer,
   notificationEventType,
   notificationEventFromRun,
-  notificationPendingItem
+  notificationPendingItem,
+  notificationActiveItem
 } from '../control/execution-server.js';
 import {readFinishedRuns} from '../control/execution.js';
 
@@ -98,12 +99,18 @@ function insertRun(dbPath, {id, conversation, status, createdAt, updatedAt, fail
     VALUES (${S(id)}, ${S(conversation)}, ${S(status)}, ${createdAt}, ${updatedAt}, ${failureCategory ? S(failureCategory) : 'NULL'}, ${failureSummary ? S(failureSummary) : 'NULL'});`);
 }
 
-function seedNotifyDatabase(dbPath) {
-  sql(dbPath, `
+// Tables read by the notification feed (overview snapshot + live state).
+const NOTIFY_TABLES_SQL = `
 CREATE TABLE conversations(conversation_id TEXT PRIMARY KEY, active_run_id TEXT, updated_at_ms INTEGER NOT NULL);
 CREATE TABLE messages(conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, role TEXT NOT NULL, origin TEXT NOT NULL, payload_json TEXT NOT NULL, runtime_event_id TEXT, created_at_ms INTEGER NOT NULL, PRIMARY KEY(conversation_id, message_id));
 CREATE TABLE runs(run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, failure_category TEXT, failure_summary TEXT);
-`);
+CREATE TABLE tool_rounds(round_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+CREATE TABLE tool_round_calls(round_id TEXT NOT NULL, call_index INTEGER NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, status TEXT NOT NULL, completed_at_ms INTEGER, PRIMARY KEY(round_id, call_index));
+CREATE TABLE llm_calls(call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, conversation_id TEXT NOT NULL, model_id TEXT, display_name TEXT, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER);
+`;
+
+function seedNotifyDatabase(dbPath) {
+  sql(dbPath, NOTIFY_TABLES_SQL);
   const proj = '/Users/demo/proj';
   // Main conversations whose latest run ended inside the feed's next window
   // (previous cursor - 1000 .. previous cursor) unless noted otherwise.
@@ -140,6 +147,29 @@ CREATE TABLE runs(run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, status
 
   insertConversation(dbPath, {id: 'conv-active-sub', workspace: '/Users/demo/second', query: '父会话等待子代理审批', activeRunId: 'run-active-sub', updatedAt: T(-1000)});
   insertRun(dbPath, {id: 'run-active-sub', conversation: 'conv-active-sub', status: 'running', createdAt: T(-5000), updatedAt: T(-1000)});
+
+  // Running sessions that drive the live-activity snapshot (active[]): one
+  // generating a model reply, one waiting for a tool round, one waiting for
+  // the client, plus a running subagent that must stay out of the snapshot.
+  insertConversation(dbPath, {id: 'conv-run-model', workspace: proj, query: '模型正在生成', activeRunId: 'run-run-model', updatedAt: T(-500)});
+  insertRun(dbPath, {id: 'run-run-model', conversation: 'conv-run-model', status: 'running', createdAt: T(-5000), updatedAt: T(-500)});
+  sql(dbPath, `INSERT INTO llm_calls(call_id, run_id, conversation_id, model_id, display_name, status, created_at_ms, finished_at_ms)
+    VALUES ('call-run-model', 'run-run-model', 'conv-run-model', 'claude-opus', 'Opus', 'running', ${T(-400)}, NULL);`);
+
+  insertConversation(dbPath, {id: 'conv-run-tool', workspace: proj, query: '调用工具中', activeRunId: 'run-run-tool', updatedAt: T(-600)});
+  insertRun(dbPath, {id: 'run-run-tool', conversation: 'conv-run-tool', status: 'running', createdAt: T(-5000), updatedAt: T(-600)});
+  sql(dbPath, `
+INSERT INTO tool_rounds(round_id, run_id, status, created_at_ms, updated_at_ms) VALUES ('round-run-tool', 'run-run-tool', 'pending', ${T(-700)}, ${T(-650)});
+INSERT INTO tool_round_calls(round_id, call_index, call_id, name, status, completed_at_ms) VALUES ('round-run-tool', 0, 'call-shell', 'Shell', 'pending', NULL);
+INSERT INTO tool_round_calls(round_id, call_index, call_id, name, status, completed_at_ms) VALUES ('round-run-tool', 1, 'call-read', 'Read', 'pending', NULL);
+`);
+
+  insertConversation(dbPath, {id: 'conv-run-wait', workspace: proj, query: '等待客户端响应', activeRunId: 'run-run-wait', updatedAt: T(-700)});
+  insertRun(dbPath, {id: 'run-run-wait', conversation: 'conv-run-wait', status: 'running', createdAt: T(-5000), updatedAt: T(-700)});
+
+  insertConversation(dbPath, {id: 'conv-run-sub', workspace: proj, query: '运行中的子代理', activeRunId: 'run-run-sub', updatedAt: T(-800)});
+  sql(dbPath, `INSERT INTO messages(conversation_id, message_id, role, origin, payload_json, created_at_ms) VALUES ('conv-run-sub', 'conv-run-sub:sub', 'user', 'runtime', ${S(parts('<system_reminder>You are currently working inside a Task subagent.</system_reminder>\n<user_query>子任务</user_query>'))}, 3);`);
+  insertRun(dbPath, {id: 'run-run-sub', conversation: 'conv-run-sub', status: 'running', createdAt: T(-5000), updatedAt: T(-800)});
 }
 
 function seedServer(t) {
@@ -242,6 +272,56 @@ test('notification helpers map run statuses and pending interactions', () => {
   assert.equal(notificationPendingItem({interactionId: '', kind: 'ask_question'}, {conversationId: 'conv-1'}), null);
   assert.equal(notificationPendingItem({interactionId: 'i', kind: 'ask_question'}, {conversationId: 'bad id|'}), null);
   assert.equal(notificationPendingItem(null, {conversationId: 'conv-1'}), null);
+});
+
+test('notificationActiveItem maps live states with a waiting fallback', () => {
+  const session = {id: 'conv-1', title: '修复登录页样式问题', projectName: 'tools/proj', updatedAt: 5000};
+
+  const model = notificationActiveItem(session, {state: 'model', model: 'Opus', startedAt: 4000});
+  assert.deepEqual(model, {
+    conversationId: 'conv-1',
+    conversationTitle: '修复登录页样式问题',
+    projectName: 'tools/proj',
+    state: 'model',
+    label: '模型生成中',
+    model: 'Opus',
+    tools: [],
+    startedAt: 4000
+  });
+
+  const tool = notificationActiveItem(session, {
+    state: 'tool', names: ['Shell', 'Read', 'Edit', 'Task'], startedAt: 4100
+  });
+  assert.equal(tool.state, 'tool');
+  assert.equal(tool.label, '等待客户端返回工具结果');
+  assert.deepEqual(tool.tools, ['Shell', 'Read', 'Edit'], 'at most three tools');
+  assert.equal(tool.model, '');
+  assert.equal(tool.startedAt, 4100);
+
+  // Duplicate tool names collapse; empty names are dropped.
+  const deduped = notificationActiveItem(session, {state: 'tool', names: ['Shell', 'Shell', '', 'Read']});
+  assert.deepEqual(deduped.tools, ['Shell', 'Read']);
+  assert.equal(deduped.startedAt, 5000, 'startedAt falls back to the session update time');
+
+  // `idle` (and any unknown reading) falls back to waiting for a running session.
+  for (const live of [{state: 'idle'}, {state: ''}, null]) {
+    const waiting = notificationActiveItem(session, live);
+    assert.equal(waiting.state, 'waiting');
+    assert.equal(waiting.label, '等待客户端响应');
+    assert.equal(waiting.model, '');
+    assert.deepEqual(waiting.tools, []);
+    assert.equal(waiting.startedAt, 5000);
+  }
+
+  // The title is clipped to 40 characters with an ellipsis.
+  const long = notificationActiveItem({...session, title: '长'.repeat(60)}, {state: 'waiting'});
+  assert.equal(long.conversationTitle.length, 40);
+  assert.ok(long.conversationTitle.endsWith('…'));
+
+  // Invalid ids and missing sessions produce nothing.
+  assert.equal(notificationActiveItem({id: 'bad id|', title: 'x'}, {state: 'model'}), null);
+  assert.equal(notificationActiveItem({id: ''}, {state: 'model'}), null);
+  assert.equal(notificationActiveItem(null, {state: 'model'}), null);
 });
 
 test('readFinishedRuns windows terminal runs and keeps only stopped conversations', {skip: SKIP}, async (t) => {
@@ -364,6 +444,33 @@ test('notifications endpoint reports pending interactions and a baseline first',
   assert.equal(subagent.subagent, true);
   assert.equal(subagent.operation, 'write');
   assert.equal(subagent.path, '/Users/demo/second/a.js');
+
+  // Live-activity snapshot: running main conversations with their live state,
+  // newest updated first; a running subagent stays out.
+  const active = body.active;
+  assert.equal(active.length, 5, `active: ${JSON.stringify(active)}`);
+  assert.deepEqual(active.map((item) => item.conversationId), [
+    'conv-run-model', 'conv-run-tool', 'conv-run-wait', 'conv-active', 'conv-active-sub'
+  ]);
+  assert.deepEqual(active[0], {
+    conversationId: 'conv-run-model',
+    conversationTitle: '模型正在生成',
+    projectName: 'demo/proj',
+    state: 'model',
+    label: '模型生成中',
+    model: 'Opus',
+    tools: [],
+    startedAt: T(-400)
+  });
+  assert.equal(active[1].state, 'tool');
+  assert.equal(active[1].label, '等待客户端返回工具结果');
+  assert.deepEqual(active[1].tools, ['Shell', 'Read']);
+  assert.equal(active[1].model, '');
+  assert.equal(active[1].startedAt, T(-700));
+  assert.equal(active[2].state, 'waiting');
+  assert.equal(active[2].label, '等待客户端响应');
+  assert.equal(active[2].startedAt, T(-700));
+  assert.equal(active.some((item) => item.conversationId === 'conv-run-sub'), false, 'running subagents stay out');
 });
 
 test('notifications endpoint reports finished runs since the cursor and defers queued ones', {skip: SKIP}, async (t) => {
@@ -433,4 +540,45 @@ test('notifications endpoint reports finished runs since the cursor and defers q
   const fourth = JSON.parse((await request(port, {path: `/api/execution/notifications?since=${third.cursor}`, headers})).body);
   assert.deepEqual(fourth.events, [], 'no new terminal runs after the cursor passed');
   assert.equal(fourth.cursor, String(serverNow - SETTLE));
+});
+
+test('notifications endpoint caps the live-activity snapshot at the 20 newest sessions', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  sql(layout.dbPath, NOTIFY_TABLES_SQL);
+  for (let i = 0; i < 21; i += 1) {
+    const suffix = String(i).padStart(2, '0');
+    insertConversation(layout.dbPath, {
+      id: `conv-many-${suffix}`, workspace: '/Users/demo/many', query: `任务 ${suffix}`,
+      activeRunId: `run-many-${suffix}`, updatedAt: T(-1000 - i)
+    });
+    insertRun(layout.dbPath, {
+      id: `run-many-${suffix}`, conversation: `conv-many-${suffix}`, status: 'running',
+      createdAt: T(-5000), updatedAt: T(-1000 - i)
+    });
+  }
+  fs.writeFileSync(path.join(layout.root, 'status.json'), JSON.stringify({version: '9.9.9', state: 'connected', mode: 'default'}));
+  const previous = process.env.CURSOR_BRIDGE_HOME;
+  process.env.CURSOR_BRIDGE_HOME = layout.home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CURSOR_BRIDGE_HOME;
+    else process.env.CURSOR_BRIDGE_HOME = previous;
+  });
+  const control = {
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    listQueuedTurns: async () => ({turns: [], queueRevision: 1}),
+    noteSessionChanged: () => {},
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, log: () => {}, now: () => FIXED, agentHost: control, newSessionWaitMs: 0
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token};
+  const body = JSON.parse((await request(port, {path: '/api/execution/notifications', headers})).body);
+  assert.equal(body.active.length, 20, `active: ${body.active.length}`);
+  assert.equal(body.active[0].conversationId, 'conv-many-00', 'newest updated first');
+  assert.equal(body.active[0].state, 'waiting');
+  assert.equal(body.active[19].conversationId, 'conv-many-19');
+  assert.equal(body.active.some((item) => item.conversationId === 'conv-many-20'), false, 'the oldest session is dropped');
 });

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.85（引擎 0.2.75 不变：实况通知 active 快照 + 配套 Android App 0.2.5；侧栏返回入口图标/样式修正）
+
+- **实况通知数据**（`control/execution-server.js`）：`GET /api/execution/notifications` 新增 `active[]` 当前状态快照（不走游标）：运行中的主会话（`overviewSnapshot().data.active` → `readExecutionLiveState`）映射为 `{conversationId, conversationTitle, projectName, state(model|tool|waiting), label, model, tools[≤3], startedAt}`；`idle` 与读取失败按 `waiting` 兜底；按 `updatedAt` 倒序、上限 20 条；标题截 40 字；子代理不进快照；纯增量字段，旧 App 忽略。`test/execution-notify.test.js` 新增 `notificationActiveItem` 单测、端点 active 断言与 20 条上限用例。
+- **配套 Android App 0.2.5（独立仓库 `cursor-bridge-app`）**：设置页「通知」组新增「实况通知」开关（默认关闭，`notifications.json` 加 `live` 字段，旧文件兼容默认 false）。任务运行中各设备一条静默常驻通知（渠道 `mygo.live` 低重要性、`setOngoing`、`setOnlyAlertOnce`）：标题「设备 · N 个任务运行中 [· M 个等待处理]」、正文「“最近会话” [等 N 个任务] · 状态（模型生成中 / 调用工具：X / 等待客户端响应）[· 待授权/待回答]」、状态栏胶囊文本（≤7 字：待授权 / 待回答 / N 个任务 / 运行中）；新 App 移动插件 `livenotify`（Kotlin）直调 `NotificationManager`：Android 16+ 以 `ProgressStyle` indeterminate、`setShortCriticalText`、`android.requestPromotedOngoing` extra 与 manifest `POST_PROMOTED_NOTIFICATIONS` 请求提升为 Live Update（未提升自动为普通常驻通知，`FLAG_PROMOTED_ONGOING` 仅返回值观察）。点击：单任务直达会话、多任务打开设备页（ID `cbn|<machine>|live|<conv 或 ->|live` 复用 `mygo.notification` 点击链路）；实况开启时轮询间隔 5 秒（否则 8 秒）；未开保活退后台暂停、回前台恢复；任务全部结束自动关闭并由四类事件通知接管；用户划掉后按运行/待处理集合变化解除抑制；开关关闭 / 删除设备 / 清除凭据即时关闭；旧桥接（无 `active` 字段）静默不显示并在设置页提示升级；与后台保活常驻通知分开显示。
+- **壳模式侧栏「返回设备列表」入口修正**（`control/execution-ui.js`、`control/execution.css`）：图标重绘（左箭头 + 屏幕，矮底座、间距收紧），按钮样式与设置按钮统一（透明底无边框、窄屏 36px 卡片阴影），位置保持在设置按钮左侧；`demo/` 同步、`test/execution.test.js` 断言更新。
+- **模拟器验收（Android 16 / API 36.0 arm64）**：开关默认关闭与落盘；`dumpsys notification` 可见 `flags=ONGOING_EVENT|ONLY_ALERT_ONCE`、`android.template=Notification$ProgressStyle`、`progressIndeterminate=true`、`shortCriticalText`、`requestPromotedOngoing=true`、渠道 `mygo.live` LOW；状态/待处理切换实时更新；单任务点击直达会话、多任务点击打开设备页；任务全部结束自动关闭（完成通知正常接管）；关闭开关立即消失；保活开→后台持续更新、保活关→后台停止更新且回前台立即恢复。`FLAG_PROMOTED_ONGOING` 未置位（API 36.0 无提升管线，预期）；实机状态栏胶囊需 Android 16 QPR1+ / ColorOS 16 真机验证。
+
 ## 0.3.84（引擎 0.2.75 不变：壳模式侧栏「返回设备列表」入口 + 配套 Android App）
 
 - **壳模式侧栏返回入口**（`control/execution.html`、`control/execution-ui.js`、`control/execution.css`）：App 壳模式（`?shell=1`）下，左侧栏头部在设置按钮左侧新增「返回设备列表」图标按钮（`#shellDeviceList`，`devicesBack` 图标：返回箭头 + 屏幕；`aria-label`/`title`「返回设备列表」）。仅当宿主壳预置 `window.__bridgeShellOpenDeviceList()` 时显示（新版 App 在文档起始脚本注入），点击调用该函数由宿主直接关闭设备页回到设备列表；浏览器 / PWA / 旧版 App 没有该函数时按钮保持隐藏，默认行为与布局（设置按钮靠右）完全不变。

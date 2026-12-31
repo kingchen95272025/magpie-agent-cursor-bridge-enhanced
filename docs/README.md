@@ -14,6 +14,7 @@
 | 查看远程控制（公网访问、连接密钥、隧道）实现技术方案 | [远程控制实现技术方案](remote-control-design.md) |
 | 查看远程控制页语音能力（Voice Input / Voice Chat）调研与方案 | [远程控制页语音能力方案](remote-voice-design.md) |
 | 查看消息提醒（系统通知）重设计方案（App 端任务完成 / 审批 / 问答通知） | [消息提醒重设计方案](notifications-design.md) |
+| 查看实况通知（Android Live Updates）调研与实施方案（0.3.85 / App 0.2.5） | [实况通知调研与方案](live-notifications-design.md) |
 | 了解三个项目的关系（桥接层 / 引擎层 / App 端） | [三个项目关系说明](project-layers.md) |
 | 下载 / 开发 Android App（Cursor Bridge） | [cursor-bridge-app](https://github.com/kingchen95272025/cursor-bridge-app)（[Releases](https://github.com/kingchen95272025/cursor-bridge-app/releases)、[设计文档](https://github.com/kingchen95272025/cursor-bridge-app/blob/main/docs/design.md)） |
 | 接管 Cursor CLI / Grok CLI、Agents Window、Remote-SSH | [客户端与平台接入](integrations.md) |

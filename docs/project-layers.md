@@ -63,7 +63,7 @@
 - 后台监管器（`bridge.js` / supervisor）：启停引擎、代理设置备份与恢复（`settings-journal.json`）、崩溃退避、数据库清理、状态与日志；
 - 本机控制台（`127.0.0.1:3580`）：启停/自检、模型管理、远程控制密钥与隧道、日志诊断、数据库清理、在线演示入口；
 - 远程控制：执行服务 `control/execution-server.js`（默认 `0.0.0.0:3590`）托管远程控制网页（`control/execution.html` / `execution-ui.js` / `execution.css`）与 `/api/execution/*` 接口，读 `bridge.db` 展示会话、经本机 Cursor Agent Host 下发控制动作，负责 Host/Origin 校验、连接密钥 / TOTP / 会话 Cookie 鉴权、SSE、附件上传与文档/语音等页面能力；cloudflared 隧道托管（快速隧道 / 固定域名 / 外部入口）；
-- 为 App 端提供网页壳模式（`?shell=1` + `window.__bridgeShellBack()`，0.3.80 起；侧栏「返回设备列表」入口的 `window.__bridgeShellOpenDeviceList()` 钩子，0.3.84 起）与网页端全部 UI/功能。
+- 为 App 端提供网页壳模式（`?shell=1` + `window.__bridgeShellBack()`，0.3.80 起；侧栏「返回设备列表」入口的 `window.__bridgeShellOpenDeviceList()` 钩子，0.3.84 起）、通知 feed（`pending`/`events`，0.3.83 起；实况通知 `active` 快照，0.3.85 起）与网页端全部 UI/功能。
 
 **不负责**
 
@@ -97,15 +97,15 @@
 
 - App 不直接连接 Magpie 网关或引擎层，也不读取 `bridge.db`；所有数据与操作只通过桥接层执行服务的 HTTPS 接口与远程控制网页完成；
 - 不保存 Magpie 密钥、引擎配置或隧道 Token（这些只存在电脑本机）；
-- 对桥接层的依赖：v0.2.4 推荐配合桥接层 **≥ 0.3.84**（侧栏「返回设备列表」入口需要 0.3.84+ 的页面与新 App 钩子配合；系统通知 feed 接口 `GET /api/execution/notifications` 需要 ≥ 0.3.83）；仅返回体验需要 ≥ 0.3.80（`?shell=1` 与 `__bridgeShellBack`）；未升级的旧版服务端自动降级（无系统通知；侧栏无返回入口；首页返回先触发网页首页守卫打开侧栏，再按一次回设备列表）且不报错。
+- 对桥接层的依赖：v0.2.5 推荐配合桥接层 **≥ 0.3.85**（实况通知需要 0.3.85+ 的通知 feed `active` 字段；侧栏「返回设备列表」入口需要 0.3.84+ 的页面与新 App 钩子配合；系统通知 feed 接口 `GET /api/execution/notifications` 需要 ≥ 0.3.83）；仅返回体验需要 ≥ 0.3.80（`?shell=1` 与 `__bridgeShellBack`）；未升级的旧版服务端自动降级（无系统通知 / 实况通知开关静默并提示升级；侧栏无返回入口；首页返回先触发网页首页守卫打开侧栏，再按一次回设备列表）且不报错。
 
 ## 版本配对与发布关系
 
 | 维度 | 桥接层 | 引擎层 | App 端 |
 |---|---|---|---|
-| 版本节奏 | 独立发版 `v0.3.x`（当前 `v0.3.84`） | 独立标签 `engine-0.2.x`（当前 `0.2.75`，本次不变） | 独立发版 `v0.2.x`（当前 `v0.2.4`） |
+| 版本节奏 | 独立发版 `v0.3.x`（当前 `v0.3.85`） | 独立标签 `engine-0.2.x`（当前 `0.2.75`，本次不变） | 独立发版 `v0.2.x`（当前 `v0.2.5`） |
 | 配对方式 | `integrity.json`：`version` + `engineVersion` + 引擎各平台资产名/摘要 | 由桥接层按标签固定源码构建、作为桥接层 Release 资产分发 | App 的 `mygo.json` 版本 + 对桥接层页面的 `?shell=1` 参数兼容 |
-| 升级方式 | Magpie → Plugins（`github:...#v0.3.84`）或本机源码安装 | 随桥接层发版自动下载/校验/切换，用户无需单独安装 | GitHub Release 下载 APK（当前使用 debug key 签名，正式分发前配置自有 keystore） |
+| 升级方式 | Magpie → Plugins（`github:...#v0.3.85`）或本机源码安装 | 随桥接层发版自动下载/校验/切换，用户无需单独安装 | GitHub Release 下载 APK（当前使用 debug key 签名，正式分发前配置自有 keystore） |
 | 兼容承诺 | 网页端 / PWA / 旧版 App 默认行为不变；不带 `shell=1` 行为与之前完全一致 | 协议/字段保持向后兼容，引擎版本随桥接层锁定 | 旧版桥接（无 `shell=1`）自动降级，不阻塞使用 |
 
 ## 关键数据与凭据边界

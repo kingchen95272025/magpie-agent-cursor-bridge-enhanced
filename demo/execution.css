@@ -142,9 +142,9 @@ body.cx-sidebar-resizing, body.cx-sidebar-resizing * { cursor: col-resize !impor
 .cx-close-list { display: none; appearance: none; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border-radius: 12px; border: 1px solid var(--cx-line); background: var(--cx-card); color: var(--cx-muted); cursor: pointer; flex-shrink: 0; transition: color .12s, border-color .12s, background .12s; }
 .cx-close-list:hover { border-color: var(--cx-accent-line); background: var(--cx-accent-wash); color: var(--cx-accent); }
 .cx-close-list svg { width: 16px; height: 16px; }
-/* 壳模式（?shell=1）侧栏头部「返回设备列表」入口：仅宿主壳提供 __bridgeShellOpenDeviceList 时显示 */
-.cx-side-device-list { display: inline-flex; appearance: none; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border-radius: 12px; border: 1px solid var(--cx-line); background: var(--cx-card); color: var(--cx-muted); cursor: pointer; flex-shrink: 0; transition: color .12s, border-color .12s, background .12s; }
-.cx-side-device-list:hover { border-color: var(--cx-accent-line); background: var(--cx-accent-wash); color: var(--cx-accent); }
+/* 壳模式（?shell=1）侧栏头部「返回设备列表」入口：仅宿主壳提供 __bridgeShellOpenDeviceList 时显示；按钮样式与旁边设置按钮（.cx-display-toggle）一致 */
+.cx-side-device-list { display: inline-flex; appearance: none; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border-radius: 12px; border: 1px solid transparent; background: transparent; color: var(--cx-muted); cursor: pointer; flex-shrink: 0; transition: color .12s, background .12s; }
+.cx-side-device-list:hover { color: var(--cx-accent); background: var(--cx-accent-wash); }
 .cx-side-device-list svg { width: 17px; height: 17px; }
 .cx-side-title { display: inline-flex; align-items: baseline; gap: 6px; font-size: 14px; font-weight: 700; color: var(--cx-fg); letter-spacing: -.01em; white-space: nowrap; }
 .cx-side-count { font-size: 11px; font-weight: 600; color: var(--cx-accent); font-variant-numeric: tabular-nums; }
@@ -1044,7 +1044,7 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-follow { height: 32px; font-size: 11.5px; background: var(--cx-card); box-shadow: var(--sh-card); padding: 0 10px; }
   .cx-side-display-toggle { display: inline-flex; width: 36px; height: 36px; background: var(--cx-card); box-shadow: var(--sh-card); }
   .cx-close-list { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; background: var(--cx-card); box-shadow: var(--sh-card); }
-  .cx-side-device-list { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 40px; background: var(--cx-card); box-shadow: var(--sh-card); }
+  .cx-side-device-list { display: inline-flex; width: 36px; height: 36px; background: var(--cx-card); box-shadow: var(--sh-card); }
   .cx-new-session-wrap { padding: 12px 14px 8px; gap: 8px; }
   .cx-new-session-btn { height: 44px; font-size: 14px; border-radius: 14px; }
   .cx-new-group-btn { height: 44px; padding: 0 13px; font-size: 12.5px; border-radius: 14px; background: var(--cx-card); box-shadow: var(--sh-card); }
@@ -1516,7 +1516,7 @@ body.cx-fullscreen-open { overflow: hidden; }
   .cx-app { padding: 0; gap: 0; }
   .cx-stream { padding: 12px 12px calc(var(--cx-composer-h, 140px) + 18px); }
 
-  /* 手机一级页头部：品牌大标题 + 副标；首行「品牌（含主机名）+ [返回设备列表]+ 设置（右上角）+ 返回按钮（最右）」，次行「全部收起 + 跟随活跃」 */
+  /* 手机一级页头部：品牌大标题 + 副标；首行「品牌（含主机名）+ 返回设备列表（壳模式）+ 设置（右上角）+ 返回按钮（最右）」，次行「全部收起 + 跟随活跃」 */
   .cx-side-head { padding: calc((12px + env(safe-area-inset-top, 0px)) / var(--cx-zoom, 1)) 16px 10px; column-gap: 6px; row-gap: 8px; align-items: center; }
   .cx-side-brand { order: 1; flex: 0 1 auto; }
   .cx-side-brand-line { gap: 6px; }

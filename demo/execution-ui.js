@@ -772,9 +772,10 @@
       add('rect', {x: '2.2', y: '3', width: '11.6', height: '8', rx: '1.5'});
       add('path', {d: 'M5.5 13.5h5M8 11v2.5'});
     } else if (name === 'devicesBack') {
-      add('path', {d: 'M4.4 4.1L1.6 8l2.8 3.9M1.8 8h3.4'});
-      add('rect', {x: '5.6', y: '3', width: '8', height: '6.4', rx: '1.3'});
-      add('path', {d: 'M8 12.4h3.2M9.6 9.4v3'});
+      // 返回设备列表：左箭头 + 屏幕（分开留白，矮底座，与 16px 其他图标笔画密度一致）
+      add('path', {d: 'M5.2 4.5 2 8l3.2 3.5M2.3 8h4.1'});
+      add('rect', {x: '8', y: '4', width: '6.2', height: '5.4', rx: '1.5'});
+      add('path', {d: 'M11.1 9.4v2M9.3 11.4h3.6'});
     } else if (name === 'wrench') {
       add('path', {d: 'M10.4 2.4a3.1 3.1 0 0 0-3.9 3.9L2.9 9.9a1.5 1.5 0 0 0 2.1 2.1l3.6-3.6a3.1 3.1 0 0 0 3.9-3.9L10.7 6.3 9.7 5.3z'});
     } else if (name === 'folder') {
