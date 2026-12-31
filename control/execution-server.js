@@ -26,6 +26,7 @@ import {
   fingerprintRevision,
   conversationExists,
   readRunningTurnId,
+  readFinishedRuns,
   settleStaleRuns,
   resolveUserTurnTarget,
   cutTraceForFork,
@@ -712,6 +713,100 @@ function etagMatches(header, etag) {
   const normalize = (value) => String(value || '').trim().replace(/^W\//, '');
   const wanted = normalize(etag);
   return raw.split(',').some((item) => normalize(item) === wanted);
+}
+
+// ---------- App notification feed helpers (GET /api/execution/notifications) ----------
+// The App polls this feed while it is in the foreground; the bridge derives a
+// small, stateless snapshot per request instead of keeping a server-side
+// journal: pending interactions come from the Agent Host watches, finished
+// runs from a time window over bridge.db (an App-held cursor is the only state,
+// so a service restart does not lose events the App has not collected yet).
+const NOTIFY_SETTLE_MS = 1500; // let a just-finished run settle before reading it as stopped
+const NOTIFY_MAX_EVENTS = 50;
+const NOTIFY_LOOKBACK_MS = 12 * 60 * 60 * 1000;
+const NOTIFY_OVERLAP_MS = 1000;
+const NOTIFY_COMMAND_CAP = 300;
+
+function clipNoticeText(value, cap = 240) {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  return text.length > cap ? `${text.slice(0, cap - 1)}…` : text;
+}
+
+// Maps a run's terminal status to the notification event type; empty means
+// no notification (the user stopped the task, or a state the App ignores).
+export function notificationEventType(status) {
+  const value = String(status || '').trim().toLowerCase();
+  if (value === 'completed') return 'done';
+  if (value === 'failed' || value === 'error') return 'failed';
+  return '';
+}
+
+// One finished run as a notification event, or null when it should not be
+// announced (unknown status, still running, not a main session).
+export function notificationEventFromRun(run, session) {
+  if (!run || !session) return null;
+  const type = notificationEventType(run.status);
+  if (!type || session.running) return null;
+  const conversationId = String(run.conversationId || '').trim();
+  const runId = String(run.runId || '').trim();
+  if (!runId || !conversationId || !CONVERSATION_ID.test(conversationId)) return null;
+  return {
+    id: `${runId}:${String(run.status || '').trim()}`,
+    type,
+    runId,
+    conversationId,
+    title: clipNoticeText(session.title, 160),
+    projectName: clipNoticeText(session.projectName, 120),
+    at: Number(run.updatedAt) || 0,
+    failure: type === 'failed' ? clipNoticeText(run.failure, 200) : ''
+  };
+}
+
+// One pending interaction as a compact feed item. `item` is what
+// control.interactionsFor returns (exec_approval / ask_question, possibly
+// bubbled from a subagent); the target conversation is the parent that owns
+// the approval card, so tapping the notification lands where the user can act.
+export function notificationPendingItem(item, {conversationId = '', conversationTitle = '', projectName = ''} = {}) {
+  if (!item || typeof item !== 'object') return null;
+  const interactionId = String(item.interactionId || '').trim();
+  const kind = String(item.kind || '').trim();
+  const source = String(conversationId || '').trim();
+  const target = String(item.ownerConversationId || source).trim();
+  if (!interactionId || !target || !CONVERSATION_ID.test(target)) return null;
+  if (kind !== 'exec_approval' && kind !== 'ask_question') return null;
+  const parts = interactionId.split(':');
+  const subagent = Boolean(item.subagent) || parts[1] === 'subagent' || parts[1] === 'subagent-surfaced';
+  const out = {
+    interactionId,
+    kind,
+    conversationId: target,
+    conversationTitle: clipNoticeText(conversationTitle, 160),
+    projectName: clipNoticeText(projectName, 120),
+    subagent
+  };
+  if (kind === 'exec_approval') {
+    const operation = String(item.operation || '').trim();
+    if (operation) out.operation = operation;
+    const path = clipNoticeText(item.path, 200);
+    if (path) out.path = path;
+    const command = clipNoticeText(item.command, NOTIFY_COMMAND_CAP);
+    if (command) out.command = command;
+    const toolName = clipNoticeText(item.toolName, 80);
+    if (toolName) out.toolName = toolName;
+    const toolTitle = clipNoticeText(item.toolTitle, 120);
+    if (toolTitle) out.toolTitle = toolTitle;
+    const reason = clipNoticeText(item.reason, 200);
+    if (reason) out.reason = reason;
+  } else {
+    const title = clipNoticeText(item.title, 120);
+    if (title) out.title = title;
+    const questions = Array.isArray(item.questions) ? item.questions : [];
+    const question = clipNoticeText(questions[0]?.prompt || '', 240);
+    if (question) out.question = question;
+    if (questions.length) out.questionCount = questions.length;
+  }
+  return out;
 }
 
 export function createExecutionServer({
@@ -3772,6 +3867,107 @@ export function createExecutionServer({
           });
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取执行概览失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/notifications') {
+        const stamp = Math.floor(Number(now()) || Date.now());
+        const settingsVersion = settingsStore.snapshot().version;
+        const host = hostIdentity(enforcement.settings);
+        const rawSince = String(url.searchParams.get('since') || '').trim();
+        const sinceMs = /^\d{1,16}$/.test(rawSince) ? Number(rawSince) : 0;
+        try {
+          const snapshot = await overviewSnapshot();
+          const data = snapshot.data || {};
+          const sessionMap = new Map();
+          for (const project of Array.isArray(data.allProjects) ? data.allProjects : []) {
+            for (const session of Array.isArray(project?.sessions) ? project.sessions : []) {
+              if (!session?.id) continue;
+              sessionMap.set(String(session.id), {
+                title: String(session.title || ''),
+                projectName: String(project.name || ''),
+                running: Boolean(session.running)
+              });
+            }
+          }
+          // Pending interactions of every running main conversation, deduped by
+          // interactionId (a subagent approval shows up on both the parent's and
+          // the child's watch); the target is always the parent conversation.
+          const pending = [];
+          const seenInteractions = new Set();
+          for (const active of Array.isArray(data.active) ? data.active : []) {
+            const id = String(active?.id || '').trim();
+            if (!id || !CONVERSATION_ID.test(id)) continue;
+            const watch = interactionsWatchFor(id);
+            const list = Array.isArray(watch?.interactions) ? watch.interactions : [];
+            for (const item of list) {
+              const key = String(item?.interactionId || '').trim();
+              if (!key || seenInteractions.has(key)) continue;
+              const target = String(item?.ownerConversationId || id).trim();
+              const info = sessionMap.get(target) || sessionMap.get(id) || {};
+              const entry = notificationPendingItem(item, {
+                conversationId: id,
+                conversationTitle: info.title || String(active?.title || ''),
+                projectName: info.projectName || String(active?.projectName || '')
+              });
+              if (!entry) continue;
+              seenInteractions.add(key);
+              pending.push(entry);
+            }
+          }
+          // Finished runs since the App's cursor. The first request (no since)
+          // is a baseline: it only returns the cursor and the pending snapshot.
+          const eventUntil = Math.max(0, stamp - NOTIFY_SETTLE_MS);
+          let since = eventUntil;
+          let initial = true;
+          if (sinceMs > 0 && sinceMs <= stamp) {
+            initial = false;
+            since = sinceMs;
+          }
+          const floor = eventUntil - NOTIFY_LOOKBACK_MS;
+          if (since < floor) since = floor;
+          const events = [];
+          const deferredAt = [];
+          let cursor = eventUntil;
+          if (!initial) {
+            const runs = await readFinishedRuns(database, {
+              since, until: eventUntil, limit: NOTIFY_MAX_EVENTS, overlapMs: NOTIFY_OVERLAP_MS
+            });
+            for (const run of runs) {
+              const session = sessionMap.get(run.conversationId);
+              if (!session) continue; // subagent or non-main conversation
+              const event = notificationEventFromRun(run, session);
+              if (!event) continue;
+              // A queued follow-up turn means the task has not really stopped:
+              // leave the cursor before this run so the next poll re-checks it.
+              let queuedTurns = 0;
+              try {
+                const queued = await queueForLive(run.conversationId);
+                queuedTurns = Array.isArray(queued?.turns) ? queued.turns.length : 0;
+              } catch { queuedTurns = 0; }
+              if (queuedTurns > 0) {
+                deferredAt.push(Number(run.updatedAt) || 0);
+                continue;
+              }
+              events.push(event);
+            }
+            if (deferredAt.length) {
+              const hold = Math.min(...deferredAt) - 1;
+              cursor = Math.max(since, Math.min(eventUntil, hold));
+            }
+            events.sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id)));
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            now: stamp,
+            cursor: String(cursor),
+            host,
+            settingsVersion,
+            pending,
+            events
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取通知事件失败：${error.message}`});
         }
       }
 

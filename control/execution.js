@@ -2052,6 +2052,66 @@ export async function readRunningTurnId(dbPath, conversationId) {
   }
 }
 
+// Runs that ended inside a time window, for the App notification feed.
+//
+// `since` and `until` are server milliseconds; the window is widened by
+// `overlapMs` on the left so a run finished in the same millisecond as the
+// previous cursor is never lost (the App dedupes by event id). Only the
+// terminal statuses a notification can map are returned: completed / failed /
+// error. Cancelled runs (the user stopped the task) stay silent.
+//
+// latestOnly keeps just runs that are their conversation's newest run and
+// whose conversation has no running run: a queued follow-up turn or a newer
+// run means the task has not actually stopped yet, so the older run must not
+// read as "done". Rows come newest first (so a capped window keeps the latest
+// events); callers order them for delivery.
+export async function readFinishedRuns(dbPath, {
+  since = 0,
+  until = 0,
+  limit = 50,
+  overlapMs = 1000,
+  latestOnly = true
+} = {}) {
+  if (!fs.existsSync(dbPath)) return [];
+  const to = Math.max(0, Math.floor(Number(until) || 0));
+  if (to <= 0) return [];
+  const from = Math.max(0, Math.floor(Number(since) || 0) - Math.max(0, Math.floor(Number(overlapMs) || 0)));
+  const cap = Math.min(200, Math.max(1, Math.floor(Number(limit) || 0) || 50));
+  const terminal = `r.status IN ('completed', 'failed', 'error')`;
+  const latest = latestOnly
+    ? `AND NOT EXISTS (
+        SELECT 1 FROM runs r2 WHERE r2.conversation_id = r.conversation_id
+          AND (r2.created_at_ms > r.created_at_ms
+            OR (r2.created_at_ms = r.created_at_ms AND r2.run_id > r.run_id)))
+      AND NOT EXISTS (
+        SELECT 1 FROM runs r3 WHERE r3.conversation_id = r.conversation_id AND r3.status = 'running')`
+    : '';
+  const base = `SELECT r.run_id, r.conversation_id, r.status, r.created_at_ms, r.updated_at_ms,
+      substr(COALESCE(r.failure_summary,''), 1, ${SUMMARY_CAP}) AS failure_summary,
+      substr(COALESCE(r.failure_category,''), 1, 120) AS failure_category
+    FROM runs r
+    WHERE r.updated_at_ms > ${from} AND r.updated_at_ms <= ${to} AND ${terminal} ${latest}`;
+  let rows;
+  try {
+    rows = await query(dbPath, `${base} ORDER BY r.updated_at_ms DESC, r.run_id DESC LIMIT ${cap};`);
+  } catch (error) {
+    if (!isMissingSchema(error)) throw error;
+    // Older databases have no failure columns; the event still carries the run.
+    rows = await query(dbPath, `SELECT r.run_id, r.conversation_id, r.status, r.created_at_ms, r.updated_at_ms
+      FROM runs r
+      WHERE r.updated_at_ms > ${from} AND r.updated_at_ms <= ${to} AND ${terminal} ${latest}
+      ORDER BY r.updated_at_ms DESC, r.run_id DESC LIMIT ${cap};`);
+  }
+  return rows.map((row) => ({
+    runId: String(row.run_id || ''),
+    conversationId: String(row.conversation_id || ''),
+    status: String(row.status || ''),
+    createdAt: Number(row.created_at_ms) || 0,
+    updatedAt: Number(row.updated_at_ms) || 0,
+    failure: [row.failure_category, row.failure_summary].filter(Boolean).join(': ').trim().slice(0, SUMMARY_CAP)
+  })).filter((row) => row.runId && row.conversationId);
+}
+
 // Close runs that can no longer make progress (a Cursor/daemon restart or a
 // dropped turn leaves runs.status = 'running' in bridge.db forever, which
 // keeps the conversation in the active list and blocks stop/delete). Writes

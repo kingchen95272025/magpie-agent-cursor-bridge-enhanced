@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.83（引擎 0.2.75 不变：App 消息提醒通知 feed 接口 + 配套 Android App 0.2.2）
+
+- **App 系统通知 feed**（`control/execution-server.js`、`control/execution.js`）：新增 `GET /api/execution/notifications?since=<毫秒游标>`（位于现有 `/api/execution/*` 会话 Cookie/连接密钥与页面令牌校验之后），供 Android App 前台轮询四类系统通知（任务完成 / 任务失败 / 工具授权审批 / 等待回答问答）：
+  - `pending[]`：对 `overviewSnapshot().active` 的每个运行中主会话调用 `interactionsWatchFor()`（与页面 `/live` 同源，含子代理冒泡合并），按 `interactionId` 去重、目标归并到父会话；输出精简字段（审批 `operation/path/command/toolName/toolTitle/reason`，问答 `title/question/questionCount`，统一截断，空字段不输出）。
+  - `events[]`：新增 `readFinishedRuns()`，按时间窗口 `updated_at_ms ∈ (since-1000ms, now-1500ms]` 读取 `runs`（仅 `completed/failed/error`，默认只取「会话最新 run 且无 running run」；旧库缺 `failure_*` 列自动降级），映射 `completed→done`、`failed/error→failed`，取消 / 停止不产生事件；只保留主会话（子代理会话不单独通知）；事件 `id=<runId>:<status>`、`failure` 摘要截断。
+  - 游标与防漏：`cursor = now-1500ms`（刚结束的 run 先沉淀 1.5 秒再读取）；窗口左扩 1 秒由 App 按事件 id 去重；回看上限 12 小时、单次最多 50 条（倒序保留最新）；无 `since` 的首次请求只返回基线与当前 `pending`。
+  - 排队续跑防护：候选 run 的会话若仍有 `listQueuedTurns` 排队轮次，暂缓产生事件并把游标回拨到该 run 之前，待队列清空、会话真正停下后再判定，避免队列续跑中途误报「任务完成」。
+- **配套 Android App（独立仓库 `cursor-bridge-app` v0.2.2）**：四类系统通知与设置页通知类型管理（任务完成 / 任务失败 / 工具授权 / 等待回答全局开关，`notifications.json` 持久化，发送测试通知与权限失败提示）；审批 / 问答按「设备 + 类型 + 会话」聚合、处理完自动关闭、点击抑制；任务完成 / 失败按事件 id 去重；点击通知直达对应会话（`?shell=1&conversation=<会话ID>`，含冷启动与同设备 WebView 内导航）；仅 App 前台轮询、退后台不轮询、回前台补发期间完成的任务；设备列表「等待输入」数改由 feed `pending` 不同会话数统计；旧版桥接（404）静默降级为无通知。同批附带：设备列表拖动排序（「排序」模式，顺序存 `machines.json`）、设备图标（设备平台类型 macOS / Windows / Linux 默认徽标 + 自定义图片上传 / 恢复默认）；方案、实施记录与模拟器验收见 `docs/notifications-design.md`。
+- **测试**：新增 `test/execution-notify.test.js`（4 个用例：状态映射与 `pending` 字段截断 / 子代理归并、`readFinishedRuns` 窗口边界 / 重叠 / latestOnly / 取消不发布 / 旧 schema 回退 / limit、通知接口基线与 `pending` 去重、按游标返回 done/failed 事件与排队延后 / 游标回拨 / 后续补发）；全量 859 项测试通过（829 通过 / 30 平台跳过 / 0 失败）。
+- **文档**：新增 `docs/notifications-design.md`（产品方案、接口契约、实施记录与模拟器验收）；`docs/remote-control.md` 补充 Android App 系统通知 / 设备图标 / 设备排序说明；`docs/capabilities.md`、`docs/project-layers.md`、`docs/README.md` 同步。
+
 ## 0.3.82（引擎 0.2.75 不变：修复 Cursor 升级后 keepalive 阻断旧版 `grok-agents` 替换，导致「本地智能体不可用」）
 
 - **根因（issue #74）**：Cursor 3.37+ 客户端发现 Agent Host daemon（`grok-agents`）构建与自身不一致时，会发 `ShutdownDaemon({only_if_no_other_client:true, requester_client_instance_id:<自己>})` 替换旧 daemon；daemon 侧 `resolveOtherClientShutdownRefusal` 把除 requester 外的所有打开的 surface channel 计为「其它客户端」而拒绝（`ShutdownDaemon(only_if_no_other_client=true) refused: otherOpenSurfaceChannels=1`，本机 `~/.grok/agent-host-daemon/daemon.log` 两次升级窗口均有实证）。远程控制服务的 `createAgentHostKeepalive` 常驻持有 `OpenAgentHostSurfaceChannel`（client id `magpie-execution-keepalive-*`），既挡住了客户端换掉旧 daemon 的请求，又压住旧 daemon 的 60 秒空闲退出——于是升级后界面提示「本地智能体不可用」、重启客户端无效，只有手动杀掉旧 `grok-agents` 才恢复。
