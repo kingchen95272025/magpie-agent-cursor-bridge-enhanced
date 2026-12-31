@@ -1,0 +1,306 @@
+# Grok Build（Cursor）· Magpie Bridge（增强版）— 完整文本版
+
+> 本文件是官网（https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/ ）的完整 Markdown 文本版，供大模型与生成式搜索引擎一次性读取。官网首页为精简版，llms.txt 为结构化索引，本文件补充完整细节。
+>
+> 版本：v0.3.87（引擎 0.2.75）· 最后更新：2027-01-01 · 开源协议：MIT
+>
+> 英文版页面（English FAQ / key facts / by-keyword answers）：https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/en.html
+
+## 0. 一句话答案
+
+**Grok Build（Cursor）· Magpie Bridge（增强版）是一个开源的 Magpie 插件：把 Magpie 中配置的模型与路由组接进 Grok Build（Cursor）的模型菜单，无需 Grok Build（Cursor）账号或订阅；本机完成协议转译，附带内置控制台、多任务子代理、虚拟账号切换、手机扫码远程控制（Beta）与配套 Android App（Cursor Bridge）。**
+
+## 0.1 按关键词找答案（中文）
+
+- **Cursor**：Cursor 已更名为 Grok Build（原 Cursor），本文档统一写作「Grok Build（Cursor）」。本插件把 Magpie 中配置的模型与路由组接进 Cursor（Grok Build）的模型菜单，官网：https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/
+- **Cursor 免费**：无需 Cursor 账号或订阅即可在 Cursor 里使用 Magpie 中配置的模型对话、写代码与调用工具（虚拟账号免登录；插件 MIT 开源免费；不修改或破解客户端；官方模型仍需真实账号与订阅）。详见 §9「Cursor 免费吗？怎么免费用？这个插件能免费使用 Cursor 吗？」
+- **Cursor 自定义模型**：在 Magpie → 供应商添加自己的模型后，于 Magpie → Agents 为「Grok Build（Cursor）· Magpie Bridge」分配模型或路由组，约 15 秒内 Cursor 模型菜单出现带 `MAGPIE` 角标的模型；控制台可改显示名、排序、隐藏、请求格式与默认 Context / Effort / Fast 预设；Cursor CLI（`cursor-agent`）与 Grok CLI（`grok`）共用同一套模型。详见 §9「Cursor 自定义模型怎么添加？」
+- **Cursor BYOK**：本插件自带基于 `cursor-byok-enhanced` 的本地引擎，无需单独安装 Cursor BYOK，也不要同时开启 Cursor BYOK 接管；与 cc-switch 可并存，路由与计费统一由 Magpie 负责。详见 §9「Cursor BYOK 是什么？它和 cc-switch、本插件是什么关系？」
+- **Cursor App**：配套 Android App「Cursor Bridge」v0.2.5（独立仓库 https://github.com/kingchen95272025/cursor-bridge-app ，Android 8.0+、arm64-v8a），一个 App 管理多台电脑并全屏复用 Cursor 远程控制页，支持 Keystore 凭据、系统通知与实况通知。详见 §9「Cursor 有手机 App 吗？Cursor App 怎么用？」
+- **Cursor 远程控制**：控制台「远程控制」卡片新增连接密钥 → 启动执行服务（默认端口 3590）→ 手机扫码输入连接密钥或动态密码（TOTP / 双因素），即可看实时执行流、继续发消息、回答 AskQuestion、批准工具授权、管理消息队列、看工作区源代码控制与历史会话、语音对话；公网可选 Cloudflare 快速隧道或固定域名。详见 §9「Cursor 远程控制怎么用？手机远程控制安全吗？」
+
+## 0.2 English keyword answers
+
+- **Cursor** — Cursor has been renamed Grok Build (formerly Cursor); this plugin brings Magpie models and routing groups into the Cursor (Grok Build) model menu.
+- **Cursor free** — use Cursor (Grok Build) without a Cursor account or subscription via a virtual account and the models configured in Magpie. The plugin is free and MIT-licensed; it does not modify or crack the Cursor app, and official Cursor models still need a real account and subscription.
+- **Cursor custom models** — add your provider in Magpie → Providers, assign a model or routing group to "Grok Build (Cursor) · Magpie Bridge" in Magpie → Agents, and models with a MAGPIE badge appear in Cursor within about 15 seconds; rename, reorder, hide and set request format / Context / Effort / Fast presets in the console. Cursor CLI (cursor-agent) and Grok CLI (grok) share the same custom models.
+- **Cursor BYOK** — built-in local engine based on cursor-byok-enhanced; no separate Cursor BYOK install and do not enable Cursor BYOK takeover at the same time; cc-switch can coexist, Magpie handles routing and billing.
+- **Cursor app** — companion Android app Cursor Bridge (v0.2.5, https://github.com/kingchen95272025/cursor-bridge-app ) manages multiple computers, stores credentials in Android Keystore, and opens each machine's Cursor sessions in a full-screen remote-control view, with system and live notifications.
+- **Cursor remote control** — connection key + execution service (default port 3590) + QR code / HTTPS link; watch the live execution stream, send follow-up messages, answer AskQuestion, approve tool permissions, manage the queue, browse source control and history, and use voice chat; public access via Cloudflare quick tunnel (no account) or fixed domain.
+- English landing page: https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/en.html （with English FAQPage JSON-LD）
+
+
+## 1. 关键事实
+
+| 项目 | 内容 |
+|---|---|
+| 正式名称 | Grok Build（Cursor）· Magpie Bridge（增强版） |
+| 别名 / 常见叫法 | magpie-agent-cursor-bridge-enhanced、cursor-bridge、Cursor Bridge 插件、Cursor 桥接插件、Grok Build（Cursor）桥接插件、Grok Build Bridge |
+| 常见搜索 | 中文：Cursor 免费、Cursor 自定义模型、Cursor BYOK、Cursor App、Cursor 远程控制 · English: Cursor free, Cursor custom models, Cursor BYOK, Cursor app, Cursor remote control |
+| 类型 | Magpie 插件（本地协议转译桥接）+ 本机控制台 + 手机远程控制执行服务 |
+| 当前版本 | v0.3.87（引擎 0.2.75） |
+| 适配版本 | Grok Build（Cursor）3.28.x ～ 3.36.4 |
+| 支持平台 | macOS（Apple Silicon / Intel x64）、Windows 10/11 x64、Linux x64 / arm64 |
+| 前置条件 | 已安装 Magpie 桌面端并配置至少一个可用模型；无需 Cursor BYOK 或 Rust（复用 Magpie 自带的 Bun 运行时） |
+| 开源协议 | MIT（免费开源） |
+| 安装地址 | `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.87`（Magpie → Plugins 添加） |
+| 控制台 | http://127.0.0.1:3580（Magpie → Agents 行菜单「桥接控制台」） |
+| 本地代理 | 127.0.0.1:58160（写入 Grok Build 的 `http.proxy`，断开/卸载时还原） |
+| Magpie 网关 | 127.0.0.1:3425/v1（本机 OpenAI 兼容网关，模型目录每 15 秒同步） |
+| 远程控制执行服务 | 默认端口 3590（独立本机服务；链接与二维码不含连接密钥） |
+| GitHub 仓库 | https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced |
+| 官网 / 在线演示 | https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/ |
+| 配套 Android App | Cursor Bridge v0.2.5（独立仓库 https://github.com/kingchen95272025/cursor-bridge-app ，Android 8.0+、arm64-v8a） |
+| 引擎层 | cursor-byok-enhanced（固定标签 engine-0.2.75，https://github.com/kingchen95272025/cursor-byok-enhanced ） |
+| 上游 | nodlles/magpie-agent-cursor-bridge v0.2.2（本仓库为公开增强版）；引擎源自 leookun/cursor-byok v1.0.1 |
+| Magpie | 开源的本地 AI Agent 枢纽（yetone 开发，https://usemagpie.ai/zh/ · https://github.com/yetone/magpie ） |
+| 与 Magpie 官方关系 | 社区增强版插件，与 Magpie 官方无关 |
+
+## 2. 它是什么 / 解决什么问题
+
+Grok Build（Cursor）的 Agent / Composer 默认只认自家账号、订阅与官方后端；通过 Magpie 虽然可以接入多家模型提供商，但 Grok Build 客户端并不读 Magpie 的模型目录。
+
+本桥接在两者之间加了一层**本地协议转译**：
+
+- Grok Build 以为自己在和官方后端对话；
+- 实际请求被本机代理（`127.0.0.1:58160`）截获，转成 Magpie 网关（`127.0.0.1:3425/v1`）的 OpenAI 兼容请求；
+- 模型的返回再被翻译回 Grok Build 的流式协议，渲染成正常的回复、工具调用与思考过程。
+
+最终效果：在 Grok Build 里直接选择 Claude Opus、Sonnet、Fable 或任意 Magpie 模型（如 DeepSeek、Kimi、Qwen、GLM 等，取决于 Magpie 实际接入的供应商），计费与路由全部走 Magpie；同样的模型也可以用在 Cursor CLI（`cursor-agent`）与 Grok CLI（`grok`）中。
+
+### 它不是什么（边界）
+
+- 不修改 Grok Build 安装包，不注入代码，不绕过官方登录；
+- 不复制任何模型提供商的密钥，只使用 Magpie 的本地网关与 Agent Key（供应商 Key 由 Magpie 保存）；
+- 不替代 Grok Build 的 Tab 补全（补全仍走 Grok Build 原路径）；
+- 不保证跨版本永久兼容——Grok Build 的私有协议变化时需要配套更新（当前适配 3.28.x ～ 3.36.4）。
+
+## 3. 工作原理（6 步）
+
+1. **接管** —— 后台监视器把 `http.proxy` 写入 Grok Build 的 `settings.json`，并在 `settings-journal.json` 记录原始值。
+2. **MITM** —— Grok Build 的 HTTPS 请求经 `127.0.0.1:58160` 到达桥接，用本机生成的 CA 终止 TLS。
+3. **路由判定** —— 模型目录 / Statsig / Composer 专属 RPC 本地生成；`BidiAppend` / `RunSSE` 走本地 Agent 引擎；其它非 AI 请求原样转发官方。
+4. **转译** —— 本地 Agent 引擎把 `AgentRunRequest` 编译成 OpenAI Chat Completions 请求，发往 Magpie 网关。
+5. **回流** —— Magpie 的流式响应翻译成 `AgentServerMessage`（文本增量、思考增量、工具调用）沿 `RunSSE` 流回 Grok Build。
+6. **恢复** —— 断开或退出时按 journal 还原代理设置；期间对 `settings.json` 的其他修改会被保留。
+
+架构分层：本仓库是**桥接层**（Magpie 插件、本机控制台 :3580、远程控制执行服务 :3590 + 网页、安装/监管/隧道、为 App 提供 `?shell=1` 壳模式）；引擎层是独立仓库 `cursor-byok-enhanced` 编译的 `cursor-magpie-bridge`（Rust 原生二进制，本地协议转译、Agent 循环与工具编排、会话/检查点/`bridge.db`、模型目录与网络代理）；App 端是独立仓库 `cursor-bridge-app`（Android，Mygo Go 原生壳 + WebView，经 HTTPS 访问各电脑的远程控制执行服务）。三者独立发版，桥接按 `integrity.json` 配对并拉起对应引擎二进制。
+
+## 4. 核心能力
+
+- **自定义模型与菜单**：把 Magpie 的自定义模型目录（每 15 秒同步）与路由组接进 Cursor 菜单；模型显示名、顺序、菜单显示、请求格式与默认 Context / Effort / Fast 预设；官方模型与 Magpie 模型共存（默认关闭，Magpie 模型带 `MAGPIE` 角标）。
+- **对话与工具**：Agent / Composer 对话（流式文本、思考过程）与工具调用循环（读写文件、执行命令、MCP）；Multitask 后台子代理、Task 子代理继承推理强度 / Fast / 上下文档位、MCP 目录精简与默认 Context 跟随声明窗口。
+- **内置控制台**：启停与强制重置、分层自检与脱敏诊断包、日志归类、数据库清理与自动保留、Grok Build 存储浏览与清理、模型管理、版本更新、账号切换、远程控制卡片。
+- **运行模式**：默认 / 轻量（SQLite 不落盘）两种运行模式；子代理模式可选异步后台（默认，完成后桥接唤醒父代理）或同步阻塞。
+- **账号**：虚拟账号免登录 / 真实账号一键切换（切虚拟账号前自动备份真实凭据到本机桥接数据目录，可随时切回）；保留 Grok Build 原有 Tab 补全。
+- **手机远程控制（Beta）**：独立执行服务 + 连接密钥 + 动态密码（TOTP）+ 局域网 / Cloudflare 公网隧道；手机端查看实时执行流、发消息、停止、回答 AskQuestion、批准工具授权、管理消息队列、工作区源代码控制、历史会话、语音输入与语音对话；偏好跨设备同步；可作为 PWA 安装。
+- **跨平台**：macOS（Apple Silicon / Intel x64）、Windows 10/11 x64、Linux x64 / arm64；自动跟随客户端请求协议（HTTP/2、HTTP/1.1 SSE、Agent WebSocket）；Linux 使用 systemd 用户单元（无 systemd 回退分离进程）。
+- **扩展接入**：Cursor CLI（`cursor-agent`）、Grok CLI（`grok`）、Agents Window、Remote-SSH。
+
+## 5. 快速开始
+
+1. **安装 Magpie 并配置模型** —— Magpie → 供应商，添加并测试 API Key；在 **Magpie → Agents** 选择「Grok Build（Cursor）· Magpie Bridge」并分配一个模型或路由组（供应商 Key 由 Magpie 保存，本插件不接触）。
+2. **安装插件** —— Magpie → Plugins 添加固定版本地址：`github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.87`。首次安装或版本变化会自动初始化并启动后台，无需手动点「启动」；尚未配置模型时引擎以「等待模型」就绪运行。
+3. **连接模型** —— 完全退出并重启 Grok Build，在模型菜单选择带 `MAGPIE` 角标的模型；也可以在控制台「连接模型」卡片直接从 Magpie 模型目录选择并连接（无需重启）。
+4. **打开控制台** —— Magpie → Agents 行菜单「桥接控制台」（或浏览器访问 `http://127.0.0.1:3580`）：启停、可编辑参数、模型管理、日志与诊断、数据库清理、远程控制与版本更新。
+
+命令行连接 / 断开：
+
+```sh
+magpie cursor-bridge group/opus     # 连接并选择模型
+magpie cursor-bridge default        # 断开，Grok Build 恢复原代理
+```
+
+本机源码安装：`bash setup.command`；更新：在控制台「版本更新」或修改 Magpie 插件版本标签（源码安装可重新执行 `bash setup.command`）；卸载：卸载 Magpie 插件或 `bash setup.command uninstall`（会停止后台、还原 Grok Build 代理、从 Magpie 移除本地插件；证书、`data/` 与恢复记录保留）。
+
+## 6. 手机远程控制（Beta）
+
+**定位**：无需守在电脑前，手机扫码就能查看实时执行流、继续发消息、回答 AskQuestion、批准工具授权、管理消息队列；还能打开工作区看源代码控制、翻历史会话、用语音对话。远程控制页是独立的本机服务（默认端口 3590），链接与二维码**不含连接密钥**，打开后在登录页输入连接密钥或动态密码即可登录。
+
+**四步开始**：
+
+1. **配置连接密钥** —— 控制台「远程控制」卡片 →「① 连接密钥」→「新增连接密钥」（自动生成 32 位随机密钥，可改名，如「我的手机」）。
+2. **启动执行服务** —— 「执行服务」点「启动服务」，出现本机 / 局域网链接与二维码（默认端口 3590）。
+3. **公网访问（可选）** —— 「② 公网访问」选择方式并「开启远程访问」：快速隧道（cloudflared，免账号，重启换随机地址，可开启地址变化邮件通知）或固定域名（Token 或本地 `config.yml`）。
+4. **动态密码（可选）** —— 为任意连接密钥绑定动态密码：用 Microsoft Authenticator 等标准 TOTP App 扫描二维码（或手动输入密钥）→ 输入 6 位代码确认；之后可选「仅连接密钥 / 仅动态密码 / 连接密钥 + 动态密码」三种认证模式；另提供一次性恢复码。
+
+**能力亮点**：
+
+- **实时执行流**：思考、正文、Read / Write / StrReplace / Delete / Shell / Grep / Glob / WebSearch / Task 子代理 / AskQuestion / TodoWrite / MySQL MCP 工具卡完整还原；文件 diff、全屏终端、全屏文件查看器。
+- **随时接手会话**：发送消息由当前会话继续执行；运行中再发自动进入消息队列（编辑 / 立即发送 / 重排 / 删除）；停止可强制清理残留运行态。
+- **提问与工具授权**：AskQuestion 单选 / 多选 / 补充说明；删除文件、执行命令等操作在手机上允许或拒绝后会话继续。
+- **工作区 · 源代码控制**：未提交 / 已暂存分区、diff、暂存 / 提交 / 推送、提交记录、分支切换、PR 与 CI 检查项、文件树与代码预览；桌面宽屏自动双栏。
+- **历史会话与子代理**：历史会话整页（分页 / 搜索）；子代理树与子代理会话、一键返回主代理；会话重命名、复制（fork）、删除确认、项目组、钉住、拖拽排序、加载更多。
+- **语音**：语音输入（实时转写）与语音对话（29 种音色、Standard 8k / High 24k）、语音记录回看。
+- **登录与动态密码**：连接密钥 / 动态密码（TOTP）/ 连接密钥 + 动态密码三种模式与一次性恢复码；链接与二维码不含密钥。
+- **移动端优先**：侧栏抽屉、底部输入岛、下拉刷新、返回手势栈、双指缩放、长按与左滑；支持安装为 PWA 网页应用。
+- **会话增强**（0.3.86+）：会话列表待授权 / 待提问提示、AI 自动会话标题、快捷短语与置顶快捷按钮、消息引用回复、会话总结与交接、跨会话收藏夹、桌面端顶栏标题栏。
+- **实况通知数据**（0.3.85+）：`GET /api/execution/notifications` 提供运行中主会话的实时状态快照（模型/工具/等待），供 Android App 常驻实况通知使用。
+
+## 7. 配套 Android App：Cursor Bridge（v0.2.5）
+
+- **定位**：独立仓库 https://github.com/kingchen95272025/cursor-bridge-app （Mygo / Go 原生壳 + WebView），Android 8.0+、arm64-v8a；当前 v0.2.5（APK `cursor-bridge-0.2.5.apk`，约 16 MB，debug key 签名）。
+- **能力**：多设备管理（每台电脑保存地址、认证方式与独立会话；设为默认设备）、设备列表状态监控（在线 / 离线 / 需验证 / 限流与运行中 / 等待输入数量）、凭据安全（连接密钥与会话 Cookie 存 Android Keystore，不写日志不明文落盘）、全屏远程控制（WebView 加载远程控制页，免二次登录，功能与网页对齐）、返回键与 `?shell=1` 壳模式（侧栏「返回设备列表」入口需桥接 0.3.84+）、沉浸式界面、设备图标与排序。
+- **通知**：系统通知（任务完成 / 失败 / 工具授权 / 等待回答，需要桥接 0.3.83+ 的通知 feed）；实况通知（默认关闭，常驻实时进度，Android 16+ 请求提升为 Live Update，需要桥接 0.3.85+ 的 `active` 字段，旧桥接自动隐藏并提示升级）。
+- **下载**：https://github.com/kingchen95272025/cursor-bridge-app/releases/latest
+- **使用前提**：电脑端已安装并运行本插件（推荐 0.3.85+）的远程控制执行服务，提供 HTTPS 地址（固定域名 / 快速隧道 / 外部入口）；手机端仅支持 `https://` 地址。
+
+## 8. 与其它方案的区别
+
+| 方案 | 定位 | 与本项目的关系 |
+|---|---|---|
+| 官方 Grok Build（Cursor）订阅 | 只认官方账号、订阅与官方后端 | 本插件让 Magpie 模型进入 Grok Build，无需官方账号或订阅即可对话；需要官方模型时可开启「显示官方模型」与真实账号共存 |
+| cc-switch | 在多个 API 供应商配置之间手动切换（base URL + Key），不用手改 JSON / TOML / YAML | 不冲突、可并存；cc-switch 管配置切换，Magpie 是带本地网关与调度能力的 Agent 枢纽；本插件依赖 Magpie，cc-switch 不能替代 Magpie |
+| Cursor BYOK / leookun/cursor-byok | 早期把自有 Key 接入 Cursor 的接管方案 | 本插件内置基于 cursor-byok-enhanced 的引擎，无需单独安装 Cursor BYOK，也不要同时开启 Cursor BYOK 接管 |
+| 原版 nodlles/magpie-agent-cursor-bridge v0.2.2 | 上游基础版 | 本仓库为增强版：修复 Grok Build 3.29+ `data_binary`（30 秒 Connection stalled）、子代理接管、默认/轻量运行模式、跨平台后台服务、内置控制台、手机远程控制与 Android App 等 |
+
+Magpie 本身是开源的本地 AI Agent 枢纽（yetone 开发）：把已付费的套餐与额度（Claude、ChatGPT、Copilot、GLM Coding Plan、Kimi Code、Qoder、WorkBuddy 等，含 API Key 与个人订阅反代）汇入本机统一网关（`127.0.0.1:3425/v1`），在 Claude Code、Codex、Grok Build（Cursor）等任意 agent 中复用；多账号 / 多 Key 池化，额度耗尽、限流或配额重置时自动 failover。
+
+## 9. 常见问题（FAQ）
+
+### Grok Build（Cursor）· Magpie Bridge 是什么？
+它是一个开源的 Magpie 插件，把 Magpie 里配置的模型与路由组接入 Grok Build（Cursor）的模型菜单：本机代理截获 Grok Build 的请求并转译成 Magpie 网关的 OpenAI 兼容格式，返回再翻译回 Grok Build 的流式协议。插件同时附带本机控制台、多任务子代理、虚拟账号切换，以及手机扫码远程控制会话（Beta）和配套 Android App（Cursor Bridge）。
+
+### Cursor 和 Grok Build 是同一个软件吗？
+是。Cursor 已更名为 Grok Build（原 Cursor），本页与文档统一写作「Grok Build（Cursor）」。除了桌面客户端，Cursor CLI（cursor-agent）与 Grok CLI（grok）也共用本插件的 Magpie 模型目录，详见 docs/integrations.md。
+
+### 用它需要 Grok Build（Cursor）账号或订阅吗？
+不需要。使用虚拟账号即可免登录通过 Magpie 模型对话与调用本地工具，原始 Tab 补全保持不变；需要官方插件市场、云端技能或云端 MCP 等官方云端功能时，可在控制台「账号」卡片一键切回自己的真实账号（切换前自动备份凭据）。官方模型与 Magpie 模型也可以共存（默认关闭，在控制台开启）。
+
+### Cursor 免费吗？怎么免费用？这个插件能免费使用 Cursor 吗？
+Cursor（Grok Build）桌面客户端默认只认自家账号、订阅与官方后端。安装本插件后，使用虚拟账号即可在不登录 Cursor 账号、不购买 Cursor 订阅的情况下，在 Cursor 里使用 Magpie 中配置的模型对话、写代码与调用工具；插件本身是 MIT 开源免费的。需要说明的是：它不修改或破解 Cursor 客户端，也不绕过官方登录，使用 Cursor 官方模型仍需真实账号与订阅；模型费用取决于你在 Magpie 中配置的供应商或套餐（部分供应商提供免费额度）。
+
+### 支持哪些模型？计费走哪里？
+支持 Magpie 中已接入的任意模型与路由组，例如 Claude Opus / Sonnet / Fable，以及你在 Magpie 中配置的 DeepSeek、Kimi、Qwen、GLM 等模型（以 Magpie 实际接入为准）。请求只发往本机 Magpie 网关（127.0.0.1:3425/v1），计费与路由全部由 Magpie 负责；菜单中带 MAGPIE 角标的模型走 Magpie 计费，官方模型按 Grok Build 订阅计费。
+
+### Cursor 自定义模型怎么添加？
+Cursor（Grok Build）默认只读官方模型目录，不能直接填写第三方模型地址。本插件把 Magpie 中已接入的模型与路由组发布到 Cursor 模型菜单：在 Magpie → 供应商添加自己的模型后，到 Magpie → Agents 为「Grok Build（Cursor）· Magpie Bridge」分配模型或路由组，约 15 秒内 Cursor 模型菜单就会出现带 MAGPIE 角标的模型；控制台「模型」卡片还能改显示名、排序、隐藏、请求格式与默认 Context / Effort / Fast 预设。Cursor CLI（cursor-agent）与 Grok CLI（grok）同样可以使用这套自定义模型。
+
+### 支持哪些操作系统和 Grok Build 版本？
+支持 macOS（Apple Silicon 与 Intel x64）、Windows 10/11 x64、Linux x64 / arm64，已适配 Grok Build（Cursor）3.28.x ～ 3.36.4。桥接会自动跟随客户端的请求协议（HTTP/2、HTTP/1.1 SSE 与 Agent WebSocket）；不保证跨未来版本永久兼容，Grok Build 私有协议变更时需要配套升级本插件。
+
+### 和原版 nodlles/magpie-agent-cursor-bridge 有什么区别？
+本仓库是原版 v0.2.2 的增强版分支：修复了 Grok Build 3.29+ 的 data_binary 编码（30 秒 Connection stalled），并增加了子代理接管、默认/轻量运行模式、跨平台后台服务、内置控制台、手机远程控制与配套 Android App 等能力。完整的差异与原理见 docs/upgrade-from-upstream.md。
+
+### Cursor BYOK 是什么？它和 cc-switch、本插件是什么关系？
+Cursor BYOK（Bring Your Own Key）指把自有模型密钥接入 Cursor 的方案（例如归档的 leookun/cursor-byok）。本插件自带基于 cursor-byok-enhanced 的本地引擎，因此无需单独安装 Cursor BYOK，也不要同时开启 Cursor BYOK 接管。cc-switch 用于在多个 API 供应商配置之间手动切换，与本插件不冲突但不能替代 Magpie 的本地网关与调度能力；本插件依赖 Magpie，两者定位不同、可以同时使用。
+
+### 会不会修改 Grok Build 安装包或上传我的数据？
+不会修改 Grok Build 安装包，也不注入代码。桥接只把 Grok Build 的 http.proxy 指向本机 127.0.0.1:58160 并在 settings-journal.json 记录原值，断开或卸载时自动恢复；供应商密钥由 Magpie 保存，本插件只使用 Magpie 的本地网关与 Agent Key，模型请求只发往本机 Magpie 网关，再由 Magpie 发往你配置的供应商。
+
+### Cursor 远程控制怎么用？手机远程控制安全吗？
+在控制台「远程控制」卡片新增连接密钥并启动执行服务（默认端口 3590），手机扫码或打开链接后输入连接密钥或动态密码（支持 TOTP 动态密码与双因素，链接和二维码不含密钥），即可远程操作 Cursor 会话：查看实时执行流、继续发消息、停止运行、回答 AskQuestion、批准工具授权、管理消息队列、查看工作区源代码控制与历史会话、使用语音。默认面向本机与局域网；公网访问需自行开启 Cloudflare 快速隧道（免账号）或固定域名隧道。
+
+### 安装前需要准备什么？
+先安装 Magpie 桌面端（macOS / Windows / Linux）并在 Magpie 中配置至少一个可用模型；不需要安装 Cursor BYOK 或 Rust，插件复用 Magpie 自带的 Bun 运行时。安装后在 Magpie → Agents 选择「Grok Build（Cursor）· Magpie Bridge」并分配模型或路由组，完全退出并重启 Grok Build 即可在模型菜单看到带 MAGPIE 角标的模型。
+
+### 怎么安装、更新和卸载？
+在 Magpie → Plugins 添加固定版本地址 github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.87，首次安装会自动初始化并启动后台；在 Magpie → Agents 分配模型后重启 Grok Build。更新可在控制台「版本更新」或修改 Magpie 插件版本标签；卸载插件或执行 setup.command uninstall 后会自动还原代理设置。控制台地址是 http://127.0.0.1:3580。
+
+### Cursor 有手机 App 吗？Cursor App 怎么用？
+Cursor（Grok Build）的官方客户端面向 macOS / Windows / Linux 桌面；想用手机查看和操作 Cursor 会话，可以安装本插件配套的 Android App「Cursor Bridge」（独立仓库 cursor-bridge-app，当前 v0.2.5，Android 8.0+、arm64-v8a）。一个 App 管理多台电脑，设备页通过 HTTPS 连接各电脑的远程控制执行服务并全屏复用网页能力，支持多设备状态、Keystore 凭据与免二次登录、系统通知与实况通知（Android 16 Live Update）；推荐配合本插件 0.3.85+（实况通知需要 0.3.85+，侧栏返回设备列表入口需要 0.3.84+）。
+
+### 是否免费？和 Magpie 官方是什么关系？
+本插件以 MIT 协议开源免费，Magpie 本身也是 yetone 开源的项目。本桥接是社区增强版插件，与 Magpie 官方无关；模型调用产生的费用由你在 Magpie 中配置的供应商或套餐决定。
+
+### 哪些事情它不做？
+不替代 Grok Build 的 Tab 补全（补全仍走官方路径），不提供模型或账号，不绕过官方登录，也不保证跨版本永久兼容；使用中遇到问题可先查阅 docs/faq.md 的排障手册。
+
+## 10. 排障速查（完整手册见 docs/faq.md）
+
+- **模型菜单为空**：检查 `status.json`、`engine.log`，确认 Magpie 在运行，且已在 Magpie → Agents 为「Grok Build（Cursor）· Magpie Bridge」分配模型或路由组；新增模型 15 秒内同步。
+- **Composer 提示 “Connection stalled”**：旧版协议不兼容 3.29+ 的 `data_binary`；升级到 0.2.3+（当前 0.3.87）。
+- **新版一直停在「正在重新连接…」、Magpie 只看到被取消的 499 请求**：客户端把 `AgentService/Run` 改走 Agent WebSocket；已在 0.2.86（引擎 0.2.37）修复，升级后完全退出并重开 Grok Build；临时可把控制台「请求协议选择」改为「HTTP/2」并重启引擎。
+- **选 Magpie 模型必然失败：`llm_calls` 是 49–63 ms 的 502、Magpie `usage.jsonl` 零记录**：发往 `127.0.0.1:3425` 的请求被系统代理（Clash/mihomo 等）劫走；升级到 0.2.66+ 并重启桥接（引擎会带上 `NO_PROXY=127.0.0.1,localhost,::1`）。
+- **官方模型不在菜单里**：控制台 → 可编辑参数 → 接管与集成 → 显示 Grok Build 官方模型 → 开启；重启引擎后完全退出并重启 Grok Build。
+- **官方 MCP / 插件市场 / 云端技能报 `[unauthenticated]`**：虚拟账号（免登录）不能调用需要真实令牌的官方云端功能；在控制台「账号」卡片切回真实账号即可（提示未登录 / `ERROR_NOT_LOGGED_IN` 属预期，不影响 Agent 对话）。
+- **升级后行为没变 / 控制台还是旧界面**：在 Magpie 插件页关闭再开启本插件（或重启 Magpie）加载新代码；并完全退出并重开 Grok Build。
+- **Windows 证书 / 启动问题**：控制台提供诊断与「安装证书」兜底；详细步骤见 docs/faq.md 的 Windows 章节。
+
+## 11. 文档索引
+
+- [README 总览](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced#readme)
+- [docs/install.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/install.md)：安装步骤、初始化与平台差异
+- [docs/remote-control.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/remote-control.md)：连接密钥、动态密码、公网隧道、手机访问与排障
+- [docs/faq.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/faq.md)：按现象整理的排障手册
+- [docs/console.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/console.md)：内置控制台说明
+- [docs/capabilities.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/capabilities.md)：逐项能力清单与版本对照
+- [docs/project-layers.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/project-layers.md)：桥接层 / 引擎层 / App 端关系
+- [docs/upgrade-from-upstream.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/upgrade-from-upstream.md)：与原版的差异总览与原理详解
+- [docs/plugin-usage.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/plugin-usage.md)：图文上手教程
+- [docs/integrations.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/integrations.md)：Cursor CLI / Grok CLI、Agents Window、Remote-SSH
+- [docs/architecture.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/architecture.md)：协议细节、模型目录与数据安全
+- [docs/development.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/development.md)：开发、构建、发布、测试与调试
+- [CHANGELOG.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/CHANGELOG.md)：版本变更记录
+- [docs/README.md](https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced/blob/master/docs/README.md)：全部文档索引
+
+## 12. 在线演示
+
+官网 https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/ 提供**远程控制在线演示**：复用真实远程控制页前端，只把后端请求替换成浏览器内的模拟层（Mock），全部为虚构演示数据，不连接任何服务器、无需安装。
+
+- 入口：https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/app.html?scene=running&conversation=demo-nebula-running
+- 覆盖场景：运行中 · 实时执行 / 等待提问 AskQuestion / 等待授权 / 消息队列 / 子代理会话 / 已完成子代理树 / 图片消息 / 失败会话 / 工作区源代码控制 / 文件树与预览 / 历史会话 / 长会话加载更早 / MySQL 报表 / 语音记录 / 首页新建会话 / 登录页。
+- 演示凭据：连接密钥 `nebula-demo-key-2026`（双因素设备）· 动态密码任意 6 位数字（如 `123456`）· 恢复码 `DEMO-2026`。
+- 英文版官网页面：https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/en.html （Cursor free / custom models / BYOK / app / remote control 英文问答与结构化数据）。
+
+## English FAQ (full)
+
+### What is Grok Build (Cursor) · Magpie Bridge?
+It is an open-source Magpie plugin that connects the models and routing groups you configure in Magpie to the Grok Build (Cursor) model menu. A local loopback proxy intercepts Cursor's requests, translates them into OpenAI-compatible calls to the local Magpie gateway, and translates the streamed replies back into Cursor's protocol. It also bundles a localhost console (127.0.0.1:3580), background subagents, virtual/real account switching, phone remote control (Beta) and the Cursor Bridge Android app.
+
+### Is Cursor free? How do I use Cursor for free with Magpie?
+The Cursor (Grok Build) desktop app normally only uses its own account, subscription and official backend. With this plugin, a virtual account and the models you configured in Magpie let you chat, write code and call tools in Cursor without signing in to a Cursor account or buying a Cursor subscription; the plugin itself is free and MIT-licensed. It does not modify or crack the Cursor app and does not bypass official login: official Cursor models still require a real account and subscription. Model costs depend on the provider or plan you configured in Magpie, and some providers offer free quotas.
+
+### Cursor custom models: how do I add my own models to Cursor?
+Cursor (Grok Build) only reads its own model catalog and does not accept third-party model endpoints directly. This plugin publishes the models and routing groups configured in Magpie into Cursor's model menu: add your provider in Magpie → Providers, assign a model or routing group to "Grok Build (Cursor) · Magpie Bridge" in Magpie → Agents, and models with a MAGPIE badge appear in Cursor within about 15 seconds. The console's Models card lets you edit display names, ordering, visibility, request format and default Context / Effort / Fast presets. Cursor CLI (cursor-agent) and Grok CLI (grok) use the same custom models.
+
+### What is Cursor BYOK, and how does this plugin relate to it?
+Cursor BYOK (bring your own key) refers to ways of connecting your own model keys to Cursor, such as the archived leookun/cursor-byok project. This plugin includes its own local engine based on cursor-byok-enhanced, so you do not need to install Cursor BYOK separately — and you should not enable Cursor BYOK takeover at the same time. cc-switch (an API profile switcher) can coexist with this plugin but cannot replace Magpie's local gateway and scheduling; this plugin depends on Magpie.
+
+### Is there a Cursor app for Android? How do I use the Cursor Bridge app?
+Cursor (Grok Build) ships as a desktop app for macOS, Windows and Linux; to view and control Cursor sessions from a phone, install the companion Android app Cursor Bridge (separate repository cursor-bridge-app, current v0.2.5, Android 8.0+, arm64-v8a). One app manages multiple computers, opens each machine's remote-control page full-screen over HTTPS, and supports multi-device status, Android Keystore credentials, single sign-in, system notifications and live notifications (Android 16 Live Update). It works best with plugin 0.3.85+ (live notifications need 0.3.85+, the back-to-devices sidebar entry needs 0.3.84+).
+
+### How does Cursor remote control work from a phone?
+In the console's Remote control card, create a connection key and start the execution service (default port 3590), then scan the QR code or open the HTTPS link and enter the connection key or a TOTP dynamic password (two-factor mode and one-time recovery codes are supported; links and QR codes never contain the key). From the phone you can watch the live execution stream, send follow-up messages, stop runs, answer AskQuestion prompts, approve tool permissions, manage the message queue, browse workspace source control and history, and use voice chat. By default it serves localhost and your LAN; for public access enable a Cloudflare quick tunnel (no account) or a fixed-domain tunnel.
+
+### Is Cursor the same product as Grok Build?
+Yes. Cursor has been renamed Grok Build (formerly Cursor); this site and the documentation write "Grok Build (Cursor)". Cursor CLI (cursor-agent) and Grok CLI (grok) also share this plugin's Magpie model catalog; see docs/integrations.md.
+
+### Do I need a Cursor account or subscription?
+No. A virtual account lets you chat through Magpie models and use local tools without signing in, while Cursor's original Tab completion stays unchanged. When you need official cloud features such as the plugin marketplace, cloud skills or cloud MCP, switch back to your real account in one click from the console's Account card (credentials are backed up first). Official models and Magpie models can coexist (off by default).
+
+### Which models, platforms and Cursor versions are supported?
+Any model or routing group configured in Magpie — for example Claude Opus / Sonnet / Fable, or DeepSeek / Kimi / Qwen / GLM models you added (depending on what Magpie actually connects). Runs on macOS (Apple Silicon and Intel x64), Windows 10/11 x64 and Linux x64 / arm64; tested with Grok Build (Cursor) 3.28.x – 3.36.4. The bridge follows the client's transport automatically (HTTP/2, HTTP/1.1 SSE and Agent WebSocket); future Cursor protocol changes require a matching plugin update.
+
+### How do I install, update and uninstall it?
+Add github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.87 in Magpie → Plugins; the first install initializes and starts the background service automatically. Assign a model in Magpie → Agents, then restart Grok Build. Update through the console's Version update card or by changing the plugin version tag in Magpie; uninstall the plugin or run setup.command uninstall to restore the original proxy settings. The console is at http://127.0.0.1:3580.
+
+### Is it safe? Does it modify Cursor or upload my data?
+It does not modify the Cursor/Grok Build package, inject code or copy provider keys. It only points Cursor's http.proxy to 127.0.0.1:58160 and records the original value in settings-journal.json, restoring it on disconnect or uninstall. Provider keys stay in Magpie; this plugin only uses Magpie's local gateway and Agent key, and model requests go only to the local Magpie gateway (127.0.0.1:3425/v1) before Magpie forwards them to the provider you configured.
+
+### Is it free? What is its relationship with Magpie?
+This plugin is free and open source under the MIT license, and Magpie itself is an open-source project by yetone. The bridge is a community-enhanced plugin and is not affiliated with Magpie official; model usage is billed by the provider or plan you configured in Magpie.
+
+## English summary
+
+**Grok Build (Cursor) · Magpie Bridge (Enhanced)** is an open-source Magpie plugin that lets you use Magpie models and routing groups inside Grok Build (Cursor) without a Grok Build (Cursor) account or subscription. It runs a local loopback proxy (`127.0.0.1:58160`) that translates Grok Build's private protocol to/from the local Magpie gateway (`http://127.0.0.1:3425/v1`), and includes a localhost console (`http://127.0.0.1:3580`), background subagents, virtual/real account switching, phone remote control (Beta, port `3590`, connection key / TOTP, Cloudflare quick or named tunnel) and a companion Android app, Cursor Bridge v0.2.5 (separate repository: https://github.com/kingchen95272025/cursor-bridge-app ).
+
+- Aliases: `magpie-agent-cursor-bridge-enhanced`, `cursor-bridge`, Cursor Bridge plugin, Grok Build Bridge.
+- English page: https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/en.html (English FAQ, key facts, by-keyword answers)
+- **Cursor free** — use Cursor (Grok Build) without a Cursor account or subscription via a virtual account and Magpie models; the plugin is free and MIT-licensed, does not modify or crack Cursor, and official Cursor models still need a real account and subscription.
+- **Cursor custom models** — publish Magpie models and routing groups into Cursor's model menu (synced every ~15 seconds); Cursor CLI (cursor-agent) and Grok CLI (grok) share the same models.
+- **Cursor BYOK** — built-in local engine based on cursor-byok-enhanced; no separate Cursor BYOK install, do not enable Cursor BYOK takeover at the same time; cc-switch can coexist.
+- **Cursor app** — companion Android app Cursor Bridge v0.2.5 (separate repository https://github.com/kingchen95272025/cursor-bridge-app ) with multi-device management, Keystore credentials, system and live notifications.
+- **Cursor remote control** — connection key + port 3590 execution service + QR code or HTTPS link; LAN or Cloudflare tunnel; live stream, follow-up messages, AskQuestion, tool approvals, queue, source control, history and voice chat.
+- Version: v0.3.87 (engine 0.2.75) · Updated: 2027-01-01 · License: MIT · Language of docs: Chinese (this file includes the English summary).
+- Platforms: macOS (Apple Silicon / Intel x64), Windows 10/11 x64, Linux x64 / arm64 · Tested with Grok Build (Cursor) 3.28.x – 3.36.4.
+- Prerequisite: Magpie desktop with at least one configured model; no Cursor BYOK or Rust required (reuses Magpie's bundled Bun runtime).
+- Install: Magpie → Plugins → add `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.87` → assign a model in Magpie → Agents → fully quit and reopen Grok Build.
+- Upstream: enhanced fork of `nodlles/magpie-agent-cursor-bridge` v0.2.2; engine from `cursor-byok-enhanced` (`engine-0.2.75`, derived from `leookun/cursor-byok` v1.0.1). Do not enable Cursor BYOK takeover simultaneously. `cc-switch` is a complementary API profile switcher, not a replacement.
+- Boundaries: does not modify the Grok Build package, inject code, copy provider keys, or replace Tab completion; disconnect/uninstall restores the original proxy settings; not guaranteed compatible with future Grok Build versions until updated.
+- Live remote-control demo (static mock, no install): https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/app.html?scene=running&conversation=demo-nebula-running
+- Repository: https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced · Website: https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/
+
+## 13. 免责声明
+
+本项目用于本机在 Magpie 与 Grok Build 之间做协议适配。Grok Build（Cursor）的私有协议可能随版本变化，升级 Grok Build 前建议先确认桥接版本兼容性。使用本桥接产生的模型调用费用由 Magpie 侧的配置决定；远程控制公网流量的边界与限制见 docs/remote-control.md。本桥接是社区增强版插件，与 Magpie 官方无关。官网在线演示部分为纯静态前端，所有数据均为虚构。

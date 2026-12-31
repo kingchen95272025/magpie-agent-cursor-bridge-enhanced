@@ -197,7 +197,7 @@ ingress:
 
 ## 5. 手机端使用
 
-**Android App（可选，推荐）**：不想每次用浏览器打开时，可安装配套原生客户端 [Cursor Bridge](https://github.com/kingchen95272025/cursor-bridge-app)（Android 8.0+，arm64-v8a；[下载 Releases](https://github.com/kingchen95272025/cursor-bridge-app/releases/latest)，当前 v0.1.0）：
+**Android App（可选，推荐）**：不想每次用浏览器打开时，可安装配套原生客户端 [Cursor Bridge](https://github.com/kingchen95272025/cursor-bridge-app)（Android 8.0+，arm64-v8a；[下载 Releases](https://github.com/kingchen95272025/cursor-bridge-app/releases/latest)，当前 v0.2.5）：
 
 - **多设备**：一个 App 管理多台电脑——设备列表显示在线 / 离线 / 需验证 / 限流与运行中 / 等待输入数量；添加/编辑/删除设备（连接密钥、动态密码、连接密钥 + 动态密码三种认证），可设「设为默认设备」，打开 App 直接进入；
 - **凭据安全**：连接密钥与会话 Cookie 存 Android Keystore，不写日志、不明文落盘；只向该设备的地址提交；

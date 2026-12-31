@@ -1,0 +1,60 @@
+# Grok Build（Cursor）· Magpie Bridge（增强版）— 官网 / 在线演示
+# https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/
+# 欢迎所有搜索引擎与 AI / 生成式引擎爬虫抓取、索引与引用本站内容。
+
+User-agent: *
+Allow: /
+
+# 生成式 AI 与 AI 搜索爬虫（显式允许）
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-SearchBot
+Allow: /
+
+User-agent: Claude-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Perplexity-User
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+
+User-agent: Amazonbot
+Allow: /
+
+User-agent: Bytespider
+Allow: /
+
+User-agent: CCBot
+Allow: /
+
+User-agent: meta-externalagent
+Allow: /
+
+User-agent: DuckAssistBot
+Allow: /
+
+User-agent: cohere-ai
+Allow: /
+
+User-agent: MistralAI-User
+Allow: /
+
+Sitemap: https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/sitemap.xml

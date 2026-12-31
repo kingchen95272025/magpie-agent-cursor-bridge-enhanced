@@ -31,3 +31,9 @@ jobs:
           path: demo
       - id: deployment
         uses: actions/deploy-pages@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Submit URLs to IndexNow (Bing / Yandex / Seznam / Naver)
+        continue-on-error: true
+        run: node scripts/indexnow-submit.mjs

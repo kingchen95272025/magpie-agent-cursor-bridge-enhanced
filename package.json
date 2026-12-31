@@ -2,7 +2,7 @@
   "name": "magpie-agent-cursor-bridge",
   "version": "0.3.87",
   "type": "module",
-  "description": "No Grok Build (Cursor) account needed — phone remote control included; Magpie models in Grok Build, cross-platform, with console, subagents and virtual/real account switching.",
+  "description": "Cursor free usage in Cursor (now Grok Build) without a Cursor account or subscription — Cursor custom models from Magpie, a Cursor BYOK alternative, Cursor remote control from your phone and the Cursor app for Android (Cursor Bridge); cross-platform console, subagents and virtual/real account switching.",
   "license": "MIT",
   "main": "./control/host.js",
   "magpie": {
@@ -41,7 +41,8 @@
     "execution": "node control/execution-server.js",
     "status": "bash setup.command status",
     "setup": "bash setup.command",
-    "uninstall": "bash setup.command uninstall"
+    "uninstall": "bash setup.command uninstall",
+    "indexnow": "node scripts/indexnow-submit.mjs"
   },
   "os": [
     "darwin",
@@ -75,10 +76,24 @@
   },
   "keywords": [
     "magpie",
+    "magpie-plugin",
     "magpie-agent",
     "cursor",
+    "cursor-free",
+    "cursor-custom-models",
+    "cursor-byok",
+    "cursor-app",
+    "cursor-remote-control",
+    "cursor-bridge",
     "grok-build",
-    "byok"
+    "byok",
+    "custom-models",
+    "protocol-bridge",
+    "remote-control",
+    "android",
+    "macos",
+    "windows",
+    "linux"
   ],
   "repository": {
     "type": "git",

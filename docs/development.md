@@ -194,7 +194,7 @@ git push origin main engine-0.2.72
 # 5. 创建 Release 后上传本次重建的平台资产：scripts/upload-engine-assets.sh vX.Y.Z
 ```
 
-插件版本号变更时，三处必须同步：`version.js` 的 `version`（运行时实际读取）、`package.json` 的 `version`、`integrity.json` 的 `version`。
+插件版本号变更时，三处必须同步：`version.js` 的 `version`（运行时实际读取）、`package.json` 的 `version`、`integrity.json` 的 `version`。官网与 GEO 文件（`demo/index.html` 与 `demo/en.html` 的 JSON-LD `softwareVersion` / 安装地址 / 页脚、`demo/llms.txt`、`demo/llms-full.txt`、`demo/sitemap.xml` 的 `lastmod`、`README.md` / `README.en.md` 的当前版本与 FAQ）也需同步，清单见 [docs/geo.md](geo.md#3-维护清单发版时同步)，`test/geo.test.js` 会校验版本一致性与结构化数据。
 
 原生引擎版本由引擎仓库标签与 `server/src/bin/cursor-magpie-bridge.rs` 的三处字符串（`--version`、Usage、User-Agent）决定；本仓库通过 `integrity.json` 的 `engineVersion` 与各平台摘要匹配随包二进制。`verifyPackageFiles` 与 `verifyEngine` 同时校验 `version.js`、`package.json`、`integrity.json` 与原生引擎版本，任一不一致都会拒绝安装；测试中的版本断言直接从 `version.js` 读取，无需手改。
 

@@ -27,3 +27,4 @@
 | 查看调研与历史报告 | [cursor-agent 接管调研](cursor-agent-takeover.md)、[复核报告（2026-12-03）](review-2026-12-03.md) |
 | 查看版本变更 | [CHANGELOG](../CHANGELOG.md) |
 | 查阅推广短文 | [推广文章](promo-article.md) |
+| 让 AI 搜索 / 大模型正确理解与引用本项目（GEO） | [GEO 说明与维护](geo.md) · 官网 [llms.txt](https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/llms.txt) / [llms-full.txt](https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/llms-full.txt) · [中文 FAQ](https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/#faq) / [English page](https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/en.html) · [English README](../README.en.md) |

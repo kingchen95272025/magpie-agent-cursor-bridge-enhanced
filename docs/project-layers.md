@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | **桥接层** | `kingchen95272025/magpie-agent-cursor-bridge-enhanced`（本仓库） | Magpie 插件（`agent.js`）、本机控制台（`127.0.0.1:3580`）、远程控制执行服务（`control/execution-server.js`，默认 `3590`）+ 远程控制网页、安装/升级/监管器（`install.js` / `bridge.js` / `supervisor`） | 电脑本机（macOS / Windows / Linux） | 把 Magpie 模型接进 Grok Build（Cursor），并对外提供手机远程控制入口（网页 + HTTPS 隧道 + 鉴权） |
 | **引擎层** | `kingchen95272025/cursor-byok-enhanced`（独立仓库、独立标签） | 原生二进制 `cursor-magpie-bridge`（Rust） | 电脑本机（由桥接层监管器拉起） | 本地协议转译与 Agent 运行核心：Grok Build 私有协议 ↔ Magpie OpenAI 兼容网关、工具循环、会话/检查点/数据库、模型目录与网络代理 |
-| **App 端** | `kingchen95272025/cursor-bridge-app`（独立仓库，当前 v0.2.2） | Android APK（Mygo / Go 原生壳 + WebView） | 手机（Android 8.0+，arm64-v8a） | 一个 App 管理并连接多台电脑：设备列表/状态/凭据/默认设备，进入设备后全屏 WebView 复用桥接层的远程控制网页 |
+| **App 端** | `kingchen95272025/cursor-bridge-app`（独立仓库，当前 v0.2.5） | Android APK（Mygo / Go 原生壳 + WebView） | 手机（Android 8.0+，arm64-v8a） | 一个 App 管理并连接多台电脑：设备列表/状态/凭据/默认设备，进入设备后全屏 WebView 复用桥接层的远程控制网页 |
 
 ## 总体关系图
 
@@ -84,7 +84,7 @@
 - 不直接与手机、浏览器或远程控制网页交互；远程控制页面的读库/控制走桥接层的执行服务；
 - 不做 Magpie 插件注册、控制台 UI、隧道与 App 壳。
 
-### 3. App 端（`cursor-bridge-app`，Cursor Bridge v0.2.4）
+### 3. App 端（`cursor-bridge-app`，Cursor Bridge v0.2.5）
 
 **负责**
 
