@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.84（引擎 0.2.75 不变：壳模式侧栏「返回设备列表」入口 + 配套 Android App）
+
+- **壳模式侧栏返回入口**（`control/execution.html`、`control/execution-ui.js`、`control/execution.css`）：App 壳模式（`?shell=1`）下，左侧栏头部在设置按钮左侧新增「返回设备列表」图标按钮（`#shellDeviceList`，`devicesBack` 图标：返回箭头 + 屏幕；`aria-label`/`title`「返回设备列表」）。仅当宿主壳预置 `window.__bridgeShellOpenDeviceList()` 时显示（新版 App 在文档起始脚本注入），点击调用该函数由宿主直接关闭设备页回到设备列表；浏览器 / PWA / 旧版 App 没有该函数时按钮保持隐藏，默认行为与布局（设置按钮靠右）完全不变。
+- **配套 Android App（独立仓库 `cursor-bridge-app` v0.2.4）**：设备页 PreloadScript 注入 `window.__bridgeShellOpenDeviceList()`（导航到同源哨兵路径 `/__bridge_shell__/device-list`），`OnWillNavigate` 识别并取消该导航后调用 `closeMachine()` 回设备列表；旧版页面不含按钮、新版页面在旧版 App 中自动隐藏。已在本机 Android 16 x86_64 模拟器端到端验证：侧栏按钮位于设置按钮左侧、真实触摸点击后 WebView 关闭回到设备列表，系统返回行为保持正常。
+- **测试**：`test/execution.test.js` 新增侧栏入口标记 / 顺序 CSS（按钮在设置左侧、隐藏时设置按钮仍靠右）/ 壳模式显示与调用断言；`demo/` 前端同步。App 仓库新增 `internal/app/webview_test.go`（注入脚本与哨兵导航识别）。
+
 ## 0.3.83（引擎 0.2.75 不变：App 消息提醒通知 feed 接口 + 配套 Android App 0.2.2）
 
 - **App 系统通知 feed**（`control/execution-server.js`、`control/execution.js`）：新增 `GET /api/execution/notifications?since=<毫秒游标>`（位于现有 `/api/execution/*` 会话 Cookie/连接密钥与页面令牌校验之后），供 Android App 前台轮询四类系统通知（任务完成 / 任务失败 / 工具授权审批 / 等待回答问答）：

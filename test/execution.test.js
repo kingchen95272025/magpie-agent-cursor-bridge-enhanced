@@ -3904,10 +3904,13 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-top-right \{ order: 6; margin-left: auto;/);
   assert.match(css, /\.cx-mode-badge \{ order: 4;/);
   assert.match(css, /\.cx-switch-main \{ order: 5;/);
-  // 手机一级页头部：设置按钮在首行右上角，次行才是全部收起/跟随活跃
+  // 手机一级页头部：设置按钮在首行右上角，次行才是全部收起/跟随活跃；
+  // 壳模式的「返回设备列表」入口在设置按钮左侧（默认 hidden，仅宿主壳支持时显示）
   assert.match(css, /\.cx-side-brand \{ order: 1; flex: 0 1 auto; \}/);
-  assert.match(css, /\.cx-side-display-toggle \{ order: 2; margin-left: auto; \}/);
-  assert.match(css, /\.cx-close-list \{ order: 3; \}/);
+  assert.match(css, /\.cx-side-device-list \{ order: 2; margin-left: auto; \}/);
+  assert.match(css, /\.cx-side-device-list\[hidden\] \+ \.cx-side-display-toggle \{ margin-left: auto; \}/);
+  assert.match(css, /\.cx-side-display-toggle \{ order: 3; margin-left: 0; \}/);
+  assert.match(css, /\.cx-close-list \{ order: 4; \}/);
   assert.match(css, /\.cx-side-head::after \{ content: ""; display: block; flex-basis: 100%; height: 0; order: 5; \}/);
   assert.match(css, /\.cx-collapse-all \{ order: 6; \}/);
   assert.match(css, /\.cx-follow \{ order: 7; \}/);
@@ -3950,6 +3953,15 @@ test('console keeps an execution entry and settings card while the page stays st
   // 返回 false 时由宿主回机器列表。
   assert.match(script, /if \(SHELL_MODE\) \{\s+window\.__bridgeShellBack = function __bridgeShellBack\(\) \{/);
   assert.match(script, /window\.__bridgeShellBack/);
+  // 壳模式侧栏「返回设备列表」入口：默认隐藏，仅宿主壳提供 __bridgeShellOpenDeviceList 时显示并调用
+  assert.match(page, /<button id="shellDeviceList" class="cx-side-device-list" type="button" aria-label="返回设备列表" title="返回设备列表" hidden><\/button>/);
+  assert.ok(page.indexOf('id="shellDeviceList"') < page.indexOf('id="sidebarDisplaySettings"'), 'device list entry sits left of the settings button');
+  assert.match(css, /\.cx-side-device-list \{ display: inline-flex;/);
+  assert.match(script, /name === 'devicesBack'/);
+  assert.match(script, /function setupShellDeviceList\(\) \{/);
+  assert.match(script, /if \(typeof window\.__bridgeShellOpenDeviceList !== 'function'\) return;/);
+  assert.match(script, /window\.__bridgeShellOpenDeviceList\(\);/);
+  assert.match(script, /setupShellDeviceList\(\);\s+\}/);
   assert.match(script, /function renderDetailLoading/);
   assert.match(script, /function trackOverlayOpen/);
   assert.match(script, /function trackOverlayClosed/);

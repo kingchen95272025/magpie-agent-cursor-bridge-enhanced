@@ -771,6 +771,10 @@
     } else if (name === 'monitor') {
       add('rect', {x: '2.2', y: '3', width: '11.6', height: '8', rx: '1.5'});
       add('path', {d: 'M5.5 13.5h5M8 11v2.5'});
+    } else if (name === 'devicesBack') {
+      add('path', {d: 'M4.4 4.1L1.6 8l2.8 3.9M1.8 8h3.4'});
+      add('rect', {x: '5.6', y: '3', width: '8', height: '6.4', rx: '1.3'});
+      add('path', {d: 'M8 12.4h3.2M9.6 9.4v3'});
     } else if (name === 'wrench') {
       add('path', {d: 'M10.4 2.4a3.1 3.1 0 0 0-3.9 3.9L2.9 9.9a1.5 1.5 0 0 0 2.1 2.1l3.6-3.6a3.1 3.1 0 0 0 3.9-3.9L10.7 6.3 9.7 5.3z'});
     } else if (name === 'folder') {
@@ -4033,6 +4037,8 @@
     if (homeOpenButton && !homeOpenButton.firstChild) homeOpenButton.append(svgIcon('home'));
     const close = $('closeList');
     if (close && !close.firstChild) close.append(svgIcon('close'));
+    const shellDevices = $('shellDeviceList');
+    if (shellDevices && !shellDevices.firstChild) shellDevices.append(svgIcon('devicesBack'));
     const modalClose = $('newSessionClose');
     if (modalClose && !modalClose.firstChild) modalClose.append(svgIcon('close'));
     const messageEditCloseIcon = $('messageEditClose');
@@ -21937,6 +21943,19 @@ ${session.projectName}` : ''}`;
     } catch { /* ignore */ }
   }
 
+  // 壳模式（?shell=1）：宿主壳提供 window.__bridgeShellOpenDeviceList() 时，
+  // 在侧栏头部显示「返回设备列表」入口（由宿主关闭设备页回设备列表）。
+  // 旧版宿主壳没有该函数时保持隐藏，避免出现点了无反应的按钮。
+  function setupShellDeviceList() {
+    const button = $('shellDeviceList');
+    if (!button) return;
+    if (typeof window.__bridgeShellOpenDeviceList !== 'function') return;
+    button.hidden = false;
+    button.addEventListener('click', () => {
+      try { window.__bridgeShellOpenDeviceList(); } catch { /* 宿主壳已处理 */ }
+    });
+  }
+
   // 壳模式（?shell=1）：宿主壳通过 Page.Eval 调用此函数询问「页面能否自行返回」。
   // 返回 true 表示页面已处理（关闭顶层弹窗 / 抽屉，或从会话详情回到列表）；
   // 返回 false 表示已在首页且无浮层，由宿主壳接管（关闭机器页回机器列表）。
@@ -21965,6 +21984,7 @@ ${session.projectName}` : ''}`;
         return false;
       }
     };
+    setupShellDeviceList();
   }
 
   initSidebar();
