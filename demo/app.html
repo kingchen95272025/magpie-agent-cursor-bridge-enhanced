@@ -87,9 +87,27 @@
     <div class="cx-notice" id="notice" hidden></div>
     <div class="cx-scroll" id="scroll">
       <section class="cx-home" id="homeView" aria-label="首页">
-        <div class="cx-home-hero">
-          <img class="cx-home-logo" src="pwa/icon-192.png" alt="" width="64" height="64">
-          <h1 class="cx-home-title">欢迎回来，想从哪里开始？</h1>
+        <div class="cx-home-inner">
+          <div class="cx-home-hero">
+            <img class="cx-home-logo" src="pwa/icon-192.png" alt="" width="64" height="64">
+            <h1 class="cx-home-title">欢迎回来，想从哪里开始？</h1>
+          </div>
+          <div class="cx-home-quick" id="homeQuick" hidden>
+            <section class="cx-home-block" id="homeLastBlock" aria-label="上次会话" hidden>
+              <div class="cx-home-block-head">
+                <span class="cx-home-block-title">上次会话</span>
+              </div>
+              <div class="cx-home-cards" id="homeLastList"></div>
+            </section>
+            <section class="cx-home-block" id="homeActiveBlock" aria-label="活跃会话" hidden>
+              <div class="cx-home-block-head">
+                <span class="cx-home-block-title">活跃会话</span>
+                <span class="cx-home-block-count" id="homeActiveCount"></span>
+              </div>
+              <div class="cx-home-cards" id="homeActiveList"></div>
+              <button id="homeActiveMore" class="cx-home-more" type="button" aria-expanded="false" aria-controls="homeActiveList" hidden></button>
+            </section>
+          </div>
         </div>
       </section>
       <div class="cx-stream">
@@ -204,6 +222,9 @@
             <div class="cx-tool"><span>推理</span><select id="composerEffort" class="cx-tool-select" aria-label="推理深度"></select></div>
             <div class="cx-tool"><span>Fast</span><select id="composerFast" class="cx-tool-select" aria-label="Fast 模式"></select></div>
           </div>
+          <button id="composerOptimizeUndo" class="cx-optimize-btn cx-optimize-undo" type="button" aria-label="撤销优化" title="撤销优化" hidden></button>
+          <button id="composerOptimize" class="cx-optimize-btn" type="button" aria-label="优化提示词" title="优化提示词"></button>
+          <button id="composerClear" class="cx-optimize-btn cx-clear-btn" type="button" aria-label="清空输入" title="清空输入" hidden></button>
           <button id="composerFold" class="cx-composer-fold" type="button" aria-label="收起输入框" title="收起输入框" aria-controls="composerBox"></button>
         </div>
         <div class="cx-attachments" id="composerAttachments" hidden></div>
@@ -411,6 +432,33 @@
         <p class="cx-field-hint cx-display-hint cx-tip-note" id="displayScaleTip" hidden>字体大小与缩放比例均为整体界面缩放，两者叠加生效；当前总缩放 100%。手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。</p>
       </div>
       <div class="cx-field">
+        <span class="cx-field-label">首页快捷入口</span>
+        <label class="cx-toggle-row" for="displayHomeLast">
+          <span class="cx-toggle-copy"><strong>显示上次会话</strong><span>最近更新的会话 · 点击直接进入</span></span>
+          <input id="displayHomeLast" class="cx-switch" type="checkbox" aria-label="显示上次会话">
+        </label>
+        <label class="cx-toggle-row" for="displayHomeActive">
+          <span class="cx-toggle-copy"><strong>显示活跃会话</strong><span>运行中与 24 小时内更新的会话</span></span>
+          <input id="displayHomeActive" class="cx-switch" type="checkbox" aria-label="显示活跃会话">
+        </label>
+      </div>
+      <div class="cx-field">
+        <label class="cx-field-label" for="displayHomeActiveLimit">活跃会话显示数量</label>
+        <select id="displayHomeActiveLimit" class="cx-select" aria-label="活跃会话显示数量">
+          <option value="1">1 个</option>
+          <option value="2">2 个</option>
+          <option value="3">3 个</option>
+          <option value="4">4 个</option>
+          <option value="5">5 个</option>
+          <option value="6">6 个</option>
+          <option value="7">7 个</option>
+          <option value="8">8 个</option>
+          <option value="9">9 个</option>
+          <option value="10">10 个</option>
+        </select>
+        <p class="cx-field-hint">超出数量的活跃会话可通过「更多」展开查看</p>
+      </div>
+      <div class="cx-field">
         <span class="cx-field-label">语音按钮</span>
         <label class="cx-toggle-row" for="displayVoiceInput">
           <span class="cx-toggle-copy"><strong>显示语音输入按钮</strong><span>输入框左侧 · 语音转文字</span></span>
@@ -580,6 +628,9 @@
     <div class="cx-fullscreen-foot-row">
       <span class="cx-fullscreen-meta" id="composerFullscreenMeta"></span>
       <button id="composerFullscreenAttach" class="cx-fullscreen-attach-btn" type="button" aria-label="添加图片或文件" title="添加图片或文件"></button>
+      <button id="composerFullscreenOptimizeUndo" class="cx-fullscreen-optimize-btn cx-optimize-undo" type="button" aria-label="撤销优化" title="撤销优化" hidden></button>
+      <button id="composerFullscreenOptimize" class="cx-fullscreen-optimize-btn" type="button" aria-label="优化提示词" title="优化提示词"></button>
+      <button id="composerFullscreenClear" class="cx-fullscreen-optimize-btn cx-clear-btn" type="button" aria-label="清空输入" title="清空输入" hidden></button>
       <button id="composerFullscreenSend" class="cx-btn cx-btn-primary" type="button">发送</button>
     </div>
     <div class="cx-fullscreen-note" id="composerFullscreenNote" hidden></div>
@@ -596,6 +647,9 @@
   <div class="cx-fullscreen-foot">
     <div class="cx-fullscreen-foot-row">
       <span class="cx-fullscreen-meta" id="commitFullscreenMeta"></span>
+      <button id="commitFullscreenOptimizeUndo" class="cx-fullscreen-optimize-btn cx-optimize-undo" type="button" aria-label="撤销生成的提交信息" title="撤销" hidden></button>
+      <button id="commitFullscreenOptimize" class="cx-fullscreen-optimize-btn" type="button" aria-label="生成提交信息" title="生成提交信息"></button>
+      <button id="commitFullscreenClear" class="cx-fullscreen-optimize-btn cx-clear-btn" type="button" aria-label="清空提交信息" title="清空提交信息" hidden></button>
       <button id="commitFullscreenDone" class="cx-btn cx-btn-primary" type="button">完成</button>
     </div>
   </div>

@@ -12,7 +12,7 @@ import platform from '../lib/platform.js';
 import {GIT_STATUS_CACHE_MS} from '../control/execution-git.js';
 import {version as appVersion} from '../version.js';
 import {createExecutionServer, executionAllowedHosts, readWorkspacePreview, listWorkspaceEntries} from '../control/execution-server.js';
-import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE} from '../control/execution-ui-settings.js';
+import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE, normalizeExecutionUiHomeSections, sanitizeExecutionUiSetting} from '../control/execution-ui-settings.js';
 import {AGENT_MODES} from '../control/agent-host.js';
 import {createControlServer, executionOpenUrl} from '../control/server.js';
 import {normalize as normalizeBridgeSettings} from '../lib/bridge-settings.js';
@@ -1679,6 +1679,69 @@ test('execution page ships conversation density controls and fold hooks', () => 
   assert.match(script, /state\.foldOverrides\.clear\(\)/);
   assert.match(css, /\.cx-seg-btn/);
   assert.match(css, /\.cx-card\[data-locked="1"\]/);
+});
+
+test('execution UI settings normalize home sections', (t) => {
+  assert.deepEqual(normalizeExecutionUiHomeSections(undefined), {showLast: true, showActive: true, activeCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showLast: false}), {showLast: false, showActive: true, activeCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showActive: false, activeCount: 99}), {showLast: true, showActive: false, activeCount: 10});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 0}), {showLast: true, showActive: true, activeCount: 1});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: '7'}), {showLast: true, showActive: true, activeCount: 7});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 4.8, showLast: 'yes'}), {showLast: true, showActive: true, activeCount: 4});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 'abc'}), {showLast: true, showActive: true, activeCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: true}), {showLast: true, showActive: true, activeCount: 3});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showLast: false, activeCount: 5}), {showLast: false, showActive: true, activeCount: 5});
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-home-sections-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const store = createExecutionUiSettingsStore({root, now: () => 1});
+  const saved = store.set('homeSections', {showLast: false, showActive: true, activeCount: 5});
+  assert.equal(saved.changed, true);
+  assert.deepEqual(saved.settings.homeSections, {showLast: false, showActive: true, activeCount: 5});
+  assert.equal(store.set('homeSections', {showLast: false, showActive: true, activeCount: 5}).changed, false);
+  const reloaded = createExecutionUiSettingsStore({root});
+  assert.deepEqual(reloaded.snapshot().settings.homeSections, {showLast: false, showActive: true, activeCount: 5});
+  const migrateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-home-sections-migrate-'));
+  t.after(() => fs.rmSync(migrateRoot, {recursive: true, force: true}));
+  const fresh = createExecutionUiSettingsStore({root: migrateRoot});
+  const adopted = fresh.migrate({homeSections: {showLast: true, showActive: false, activeCount: 2}});
+  assert.deepEqual(adopted.adopted, ['homeSections']);
+  assert.deepEqual(adopted.settings.homeSections, {showLast: true, showActive: false, activeCount: 2});
+});
+
+test('execution page ships home quick sections (last + active sessions)', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  assert.match(html, /id="homeQuick" hidden/);
+  assert.match(html, /id="homeLastBlock"[^>]*hidden/);
+  assert.match(html, /id="homeActiveBlock"[^>]*hidden/);
+  assert.match(html, /id="homeActiveMore"[^>]*hidden/);
+  assert.match(html, /id="displayHomeLast"/);
+  assert.match(html, /id="displayHomeActive"/);
+  assert.match(html, /id="displayHomeActiveLimit"/);
+  assert.match(html, /<option value="10">10 个<\/option>/);
+  assert.match(script, /const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';/);
+  assert.match(script, /const HOME_SECTIONS_DEFAULT = Object\.freeze\(\{showLast: true, showActive: true, activeCount: 3\}\);/);
+  assert.match(script, /const HOME_ACTIVE_WINDOW_MS = 24 \* 60 \* 60 \* 1000;/);
+  assert.match(script, /function normalizeHomeSections/);
+  assert.match(script, /function homeSessionCandidates/);
+  assert.match(script, /function homeLastSession/);
+  assert.match(script, /function homeActiveSessions/);
+  assert.match(script, /function renderHomeSections/);
+  assert.match(script, /function setHomeSectionSetting/);
+  assert.match(script, /function setHomeActiveCount/);
+  assert.match(script, /function applyHomeSectionsRemote/);
+  assert.match(script, /queueSettingSync\('homeSections', state\.homeSections\)/);
+  assert.match(script, /state\.homeSections = \{\.\.\.HOME_SECTIONS_DEFAULT\}/);
+  assert.match(script, /renderHomeSections\(data\);/);
+  assert.match(script, /homeActiveMore'\)\?\.addEventListener\('click'/);
+  assert.match(script, /navigateTo\(session\.id\)/);
+  assert.match(css, /\.cx-home-inner \{/);
+  assert.match(css, /\.cx-home-card \{/);
+  assert.match(css, /\.cx-home-card\[data-kind="last"\] \{/);
+  assert.match(css, /\.cx-home-more \{/);
+  assert.match(css, /#displaySettingsModal \.cx-field\.is-disabled \{ opacity: \.55; \}/);
 });
 
 test('execution page shows a transient zoom HUD while pinch zooming', () => {
@@ -3576,7 +3639,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -4020,7 +4083,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -4371,6 +4434,9 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(js, /else location\.reload\(\);/);
   // 左侧栏/首页下拉刷新会话列表（≥80px 松开触发，不整页重载）
   assert.match(js, /const PULL_LIST_REFRESH_PX = 80;/);
+  // 首页/列表页整页刷新用轻滑阈值 80px，不再沿用详情页 200px 重拉阈值
+  assert.match(js, /const PULL_PAGE_REFRESH_PX = 80;/);
+  assert.match(js, /if \(dy >= PULL_PAGE_REFRESH_PX\) \{/);
   assert.match(js, /function refreshSessionListFromPull\(/);
   assert.match(js, /showPullHint\('松开刷新会话列表', 'reload'\)/);
   assert.match(css, /z-index: 62;/);
@@ -5156,7 +5222,8 @@ test('session list exposes a quick fork copy button and home pull reloads the pa
   assert.match(js, /className = 'cx-session-fork'/);
   assert.ok(css.includes('.cx-session-pin, .cx-session-fork, .cx-session-delete {'));
   // 首页/列表页全局下拉 = 刷新整页；会话列表刷新只在左侧栏抽屉里下拉。
-  assert.match(js, /if \(state\.pane === 'home' \|\| state\.pane === 'list'\) return 'page';/);
+  // 首页快捷会话列表可滚动：只有页面在顶部时才允许下拉刷新整页，中途下滑只是正常回滚。
+  assert.match(js, /if \(state\.pane === 'home' \|\| state\.pane === 'list'\) return scrollView\(\)\.top\(\) <= 0 \? 'page' : '';/);
   assert.match(js, /showPullHint\('松开刷新页面', 'reload'\)/);
   assert.match(js, /showPullHint\('松开刷新会话列表', 'reload'\)/);
   // 左侧栏抽屉本身是 overlay，不能阻塞下拉刷新。

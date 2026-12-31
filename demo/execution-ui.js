@@ -33,6 +33,12 @@
   const HISTORY_SEARCH_FILL_LIMIT = 600;
   const USER_CLAMP = 900;
   const CONVERSATION_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
+  // 壳模式（?shell=1）：远程控制页嵌入原生 / WebView 壳（如 Android 客户端）时，
+  // 跳过首页返回守卫与首页触摸退出，把首页的系统返回交还宿主（关闭 WebView 窗口 / 回机器列表）；
+  // 覆盖层返回栈保持不变（返回先逐层关弹窗）。不带该参数时网页端 / 浏览器 / PWA 行为完全不变。
+  const SHELL_MODE = (() => {
+    try { return new URLSearchParams(location.search).get('shell') === '1'; } catch { return false; }
+  })();
   const NEW_SESSION_STORAGE = 'bridge-execution-new-session';
   const NEW_SESSION_DRAFT_ID = '__new_session_draft__';
   const CONVERSATION_MODES_STORAGE = 'bridge-execution-conversation-modes';
@@ -48,7 +54,16 @@
   const DENSITY_DEFAULT = 'balanced';
   const DENSITY_MODES = ['compact', 'balanced', 'detailed'];
   const SIZE_STEP = 5;
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'];
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'];
+  // 首页快捷区块（上次会话 / 活跃会话）显示开关与活跃会话数量；默认显示两个区块、
+  // 活跃会话展示 3 个，可配置 1–10 个，超出部分点「更多」展开。
+  const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';
+  const HOME_SECTIONS_DEFAULT = Object.freeze({showLast: true, showActive: true, activeCount: 3});
+  const HOME_SECTIONS_COUNT_MIN = 1;
+  const HOME_SECTIONS_COUNT_MAX = 10;
+  // 活跃会话口径：正在运行，或最近 24 小时内更新过。
+  const HOME_ACTIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const HOME_QUICK_REFRESH_MS = 30000;
   // 语音按钮（麦克风 Voice Input / 波形 Voice Chat）显示开关：各自独立、默认都不显示。
   const VOICE_BUTTONS_STORAGE = 'cx-voice-buttons-v1';
   const VOICE_BUTTONS_DEFAULT = Object.freeze({input: false, chat: false});
@@ -325,6 +340,18 @@
     if (displayVoiceInput) displayVoiceInput.checked = state.voiceButtons.input === true;
     const displayVoiceChat = $('displayVoiceChat');
     if (displayVoiceChat) displayVoiceChat.checked = state.voiceButtons.chat === true;
+    const displayHomeLast = $('displayHomeLast');
+    if (displayHomeLast) displayHomeLast.checked = state.homeSections.showLast !== false;
+    const displayHomeActive = $('displayHomeActive');
+    if (displayHomeActive) displayHomeActive.checked = state.homeSections.showActive !== false;
+    const displayHomeActiveLimit = $('displayHomeActiveLimit');
+    if (displayHomeActiveLimit) {
+      const count = String(state.homeSections.activeCount);
+      if (displayHomeActiveLimit.value !== count) displayHomeActiveLimit.value = count;
+      const activeOff = state.homeSections.showActive === false;
+      displayHomeActiveLimit.disabled = activeOff;
+      displayHomeActiveLimit.closest('.cx-field')?.classList.toggle('is-disabled', activeOff);
+    }
   }
 
   let appliedDisplayZoom = 0;
@@ -520,6 +547,13 @@
       applyVoiceButtonsVisibility();
       changed = true;
     }
+    if (JSON.stringify(state.homeSections) !== JSON.stringify(HOME_SECTIONS_DEFAULT)) {
+      state.homeSections = {...HOME_SECTIONS_DEFAULT};
+      state.homeActiveExpanded = false;
+      saveHomeSectionsLocal();
+      refreshHomeSections();
+      changed = true;
+    }
     if (changed) {
       saveDisplayLocal();
       applyDisplayScale();
@@ -529,6 +563,7 @@
     queueSettingSync('zoom', state.zoom);
     queueSettingSync('conversationDensity', state.conversationDensity);
     queueSettingSync('voiceButtons', state.voiceButtons);
+    queueSettingSync('homeSections', state.homeSections);
   }
 
   let displaySettingsCloseTimer = null;
@@ -708,6 +743,9 @@
       add('path', {d: 'M8 3v9.8M4.4 9.2L8 12.8l3.6-3.6'});
     } else if (name === 'arrowUpDown') {
       add('path', {d: 'M5.2 13.2V3.2M2.4 6L5.2 3.2 8 6M10.8 2.8v10M8 10L10.8 12.8 13.6 10'});
+    } else if (name === 'undo') {
+      add('path', {d: 'M5.6 2.4L2.6 5.4l3 3'});
+      add('path', {d: 'M2.9 5.4h6.3a3.4 3.4 0 0 1 0 6.8H6.4'});
     } else if (name === 'commit') {
       add('circle', {cx: '8', cy: '8', r: '2.5'});
       add('path', {d: 'M8 1.8v3.7M8 10.5v3.7'});
@@ -1246,6 +1284,9 @@
     zoom: ZOOM_DEFAULT,
     conversationDensity: DENSITY_DEFAULT,
     voiceButtons: loadVoiceButtons(),
+    homeSections: loadHomeSections(),
+    homeActiveExpanded: false,
+    homeQuickKey: '',
     voicePrefs: loadVoicePrefs(),
     voiceStatus: null,
     voiceStatusAt: 0,
@@ -1349,6 +1390,9 @@
       branchCompareError: '',
       actionsSheetOpen: false,
       commitMessage: '',
+      commitMessageGenerating: false,
+      commitMessageUndo: null,
+      commitMessageController: null,
       busy: '',
       pollTimer: null,
       lastSig: '',
@@ -3299,6 +3343,10 @@
   function applyPane() {
     const app = $('app');
     if (app) app.dataset.pane = state.pane;
+    if (state.pane !== 'home' && homeQuickTimer) {
+      clearTimeout(homeQuickTimer);
+      homeQuickTimer = null;
+    }
     updateCloseListButton();
     updateWorkspaceEntry();
     scheduleArmHomeGuard();
@@ -3445,6 +3493,7 @@
   let mobileViewportWas = isMobileView();
 
   function homeGuardEligible() {
+    if (SHELL_MODE) return false;
     if (!isMobileView()) return false;
     if (state.pane !== 'home' && state.pane !== 'list') return false;
     if (overlays.length) return false;
@@ -3502,6 +3551,8 @@
   }
 
   function requestHomeExit() {
+    // 壳模式：首页返回交还宿主，页面自己不退出 / 不提示。
+    if (SHELL_MODE) return;
     homeSwipeUi = null;
     lastHomeTouchSwipe = null;
     if (lastHomeTouchTimer) {
@@ -3533,6 +3584,7 @@
   }
 
   function handleHomeBackGesture() {
+    if (SHELL_MODE) return;
     homeSwipeUi = null;
     const swipe = takeRecentHomeTouchSwipe();
     if (swipe && swipe.dx >= homeSwipeHeavyPx()) {
@@ -3545,6 +3597,7 @@
   }
 
   function triggerHomeBackGesture() {
+    if (SHELL_MODE) return;
     homeSwipeUi = null;
     lastHomeTouchSwipe = null;
     if (lastHomeTouchTimer) {
@@ -3563,6 +3616,7 @@
   }
 
   function applyHomeSwipe(swipe) {
+    if (SHELL_MODE) return;
     if (!isMobileView() || state.awaitingAccess) return;
     if (overlays.length) return;
     if (sidebarDrawerOpen()) {
@@ -3579,6 +3633,7 @@
   }
 
   function homeSwipeAllowed(target) {
+    if (SHELL_MODE) return false;
     if (!isMobileView() || state.awaitingAccess) return false;
     if (overlays.length) return false;
     const blocked = 'input, textarea, select, .cx-composer, .cx-modal, .cx-attach-sheet, .cx-fullscreen';
@@ -3664,6 +3719,7 @@
     const reopenDrawer = cameFromDetail && isMobileView() && state.detailOrigin === 'drawer';
     if (cameFromDetail) state.detailOrigin = '';
     if (state.pane === 'detail') rememberDetailScroll();
+    if (state.pane !== 'home') state.homeActiveExpanded = false;
     state.pane = 'home';
     if (sidebarDrawerOpen()) closeSidebarDrawer();
     applyPane();
@@ -4000,6 +4056,24 @@
     }
     const composerExpand = $('composerExpand');
     if (composerExpand && !composerExpand.firstChild) composerExpand.append(svgIcon('expand'));
+    const composerOptimize = $('composerOptimize');
+    if (composerOptimize && !composerOptimize.firstChild) composerOptimize.append(svgIcon('sparkle'));
+    const composerOptimizeUndo = $('composerOptimizeUndo');
+    if (composerOptimizeUndo && !composerOptimizeUndo.firstChild) composerOptimizeUndo.append(svgIcon('undo'));
+    const composerClear = $('composerClear');
+    if (composerClear && !composerClear.firstChild) composerClear.append(svgIcon('close'));
+    const composerFullscreenOptimize = $('composerFullscreenOptimize');
+    if (composerFullscreenOptimize && !composerFullscreenOptimize.firstChild) composerFullscreenOptimize.append(svgIcon('sparkle'));
+    const composerFullscreenOptimizeUndo = $('composerFullscreenOptimizeUndo');
+    if (composerFullscreenOptimizeUndo && !composerFullscreenOptimizeUndo.firstChild) composerFullscreenOptimizeUndo.append(svgIcon('undo'));
+    const composerFullscreenClear = $('composerFullscreenClear');
+    if (composerFullscreenClear && !composerFullscreenClear.firstChild) composerFullscreenClear.append(svgIcon('close'));
+    const commitFullscreenOptimize = $('commitFullscreenOptimize');
+    if (commitFullscreenOptimize && !commitFullscreenOptimize.firstChild) commitFullscreenOptimize.append(svgIcon('sparkle'));
+    const commitFullscreenOptimizeUndo = $('commitFullscreenOptimizeUndo');
+    if (commitFullscreenOptimizeUndo && !commitFullscreenOptimizeUndo.firstChild) commitFullscreenOptimizeUndo.append(svgIcon('undo'));
+    const commitFullscreenClear = $('commitFullscreenClear');
+    if (commitFullscreenClear && !commitFullscreenClear.firstChild) commitFullscreenClear.append(svgIcon('close'));
     const composerFold = $('composerFold');
     if (composerFold && !composerFold.firstChild) composerFold.append(svgIcon('chevron'));
     const voiceInputButton = $('composerVoiceInput');
@@ -4237,6 +4311,11 @@
         if (!raw) return undefined;
         return normalizeVoiceButtons(JSON.parse(raw));
       }
+      if (key === 'homeSections') {
+        const raw = localStorage.getItem(HOME_SECTIONS_STORAGE);
+        if (!raw) return undefined;
+        return normalizeHomeSections(JSON.parse(raw));
+      }
     } catch { return undefined; }
     return undefined;
   }
@@ -4257,6 +4336,11 @@
   }
 
   function applyRemoteSetting(key, value) {
+    if (key === 'homeSections') {
+      const changed = applyHomeSectionsRemote(value);
+      updateDisplayControls();
+      return changed;
+    }
     if (key === 'voiceButtons') {
       const changed = applyVoiceButtonsRemote(value);
       applyVoiceButtonsVisibility();
@@ -5719,6 +5803,182 @@
     button.disabled = state.composerSending;
   }
 
+  // ---------- prompt optimizer (composer draft → model rewrite) ----------
+  // Mirrors Alma's composer ✨ button: sparkle action, in-flight spinner that
+  // cancels on a second click, one-click Undo back to the exact original
+  // draft, and results are discarded when the user edited mid-flight.
+  const promptOptimizeState = {
+    composer: {controller: null, loading: false, sent: '', undo: null},
+    fullscreen: {controller: null, loading: false, sent: '', undo: null}
+  };
+
+  function promptOptimizeTarget(kind) {
+    if (kind === 'fullscreen') {
+      return {
+        input: $('composerFullscreenInput'),
+        button: $('composerFullscreenOptimize'),
+        undoButton: $('composerFullscreenOptimizeUndo'),
+        clearButton: $('composerFullscreenClear')
+      };
+    }
+    return {
+      input: $('composerInput'),
+      button: $('composerOptimize'),
+      undoButton: $('composerOptimizeUndo'),
+      clearButton: $('composerClear')
+    };
+  }
+
+  function promptOptimizeBusy(kind) {
+    if (state.composerSending) return true;
+    return kind === 'fullscreen' && state.fullscreenMode !== 'composer';
+  }
+
+  function promptOptimizeRefresh() {
+    for (const kind of ['composer', 'fullscreen']) {
+      const entry = promptOptimizeState[kind];
+      const {input, button, undoButton, clearButton} = promptOptimizeTarget(kind);
+      if (!input || !button) continue;
+      const loading = Boolean(entry.loading);
+      const queueMode = kind === 'fullscreen' && state.fullscreenMode !== 'composer';
+      button.hidden = queueMode;
+      if (undoButton) undoButton.hidden = queueMode || loading || !entry.undo;
+      button.classList.toggle('is-loading', loading);
+      button.disabled = !loading && (promptOptimizeBusy(kind) || !String(input.value || '').trim());
+      button.setAttribute('aria-label', loading ? '正在优化提示词，点击取消' : '优化提示词');
+      button.title = loading ? '正在优化提示词…（点击取消）' : '优化提示词';
+      if (undoButton) {
+        undoButton.disabled = Boolean(state.composerSending);
+        undoButton.setAttribute('aria-label', '撤销优化');
+        undoButton.title = '撤销优化';
+      }
+      if (clearButton) {
+        clearButton.hidden = queueMode || !String(input.value || '').trim();
+        clearButton.disabled = Boolean(state.composerSending);
+        clearButton.setAttribute('aria-label', '清空输入');
+        clearButton.title = '清空输入';
+      }
+    }
+  }
+
+  function promptOptimizeCancel(kind) {
+    const entry = promptOptimizeState[kind];
+    if (entry.controller) {
+      try { entry.controller.abort(); } catch { /* ignore */ }
+      entry.controller = null;
+    }
+    if (entry.loading) {
+      entry.loading = false;
+      entry.sent = '';
+    }
+    promptOptimizeRefresh();
+  }
+
+  // The server reads workspace state + Cursor Rules / global User Rules from
+  // the conversation's workspace before optimizing, so send the conversation id
+  // (home drafts map to a session for their chosen workspace when one exists).
+  function promptOptimizeRequestBody(text) {
+    const body = {prompt: text};
+    try {
+      const id = String(wsConversationId() || '').trim();
+      if (id && id !== NEW_SESSION_DRAFT_ID && CONVERSATION_ID.test(id)) body.conversation = id;
+    } catch { /* no conversation context available */ }
+    return body;
+  }
+
+  async function promptOptimizeRun(kind) {
+    const entry = promptOptimizeState[kind];
+    const {input} = promptOptimizeTarget(kind);
+    if (!input) return;
+    if (entry.loading) {
+      promptOptimizeCancel(kind);
+      return;
+    }
+    const text = input.value;
+    if (!text.trim() || promptOptimizeBusy(kind)) return;
+    const controller = new AbortController();
+    entry.loading = true;
+    entry.sent = text;
+    entry.undo = null;
+    entry.controller = controller;
+    promptOptimizeRefresh();
+    try {
+      const data = await apiJson('api/execution/prompt/optimize', {method: 'POST', body: promptOptimizeRequestBody(text), signal: controller.signal});
+      const optimized = typeof data?.prompt === 'string' ? data.prompt : '';
+      if (!optimized.trim()) throw new Error('模型没有返回优化结果');
+      if (entry.controller !== controller) return;
+      // Never clobber text the user changed (or sent) while the request was in flight.
+      if (input.value !== text) return;
+      entry.undo = {original: text, optimized};
+      input.value = optimized;
+      const end = optimized.length;
+      try { input.setSelectionRange(end, end); } catch { /* ignore */ }
+      if (kind === 'fullscreen') {
+        const note = $('composerFullscreenNote');
+        if (note) { note.hidden = true; note.textContent = ''; }
+        updateFullscreenMeta();
+      } else {
+        if (state.composerNote) { state.composerNote = ''; updateComposer(); }
+        syncComposerHeight();
+        composerSlash?.close();
+        composerMention?.close();
+      }
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+    } catch (error) {
+      if (error?.name === 'AbortError' || controller.signal.aborted) return;
+      showCenterTip(String(error?.message || '优化提示词失败，请稍后重试'), 'error');
+    } finally {
+      if (entry.controller === controller) {
+        entry.controller = null;
+        entry.loading = false;
+        entry.sent = '';
+        promptOptimizeRefresh();
+      }
+    }
+  }
+
+  function promptOptimizeUndo(kind) {
+    const entry = promptOptimizeState[kind];
+    const {input} = promptOptimizeTarget(kind);
+    if (!entry.undo || !input || state.composerSending) return;
+    const {original} = entry.undo;
+    entry.undo = null;
+    input.value = original;
+    const end = original.length;
+    try { input.setSelectionRange(end, end); } catch { /* ignore */ }
+    if (kind === 'fullscreen') {
+      const note = $('composerFullscreenNote');
+      if (note) { note.hidden = true; note.textContent = ''; }
+      updateFullscreenMeta();
+    } else {
+      syncComposerHeight();
+    }
+    input.dispatchEvent(new Event('input', {bubbles: true}));
+    promptOptimizeRefresh();
+  }
+
+  // 一键清空输入框文本（取消进行中的优化/撤销态；附件不动）
+  function composerInputClear(kind) {
+    const entry = promptOptimizeState[kind];
+    const {input} = promptOptimizeTarget(kind);
+    if (!input || !String(input.value || '').trim() || promptOptimizeBusy(kind)) return;
+    promptOptimizeCancel(kind);
+    entry.undo = null;
+    input.value = '';
+    if (kind === 'fullscreen') {
+      const note = $('composerFullscreenNote');
+      if (note) { note.hidden = true; note.textContent = ''; }
+      updateFullscreenMeta();
+    } else {
+      syncComposerHeight();
+      composerSlash?.close();
+      composerMention?.close();
+    }
+    input.dispatchEvent(new Event('input', {bubbles: true}));
+    promptOptimizeRefresh();
+    try { input.focus(); } catch { /* ignore */ }
+  }
+
   function openFullscreen(mode) {
     if (mode === 'queue') {
       if (!state.fullscreenQueueTurnId) return;
@@ -5731,6 +5991,13 @@
     if (!overlay || !input) return;
     closeSelectPicker();
     state.fullscreenMode = mode;
+    promptOptimizeCancel('fullscreen');
+    if (mode === 'composer') {
+      promptOptimizeState.fullscreen.undo = promptOptimizeState.composer.undo;
+      promptOptimizeState.composer.undo = null;
+    } else {
+      promptOptimizeState.fullscreen.undo = null;
+    }
     closeUsagePop();
     composerSlash?.close();
     composerMention?.close();
@@ -5754,6 +6021,7 @@
     }
     updateFullscreenMeta();
     updateFullscreenAction();
+    promptOptimizeRefresh();
     overlay.hidden = false;
     document.body.classList.add('cx-fullscreen-open');
     trackOverlayOpen('composerFullscreen', () => closeFullscreenInput());
@@ -5792,6 +6060,18 @@
         }
       }
     }
+    // Carry the one-click undo across the main input / fullscreen overlay and
+    // abort any in-flight optimization when the overlay closes.
+    if (state.fullscreenMode === 'composer') {
+      const source = $('composerInput');
+      const input = $('composerFullscreenInput');
+      const undo = promptOptimizeState.fullscreen.undo;
+      if (sync && undo && source && input && source.value === input.value && source.value === undo.optimized) {
+        promptOptimizeState.composer.undo = undo;
+      }
+    }
+    promptOptimizeState.fullscreen.undo = null;
+    promptOptimizeCancel('fullscreen');
     composerFullscreenSlash?.close();
     composerFullscreenMention?.close();
     overlay.hidden = true;
@@ -8368,6 +8648,7 @@
     renderAttachments();
     updateComposerPrimaryAction();
     updateFullscreenAction();
+    promptOptimizeRefresh();
     const note = $('composerNote');
     if (note) {
       note.hidden = !state.composerNote;
@@ -8446,6 +8727,8 @@
         saveNewSessionPrefs();
         saveConversationMode(result.conversationId, state.composerMode);
         input.value = '';
+        promptOptimizeState.composer.undo = null;
+        promptOptimizeState.fullscreen.undo = null;
         if (fromFullscreen) {
           const fullInput = $('composerFullscreenInput');
           if (fullInput) fullInput.value = '';
@@ -8493,6 +8776,8 @@
       saveConversationMode(conversationId, state.composerMode);
       rememberComposerChoice();
       input.value = '';
+      promptOptimizeState.composer.undo = null;
+      promptOptimizeState.fullscreen.undo = null;
       clearAttachments(conversationId);
       syncComposerHeight();
       composerSlash?.close();
@@ -8986,6 +9271,231 @@
 
   function defaultHomeWorkspace() {
     return latestSessionWorkspace() || String(state.newSessionWorkspace || '').trim() || workspaceChoices()[0]?.workspace || '';
+  }
+
+  // ---------- 首页快捷区块：上次会话 / 活跃会话 ----------
+  // 数据直接取自 overview（projects + active），不额外请求：
+  //  - 上次会话：全部主会话中 updatedAt 最新的一个（跨设备一致，不依赖本机记录）；
+  //  - 活跃会话：running 的会话一律计入，其余按最近 24 小时内更新计入；
+  //    与侧栏一致，运行中的排在前面，其余按更新时间倒序。
+  // 注：overview 每个项目只带前 5 条会话，同一项目运行中超过 5 个的极端场景下，
+  // 第 6 条之后刚结束的会话可能暂不进入活跃列表，属已知边界。
+  let homeQuickTimer = null;
+
+  function normalizeHomeSections(value) {
+    const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    const raw = source.activeCount;
+    const numeric = typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '') ? Number(raw) : NaN;
+    const activeCount = Number.isFinite(numeric)
+      ? Math.min(HOME_SECTIONS_COUNT_MAX, Math.max(HOME_SECTIONS_COUNT_MIN, Math.floor(numeric)))
+      : HOME_SECTIONS_DEFAULT.activeCount;
+    return {
+      showLast: source.showLast !== false,
+      showActive: source.showActive !== false,
+      activeCount
+    };
+  }
+
+  function loadHomeSections() {
+    try {
+      const raw = localStorage.getItem(HOME_SECTIONS_STORAGE);
+      if (raw) return normalizeHomeSections(JSON.parse(raw));
+    } catch { /* storage is optional */ }
+    return {...HOME_SECTIONS_DEFAULT};
+  }
+
+  function saveHomeSectionsLocal() {
+    try { localStorage.setItem(HOME_SECTIONS_STORAGE, JSON.stringify(state.homeSections)); } catch { /* optional */ }
+  }
+
+  function applyHomeSectionsRemote(value) {
+    const next = normalizeHomeSections(value);
+    const changed = next.showLast !== state.homeSections.showLast
+      || next.showActive !== state.homeSections.showActive
+      || next.activeCount !== state.homeSections.activeCount;
+    state.homeSections = next;
+    if (changed) {
+      state.homeActiveExpanded = false;
+      saveHomeSectionsLocal();
+      refreshHomeSections();
+    }
+    return changed;
+  }
+
+  function setHomeSectionSetting(kind, enabled, {sync = false} = {}) {
+    if (kind !== 'showLast' && kind !== 'showActive') return;
+    const next = {...state.homeSections, [kind]: enabled === true};
+    if (next.showLast === state.homeSections.showLast && next.showActive === state.homeSections.showActive) return;
+    state.homeSections = next;
+    state.homeActiveExpanded = false;
+    saveHomeSectionsLocal();
+    updateDisplayControls();
+    refreshHomeSections();
+    if (sync) queueSettingSync('homeSections', state.homeSections);
+    scheduleJump();
+  }
+
+  function setHomeActiveCount(value, {sync = false} = {}) {
+    const next = normalizeHomeSections({...state.homeSections, activeCount: value});
+    if (next.activeCount === state.homeSections.activeCount) {
+      updateDisplayControls();
+      return;
+    }
+    state.homeSections = next;
+    state.homeActiveExpanded = false;
+    saveHomeSectionsLocal();
+    updateDisplayControls();
+    refreshHomeSections();
+    if (sync) queueSettingSync('homeSections', state.homeSections);
+    scheduleJump();
+  }
+
+  function homeSessionCandidates(data) {
+    const map = new Map();
+    const consider = (session, projectName) => {
+      if (!session?.id) return;
+      const id = String(session.id);
+      const updatedAt = Number(session.updatedAt) || 0;
+      const name = String(session.projectName || projectName || '').trim();
+      const existing = map.get(id);
+      if (existing) {
+        if (!existing.projectName && name) existing.projectName = name;
+        if (session.running) existing.running = true;
+        if (updatedAt > existing.updatedAt) existing.updatedAt = updatedAt;
+        if (!existing.status && session.status) existing.status = String(session.status);
+        if (!existing.title && session.title) existing.title = String(session.title);
+        return;
+      }
+      map.set(id, {
+        id,
+        title: String(session.title || ''),
+        running: Boolean(session.running),
+        status: String(session.status || ''),
+        updatedAt,
+        projectName: name
+      });
+    };
+    for (const project of data?.projects || []) {
+      for (const session of project?.sessions || []) consider(session, project?.name);
+    }
+    for (const session of data?.active || []) consider(session, '');
+    return [...map.values()];
+  }
+
+  function homeLastSession(candidates) {
+    let best = null;
+    for (const session of candidates) {
+      if (!best || session.updatedAt > best.updatedAt
+        || (session.updatedAt === best.updatedAt && session.id < best.id)) best = session;
+    }
+    return best;
+  }
+
+  function homeActiveSessions(candidates, nowMs) {
+    return candidates
+      .filter((session) => session.running
+        || (session.updatedAt > 0 && nowMs - session.updatedAt <= HOME_ACTIVE_WINDOW_MS))
+      .sort((a, b) => Number(b.running) - Number(a.running)
+        || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+  }
+
+  function homeSessionCard(session, kind, nowMs) {
+    const button = el('button', 'cx-home-card');
+    button.type = 'button';
+    if (kind) button.dataset.kind = kind;
+    button.dataset.id = session.id;
+    const title = sessionDisplayName(session.id, session.title) || '（无标题）';
+    const top = el('span', 'cx-home-card-top');
+    const dot = el('span', 'cx-dot');
+    dot.dataset.state = sessionDotState(session);
+    top.append(dot, el('span', 'cx-home-card-title', title));
+    const meta = el('span', 'cx-home-card-meta', [
+      session.projectName,
+      statusLabel(session.status, session.running),
+      relativeText(Math.max(0, nowMs - session.updatedAt))
+    ].filter(Boolean).join(' · '));
+    const chevron = el('span', 'cx-home-card-chevron');
+    chevron.append(svgIcon('chevron'));
+    button.append(top, meta, chevron);
+    button.title = `${title}${session.projectName ? `\n${session.projectName}` : ''}`;
+    button.addEventListener('click', () => navigateTo(session.id));
+    return button;
+  }
+
+  function scheduleHomeQuickRefresh() {
+    if (homeQuickTimer) clearTimeout(homeQuickTimer);
+    homeQuickTimer = null;
+    if (state.pane !== 'home') return;
+    const quick = $('homeQuick');
+    if (!quick || quick.hidden) return;
+    homeQuickTimer = setTimeout(() => {
+      homeQuickTimer = null;
+      if (state.pane !== 'home') return;
+      if (document.hidden) { scheduleHomeQuickRefresh(); return; }
+      renderHomeSections(state.data);
+    }, HOME_QUICK_REFRESH_MS);
+  }
+
+  function refreshHomeSections() {
+    if (state.pane !== 'home') return;
+    if (state.data) renderHomeSections(state.data);
+  }
+
+  function renderHomeSections(data = state.data) {
+    const quick = $('homeQuick');
+    if (!quick) return;
+    if (state.pane !== 'home') return;
+    const settings = normalizeHomeSections(state.homeSections);
+    const nowMs = Date.now() + state.clockOffset;
+    const candidates = homeSessionCandidates(data);
+    const last = settings.showLast ? homeLastSession(candidates) : null;
+    const active = settings.showActive ? homeActiveSessions(candidates, nowMs) : [];
+    const visible = state.homeActiveExpanded ? active : active.slice(0, settings.activeCount);
+    const display = (session) => sessionDisplayName(session.id, session.title) || '（无标题）';
+    const timeText = (session) => relativeText(Math.max(0, nowMs - session.updatedAt));
+    const key = JSON.stringify({
+      settings,
+      expanded: state.homeActiveExpanded,
+      last: last ? [last.id, display(last), last.projectName, last.status, last.running, last.updatedAt, timeText(last)] : null,
+      active: active.map((session) => [session.id, display(session), session.projectName, session.status, session.running, session.updatedAt, timeText(session)]),
+      visible: visible.length
+    });
+    if (key === state.homeQuickKey) {
+      scheduleHomeQuickRefresh();
+      return;
+    }
+    state.homeQuickKey = key;
+
+    const lastBlock = $('homeLastBlock');
+    const lastList = $('homeLastList');
+    if (lastBlock && lastList) {
+      lastBlock.hidden = !last;
+      lastList.textContent = '';
+      if (last) lastList.append(homeSessionCard(last, 'last', nowMs));
+    }
+
+    const activeBlock = $('homeActiveBlock');
+    const activeList = $('homeActiveList');
+    const more = $('homeActiveMore');
+    const count = $('homeActiveCount');
+    if (activeBlock && activeList) {
+      activeBlock.hidden = !active.length;
+      activeList.textContent = '';
+      for (const session of visible) activeList.append(homeSessionCard(session, 'active', nowMs));
+      if (count) count.textContent = active.length ? String(active.length) : '';
+    }
+    if (more) {
+      const hasMore = active.length > settings.activeCount;
+      more.hidden = !hasMore;
+      more.setAttribute('aria-expanded', state.homeActiveExpanded ? 'true' : 'false');
+      more.textContent = '';
+      if (hasMore) {
+        const remaining = Math.max(0, active.length - visible.length);
+        more.append(el('span', '', state.homeActiveExpanded ? '收起' : `展开更多（其余 ${remaining} 个）`), svgIcon('chevronDown'));
+      }
+    }
+    quick.hidden = !last && !active.length;
+    scheduleHomeQuickRefresh();
   }
 
   function setDraftComposerLoading() {
@@ -12402,6 +12912,7 @@ ${session.projectName}` : ''}`;
   }
 
   function renderSessions(data) {
+    renderHomeSections(data);
     const projects = data.projects || [];
     $('sessionCount').textContent = projects.length ? String(projects.length) : '';
     $('sessionEmpty').hidden = projects.length > 0 || !data.exists;
@@ -15892,11 +16403,12 @@ ${session.projectName}` : ''}`;
     return String(error?.message || error);
   }
 
-  async function wsFetch(pathname, {method = 'GET', body} = {}) {
+  async function wsFetch(pathname, {method = 'GET', body, signal} = {}) {
     const response = await apiFetch(pathname, {
       method,
       headers: authHeaders(),
-      body: body === undefined ? undefined : JSON.stringify(body)
+      body: body === undefined ? undefined : JSON.stringify(body),
+      ...(signal ? {signal} : {})
     });
     let data = null;
     try { data = await response.json(); } catch { /* handled below */ }
@@ -15975,6 +16487,7 @@ ${session.projectName}` : ''}`;
     ws.branchCompareError = '';
     wsCompareKey = '';
     ws.actionsSheetOpen = false;
+    wsCommitOptimizeReset();
     ws.commitMessage = wsLoadCommitDraft(conversationId);
     ws.busy = '';
     ws.lastSig = '';
@@ -16007,6 +16520,7 @@ ${session.projectName}` : ''}`;
     trackOverlayClosed('workspacePanel');
     ws.open = false;
     ws.actionsSheetOpen = false;
+    wsCommitOptimizeReset();
     ws.busy = '';
     hideGlobalBusy();
     stopWorkspacePoll();
@@ -17211,7 +17725,8 @@ ${session.projectName}` : ''}`;
       return {
         kind: 'composer',
         reason: '',
-        inputDisabled: true,
+        // 尚未暂存时也允许编辑/全屏/生成提交信息，暂存后可直接提交
+        inputDisabled: busy,
         label: ws.busy === 'stage-all' ? '暂存中…' : '全部暂存',
         disabled: busy || !unstaged,
         loading: ws.busy === 'stage-all',
@@ -17290,6 +17805,7 @@ ${session.projectName}` : ''}`;
       };
       input.addEventListener('input', () => {
         ws.commitMessage = input.value;
+        if (ws.commitMessageUndo && input.value !== ws.commitMessageUndo.optimized) ws.commitMessageUndo = null;
         wsSaveCommitDraft();
         grow();
         syncWsCommitControls();
@@ -17301,6 +17817,32 @@ ${session.projectName}` : ''}`;
         }
       });
       field.append(input);
+      const clear = el('button', 'cx-icon-btn cx-sc-composer-optimize cx-clear-btn');
+      clear.id = 'wsCommitClear';
+      clear.type = 'button';
+      clear.title = '清空提交信息';
+      clear.setAttribute('aria-label', '清空提交信息');
+      clear.append(svgIcon('close'));
+      clear.hidden = true;
+      clear.addEventListener('click', () => wsCommitInputClear());
+      field.append(clear);
+      const optimizeUndo = el('button', 'cx-icon-btn cx-sc-composer-optimize cx-optimize-undo');
+      optimizeUndo.id = 'wsCommitOptimizeUndo';
+      optimizeUndo.type = 'button';
+      optimizeUndo.title = '撤销';
+      optimizeUndo.setAttribute('aria-label', '撤销生成的提交信息');
+      optimizeUndo.append(svgIcon('undo'));
+      optimizeUndo.hidden = true;
+      optimizeUndo.addEventListener('click', () => wsCommitOptimizeUndo());
+      field.append(optimizeUndo);
+      const optimize = el('button', 'cx-icon-btn cx-sc-composer-optimize');
+      optimize.id = 'wsCommitOptimize';
+      optimize.type = 'button';
+      optimize.title = '生成提交信息';
+      optimize.setAttribute('aria-label', '生成提交信息');
+      optimize.append(svgIcon('sparkle'));
+      optimize.addEventListener('click', () => { void wsCommitOptimizeRun(); });
+      field.append(optimize);
       const expand = el('button', 'cx-icon-btn cx-sc-composer-expand');
       expand.id = 'wsCommitExpand';
       expand.type = 'button';
@@ -17351,6 +17893,188 @@ ${session.projectName}` : ''}`;
       const labelNode = primary.querySelector('.cx-sc-next-label');
       if (labelNode && model) labelNode.textContent = model.label;
     }
+    syncCommitOptimizeButtons();
+  }
+
+  // 提交信息自动生成（Alma 提交信息提示词 / staged diff → Conventional Commits）
+  function commitOptimizeCanGenerate() {
+    const ws = wsState();
+    if (!ws.open || !ws.status || ws.busy) return false;
+    const totals = ws.status.totals || {};
+    const conflicts = (Number(ws.status.operation?.conflicts) || 0) + (Number(totals.conflicted) || 0);
+    if (conflicts > 0) return false;
+    const staged = Number(totals.staged) || 0;
+    const unstaged = Number(totals.unstaged) || 0;
+    return staged + unstaged > 0;
+  }
+
+  function commitOptimizeDisabledLabel() {
+    const ws = wsState();
+    if (ws.busy) return '当前操作进行中…';
+    const totals = ws.status?.totals || {};
+    const conflicts = (Number(ws.status?.operation?.conflicts) || 0) + (Number(totals.conflicted) || 0);
+    if (conflicts > 0) return '请先解决冲突';
+    return '没有可提交的更改';
+  }
+
+  function syncCommitOptimizeButtons() {
+    const ws = wsState();
+    const loading = Boolean(ws.commitMessageGenerating);
+    const canGenerate = commitOptimizeCanGenerate();
+    const busy = Boolean(ws.busy);
+    const model = wsNextStepModel();
+    const inputDisabled = Boolean(model?.inputDisabled);
+    const fullscreenInput = $('commitFullscreenInput');
+    const rows = [
+      ['wsCommitOptimize', 'wsCommitOptimizeUndo', 'wsCommitClear', ws.commitMessage || ''],
+      ['commitFullscreenOptimize', 'commitFullscreenOptimizeUndo', 'commitFullscreenClear', fullscreenInput ? fullscreenInput.value : (ws.commitMessage || '')]
+    ];
+    for (const [buttonId, undoId, clearId, text] of rows) {
+      const button = $(buttonId);
+      const undo = $(undoId);
+      const clear = $(clearId);
+      if (button) {
+        button.classList.toggle('is-loading', loading);
+        button.disabled = !loading && !canGenerate;
+        const label = loading ? '正在生成提交信息…（点击取消）' : (canGenerate ? '生成提交信息' : commitOptimizeDisabledLabel());
+        button.title = label;
+        button.setAttribute('aria-label', label);
+      }
+      if (undo) {
+        undo.hidden = loading || !ws.commitMessageUndo;
+        undo.disabled = busy && !loading;
+      }
+      if (clear) {
+        clear.hidden = !String(text || '').trim();
+        clear.disabled = busy || inputDisabled;
+        clear.title = '清空提交信息';
+        clear.setAttribute('aria-label', '清空提交信息');
+      }
+    }
+  }
+
+  function wsCommitOptimizeCancel() {
+    const ws = wsState();
+    if (ws.commitMessageController) {
+      try { ws.commitMessageController.abort(); } catch { /* ignore */ }
+      ws.commitMessageController = null;
+    }
+    ws.commitMessageGenerating = false;
+    syncCommitOptimizeButtons();
+  }
+
+  function wsCommitOptimizeReset() {
+    const ws = wsState();
+    if (ws.commitMessageController) {
+      try { ws.commitMessageController.abort(); } catch { /* ignore */ }
+    }
+    ws.commitMessageController = null;
+    ws.commitMessageGenerating = false;
+    ws.commitMessageUndo = null;
+    syncCommitOptimizeButtons();
+  }
+
+  async function wsCommitOptimizeRun() {
+    const ws = wsState();
+    if (ws.commitMessageGenerating) {
+      wsCommitOptimizeCancel();
+      return;
+    }
+    if (!commitOptimizeCanGenerate()) return;
+    const conversationId = ws.conversationId;
+    const sentMessage = ws.commitMessage || '';
+    const controller = new AbortController();
+    ws.commitMessageGenerating = true;
+    ws.commitMessageController = controller;
+    ws.commitMessageUndo = null;
+    syncCommitOptimizeButtons();
+    try {
+      const data = await wsFetch('api/execution/git/commit-message', {method: 'POST', body: {conversation: conversationId}, signal: controller.signal});
+      const message = typeof data?.message === 'string' ? data.message.trim() : '';
+      if (!message) throw new Error('模型没有返回提交信息');
+      if (ws.commitMessageController !== controller) return;
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      // Never clobber text the user edited (or committed) while generating.
+      if ((ws.commitMessage || '') !== sentMessage) return;
+      ws.commitMessageUndo = {original: sentMessage, optimized: message};
+      ws.commitMessage = message;
+      wsSaveCommitDraft();
+      const panelInput = $('wsCommitInput');
+      if (panelInput) {
+        panelInput.value = message;
+        panelInput.style.height = 'auto';
+        panelInput.style.height = `${Math.min(120, Math.max(22, panelInput.scrollHeight))}px`;
+      }
+      const fullInput = $('commitFullscreenInput');
+      if (fullInput) fullInput.value = message;
+      updateCommitFullscreenMeta();
+    } catch (error) {
+      if (error?.name === 'AbortError' || controller.signal.aborted) return;
+      showCenterTip(wsApiError(error), 'error');
+    } finally {
+      if (ws.commitMessageController === controller) {
+        ws.commitMessageController = null;
+        ws.commitMessageGenerating = false;
+        syncCommitOptimizeButtons();
+        syncWsCommitControls();
+      }
+    }
+  }
+
+  function wsCommitOptimizeUndo() {
+    const ws = wsState();
+    if (!ws.commitMessageUndo || ws.busy) return;
+    const {original} = ws.commitMessageUndo;
+    ws.commitMessageUndo = null;
+    ws.commitMessage = original;
+    wsSaveCommitDraft();
+    const panelInput = $('wsCommitInput');
+    if (panelInput) {
+      panelInput.value = original;
+      panelInput.style.height = 'auto';
+      panelInput.style.height = `${Math.min(120, Math.max(22, panelInput.scrollHeight))}px`;
+    }
+    const fullInput = $('commitFullscreenInput');
+    if (fullInput) fullInput.value = original;
+    updateCommitFullscreenMeta();
+    syncWsCommitControls();
+  }
+
+  // 一键清空提交信息（底部栏与全屏共用；取消进行中的生成、清除撤销态）
+  function wsCommitInputClear() {
+    const ws = wsState();
+    if (!ws.open || ws.busy) return;
+    const model = wsNextStepModel();
+    if (model?.inputDisabled) return;
+    if (ws.commitMessageGenerating) wsCommitOptimizeCancel();
+    if (!String(ws.commitMessage || '').trim()) return;
+    ws.commitMessage = '';
+    ws.commitMessageUndo = null;
+    wsSaveCommitDraft();
+    const panelInput = $('wsCommitInput');
+    if (panelInput) {
+      panelInput.value = '';
+      panelInput.style.height = 'auto';
+      panelInput.style.height = `${Math.min(120, Math.max(22, panelInput.scrollHeight))}px`;
+    }
+    const fullInput = $('commitFullscreenInput');
+    if (fullInput) fullInput.value = '';
+    updateCommitFullscreenMeta();
+    syncWsCommitControls();
+    try { panelInput?.focus(); } catch { /* ignore */ }
+  }
+
+  function wsCommitFullscreenClear() {
+    const ws = wsState();
+    const input = $('commitFullscreenInput');
+    if (!input || !ws.open || ws.busy) return;
+    const model = wsNextStepModel();
+    if (model?.inputDisabled) return;
+    if (ws.commitMessageGenerating) wsCommitOptimizeCancel();
+    if (!String(input.value || '').trim()) return;
+    input.value = '';
+    syncCommitFullscreenInput();
+    try { input.focus(); } catch { /* ignore */ }
   }
 
   // ----- commit message fullscreen input -----
@@ -17365,6 +18089,7 @@ ${session.projectName}` : ''}`;
     }
     const done = $('commitFullscreenDone');
     if (done) done.textContent = ws.busy === 'commit' || ws.busy === 'commit-push' ? '提交中…' : '完成';
+    syncCommitOptimizeButtons();
   }
 
   function syncCommitFullscreenInput() {
@@ -17372,6 +18097,7 @@ ${session.projectName}` : ''}`;
     if (!input) return;
     const ws = wsState();
     ws.commitMessage = input.value;
+    if (ws.commitMessageUndo && input.value !== ws.commitMessageUndo.optimized) ws.commitMessageUndo = null;
     wsSaveCommitDraft();
     const panelInput = $('wsCommitInput');
     if (panelInput && panelInput.value !== input.value) panelInput.value = input.value;
@@ -17387,6 +18113,7 @@ ${session.projectName}` : ''}`;
     if (!ws.open || !ws.status) return;
     input.value = ws.commitMessage || '';
     updateCommitFullscreenMeta();
+    syncCommitOptimizeButtons();
     overlay.hidden = false;
     document.body.classList.add('cx-fullscreen-open');
     trackOverlayOpen('commitFullscreen', closeCommitFullscreen);
@@ -17416,6 +18143,7 @@ ${session.projectName}` : ''}`;
   async function wsCommitCurrent(andPush) {
     const ws = wsState();
     if (ws.busy) return;
+    wsCommitOptimizeCancel();
     const message = String(ws.commitMessage || '').trim();
     if (!message) {
       showCenterTip('请输入提交信息', 'error');
@@ -17432,6 +18160,7 @@ ${session.projectName}` : ''}`;
       committed = result;
       if (result.status) ws.status = result.status;
       ws.commitMessage = '';
+      ws.commitMessageUndo = null;
       wsSaveCommitDraft();
     } catch (error) {
       if (error?.payload?.status) ws.status = error.payload.status;
@@ -20100,6 +20829,9 @@ ${session.projectName}` : ''}`;
   const PULL_OLDER_PX = 56;
   const PULL_RELOAD_PX = 200;
   const PULL_LIST_REFRESH_PX = 80;
+  // 首页/列表页整页刷新：轻滑即触发（与左侧栏会话列表刷新阈值一致），
+  // 不再沿用详情页 200px 的重拉阈值，避免为了刷新页面需要长距离拖动。
+  const PULL_PAGE_REFRESH_PX = 80;
   const pullUi = {active: false, mode: '', startX: 0, startY: 0, olderTriggered: false, reloadArmed: false};
 
   function pullOlderAvailable() {
@@ -20148,7 +20880,8 @@ ${session.projectName}` : ''}`;
     }
     if (state.pane === 'detail') return scrollView().top() <= 0 ? 'detail' : '';
     // 首页/列表页（抽屉未开）：全局下拉刷新整页；刷新会话列表只在左侧栏抽屉里下拉。
-    if (state.pane === 'home' || state.pane === 'list') return 'page';
+    // 首页现在带有可滚动的会话快捷列表：页面不在顶部时下滑只是正常回滚，不能误触发整页重载。
+    if (state.pane === 'home' || state.pane === 'list') return scrollView().top() <= 0 ? 'page' : '';
     return '';
   }
 
@@ -20199,8 +20932,8 @@ ${session.projectName}` : ''}`;
         return;
       }
       if (pullUi.mode === 'page') {
-        // 首页/列表页全局下拉：刷新整页（重载页面），不刷新会话列表。
-        if (dy >= PULL_RELOAD_PX) {
+        // 首页/列表页全局下拉：轻滑即可刷新整页（重载页面），不刷新会话列表。
+        if (dy >= PULL_PAGE_REFRESH_PX) {
           pullUi.reloadArmed = true;
           showPullHint('松开刷新页面', 'reload');
         } else {
@@ -20302,6 +21035,9 @@ ${session.projectName}` : ''}`;
       commitFullscreenCloseBtn.addEventListener('click', () => closeCommitFullscreen());
     }
     $('commitFullscreenDone')?.addEventListener('click', () => closeCommitFullscreen());
+    $('commitFullscreenOptimize')?.addEventListener('click', () => { void wsCommitOptimizeRun(); });
+    $('commitFullscreenOptimizeUndo')?.addEventListener('click', () => wsCommitOptimizeUndo());
+    $('commitFullscreenClear')?.addEventListener('click', () => wsCommitFullscreenClear());
     const commitFullscreenInput = $('commitFullscreenInput');
     if (commitFullscreenInput) {
       commitFullscreenInput.addEventListener('input', syncCommitFullscreenInput);
@@ -20532,6 +21268,14 @@ ${session.projectName}` : ''}`;
     });
     $('displayVoiceInput')?.addEventListener('change', (event) => setVoiceButtonSetting('input', event.target?.checked === true, {sync: true}));
     $('displayVoiceChat')?.addEventListener('change', (event) => setVoiceButtonSetting('chat', event.target?.checked === true, {sync: true}));
+    $('displayHomeLast')?.addEventListener('change', (event) => setHomeSectionSetting('showLast', event.target?.checked === true, {sync: true}));
+    $('displayHomeActive')?.addEventListener('change', (event) => setHomeSectionSetting('showActive', event.target?.checked === true, {sync: true}));
+    $('displayHomeActiveLimit')?.addEventListener('change', (event) => setHomeActiveCount(event.target?.value, {sync: true}));
+    $('homeActiveMore')?.addEventListener('click', () => {
+      state.homeActiveExpanded = !state.homeActiveExpanded;
+      renderHomeSections(state.data);
+      scheduleJump();
+    });
     $('composerVoiceInput')?.addEventListener('click', () => { void toggleVoiceInput(); });
     $('composerVoiceChat')?.addEventListener('click', () => { void toggleVoiceChat(); });
     $('voiceCallStop')?.addEventListener('click', () => stopVoiceCall());
@@ -20922,9 +21666,12 @@ ${session.projectName}` : ''}`;
         state.composerNote = '';
         updateComposer();
       }
+      const optimize = promptOptimizeState.composer;
+      if (optimize.undo && composerInput.value !== optimize.undo.optimized) optimize.undo = null;
       updateComposerPrimaryAction();
       syncComposerHeight();
       composerMention?.reposition();
+      promptOptimizeRefresh();
     });
     composerInput.addEventListener('keydown', (event) => {
       if (event.isComposing || event.keyCode === 229) return;
@@ -20938,6 +21685,12 @@ ${session.projectName}` : ''}`;
     $('composerSend').addEventListener('click', () => sendComposerMessage());
     $('composerStop').addEventListener('click', stopConversation);
     $('composerExpand').addEventListener('click', openFullscreenInput);
+    $('composerOptimize')?.addEventListener('click', () => { void promptOptimizeRun('composer'); });
+    $('composerOptimizeUndo')?.addEventListener('click', () => promptOptimizeUndo('composer'));
+    $('composerClear')?.addEventListener('click', () => composerInputClear('composer'));
+    $('composerFullscreenOptimize')?.addEventListener('click', () => { void promptOptimizeRun('fullscreen'); });
+    $('composerFullscreenOptimizeUndo')?.addEventListener('click', () => promptOptimizeUndo('fullscreen'));
+    $('composerFullscreenClear')?.addEventListener('click', () => composerInputClear('fullscreen'));
     $('composerPlus')?.addEventListener('click', () => openAttachSheet());
     $('composerFullscreenAttach')?.addEventListener('click', () => openAttachSheet());
     $('attachSheetBackdrop')?.addEventListener('click', closeAttachSheet);
@@ -21064,11 +21817,15 @@ ${session.projectName}` : ''}`;
         note.hidden = true;
         note.textContent = '';
       }
+      const optimize = promptOptimizeState.fullscreen;
+      if (optimize.undo && fullscreenInput.value !== optimize.undo.optimized) optimize.undo = null;
       if (state.fullscreenMode === 'queue') {
         const turnId = state.fullscreenQueueTurnId;
         if (turnId) state.queueDrafts.set(turnId, fullscreenInput.value);
-        updateFullscreenAction();
       }
+      updateFullscreenAction();
+      updateFullscreenMeta();
+      promptOptimizeRefresh();
     });
     fullscreenInput.addEventListener('keydown', (event) => {
       if (event.isComposing || event.keyCode === 229) return;
@@ -21178,6 +21935,36 @@ ${session.projectName}` : ''}`;
     try {
       navigator.serviceWorker.register('/sw.js', {scope: '/'}).catch(() => {});
     } catch { /* ignore */ }
+  }
+
+  // 壳模式（?shell=1）：宿主壳通过 Page.Eval 调用此函数询问「页面能否自行返回」。
+  // 返回 true 表示页面已处理（关闭顶层弹窗 / 抽屉，或从会话详情回到列表）；
+  // 返回 false 表示已在首页且无浮层，由宿主壳接管（关闭机器页回机器列表）。
+  if (SHELL_MODE) {
+    window.__bridgeShellBack = function __bridgeShellBack() {
+      try {
+        if (overlays.length) {
+          const top = overlays[overlays.length - 1];
+          if (top && typeof top.close === 'function') {
+            const before = overlays.length;
+            top.close();
+            if (overlays.length < before) return true;
+          }
+          return true;
+        }
+        if (typeof sidebarDrawerOpen === 'function' && sidebarDrawerOpen()) {
+          closeSidebarDrawer();
+          return true;
+        }
+        if (state.pane === 'detail') {
+          showHome();
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    };
   }
 
   initSidebar();

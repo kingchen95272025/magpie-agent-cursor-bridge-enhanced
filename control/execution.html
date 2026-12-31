@@ -87,9 +87,27 @@
     <div class="cx-notice" id="notice" hidden></div>
     <div class="cx-scroll" id="scroll">
       <section class="cx-home" id="homeView" aria-label="首页">
-        <div class="cx-home-hero">
-          <img class="cx-home-logo" src="/pwa/icon-192.png" alt="" width="64" height="64">
-          <h1 class="cx-home-title">欢迎回来，想从哪里开始？</h1>
+        <div class="cx-home-inner">
+          <div class="cx-home-hero">
+            <img class="cx-home-logo" src="/pwa/icon-192.png" alt="" width="64" height="64">
+            <h1 class="cx-home-title">欢迎回来，想从哪里开始？</h1>
+          </div>
+          <div class="cx-home-quick" id="homeQuick" hidden>
+            <section class="cx-home-block" id="homeLastBlock" aria-label="上次会话" hidden>
+              <div class="cx-home-block-head">
+                <span class="cx-home-block-title">上次会话</span>
+              </div>
+              <div class="cx-home-cards" id="homeLastList"></div>
+            </section>
+            <section class="cx-home-block" id="homeActiveBlock" aria-label="活跃会话" hidden>
+              <div class="cx-home-block-head">
+                <span class="cx-home-block-title">活跃会话</span>
+                <span class="cx-home-block-count" id="homeActiveCount"></span>
+              </div>
+              <div class="cx-home-cards" id="homeActiveList"></div>
+              <button id="homeActiveMore" class="cx-home-more" type="button" aria-expanded="false" aria-controls="homeActiveList" hidden></button>
+            </section>
+          </div>
         </div>
       </section>
       <div class="cx-stream">
@@ -412,6 +430,33 @@
         <input id="displayZoom" class="cx-range" type="range" min="50" max="200" step="5" value="100" aria-label="缩放比例">
         <div class="cx-range-scale"><span>50%</span><span>200%</span></div>
         <p class="cx-field-hint cx-display-hint cx-tip-note" id="displayScaleTip" hidden>字体大小与缩放比例均为整体界面缩放，两者叠加生效；当前总缩放 100%。手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。</p>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">首页快捷入口</span>
+        <label class="cx-toggle-row" for="displayHomeLast">
+          <span class="cx-toggle-copy"><strong>显示上次会话</strong><span>最近更新的会话 · 点击直接进入</span></span>
+          <input id="displayHomeLast" class="cx-switch" type="checkbox" aria-label="显示上次会话">
+        </label>
+        <label class="cx-toggle-row" for="displayHomeActive">
+          <span class="cx-toggle-copy"><strong>显示活跃会话</strong><span>运行中与 24 小时内更新的会话</span></span>
+          <input id="displayHomeActive" class="cx-switch" type="checkbox" aria-label="显示活跃会话">
+        </label>
+      </div>
+      <div class="cx-field">
+        <label class="cx-field-label" for="displayHomeActiveLimit">活跃会话显示数量</label>
+        <select id="displayHomeActiveLimit" class="cx-select" aria-label="活跃会话显示数量">
+          <option value="1">1 个</option>
+          <option value="2">2 个</option>
+          <option value="3">3 个</option>
+          <option value="4">4 个</option>
+          <option value="5">5 个</option>
+          <option value="6">6 个</option>
+          <option value="7">7 个</option>
+          <option value="8">8 个</option>
+          <option value="9">9 个</option>
+          <option value="10">10 个</option>
+        </select>
+        <p class="cx-field-hint">超出数量的活跃会话可通过「更多」展开查看</p>
       </div>
       <div class="cx-field">
         <span class="cx-field-label">语音按钮</span>

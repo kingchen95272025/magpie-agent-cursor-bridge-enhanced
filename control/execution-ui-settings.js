@@ -15,8 +15,11 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'
 ]);
+// 首页快捷区块：上次会话 / 活跃会话（运行中 + 24 小时内更新）各自可开关，
+// 活跃会话默认展示 3 个，可配置 1–10 个，超出部分由「更多」展开。
+export const EXECUTION_UI_HOME_ACTIVE_COUNT_RANGE = Object.freeze({min: 1, max: 10, fallback: 3});
 export const EXECUTION_UI_MODES = Object.freeze(['agent', 'plan', 'debug', 'multitask', 'ask']);
 // 会话详情「对话密度」：精简只留单行摘要，平衡为默认折叠（可展开），详细全部展开。
 export const EXECUTION_UI_DENSITIES = Object.freeze(['compact', 'balanced', 'detailed']);
@@ -210,6 +213,25 @@ export function normalizeExecutionUiVoiceButtons(raw) {
   return {input: source.input === true, chat: source.chat === true};
 }
 
+// 首页快捷区块设置：缺省显示两个区块、活跃会话显示 3 个；数量按 1–10
+// 取整钳制，非数字回退默认值，未知字段丢弃。
+export function normalizeExecutionUiHomeSections(raw) {
+  const source = isPlainObject(raw) ? raw : {};
+  const rawCount = source.activeCount;
+  const numeric = typeof rawCount === 'number' || (typeof rawCount === 'string' && rawCount.trim() !== '')
+    ? Number(rawCount)
+    : NaN;
+  const range = EXECUTION_UI_HOME_ACTIVE_COUNT_RANGE;
+  const activeCount = Number.isFinite(numeric)
+    ? Math.min(range.max, Math.max(range.min, Math.floor(numeric)))
+    : range.fallback;
+  return {
+    showLast: source.showLast !== false,
+    showActive: source.showActive !== false,
+    activeCount
+  };
+}
+
 // Validate + normalize one setting value. Throws an Error with statusCode 400
 // for unknown keys or malformed payloads; callers (migrate) may skip invalid
 // entries instead.
@@ -255,6 +277,8 @@ export function sanitizeExecutionUiSetting(key, value) {
     }
     case 'voiceButtons':
       return normalizeExecutionUiVoiceButtons(value);
+    case 'homeSections':
+      return normalizeExecutionUiHomeSections(value);
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }

@@ -54,7 +54,16 @@
   const DENSITY_DEFAULT = 'balanced';
   const DENSITY_MODES = ['compact', 'balanced', 'detailed'];
   const SIZE_STEP = 5;
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons'];
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'];
+  // 首页快捷区块（上次会话 / 活跃会话）显示开关与活跃会话数量；默认显示两个区块、
+  // 活跃会话展示 3 个，可配置 1–10 个，超出部分点「更多」展开。
+  const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';
+  const HOME_SECTIONS_DEFAULT = Object.freeze({showLast: true, showActive: true, activeCount: 3});
+  const HOME_SECTIONS_COUNT_MIN = 1;
+  const HOME_SECTIONS_COUNT_MAX = 10;
+  // 活跃会话口径：正在运行，或最近 24 小时内更新过。
+  const HOME_ACTIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const HOME_QUICK_REFRESH_MS = 30000;
   // 语音按钮（麦克风 Voice Input / 波形 Voice Chat）显示开关：各自独立、默认都不显示。
   const VOICE_BUTTONS_STORAGE = 'cx-voice-buttons-v1';
   const VOICE_BUTTONS_DEFAULT = Object.freeze({input: false, chat: false});
@@ -331,6 +340,18 @@
     if (displayVoiceInput) displayVoiceInput.checked = state.voiceButtons.input === true;
     const displayVoiceChat = $('displayVoiceChat');
     if (displayVoiceChat) displayVoiceChat.checked = state.voiceButtons.chat === true;
+    const displayHomeLast = $('displayHomeLast');
+    if (displayHomeLast) displayHomeLast.checked = state.homeSections.showLast !== false;
+    const displayHomeActive = $('displayHomeActive');
+    if (displayHomeActive) displayHomeActive.checked = state.homeSections.showActive !== false;
+    const displayHomeActiveLimit = $('displayHomeActiveLimit');
+    if (displayHomeActiveLimit) {
+      const count = String(state.homeSections.activeCount);
+      if (displayHomeActiveLimit.value !== count) displayHomeActiveLimit.value = count;
+      const activeOff = state.homeSections.showActive === false;
+      displayHomeActiveLimit.disabled = activeOff;
+      displayHomeActiveLimit.closest('.cx-field')?.classList.toggle('is-disabled', activeOff);
+    }
   }
 
   let appliedDisplayZoom = 0;
@@ -526,6 +547,13 @@
       applyVoiceButtonsVisibility();
       changed = true;
     }
+    if (JSON.stringify(state.homeSections) !== JSON.stringify(HOME_SECTIONS_DEFAULT)) {
+      state.homeSections = {...HOME_SECTIONS_DEFAULT};
+      state.homeActiveExpanded = false;
+      saveHomeSectionsLocal();
+      refreshHomeSections();
+      changed = true;
+    }
     if (changed) {
       saveDisplayLocal();
       applyDisplayScale();
@@ -535,6 +563,7 @@
     queueSettingSync('zoom', state.zoom);
     queueSettingSync('conversationDensity', state.conversationDensity);
     queueSettingSync('voiceButtons', state.voiceButtons);
+    queueSettingSync('homeSections', state.homeSections);
   }
 
   let displaySettingsCloseTimer = null;
@@ -1255,6 +1284,9 @@
     zoom: ZOOM_DEFAULT,
     conversationDensity: DENSITY_DEFAULT,
     voiceButtons: loadVoiceButtons(),
+    homeSections: loadHomeSections(),
+    homeActiveExpanded: false,
+    homeQuickKey: '',
     voicePrefs: loadVoicePrefs(),
     voiceStatus: null,
     voiceStatusAt: 0,
@@ -3311,6 +3343,10 @@
   function applyPane() {
     const app = $('app');
     if (app) app.dataset.pane = state.pane;
+    if (state.pane !== 'home' && homeQuickTimer) {
+      clearTimeout(homeQuickTimer);
+      homeQuickTimer = null;
+    }
     updateCloseListButton();
     updateWorkspaceEntry();
     scheduleArmHomeGuard();
@@ -3683,6 +3719,7 @@
     const reopenDrawer = cameFromDetail && isMobileView() && state.detailOrigin === 'drawer';
     if (cameFromDetail) state.detailOrigin = '';
     if (state.pane === 'detail') rememberDetailScroll();
+    if (state.pane !== 'home') state.homeActiveExpanded = false;
     state.pane = 'home';
     if (sidebarDrawerOpen()) closeSidebarDrawer();
     applyPane();
@@ -4274,6 +4311,11 @@
         if (!raw) return undefined;
         return normalizeVoiceButtons(JSON.parse(raw));
       }
+      if (key === 'homeSections') {
+        const raw = localStorage.getItem(HOME_SECTIONS_STORAGE);
+        if (!raw) return undefined;
+        return normalizeHomeSections(JSON.parse(raw));
+      }
     } catch { return undefined; }
     return undefined;
   }
@@ -4294,6 +4336,11 @@
   }
 
   function applyRemoteSetting(key, value) {
+    if (key === 'homeSections') {
+      const changed = applyHomeSectionsRemote(value);
+      updateDisplayControls();
+      return changed;
+    }
     if (key === 'voiceButtons') {
       const changed = applyVoiceButtonsRemote(value);
       applyVoiceButtonsVisibility();
@@ -9226,6 +9273,231 @@
     return latestSessionWorkspace() || String(state.newSessionWorkspace || '').trim() || workspaceChoices()[0]?.workspace || '';
   }
 
+  // ---------- 首页快捷区块：上次会话 / 活跃会话 ----------
+  // 数据直接取自 overview（projects + active），不额外请求：
+  //  - 上次会话：全部主会话中 updatedAt 最新的一个（跨设备一致，不依赖本机记录）；
+  //  - 活跃会话：running 的会话一律计入，其余按最近 24 小时内更新计入；
+  //    与侧栏一致，运行中的排在前面，其余按更新时间倒序。
+  // 注：overview 每个项目只带前 5 条会话，同一项目运行中超过 5 个的极端场景下，
+  // 第 6 条之后刚结束的会话可能暂不进入活跃列表，属已知边界。
+  let homeQuickTimer = null;
+
+  function normalizeHomeSections(value) {
+    const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    const raw = source.activeCount;
+    const numeric = typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '') ? Number(raw) : NaN;
+    const activeCount = Number.isFinite(numeric)
+      ? Math.min(HOME_SECTIONS_COUNT_MAX, Math.max(HOME_SECTIONS_COUNT_MIN, Math.floor(numeric)))
+      : HOME_SECTIONS_DEFAULT.activeCount;
+    return {
+      showLast: source.showLast !== false,
+      showActive: source.showActive !== false,
+      activeCount
+    };
+  }
+
+  function loadHomeSections() {
+    try {
+      const raw = localStorage.getItem(HOME_SECTIONS_STORAGE);
+      if (raw) return normalizeHomeSections(JSON.parse(raw));
+    } catch { /* storage is optional */ }
+    return {...HOME_SECTIONS_DEFAULT};
+  }
+
+  function saveHomeSectionsLocal() {
+    try { localStorage.setItem(HOME_SECTIONS_STORAGE, JSON.stringify(state.homeSections)); } catch { /* optional */ }
+  }
+
+  function applyHomeSectionsRemote(value) {
+    const next = normalizeHomeSections(value);
+    const changed = next.showLast !== state.homeSections.showLast
+      || next.showActive !== state.homeSections.showActive
+      || next.activeCount !== state.homeSections.activeCount;
+    state.homeSections = next;
+    if (changed) {
+      state.homeActiveExpanded = false;
+      saveHomeSectionsLocal();
+      refreshHomeSections();
+    }
+    return changed;
+  }
+
+  function setHomeSectionSetting(kind, enabled, {sync = false} = {}) {
+    if (kind !== 'showLast' && kind !== 'showActive') return;
+    const next = {...state.homeSections, [kind]: enabled === true};
+    if (next.showLast === state.homeSections.showLast && next.showActive === state.homeSections.showActive) return;
+    state.homeSections = next;
+    state.homeActiveExpanded = false;
+    saveHomeSectionsLocal();
+    updateDisplayControls();
+    refreshHomeSections();
+    if (sync) queueSettingSync('homeSections', state.homeSections);
+    scheduleJump();
+  }
+
+  function setHomeActiveCount(value, {sync = false} = {}) {
+    const next = normalizeHomeSections({...state.homeSections, activeCount: value});
+    if (next.activeCount === state.homeSections.activeCount) {
+      updateDisplayControls();
+      return;
+    }
+    state.homeSections = next;
+    state.homeActiveExpanded = false;
+    saveHomeSectionsLocal();
+    updateDisplayControls();
+    refreshHomeSections();
+    if (sync) queueSettingSync('homeSections', state.homeSections);
+    scheduleJump();
+  }
+
+  function homeSessionCandidates(data) {
+    const map = new Map();
+    const consider = (session, projectName) => {
+      if (!session?.id) return;
+      const id = String(session.id);
+      const updatedAt = Number(session.updatedAt) || 0;
+      const name = String(session.projectName || projectName || '').trim();
+      const existing = map.get(id);
+      if (existing) {
+        if (!existing.projectName && name) existing.projectName = name;
+        if (session.running) existing.running = true;
+        if (updatedAt > existing.updatedAt) existing.updatedAt = updatedAt;
+        if (!existing.status && session.status) existing.status = String(session.status);
+        if (!existing.title && session.title) existing.title = String(session.title);
+        return;
+      }
+      map.set(id, {
+        id,
+        title: String(session.title || ''),
+        running: Boolean(session.running),
+        status: String(session.status || ''),
+        updatedAt,
+        projectName: name
+      });
+    };
+    for (const project of data?.projects || []) {
+      for (const session of project?.sessions || []) consider(session, project?.name);
+    }
+    for (const session of data?.active || []) consider(session, '');
+    return [...map.values()];
+  }
+
+  function homeLastSession(candidates) {
+    let best = null;
+    for (const session of candidates) {
+      if (!best || session.updatedAt > best.updatedAt
+        || (session.updatedAt === best.updatedAt && session.id < best.id)) best = session;
+    }
+    return best;
+  }
+
+  function homeActiveSessions(candidates, nowMs) {
+    return candidates
+      .filter((session) => session.running
+        || (session.updatedAt > 0 && nowMs - session.updatedAt <= HOME_ACTIVE_WINDOW_MS))
+      .sort((a, b) => Number(b.running) - Number(a.running)
+        || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+  }
+
+  function homeSessionCard(session, kind, nowMs) {
+    const button = el('button', 'cx-home-card');
+    button.type = 'button';
+    if (kind) button.dataset.kind = kind;
+    button.dataset.id = session.id;
+    const title = sessionDisplayName(session.id, session.title) || '（无标题）';
+    const top = el('span', 'cx-home-card-top');
+    const dot = el('span', 'cx-dot');
+    dot.dataset.state = sessionDotState(session);
+    top.append(dot, el('span', 'cx-home-card-title', title));
+    const meta = el('span', 'cx-home-card-meta', [
+      session.projectName,
+      statusLabel(session.status, session.running),
+      relativeText(Math.max(0, nowMs - session.updatedAt))
+    ].filter(Boolean).join(' · '));
+    const chevron = el('span', 'cx-home-card-chevron');
+    chevron.append(svgIcon('chevron'));
+    button.append(top, meta, chevron);
+    button.title = `${title}${session.projectName ? `\n${session.projectName}` : ''}`;
+    button.addEventListener('click', () => navigateTo(session.id));
+    return button;
+  }
+
+  function scheduleHomeQuickRefresh() {
+    if (homeQuickTimer) clearTimeout(homeQuickTimer);
+    homeQuickTimer = null;
+    if (state.pane !== 'home') return;
+    const quick = $('homeQuick');
+    if (!quick || quick.hidden) return;
+    homeQuickTimer = setTimeout(() => {
+      homeQuickTimer = null;
+      if (state.pane !== 'home') return;
+      if (document.hidden) { scheduleHomeQuickRefresh(); return; }
+      renderHomeSections(state.data);
+    }, HOME_QUICK_REFRESH_MS);
+  }
+
+  function refreshHomeSections() {
+    if (state.pane !== 'home') return;
+    if (state.data) renderHomeSections(state.data);
+  }
+
+  function renderHomeSections(data = state.data) {
+    const quick = $('homeQuick');
+    if (!quick) return;
+    if (state.pane !== 'home') return;
+    const settings = normalizeHomeSections(state.homeSections);
+    const nowMs = Date.now() + state.clockOffset;
+    const candidates = homeSessionCandidates(data);
+    const last = settings.showLast ? homeLastSession(candidates) : null;
+    const active = settings.showActive ? homeActiveSessions(candidates, nowMs) : [];
+    const visible = state.homeActiveExpanded ? active : active.slice(0, settings.activeCount);
+    const display = (session) => sessionDisplayName(session.id, session.title) || '（无标题）';
+    const timeText = (session) => relativeText(Math.max(0, nowMs - session.updatedAt));
+    const key = JSON.stringify({
+      settings,
+      expanded: state.homeActiveExpanded,
+      last: last ? [last.id, display(last), last.projectName, last.status, last.running, last.updatedAt, timeText(last)] : null,
+      active: active.map((session) => [session.id, display(session), session.projectName, session.status, session.running, session.updatedAt, timeText(session)]),
+      visible: visible.length
+    });
+    if (key === state.homeQuickKey) {
+      scheduleHomeQuickRefresh();
+      return;
+    }
+    state.homeQuickKey = key;
+
+    const lastBlock = $('homeLastBlock');
+    const lastList = $('homeLastList');
+    if (lastBlock && lastList) {
+      lastBlock.hidden = !last;
+      lastList.textContent = '';
+      if (last) lastList.append(homeSessionCard(last, 'last', nowMs));
+    }
+
+    const activeBlock = $('homeActiveBlock');
+    const activeList = $('homeActiveList');
+    const more = $('homeActiveMore');
+    const count = $('homeActiveCount');
+    if (activeBlock && activeList) {
+      activeBlock.hidden = !active.length;
+      activeList.textContent = '';
+      for (const session of visible) activeList.append(homeSessionCard(session, 'active', nowMs));
+      if (count) count.textContent = active.length ? String(active.length) : '';
+    }
+    if (more) {
+      const hasMore = active.length > settings.activeCount;
+      more.hidden = !hasMore;
+      more.setAttribute('aria-expanded', state.homeActiveExpanded ? 'true' : 'false');
+      more.textContent = '';
+      if (hasMore) {
+        const remaining = Math.max(0, active.length - visible.length);
+        more.append(el('span', '', state.homeActiveExpanded ? '收起' : `展开更多（其余 ${remaining} 个）`), svgIcon('chevronDown'));
+      }
+    }
+    quick.hidden = !last && !active.length;
+    scheduleHomeQuickRefresh();
+  }
+
   function setDraftComposerLoading() {
     state.composerOptions = null;
     populateComposerModes(FALLBACK_MODES);
@@ -12640,6 +12912,7 @@ ${session.projectName}` : ''}`;
   }
 
   function renderSessions(data) {
+    renderHomeSections(data);
     const projects = data.projects || [];
     $('sessionCount').textContent = projects.length ? String(projects.length) : '';
     $('sessionEmpty').hidden = projects.length > 0 || !data.exists;
@@ -20556,6 +20829,9 @@ ${session.projectName}` : ''}`;
   const PULL_OLDER_PX = 56;
   const PULL_RELOAD_PX = 200;
   const PULL_LIST_REFRESH_PX = 80;
+  // 首页/列表页整页刷新：轻滑即触发（与左侧栏会话列表刷新阈值一致），
+  // 不再沿用详情页 200px 的重拉阈值，避免为了刷新页面需要长距离拖动。
+  const PULL_PAGE_REFRESH_PX = 80;
   const pullUi = {active: false, mode: '', startX: 0, startY: 0, olderTriggered: false, reloadArmed: false};
 
   function pullOlderAvailable() {
@@ -20604,7 +20880,8 @@ ${session.projectName}` : ''}`;
     }
     if (state.pane === 'detail') return scrollView().top() <= 0 ? 'detail' : '';
     // 首页/列表页（抽屉未开）：全局下拉刷新整页；刷新会话列表只在左侧栏抽屉里下拉。
-    if (state.pane === 'home' || state.pane === 'list') return 'page';
+    // 首页现在带有可滚动的会话快捷列表：页面不在顶部时下滑只是正常回滚，不能误触发整页重载。
+    if (state.pane === 'home' || state.pane === 'list') return scrollView().top() <= 0 ? 'page' : '';
     return '';
   }
 
@@ -20655,8 +20932,8 @@ ${session.projectName}` : ''}`;
         return;
       }
       if (pullUi.mode === 'page') {
-        // 首页/列表页全局下拉：刷新整页（重载页面），不刷新会话列表。
-        if (dy >= PULL_RELOAD_PX) {
+        // 首页/列表页全局下拉：轻滑即可刷新整页（重载页面），不刷新会话列表。
+        if (dy >= PULL_PAGE_REFRESH_PX) {
           pullUi.reloadArmed = true;
           showPullHint('松开刷新页面', 'reload');
         } else {
@@ -20991,6 +21268,14 @@ ${session.projectName}` : ''}`;
     });
     $('displayVoiceInput')?.addEventListener('change', (event) => setVoiceButtonSetting('input', event.target?.checked === true, {sync: true}));
     $('displayVoiceChat')?.addEventListener('change', (event) => setVoiceButtonSetting('chat', event.target?.checked === true, {sync: true}));
+    $('displayHomeLast')?.addEventListener('change', (event) => setHomeSectionSetting('showLast', event.target?.checked === true, {sync: true}));
+    $('displayHomeActive')?.addEventListener('change', (event) => setHomeSectionSetting('showActive', event.target?.checked === true, {sync: true}));
+    $('displayHomeActiveLimit')?.addEventListener('change', (event) => setHomeActiveCount(event.target?.value, {sync: true}));
+    $('homeActiveMore')?.addEventListener('click', () => {
+      state.homeActiveExpanded = !state.homeActiveExpanded;
+      renderHomeSections(state.data);
+      scheduleJump();
+    });
     $('composerVoiceInput')?.addEventListener('click', () => { void toggleVoiceInput(); });
     $('composerVoiceChat')?.addEventListener('click', () => { void toggleVoiceChat(); });
     $('voiceCallStop')?.addEventListener('click', () => stopVoiceCall());
