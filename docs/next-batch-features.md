@@ -1007,6 +1007,43 @@ Markdown 代码块（```` ``` ````）：
 - 与 `zoom` 的关系：zoom 是整体缩放，代码字号在 zoom 之上再乘一层；
 - 移动端 media 覆盖字号（11.5px）需改成 `calc(11.5px * var(--cx-code-scale, 1))`，避免被覆盖失效。
 
+## 补充记录（2026-12-31）：会话列表提示待授权 / 待提问
+
+> 来源：用户追加需求，**只记录、暂不开发**。
+
+### 需求
+
+会话列表（远程控制页左侧 / 移动端会话列表，必要时含首页「活跃会话」卡片）中，某个会话存在待用户处理的交互时要有明显提示：
+
+- 工具授权（`exec_approval`，含子代理冒泡到父会话）——如盾牌 / 橙色标记「待授权」；
+- 提问（`ask_question`）——如问号 / 蓝色标记「待提问」；
+- 多类并存时显示主提示 + 数量（如「待授权 1 · 待提问 1」或数字徽标）；处理完 / 撤回应自动消失；
+- 与设备级提示区分：App 设备列表已有「N 个等待输入」（通知 feed `pending` 的不同会话数），本需求是**会话列表逐会话**显示提示。
+
+### 现状（代码事实）
+
+- 会话行渲染：`control/execution-ui.js` `renderSessionRow(session, selectedMain, nowMs, entry)`（约 12290 行）：`.cx-session` 内有状态圆点 `sessionDotState(session)`（只区分 `running/completed/failed/cancelled`）、标题、`meta`（`statusLabel · relativeText`）与操作按钮（钉住 / 复制 / 删除）；**没有待授权 / 待提问提示**。
+- 行数据来源：`overviewSnapshot().data.projects[*].sessions`（字段 `id/title/running/status/activeRunId/runId/updatedAt`，`control/execution.js` `loadMainProjects`），不含交互态；`renderSessions(data)`（约 12914 行）的 `signature` 只包含 `id/title/displayName/running/status/updatedAt`，新增提示需把待处理标记纳入 signature，否则状态变化不会重绘。
+- 前端已有实时交互数据仅限当前会话：`state.caches.conversations` 的 `live.interactions` 由 `/api/execution/live` 只针对**当前选中会话**轮询（`loadLive`，`buildViewData` 取 `entry.live`）；非当前会话没有现成 live 数据，不能直接依赖 `entry.live` 画所有行。
+- 服务端现成数据源：桥接 **0.3.83+** 的 `GET /api/execution/notifications` 已返回 `pending[]`（`interactionId/kind=exec_approval|ask_question/conversationId/conversationTitle/...`，来自 `overviewSnapshot().active` + `interactionsWatchFor`，含子代理冒泡并归并父会话）；App 通知引擎与设备「等待输入」计数已用该 feed。Web 页面可复用（鉴权同 `/api/execution/*`），或由服务端在 overview/state 的 session 上增加字段（实施时定）。
+- 其它会话列表入口：`renderActiveSessions(data, selectedMain)`（约 11386 行，顶部活跃会话）与首页 `renderHomeSections(data)`（约 9444 行）使用同一套 session 数据，可按需复用提示。
+
+### 拟定方案（未开工）
+
+1. **数据**
+   - 方案 A（推荐，服务端改动最小）：服务端暴露只读轻量接口或复用通知 feed 的数据——前端轮询 `GET /api/execution/notifications?since=…` 的 `pending[]`（或另加 `GET /api/execution/interactions/pending` 只返回 `{conversationId, kind, count}`，避免 feed 的游标 / 窗口参数与 12 小时回看开销），构建 `pendingByConversation = Map<conversationId, {approval, question}>`；行渲染按会话 ID 查询。
+   - 方案 B：`overviewSnapshot()` / state 的 session 附带 `pendingApproval` / `pendingQuestion`（来自 `interactionsWatchFor`）——前端零额外请求，但 `overviewSnapshot` 有 memo / etag 缓存，需要把交互态纳入签名与失效逻辑，改动面更大。
+   - 注意：`pending[]` 仅覆盖运行中的主会话（与通知 feed 同源）；若存在「已停下但仍有待处理交互」的会话，需确认是否扩大统计范围。
+2. **UI**：`renderSessionRow` 在标题旁 / 状态点旁加徽标（图标 + 短文字或数字，如 `待授权` 橙色 / `待提问` 蓝色），同步更新 `meta` 与 `aria-label`；`renderSessions`、`renderActiveSessions`、`renderHomeSections` 的渲染签名纳入待处理标记；交互处理后下一次轮询自动消失（现有 `renderAskDock` / `renderApprovalDock` 只负责当前会话，不重复实现）。
+3. **更新频率**：复用现有轮询节奏（5–8 秒），与通知 feed 一致，避免对每个会话单独请求 `/live`。
+
+### 待定 / 风险
+
+- 提示是否同时覆盖首页「活跃会话」卡片与项目组折叠摘要计数；
+- 是否把「待处理」会话置顶（建议暂不改变用户排序）；
+- App 端设备列表已有「N 个等待输入」；App 目前无原生会话列表（由 WebView 页面承载），跟随 Web 方案即可；
+- 方案 A / B 取舍（额外轻量请求 vs 扩 overview 字段与 etag）。
+
 ## 搁置 / 不做清单
 
 - 任务事件通知（Web Push / 邮件等通道）：验证后已回滚，暂缓（`docs/task-notification-design.md`）
