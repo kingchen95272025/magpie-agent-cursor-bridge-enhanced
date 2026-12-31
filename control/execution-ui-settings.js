@@ -15,8 +15,18 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'
 ]);
+// 快捷短语 / 提示词模板：{id, name, text, pinned}，最多 50 条；置顶最多 5 条
+// （置顶的在输入框上方显示为快捷按钮）。单条正文最多 2000 字符。
+export const EXECUTION_UI_PROMPT_TEMPLATE_LIMIT = 50;
+export const EXECUTION_UI_PROMPT_PIN_LIMIT = 5;
+const PROMPT_TEMPLATE_NAME_MAX = 40;
+const PROMPT_TEMPLATE_TEXT_MAX = 2000;
+// 收藏消息（跨会话收藏夹）：{conversationId, stepId, kind, snippet, title, createdAt}，
+// 按 conversationId + stepId 去重，最多 200 条；摘录最多 200 字符。
+export const EXECUTION_UI_FAVORITE_LIMIT = 200;
+const FAVORITE_SNIPPET_MAX = 200;
 // 首页快捷区块：上次会话 / 活跃会话（运行中 + 24 小时内更新）各自可开关，
 // 活跃会话默认展示 3 个，可配置 1–10 个，超出部分由「更多」展开。
 export const EXECUTION_UI_HOME_ACTIVE_COUNT_RANGE = Object.freeze({min: 1, max: 10, fallback: 3});
@@ -232,6 +242,60 @@ export function normalizeExecutionUiHomeSections(raw) {
   };
 }
 
+// 快捷短语 / 提示词模板：缺省或非数组按空表；无名称时用正文首行兜底，
+// 重复 id 去重，置顶超出上限的按未置顶处理。
+export function normalizeExecutionUiPromptTemplates(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  let pinnedCount = 0;
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    if (out.length >= EXECUTION_UI_PROMPT_TEMPLATE_LIMIT) break;
+    const id = cleanText(String(item.id ?? ''), 64);
+    const text = typeof item.text === 'string' ? item.text.trim().slice(0, PROMPT_TEMPLATE_TEXT_MAX) : '';
+    if (!id || !text || seen.has(id)) continue;
+    seen.add(id);
+    let name = cleanText(String(item.name ?? '').replace(/\s+/g, ' '), PROMPT_TEMPLATE_NAME_MAX);
+    if (!name) name = text.split('\n')[0].replace(/\s+/g, ' ').trim().slice(0, PROMPT_TEMPLATE_NAME_MAX);
+    let pinned = item.pinned === true;
+    if (pinned && pinnedCount >= EXECUTION_UI_PROMPT_PIN_LIMIT) pinned = false;
+    if (pinned) pinnedCount += 1;
+    out.push({id, name, text, pinned});
+  }
+  return out;
+}
+
+// 收藏消息：kind 仅 user / round（只收藏消息文本，不收藏工具输出）；
+// 缺 snippet 的条目丢弃（由前端传摘录）。
+export function normalizeExecutionUiFavorites(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    if (out.length >= EXECUTION_UI_FAVORITE_LIMIT) break;
+    const conversationId = cleanText(String(item.conversationId ?? ''), 160);
+    const stepId = cleanText(String(item.stepId ?? ''), 200);
+    const kind = item.kind === 'user' ? 'user' : (item.kind === 'round' ? 'round' : '');
+    const snippet = cleanText(item.snippet, FAVORITE_SNIPPET_MAX);
+    if (!conversationId || !stepId || !kind || !snippet) continue;
+    const key = `${conversationId}\u0000${stepId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const createdAt = Number(item.createdAt);
+    out.push({
+      conversationId,
+      stepId,
+      kind,
+      snippet,
+      title: cleanText(String(item.title ?? '').replace(/\s+/g, ' '), 100),
+      createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.floor(createdAt) : 0
+    });
+  }
+  return out;
+}
+
 // Validate + normalize one setting value. Throws an Error with statusCode 400
 // for unknown keys or malformed payloads; callers (migrate) may skip invalid
 // entries instead.
@@ -279,6 +343,10 @@ export function sanitizeExecutionUiSetting(key, value) {
       return normalizeExecutionUiVoiceButtons(value);
     case 'homeSections':
       return normalizeExecutionUiHomeSections(value);
+    case 'promptTemplates':
+      return normalizeExecutionUiPromptTemplates(value);
+    case 'favorites':
+      return normalizeExecutionUiFavorites(value);
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }

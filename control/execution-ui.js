@@ -54,7 +54,7 @@
   const DENSITY_DEFAULT = 'balanced';
   const DENSITY_MODES = ['compact', 'balanced', 'detailed'];
   const SIZE_STEP = 5;
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'];
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'];
   // 首页快捷区块（上次会话 / 活跃会话）显示开关与活跃会话数量；默认显示两个区块、
   // 活跃会话展示 3 个，可配置 1–10 个，超出部分点「更多」展开。
   const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';
@@ -64,6 +64,19 @@
   // 活跃会话口径：正在运行，或最近 24 小时内更新过。
   const HOME_ACTIVE_WINDOW_MS = 24 * 60 * 60 * 1000;
   const HOME_QUICK_REFRESH_MS = 30000;
+  // 快捷短语 / 提示词模板：{id, name, text, pinned}；归一规则与
+  // control/execution-ui-settings.js 保持一致（最多 50 条、置顶最多 5 条、
+  // 单条正文 2000 字符、名称 40 字符）。
+  const PROMPT_TEMPLATES_STORAGE = 'cx-prompt-templates-v1';
+  const PROMPT_TEMPLATE_LIMIT = 50;
+  const PROMPT_TEMPLATE_PIN_LIMIT = 5;
+  const PROMPT_TEMPLATE_NAME_MAX = 40;
+  const PROMPT_TEMPLATE_TEXT_MAX = 2000;
+  // 收藏消息（跨会话收藏夹）：{conversationId, stepId, kind, snippet, title, createdAt}，
+  // 按会话 + 步骤去重、最多 200 条、摘录 200 字符。
+  const FAVORITES_STORAGE = 'cx-favorites-v1';
+  const FAVORITE_LIMIT = 200;
+  const FAVORITE_SNIPPET_MAX = 200;
   // 语音按钮（麦克风 Voice Input / 波形 Voice Chat）显示开关：各自独立、默认都不显示。
   const VOICE_BUTTONS_STORAGE = 'cx-voice-buttons-v1';
   const VOICE_BUTTONS_DEFAULT = Object.freeze({input: false, chat: false});
@@ -577,6 +590,8 @@
     displaySettingsClosing = false;
     modal.classList.remove('cx-modal-closing');
     updateDisplayControls();
+    renderTemplateManager();
+    renderFavoritesModal();
     modal.hidden = false;
     void modal.offsetWidth;
     trackOverlayOpen('displaySettingsModal', closeDisplaySettings);
@@ -733,6 +748,14 @@
       add('circle', {cx: '8', cy: '8', r: '5.2'});
       add('path', {d: 'M6.2 6.3a1.9 1.9 0 1 1 2.7 1.7c-.6.3-.9.8-.9 1.4'});
       add('circle', {cx: '8', cy: '11.4', r: '.5', fill: 'currentColor', stroke: 'none'});
+    } else if (name === 'shield') {
+      add('path', {d: 'M8 2c1.5.8 3 .9 4.5 1v3.6c0 3-1.8 5.3-4.5 6.6C5.3 11.9 3.5 9.6 3.5 6.6V3c1.5-.1 3-.2 4.5-1z'});
+      add('path', {d: 'M8 5.6v2.7'});
+      add('circle', {cx: '8', cy: '10.2', r: '.5', fill: 'currentColor', stroke: 'none'});
+    } else if (name === 'quote') {
+      add('path', {d: 'M5.4 4.6c-1.2.9-1.9 2.1-1.9 3.7v3.1h3V8.5H5c0-1 .5-1.8 1.4-2.4zM11.4 4.6c-1.2.9-1.9 2.1-1.9 3.7v3.1h3V8.5H11c0-1 .5-1.8 1.4-2.4z', fill: 'currentColor', stroke: 'none'});
+    } else if (name === 'star') {
+      add('path', {d: 'M8 2.3l1.8 3.5 3.9.6-2.8 2.7.7 3.9L8 11.2 4.4 13l.7-3.9L2.3 6.4l3.9-.6z'});
     } else if (name === 'chevron') {
       add('path', {d: 'M6 3.5L10.5 8 6 12.5'});
     } else if (name === 'chevronDown') {
@@ -772,10 +795,11 @@
       add('rect', {x: '2.2', y: '3', width: '11.6', height: '8', rx: '1.5'});
       add('path', {d: 'M5.5 13.5h5M8 11v2.5'});
     } else if (name === 'devicesBack') {
-      // 返回设备列表：左箭头 + 屏幕（分开留白，矮底座，与 16px 其他图标笔画密度一致）
-      add('path', {d: 'M5.2 4.5 2 8l3.2 3.5M2.3 8h4.1'});
-      add('rect', {x: '8', y: '4', width: '6.2', height: '5.4', rx: '1.5'});
-      add('path', {d: 'M11.1 9.4v2M9.3 11.4h3.6'});
+      // 返回设备列表：大号返回箭头（24 网格、粗笔画，清晰醒目）
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('stroke-width', '2.2');
+      add('path', {d: 'M19.6 12H4.8'});
+      add('path', {d: 'M11.8 4.6 4.4 12l7.4 7.4'});
     } else if (name === 'wrench') {
       add('path', {d: 'M10.4 2.4a3.1 3.1 0 0 0-3.9 3.9L2.9 9.9a1.5 1.5 0 0 0 2.1 2.1l3.6-3.6a3.1 3.1 0 0 0 3.9-3.9L10.7 6.3 9.7 5.3z'});
     } else if (name === 'folder') {
@@ -1292,6 +1316,14 @@
     homeSections: loadHomeSections(),
     homeActiveExpanded: false,
     homeQuickKey: '',
+    promptTemplates: loadPromptTemplates(),
+    favorites: loadFavorites(),
+    // 消息引用回复：{stepId, kind, text}（截断 ~300 字）；发送成功 / 取消 / 切换会话时清空
+    composerQuote: null,
+    // 会话列表「待授权 / 待提问」提示（GET api/execution/interactions/pending）：
+    // {[conversationId]: {approval, question}}，按会话 id 查询，轮询更新。
+    pendingInteractions: {},
+    pendingInteractionsSig: '',
     voicePrefs: loadVoicePrefs(),
     voiceStatus: null,
     voiceStatusAt: 0,
@@ -1831,6 +1863,9 @@
   const OVERVIEW_VISIBLE_IDLE_MS = 6000;
   const OVERVIEW_HIDDEN_MS = 20000;
   const LIVE_VISIBLE_MS = 1000;
+  // 会话列表待处理提示：与通知 feed 同一节奏（5 秒档），后台降低频率。
+  const PENDING_VISIBLE_MS = 4000;
+  const PENDING_HIDDEN_MS = 15000;
   const LOOP_BACKOFF_MS = [2000, 5000, 15000];
   const CONVERSATION_CACHE_MAX = 6;
 
@@ -1838,7 +1873,8 @@
     paused: false,
     overview: {timer: null, loading: false, queued: false, failures: 0},
     live: {timer: null, loading: false, queued: false, failures: 0},
-    trace: {timer: null, loading: false, queued: false, failures: 0, controller: null, inflightId: '', counter: 0, active: 0}
+    trace: {timer: null, loading: false, queued: false, failures: 0, controller: null, inflightId: '', counter: 0, active: 0},
+    pending: {timer: null, loading: false, queued: false, failures: 0}
   };
   let tokenPromise = null;
   let restoredOpenKeys = null;
@@ -2152,7 +2188,7 @@
   function pauseAllLoops() {
     polling.paused = true;
     stopStream({status: 'idle', resetFailures: true});
-    for (const kind of ['overview', 'live', 'trace']) {
+    for (const kind of ['overview', 'live', 'trace', 'pending']) {
       const loop = polling[kind];
       clearTimeout(loop.timer);
       loop.timer = null;
@@ -2174,6 +2210,7 @@
     syncStreamTarget({resetFailures: true});
     loadOverview();
     loadLive();
+    loadPendingInteractions();
     const id = state.conversation || state.activeConversationId;
     if (id) loadTrace(id);
   }
@@ -2196,6 +2233,110 @@
     if (polling.paused || state.awaitingAccess) return;
     const delay = backoffDelay(polling.overview.failures) || overviewIntervalMs();
     polling.overview.timer = setTimeout(() => { polling.overview.timer = null; loadOverview(); }, delay);
+  }
+
+  function schedulePendingInteractions() {
+    clearTimeout(polling.pending.timer);
+    polling.pending.timer = null;
+    if (polling.paused || state.awaitingAccess) return;
+    const delay = backoffDelay(polling.pending.failures) || (document.hidden ? PENDING_HIDDEN_MS : PENDING_VISIBLE_MS);
+    polling.pending.timer = setTimeout(() => { polling.pending.timer = null; loadPendingInteractions(); }, delay);
+  }
+
+  // 会话列表「待授权 / 待提问」提示的数据源：轻量接口按会话返回
+  // {conversationId, approval, question}；有变化即可触发列表重渲染（签名已纳入）。
+  async function loadPendingInteractions() {
+    if (polling.paused || state.awaitingAccess) return;
+    const loop = polling.pending;
+    if (loop.loading) { loop.queued = true; return; }
+    clearTimeout(loop.timer);
+    loop.timer = null;
+    loop.loading = true;
+    try {
+      const response = await apiFetch('api/execution/interactions/pending', {headers: authHeaders()});
+      let data = null;
+      try { data = await response.json(); } catch { /* handled below */ }
+      if (!response.ok || !data || data.ok === false) {
+        const error = new Error(data?.error || `HTTP ${response.status}`);
+        error.status = response.status;
+        error.stale = response.status === 403;
+        throw error;
+      }
+      applyEnvelope(data);
+      loop.failures = 0;
+      const next = {};
+      for (const item of Array.isArray(data.pending) ? data.pending : []) {
+        const id = String(item?.conversationId || '').trim();
+        if (!id) continue;
+        const approval = Math.max(0, Math.floor(Number(item?.approval) || 0));
+        const question = Math.max(0, Math.floor(Number(item?.question) || 0));
+        if (!approval && !question) continue;
+        next[id] = {approval, question};
+      }
+      const signature = JSON.stringify(next);
+      if (signature !== state.pendingInteractionsSig) {
+        state.pendingInteractionsSig = signature;
+        state.pendingInteractions = next;
+        if (state.data) renderSessions(state.data);
+      }
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+      if (state.awaitingAccess) return;
+      loop.failures = (loop.failures || 0) + 1;
+      recordLoopError(error);
+    } finally {
+      loop.loading = false;
+      if (loop.queued) {
+        loop.queued = false;
+        if (!polling.paused && !state.awaitingAccess) setTimeout(() => loadPendingInteractions(), 0);
+      } else {
+        schedulePendingInteractions();
+      }
+    }
+  }
+
+  function pendingCountsFor(conversationId) {
+    const entry = state.pendingInteractions?.[String(conversationId || '')];
+    if (!entry) return null;
+    const approval = Number(entry.approval) || 0;
+    const question = Number(entry.question) || 0;
+    if (!approval && !question) return null;
+    return {approval, question};
+  }
+
+  function pendingSignature(conversationId) {
+    const counts = pendingCountsFor(conversationId);
+    return counts ? `${counts.approval}:${counts.question}` : '';
+  }
+
+  function pendingBadgeNodes(conversationId) {
+    const counts = pendingCountsFor(conversationId);
+    if (!counts) return [];
+    const nodes = [];
+    if (counts.approval > 0) {
+      const chip = el('span', 'cx-pending-chip');
+      chip.dataset.kind = 'approval';
+      chip.title = `等待工具授权 ${counts.approval} 项`;
+      chip.append(svgIcon('shield'), el('span', '', `待授权 ${counts.approval}`));
+      nodes.push(chip);
+    }
+    if (counts.question > 0) {
+      const chip = el('span', 'cx-pending-chip');
+      chip.dataset.kind = 'question';
+      chip.title = `等待回答 ${counts.question} 项`;
+      chip.append(svgIcon('question'), el('span', '', `待提问 ${counts.question}`));
+      nodes.push(chip);
+    }
+    return nodes;
+  }
+
+  function pendingFlagsRow(conversationId, className = '') {
+    const badges = pendingBadgeNodes(conversationId);
+    if (!badges.length) return null;
+    const row = el('span', `cx-pending-flags${className ? ` ${className}` : ''}`);
+    row.dataset.pending = '1';
+    row.append(...badges);
+    return row;
   }
 
   function scheduleLive() {
@@ -3244,6 +3385,7 @@
       if (follow) follow.checked = false;
       if (sidebarDrawerOpen()) closeSidebarDrawer();
     }
+    if (previous !== id && state.composerQuote) clearComposerQuote({silent: true});
     state.conversation = id;
     if (!keepListPane) state.pane = 'detail';
     if (enteringDetail && !keepListPane) state.detailOrigin = enteredFromDrawer ? 'drawer' : '';
@@ -3354,6 +3496,7 @@
     }
     updateCloseListButton();
     updateWorkspaceEntry();
+    updateSummaryEntry();
     scheduleArmHomeGuard();
   }
 
@@ -4105,6 +4248,14 @@
     if (displaySettingsClose && !displaySettingsClose.firstChild) displaySettingsClose.append(svgIcon('close'));
     const sessionHistoryOpen = $('sessionHistoryOpen');
     if (sessionHistoryOpen && !sessionHistoryOpen.firstChild) sessionHistoryOpen.append(svgIcon('clock'));
+    const sessionSummaryOpen = $('sessionSummaryOpen');
+    if (sessionSummaryOpen && !sessionSummaryOpen.firstChild) sessionSummaryOpen.append(svgIcon('file'));
+    const sessionSummaryClose = $('sessionSummaryClose');
+    if (sessionSummaryClose && !sessionSummaryClose.firstChild) sessionSummaryClose.append(svgIcon('close'));
+    const promptTemplatesClose = $('promptTemplatesClose');
+    if (promptTemplatesClose && !promptTemplatesClose.firstChild) promptTemplatesClose.append(svgIcon('close'));
+    const favoritesClose = $('favoritesClose');
+    if (favoritesClose && !favoritesClose.firstChild) favoritesClose.append(svgIcon('close'));
     const sessionHistoryBack = $('sessionHistoryBack');
     if (sessionHistoryBack && !sessionHistoryBack.firstChild) sessionHistoryBack.append(svgIcon('back'));
     const sessionHistoryRefresh = $('sessionHistoryRefresh');
@@ -4323,6 +4474,18 @@
         if (!raw) return undefined;
         return normalizeHomeSections(JSON.parse(raw));
       }
+      if (key === 'promptTemplates') {
+        const raw = localStorage.getItem(PROMPT_TEMPLATES_STORAGE);
+        if (!raw) return undefined;
+        const list = normalizePromptTemplates(JSON.parse(raw));
+        return list.length ? list : undefined;
+      }
+      if (key === 'favorites') {
+        const raw = localStorage.getItem(FAVORITES_STORAGE);
+        if (!raw) return undefined;
+        const list = normalizeFavorites(JSON.parse(raw));
+        return list.length ? list : undefined;
+      }
     } catch { return undefined; }
     return undefined;
   }
@@ -4343,6 +4506,12 @@
   }
 
   function applyRemoteSetting(key, value) {
+    if (key === 'promptTemplates') {
+      return applyPromptTemplatesRemote(value);
+    }
+    if (key === 'favorites') {
+      return applyFavoritesRemote(value);
+    }
     if (key === 'homeSections') {
       const changed = applyHomeSectionsRemote(value);
       updateDisplayControls();
@@ -4955,6 +5124,7 @@
     const allowMode = !kindFilter || kindFilter === 'mode';
     const allowCommands = !kindFilter || kindFilter === 'command';
     const allowSkills = !kindFilter || kindFilter === 'skill';
+    const allowTemplates = !kindFilter || kindFilter === 'template';
     const groups = [];
     if (includeModes && allowMode) {
       const modes = (options?.modes?.length ? options.modes : FALLBACK_MODES)
@@ -4988,6 +5158,20 @@
         }))
       });
     }
+    const templates = allowTemplates
+      ? (state.promptTemplates || []).filter((template) => matches(template.name, template.text))
+      : [];
+    if (templates.length) {
+      groups.push({
+        title: '快捷短语',
+        items: templates.slice(0, 30).map((template) => ({
+          kind: 'template', name: template.id, text: template.text,
+          display: template.name || '快捷短语',
+          desc: template.text.replace(/\s+/g, ' ').slice(0, 60),
+          tag: template.pinned ? '置顶' : '快捷短语'
+        }))
+      });
+    }
     return groups;
   }
 
@@ -5005,7 +5189,8 @@
         const options = await optionsFor();
         const groups = slashEntriesFromOptions(options, query, includeModes, kindFilter);
         const emptyText = kindFilter === 'skill' ? '当前会话没有可用技能'
-          : kindFilter === 'command' ? '当前会话没有可用命令' : '';
+          : kindFilter === 'command' ? '当前会话没有可用命令'
+          : kindFilter === 'template' ? '还没有快捷短语，可在设置里添加' : '';
         return {groups, emptyText};
       },
       onPick: (entry, token, api) => {
@@ -5017,6 +5202,16 @@
           input.setSelectionRange(before.length, before.length);
           api.close();
           onMode?.(entry.mode);
+          input.dispatchEvent(new Event('input', {bubbles: true}));
+          input.focus();
+          return;
+        }
+        if (entry.kind === 'template') {
+          const insert = String(entry.text || '');
+          input.value = before + insert + after;
+          const pos = before.length + insert.length;
+          input.setSelectionRange(pos, pos);
+          api.close();
           input.dispatchEvent(new Event('input', {bubbles: true}));
           input.focus();
           return;
@@ -8642,6 +8837,8 @@
       closeAttachSheet();
       closeUsagePop();
       renderAttachments();
+      renderComposerQuote();
+      renderQuickPhrases();
       // composer 隐藏后同步把 --cx-composer-h 归零，避免底部留白沿用旧高度
       syncComposerOffset();
       applyVoiceButtonsVisibility();
@@ -8653,6 +8850,8 @@
     applyVoiceButtonsVisibility();
     updateComposerWorkspace(context);
     renderAttachments();
+    renderComposerQuote();
+    renderQuickPhrases();
     updateComposerPrimaryAction();
     updateFullscreenAction();
     promptOptimizeRefresh();
@@ -8722,7 +8921,7 @@
           mode: state.composerMode,
           modelId: model.id,
           parameters,
-          text,
+          text: composeQuotedText(state.composerQuote, text),
           ...names
         };
         if (pendingAttachments.length) body.attachments = pendingAttachments.map((item) => item.id);
@@ -8734,6 +8933,7 @@
         saveNewSessionPrefs();
         saveConversationMode(result.conversationId, state.composerMode);
         input.value = '';
+        if (state.composerQuote) { state.composerQuote = null; renderComposerQuote(); }
         promptOptimizeState.composer.undo = null;
         promptOptimizeState.fullscreen.undo = null;
         if (fromFullscreen) {
@@ -8769,7 +8969,7 @@
       const parameters = model ? buildModelParameters(model, parameterValues) : [];
       const body = {
         conversation: conversationId,
-        text,
+        text: composeQuotedText(state.composerQuote, text),
         workspace: context.workspace,
         mode: state.composerMode,
         ...names
@@ -8783,6 +8983,7 @@
       saveConversationMode(conversationId, state.composerMode);
       rememberComposerChoice();
       input.value = '';
+      if (state.composerQuote) { state.composerQuote = null; renderComposerQuote(); }
       promptOptimizeState.composer.undo = null;
       promptOptimizeState.fullscreen.undo = null;
       clearAttachments(conversationId);
@@ -9357,6 +9558,660 @@
     scheduleJump();
   }
 
+  // ---------- 快捷短语 / 提示词模板（ui settings promptTemplates，跨端同步） ----------
+  function normalizePromptTemplates(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    const seen = new Set();
+    let pinnedCount = 0;
+    for (const item of value) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      if (out.length >= PROMPT_TEMPLATE_LIMIT) break;
+      const id = String(item.id ?? '').trim().slice(0, 64);
+      const text = typeof item.text === 'string' ? item.text.trim().slice(0, PROMPT_TEMPLATE_TEXT_MAX) : '';
+      if (!id || !text || seen.has(id)) continue;
+      seen.add(id);
+      let name = String(item.name ?? '').replace(/\s+/g, ' ').trim().slice(0, PROMPT_TEMPLATE_NAME_MAX);
+      if (!name) name = text.split('\n')[0].replace(/\s+/g, ' ').trim().slice(0, PROMPT_TEMPLATE_NAME_MAX);
+      let pinned = item.pinned === true;
+      if (pinned && pinnedCount >= PROMPT_TEMPLATE_PIN_LIMIT) pinned = false;
+      if (pinned) pinnedCount += 1;
+      out.push({id, name, text, pinned});
+    }
+    return out;
+  }
+
+  function loadPromptTemplates() {
+    try {
+      const raw = localStorage.getItem(PROMPT_TEMPLATES_STORAGE);
+      if (raw) return normalizePromptTemplates(JSON.parse(raw));
+    } catch { /* storage is optional */ }
+    return [];
+  }
+
+  function savePromptTemplatesLocal() {
+    try { localStorage.setItem(PROMPT_TEMPLATES_STORAGE, JSON.stringify(state.promptTemplates)); } catch { /* optional */ }
+  }
+
+  function applyPromptTemplatesRemote(value) {
+    const next = normalizePromptTemplates(value);
+    if (JSON.stringify(next) === JSON.stringify(state.promptTemplates)) return false;
+    state.promptTemplates = next;
+    savePromptTemplatesLocal();
+    renderQuickPhrases();
+    renderTemplateManager();
+    return true;
+  }
+
+  function savePromptTemplates(next, {sync = true} = {}) {
+    const normalized = normalizePromptTemplates(next);
+    const before = JSON.stringify(state.promptTemplates);
+    state.promptTemplates = normalized;
+    savePromptTemplatesLocal();
+    if (JSON.stringify(normalized) !== before && sync) queueSettingSync('promptTemplates', state.promptTemplates);
+    renderQuickPhrases();
+    renderTemplateManager();
+    return normalized;
+  }
+
+  // 输入框上方的置顶快捷短语 chip：点击把模板正文插入当前输入框（保留可编辑）。
+  function renderQuickPhrases() {
+    const box = $('composerQuickPhrases');
+    if (!box) return;
+    const pinned = state.promptTemplates.filter((item) => item.pinned);
+    box.hidden = !pinned.length;
+    box.textContent = '';
+    for (const item of pinned) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'cx-quick-chip';
+      chip.dataset.id = item.id;
+      chip.title = item.text.replace(/\s+/g, ' ').slice(0, 120);
+      chip.append(svgIcon('sparkle'), el('span', 'cx-quick-chip-name', item.name));
+      chip.addEventListener('click', () => {
+        const target = insertComposerText(item.text);
+        if (target) {
+          const overlay = $('composerFullscreen');
+          if (!overlay || overlay.hidden) {
+            try { target.focus(); } catch { /* ignore */ }
+          }
+        }
+      });
+      box.append(chip);
+    }
+  }
+
+  let templateEditorId = '';
+  const TEMPLATE_EDITOR_NEW = '__new__';
+
+  function promptTemplatePinnedOthers(id) {
+    return state.promptTemplates.filter((item) => item.pinned && item.id !== id).length;
+  }
+
+  function openPromptTemplatesModal() {
+    const modal = $('promptTemplatesModal');
+    if (!modal) return;
+    closeTemplateEditor();
+    renderTemplateManager();
+    modal.hidden = false;
+    void modal.offsetWidth;
+    trackOverlayOpen('promptTemplatesModal', closePromptTemplatesModal);
+  }
+
+  function closePromptTemplatesModal() {
+    const modal = $('promptTemplatesModal');
+    if (!modal || modal.hidden) {
+      trackOverlayClosed('promptTemplatesModal');
+      return;
+    }
+    closeTemplateEditor();
+    modal.hidden = true;
+    trackOverlayClosed('promptTemplatesModal');
+  }
+
+  function closeTemplateEditor() {
+    templateEditorId = '';
+    const box = $('promptTemplateEditor');
+    if (box) box.hidden = true;
+  }
+
+  function openTemplateEditor(id = '') {
+    const item = id ? state.promptTemplates.find((entry) => entry.id === id) || null : null;
+    templateEditorId = item ? item.id : TEMPLATE_EDITOR_NEW;
+    const box = $('promptTemplateEditor');
+    if (!box) return;
+    box.hidden = false;
+    const title = $('promptTemplateEditorTitle');
+    if (title) title.textContent = item ? '编辑快捷短语' : '新建快捷短语';
+    const nameInput = $('promptTemplateName');
+    if (nameInput) nameInput.value = item?.name || '';
+    const textInput = $('promptTemplateText');
+    if (textInput) textInput.value = item?.text || '';
+    const pinned = $('promptTemplatePinned');
+    if (pinned) pinned.checked = Boolean(item?.pinned);
+    const error = $('promptTemplateError');
+    if (error) { error.hidden = true; error.textContent = ''; }
+    const save = $('promptTemplateSave');
+    if (save) save.textContent = item ? '保存修改' : '添加快捷短语';
+    setTimeout(() => {
+      try { (textInput?.value ? nameInput : textInput)?.focus(); } catch { /* ignore */ }
+    }, 20);
+  }
+
+  function saveTemplateEditor() {
+    const nameInput = $('promptTemplateName');
+    const textInput = $('promptTemplateText');
+    const pinnedInput = $('promptTemplatePinned');
+    const error = $('promptTemplateError');
+    const showError = (message) => {
+      if (error) { error.hidden = false; error.textContent = message; }
+    };
+    const text = String(textInput?.value || '').trim().slice(0, PROMPT_TEMPLATE_TEXT_MAX);
+    if (!text) { showError('请输入快捷短语内容'); textInput?.focus(); return; }
+    const name = String(nameInput?.value || '').replace(/\s+/g, ' ').trim().slice(0, PROMPT_TEMPLATE_NAME_MAX)
+      || text.split('\n')[0].replace(/\s+/g, ' ').trim().slice(0, PROMPT_TEMPLATE_NAME_MAX);
+    if (!name) { showError('请输入名称'); return; }
+    const pinned = pinnedInput?.checked === true;
+    const editing = templateEditorId && templateEditorId !== TEMPLATE_EDITOR_NEW ? templateEditorId : '';
+    if (!editing && state.promptTemplates.length >= PROMPT_TEMPLATE_LIMIT) {
+      showError(`最多保存 ${PROMPT_TEMPLATE_LIMIT} 条快捷短语`);
+      return;
+    }
+    if (pinned && promptTemplatePinnedOthers(editing) >= PROMPT_TEMPLATE_PIN_LIMIT) {
+      showError(`最多置顶 ${PROMPT_TEMPLATE_PIN_LIMIT} 条快捷短语`);
+      return;
+    }
+    const id = editing || `tpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const entry = {id, name, text, pinned};
+    const next = editing
+      ? state.promptTemplates.map((item) => (item.id === editing ? entry : item))
+      : [...state.promptTemplates, entry];
+    savePromptTemplates(next);
+    closeTemplateEditor();
+    showCenterTip(editing ? '快捷短语已更新' : '快捷短语已添加', 'info');
+  }
+
+  function deletePromptTemplate(item) {
+    if (!item) return;
+    openConfirmDialog({
+      title: '删除快捷短语',
+      message: `确定删除「${item.name}」吗？`,
+      confirmLabel: '删除',
+      onConfirm: () => {
+        savePromptTemplates(state.promptTemplates.filter((entry) => entry.id !== item.id));
+        showCenterTip('已删除快捷短语', 'info');
+      }
+    });
+  }
+
+  function togglePromptTemplatePin(id) {
+    const item = state.promptTemplates.find((entry) => entry.id === id);
+    if (!item) return;
+    if (!item.pinned && promptTemplatePinnedOthers(id) >= PROMPT_TEMPLATE_PIN_LIMIT) {
+      showCenterTip(`最多置顶 ${PROMPT_TEMPLATE_PIN_LIMIT} 条快捷短语`, 'error');
+      return;
+    }
+    savePromptTemplates(state.promptTemplates.map((entry) => (entry.id === id ? {...entry, pinned: !entry.pinned} : entry)));
+  }
+
+  function movePromptTemplate(id, delta) {
+    const list = state.promptTemplates.slice();
+    const index = list.findIndex((entry) => entry.id === id);
+    const target = index + delta;
+    if (index < 0 || target < 0 || target >= list.length) return;
+    [list[index], list[target]] = [list[target], list[index]];
+    savePromptTemplates(list);
+  }
+
+  function renderTemplateManager() {
+    const link = $('displayPromptTemplates');
+    if (link) {
+      const label = link.querySelector('span');
+      const count = state.promptTemplates.length;
+      if (label) label.textContent = count ? `管理快捷短语（${count}）` : '管理快捷短语';
+    }
+    const list = $('promptTemplatesList');
+    if (!list) return;
+    list.textContent = '';
+    if (!state.promptTemplates.length) {
+      list.append(el('p', 'cx-template-empty', '还没有快捷短语。点「新建」添加常用话术，之后在输入框输入 / 或点 + →「快捷短语」即可一键插入；置顶的模板会显示在输入框上方。'));
+      return;
+    }
+    for (const item of state.promptTemplates) {
+      const row = el('div', 'cx-template-row');
+      row.dataset.id = item.id;
+      const main = document.createElement('button');
+      main.type = 'button';
+      main.className = 'cx-template-main';
+      main.title = '点击编辑';
+      main.append(el('strong', 'cx-template-name', item.name));
+      main.append(el('span', 'cx-template-text', item.text.replace(/\s+/g, ' ').slice(0, 80)));
+      main.addEventListener('click', () => openTemplateEditor(item.id));
+      const tools = el('div', 'cx-template-tools');
+      const pin = document.createElement('button');
+      pin.type = 'button';
+      pin.className = 'cx-template-tool';
+      pin.dataset.active = item.pinned ? '1' : '0';
+      pin.textContent = item.pinned ? '已置顶' : '置顶';
+      pin.title = item.pinned ? '取消置顶' : `置顶（最多 ${PROMPT_TEMPLATE_PIN_LIMIT} 条）`;
+      pin.addEventListener('click', () => togglePromptTemplatePin(item.id));
+      const up = document.createElement('button');
+      up.type = 'button';
+      up.className = 'cx-template-tool';
+      up.textContent = '↑';
+      up.title = '上移';
+      up.disabled = state.promptTemplates[0]?.id === item.id;
+      up.addEventListener('click', () => movePromptTemplate(item.id, -1));
+      const down = document.createElement('button');
+      down.type = 'button';
+      down.className = 'cx-template-tool';
+      down.textContent = '↓';
+      down.title = '下移';
+      down.disabled = state.promptTemplates[state.promptTemplates.length - 1]?.id === item.id;
+      down.addEventListener('click', () => movePromptTemplate(item.id, 1));
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'cx-template-tool cx-template-del';
+      del.textContent = '删除';
+      del.title = '删除快捷短语';
+      del.addEventListener('click', () => deletePromptTemplate(item));
+      tools.append(pin, up, down, del);
+      row.append(main, tools);
+      list.append(row);
+    }
+  }
+
+  // ---------- 收藏消息（ui settings favorites，跨会话收藏夹） ----------
+  function normalizeFavorites(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of value) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      if (out.length >= FAVORITE_LIMIT) break;
+      const conversationId = String(item.conversationId ?? '').trim().slice(0, 160);
+      const stepId = String(item.stepId ?? '').trim().slice(0, 200);
+      const kind = item.kind === 'user' ? 'user' : (item.kind === 'round' ? 'round' : '');
+      const snippet = String(item.snippet ?? '').replace(/\s+/g, ' ').trim().slice(0, FAVORITE_SNIPPET_MAX);
+      if (!conversationId || !stepId || !kind || !snippet) continue;
+      const key = `${conversationId}\u0000${stepId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const createdAt = Number(item.createdAt);
+      out.push({
+        conversationId,
+        stepId,
+        kind,
+        snippet,
+        title: String(item.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 100),
+        createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.floor(createdAt) : 0
+      });
+    }
+    return out;
+  }
+
+  function loadFavorites() {
+    try {
+      const raw = localStorage.getItem(FAVORITES_STORAGE);
+      if (raw) return normalizeFavorites(JSON.parse(raw));
+    } catch { /* storage is optional */ }
+    return [];
+  }
+
+  function saveFavoritesLocal() {
+    try { localStorage.setItem(FAVORITES_STORAGE, JSON.stringify(state.favorites)); } catch { /* optional */ }
+  }
+
+  function applyFavoritesRemote(value) {
+    const next = normalizeFavorites(value);
+    if (JSON.stringify(next) === JSON.stringify(state.favorites)) return false;
+    state.favorites = next;
+    saveFavoritesLocal();
+    renderFavoritesModal();
+    return true;
+  }
+
+  function saveFavorites(next, {sync = true} = {}) {
+    const normalized = normalizeFavorites(next);
+    const before = JSON.stringify(state.favorites);
+    state.favorites = normalized;
+    saveFavoritesLocal();
+    if (JSON.stringify(normalized) !== before && sync) queueSettingSync('favorites', state.favorites);
+    renderFavoritesModal();
+    return normalized;
+  }
+
+  function findFavoriteMessage(conversationId, stepId) {
+    return state.favorites.find((item) => item.conversationId === conversationId && item.stepId === stepId) || null;
+  }
+
+  function sessionTitleForFavorite(conversationId) {
+    const id = String(conversationId || '').trim();
+    if (!id) return '';
+    let fallback = '';
+    const consider = (session) => {
+      if (fallback || !session || session.id !== id) return;
+      fallback = String(session.title || '');
+    };
+    const data = state.data || state.caches?.overview?.data || null;
+    for (const project of data?.projects || []) {
+      for (const session of project?.sessions || []) consider(session);
+    }
+    for (const session of data?.active || []) consider(session);
+    if (!fallback && state.projectExtra && typeof state.projectExtra.values === 'function') {
+      for (const extras of state.projectExtra.values()) {
+        for (const session of extras?.sessions || []) consider(session);
+      }
+    }
+    if (!fallback && state.data?.trace?.conversation) {
+      const trace = state.data.trace;
+      if (String(trace.conversation.id || '') === id) fallback = String(trace.conversation.title || '');
+    }
+    return (sessionDisplayName(id, fallback) || fallback || '').slice(0, 100);
+  }
+
+  function toggleFavoriteMessage(step, conversationId) {
+    if (!step || !conversationId) return false;
+    const stepId = stepNodeKey(step);
+    const existing = findFavoriteMessage(conversationId, stepId);
+    if (existing) {
+      saveFavorites(state.favorites.filter((item) => !(item.conversationId === conversationId && item.stepId === stepId)));
+      showCenterTip('已取消收藏', 'info');
+      return false;
+    }
+    const snippet = messageStepText(step).replace(/\s+/g, ' ').trim().slice(0, FAVORITE_SNIPPET_MAX);
+    if (!snippet) {
+      showCenterTip('这条消息没有可收藏的文本', 'error');
+      return false;
+    }
+    if (state.favorites.length >= FAVORITE_LIMIT) {
+      showCenterTip(`收藏夹最多保存 ${FAVORITE_LIMIT} 条`, 'error');
+      return false;
+    }
+    const entry = {
+      conversationId: String(conversationId),
+      stepId,
+      kind: step.kind === 'user' ? 'user' : 'round',
+      snippet,
+      title: sessionTitleForFavorite(conversationId),
+      createdAt: Date.now()
+    };
+    saveFavorites([entry, ...state.favorites]);
+    showCenterTip('已收藏', 'info');
+    return true;
+  }
+
+  function openFavoritesModal() {
+    const modal = $('favoritesModal');
+    if (!modal) return;
+    renderFavoritesModal();
+    modal.hidden = false;
+    void modal.offsetWidth;
+    trackOverlayOpen('favoritesModal', closeFavoritesModal);
+  }
+
+  function closeFavoritesModal() {
+    const modal = $('favoritesModal');
+    if (!modal || modal.hidden) {
+      trackOverlayClosed('favoritesModal');
+      return;
+    }
+    modal.hidden = true;
+    trackOverlayClosed('favoritesModal');
+  }
+
+  function scrollToFavoriteStep(conversationId, stepId) {
+    let tries = 0;
+    const attempt = () => {
+      tries += 1;
+      if (state.conversation !== conversationId) return;
+      const safe = String(stepId || '').replace(/["\\]/g, '\\$&');
+      const node = document.querySelector(`#timeline [data-step-key="${safe}"]`);
+      if (node) {
+        try { node.scrollIntoView({block: 'center', behavior: 'smooth'}); } catch { /* ignore */ }
+        node.classList.add('cx-step-flash');
+        setTimeout(() => node.classList.remove('cx-step-flash'), 1600);
+        return;
+      }
+      if (tries < 8) setTimeout(attempt, 350);
+    };
+    setTimeout(attempt, 350);
+  }
+
+  function renderFavoritesModal() {
+    const link = $('displayFavorites');
+    if (link) {
+      const label = link.querySelector('span');
+      const count = state.favorites.length;
+      if (label) label.textContent = count ? `查看收藏夹（${count}）` : '查看收藏夹';
+    }
+    const list = $('favoritesList');
+    if (!list) return;
+    const subtitle = $('favoritesSubtitle');
+    if (subtitle) subtitle.textContent = state.favorites.length ? `共 ${state.favorites.length} 条` : '';
+    list.textContent = '';
+    if (!state.favorites.length) {
+      list.append(el('p', 'cx-template-empty', '还没有收藏的消息。长按任意消息（用户或助手）选择「收藏消息」，之后可在这里跨会话查看并跳回原会话。'));
+      return;
+    }
+    for (const item of state.favorites) {
+      const row = el('div', 'cx-favorite-row');
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'cx-favorite-main';
+      open.title = '打开原会话';
+      const head = el('span', 'cx-favorite-head');
+      const title = sessionTitleForFavorite(item.conversationId) || item.title || item.conversationId;
+      head.append(el('strong', 'cx-favorite-title', title));
+      if (item.kind === 'user') head.append(el('span', 'cx-favorite-kind', '我'));
+      const snippet = el('span', 'cx-favorite-snippet', item.snippet);
+      const meta = el('span', 'cx-favorite-meta', item.createdAt ? clockText(item.createdAt) : '');
+      open.append(head, snippet, meta);
+      open.addEventListener('click', () => {
+        closeFavoritesModal();
+        navigateTo(item.conversationId);
+        scrollToFavoriteStep(item.conversationId, item.stepId);
+      });
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'cx-favorite-del';
+      del.title = '取消收藏';
+      del.setAttribute('aria-label', '取消收藏');
+      del.append(svgIcon('trash'));
+      del.addEventListener('click', () => {
+        saveFavorites(state.favorites.filter((entry) => !(entry.conversationId === item.conversationId && entry.stepId === item.stepId)));
+        showCenterTip('已取消收藏', 'info');
+      });
+      row.append(open, del);
+      list.append(row);
+    }
+  }
+
+  // ---------- 消息引用回复（纯前端文本引用：发送时拼 > 引用块） ----------
+  const QUOTE_TEXT_MAX = 300;
+
+  function setComposerQuote(step) {
+    const text = messageStepText(step).replace(/\r\n/g, '\n').trim();
+    if (!text) return false;
+    state.composerQuote = {
+      stepId: stepNodeKey(step),
+      kind: step.kind === 'user' ? 'user' : 'round',
+      text: text.length > QUOTE_TEXT_MAX ? `${text.slice(0, QUOTE_TEXT_MAX)}…` : text
+    };
+    renderComposerQuote();
+    return true;
+  }
+
+  function clearComposerQuote({silent = false} = {}) {
+    if (!state.composerQuote) return;
+    state.composerQuote = null;
+    renderComposerQuote();
+    if (!silent) showCenterTip('已取消引用', 'info');
+  }
+
+  function composeQuotedText(quote, text) {
+    const body = String(text || '');
+    if (!quote?.text) return body;
+    const block = String(quote.text).split('\n').map((line) => `> ${line}`).join('\n');
+    return body.trim() ? `${block}\n\n${body}` : block;
+  }
+
+  function renderComposerQuote() {
+    const quote = state.composerQuote;
+    for (const [barId, textId] of [['composerQuote', 'composerQuoteText'], ['composerFullscreenQuote', 'composerFullscreenQuoteText']]) {
+      const bar = $(barId);
+      if (!bar) continue;
+      bar.hidden = !quote;
+      if (!quote) continue;
+      bar.dataset.kind = quote.kind || '';
+      const textNode = $(textId);
+      if (textNode) textNode.textContent = quote.text.replace(/\s+/g, ' ').slice(0, 120);
+    }
+  }
+
+  // ---------- 会话总结 / 交接（POST api/execution/sessions/summary） ----------
+  const summaryUi = {conversationId: '', summary: '', loading: false, error: '', controller: null};
+
+  function workspaceForConversation(conversationId) {
+    const id = String(conversationId || '').trim();
+    if (!id) return '';
+    try {
+      const context = composerContext();
+      if (context && !context.draft && context.conversationId === id && context.workspace) return String(context.workspace);
+    } catch { /* ignore */ }
+    const data = state.data || state.caches?.overview?.data || null;
+    for (const project of data?.projects || []) {
+      if ((project.sessions || []).some((session) => session?.id === id)) return String(project.path || '');
+    }
+    return '';
+  }
+
+  function renderSessionSummaryModal() {
+    const status = $('sessionSummaryStatus');
+    const content = $('sessionSummaryContent');
+    const copyBtn = $('sessionSummaryCopy');
+    const continueBtn = $('sessionSummaryContinue');
+    const regen = $('sessionSummaryRegenerate');
+    if (status) {
+      const showStatus = summaryUi.loading || Boolean(summaryUi.error);
+      status.hidden = !showStatus;
+      status.dataset.kind = summaryUi.error ? 'error' : 'loading';
+      status.textContent = summaryUi.error || (summaryUi.loading ? '正在总结当前会话，请稍候…' : '');
+    }
+    if (content) {
+      content.textContent = '';
+      if (summaryUi.summary) content.append(renderMarkdown(summaryUi.summary));
+    }
+    if (copyBtn) copyBtn.disabled = !summaryUi.summary;
+    if (continueBtn) continueBtn.disabled = !summaryUi.summary;
+    if (regen) regen.disabled = summaryUi.loading;
+  }
+
+  async function runSessionSummary() {
+    const conversationId = summaryUi.conversationId;
+    if (!conversationId) return;
+    if (summaryUi.controller) {
+      try { summaryUi.controller.abort(); } catch { /* ignore */ }
+    }
+    const controller = new AbortController();
+    summaryUi.controller = controller;
+    summaryUi.loading = true;
+    summaryUi.error = '';
+    summaryUi.summary = '';
+    renderSessionSummaryModal();
+    try {
+      const response = await apiFetch('api/execution/sessions/summary', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({conversation: conversationId}),
+        signal: controller.signal
+      });
+      let data = null;
+      try { data = await response.json(); } catch { /* handled below */ }
+      if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
+      if (summaryUi.controller !== controller) return;
+      summaryUi.summary = String(data.summary || '');
+      summaryUi.loading = false;
+      renderSessionSummaryModal();
+    } catch (error) {
+      if (error?.name === 'AbortError') return;
+      if (summaryUi.controller !== controller) return;
+      summaryUi.loading = false;
+      summaryUi.error = String(error?.message || error);
+      renderSessionSummaryModal();
+    }
+  }
+
+  function closeSessionSummary() {
+    const modal = $('sessionSummaryModal');
+    if (summaryUi.controller) {
+      try { summaryUi.controller.abort(); } catch { /* ignore */ }
+      summaryUi.controller = null;
+    }
+    summaryUi.loading = false;
+    if (!modal || modal.hidden) {
+      trackOverlayClosed('sessionSummaryModal');
+      return;
+    }
+    modal.hidden = true;
+    trackOverlayClosed('sessionSummaryModal');
+  }
+
+  function openSessionSummary() {
+    const conversationId = currentTraceConversationId();
+    if (!conversationId) {
+      showCenterTip('请先打开一个会话', 'error');
+      return;
+    }
+    const modal = $('sessionSummaryModal');
+    if (!modal) return;
+    summaryUi.conversationId = conversationId;
+    summaryUi.summary = '';
+    summaryUi.error = '';
+    renderSessionSummaryModal();
+    modal.hidden = false;
+    void modal.offsetWidth;
+    trackOverlayOpen('sessionSummaryModal', closeSessionSummary);
+    void runSessionSummary();
+  }
+
+  async function copySessionSummary() {
+    if (!summaryUi.summary) return;
+    const ok = await copyTextToClipboard(summaryUi.summary);
+    showCenterTip(ok ? '已复制总结' : '复制失败，请重试', ok ? 'info' : 'error');
+  }
+
+  async function continueFromSummary() {
+    const summary = summaryUi.summary;
+    if (!summary) return;
+    const workspace = workspaceForConversation(summaryUi.conversationId);
+    if (!workspace) {
+      showCenterTip('未找到会话工作区，无法新建会话', 'error');
+      return;
+    }
+    const button = $('sessionSummaryContinue');
+    if (button) button.disabled = true;
+    try {
+      const text = `接手之前会话，以下是之前会话的总结：\n\n${summary}\n\n请基于以上内容继续未完成的工作。`;
+      const result = await apiJson('api/execution/sessions/new', {method: 'POST', body: {workspace, mode: 'agent', text}});
+      closeSessionSummary();
+      showCenterTip('已创建新会话', 'info');
+      if (result?.ready === false) openPendingConversation(result.conversationId);
+      else navigateTo(result.conversationId);
+      refreshNow({overview: true, live: true, trace: true});
+    } catch (error) {
+      showCenterTip(String(error?.message || error), 'error');
+      if (button) button.disabled = false;
+    }
+  }
+
+  function updateSummaryEntry() {
+    const button = $('sessionSummaryOpen');
+    if (!button) return;
+    const visible = state.pane === 'detail' && Boolean(state.conversation || state.activeConversationId);
+    button.hidden = !visible;
+  }
+
   function homeSessionCandidates(data) {
     const map = new Map();
     const consider = (session, projectName) => {
@@ -9423,7 +10278,9 @@
     ].filter(Boolean).join(' · '));
     const chevron = el('span', 'cx-home-card-chevron');
     chevron.append(svgIcon('chevron'));
-    button.append(top, meta, chevron);
+    const pendingFlags = pendingFlagsRow(session.id, 'cx-home-card-flags');
+    if (pendingFlags) button.append(top, meta, pendingFlags, chevron);
+    else button.append(top, meta, chevron);
     button.title = `${title}${session.projectName ? `\n${session.projectName}` : ''}`;
     button.addEventListener('click', () => navigateTo(session.id));
     return button;
@@ -9463,8 +10320,8 @@
     const key = JSON.stringify({
       settings,
       expanded: state.homeActiveExpanded,
-      last: last ? [last.id, display(last), last.projectName, last.status, last.running, last.updatedAt, timeText(last)] : null,
-      active: active.map((session) => [session.id, display(session), session.projectName, session.status, session.running, session.updatedAt, timeText(session)]),
+      last: last ? [last.id, display(last), last.projectName, last.status, last.running, last.updatedAt, timeText(last), pendingSignature(last.id)] : null,
+      active: active.map((session) => [session.id, display(session), session.projectName, session.status, session.running, session.updatedAt, timeText(session), pendingSignature(session.id)]),
       visible: visible.length
     });
     if (key === state.homeQuickKey) {
@@ -10045,6 +10902,7 @@
       state.approving = '';
       refreshApprovalSurfaces();
       refreshNow({live: true, trace: true});
+      loadPendingInteractions();
     }
   }
 
@@ -10675,6 +11533,7 @@
       nodes.submit.textContent = '已提交';
       if (meta) meta.textContent = '已提交';
       refreshNow({live: true, trace: true});
+      loadPendingInteractions();
     } catch (error) {
       draft.error = String(error?.message || error);
       nodes.errorNode.hidden = false;
@@ -11401,7 +12260,7 @@
     const key = JSON.stringify({
       selectedMain,
       q: state.sessionSearch || '',
-      active: active.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.updatedAt, session.projectName, session.status])
+      active: active.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.updatedAt, session.projectName, session.status, pendingSignature(session.id)])
     });
     if (key === state.activeKey) return;
     state.activeKey = key;
@@ -11425,6 +12284,8 @@
       meta.dataset.label = `${session.projectName ? `${session.projectName} · ` : ''}运行中`;
       meta.textContent = `${meta.dataset.label} · ${relativeText(Math.max(0, nowMs - (session.updatedAt || 0)))}`;
       item.append(top, meta);
+      const pendingFlags = pendingFlagsRow(session.id, 'cx-active-flags');
+      if (pendingFlags) item.append(pendingFlags);
       item.title = `${displayTitle}${session.projectName ? `
 ${session.projectName}` : ''}`;
       item.addEventListener('click', () => {
@@ -12315,6 +13176,8 @@ ${session.projectName}` : ''}`;
     meta.dataset.label = statusLabel(session.status, session.running);
     meta.textContent = `${meta.dataset.label} · ${relativeText(Math.max(0, nowMs - (session.updatedAt || 0)))}`;
     main.append(top, meta);
+    const pendingFlags = pendingFlagsRow(session.id, 'cx-session-flags');
+    if (pendingFlags) main.append(pendingFlags);
     main.addEventListener('click', (event) => {
       if (Date.now() < swipeUi.suppressClickUntil) {
         event.preventDefault();
@@ -12958,7 +13821,7 @@ ${session.projectName}` : ''}`;
         path: entry.project.path,
         total: entry.total,
         running: entry.project.running,
-        sessions: entry.sessions.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.running, session.status, session.updatedAt]),
+        sessions: entry.sessions.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.running, session.status, session.updatedAt, pendingSignature(session.id)]),
         loading: Boolean(entry.extras?.loading),
         error: entry.extras?.error || ''
       }))
@@ -13076,6 +13939,7 @@ ${session.projectName}` : ''}`;
 
   function renderCrumb(data) {
     updateWorkspaceEntry();
+    updateSummaryEntry();
     const crumb = $('crumb');
     const badge = $('crumbMode');
     const switchMain = $('switchMain');
@@ -15033,6 +15897,7 @@ ${session.projectName}` : ''}`;
     const busy = Boolean(state.composerSending);
     const isUser = step.kind === 'user';
     const text = messageStepText(step);
+    const conversationId = messageSheetConversationId || currentTraceConversationId();
     const actions = [];
     if (text) {
       actions.push({
@@ -15043,6 +15908,34 @@ ${session.projectName}` : ''}`;
         run: async () => {
           closeMessageSheet();
           await copyMessageText(text);
+        }
+      });
+      actions.push({
+        icon: 'quote',
+        label: '引用回复',
+        note: state.composerQuote?.stepId === stepNodeKey(step) ? '取消当前引用' : '在输入框上方引用这条消息的内容',
+        disabled: false,
+        run: () => {
+          closeMessageSheet();
+          if (state.composerQuote?.stepId === stepNodeKey(step)) {
+            clearComposerQuote();
+            return;
+          }
+          if (!setComposerQuote(step)) return;
+          const input = activeComposerInputTarget();
+          try { input?.focus(); } catch { /* ignore */ }
+          showCenterTip('已引用，输入回复内容后发送', 'info');
+        }
+      });
+      const favorited = Boolean(conversationId && findFavoriteMessage(conversationId, stepNodeKey(step)));
+      actions.push({
+        icon: 'star',
+        label: favorited ? '取消收藏' : '收藏消息',
+        note: favorited ? '已收藏，可跨会话查看' : '在收藏夹跨会话查看',
+        disabled: !conversationId,
+        run: () => {
+          closeMessageSheet();
+          toggleFavoriteMessage(step, conversationId);
         }
       });
     }
@@ -21113,6 +22006,7 @@ ${session.projectName}` : ''}`;
           syncStreamTarget({resetFailures: true});
         }
         refreshNow({overview: true, live: true, trace: true});
+        loadPendingInteractions();
         // 后台期间页面被挂起，滚动可能没跟上内容增长；回前台恢复跟随
         followLatestIfSticky();
       } else {
@@ -21120,6 +22014,7 @@ ${session.projectName}` : ''}`;
         polling.live.timer = null;
         if (state.stream.enabled) stopStream({status: 'idle', resetFailures: true});
         if (!polling.overview.loading) scheduleOverview();
+        if (!polling.pending.loading) schedulePendingInteractions();
       }
     });
     addEventListener('pagehide', () => {
@@ -21237,7 +22132,44 @@ ${session.projectName}` : ''}`;
       closeDisplaySettings({immediate: true});
       openVoiceRecords();
     });
+    $('displayPromptTemplates')?.addEventListener('click', () => {
+      closeDisplaySettings({immediate: true});
+      openPromptTemplatesModal();
+    });
+    $('displayFavorites')?.addEventListener('click', () => {
+      closeDisplaySettings({immediate: true});
+      openFavoritesModal();
+    });
+    $('promptTemplatesBackdrop')?.addEventListener('click', closePromptTemplatesModal);
+    $('promptTemplatesClose')?.addEventListener('click', closePromptTemplatesModal);
+    $('promptTemplatesDone')?.addEventListener('click', closePromptTemplatesModal);
+    $('promptTemplateAdd')?.addEventListener('click', () => openTemplateEditor(''));
+    $('promptTemplateCancel')?.addEventListener('click', closeTemplateEditor);
+    $('promptTemplateSave')?.addEventListener('click', saveTemplateEditor);
+    $('promptTemplatesModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closePromptTemplatesModal();
+    });
+    $('favoritesBackdrop')?.addEventListener('click', closeFavoritesModal);
+    $('favoritesClose')?.addEventListener('click', closeFavoritesModal);
+    $('favoritesDone')?.addEventListener('click', closeFavoritesModal);
+    $('favoritesModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeFavoritesModal();
+    });
+    $('composerQuoteClear')?.addEventListener('click', () => clearComposerQuote());
+    $('composerFullscreenQuoteClear')?.addEventListener('click', () => clearComposerQuote());
     setupDisplayTips();
+    $('sessionSummaryOpen')?.addEventListener('click', openSessionSummary);
+    $('sessionSummaryBackdrop')?.addEventListener('click', closeSessionSummary);
+    $('sessionSummaryClose')?.addEventListener('click', closeSessionSummary);
+    $('sessionSummaryCopy')?.addEventListener('click', () => { void copySessionSummary(); });
+    $('sessionSummaryContinue')?.addEventListener('click', () => { void continueFromSummary(); });
+    $('sessionSummaryRegenerate')?.addEventListener('click', () => { void runSessionSummary(); });
+    $('sessionSummaryModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeSessionSummary();
+    });
     $('sessionHistoryOpen')?.addEventListener('click', openSessionHistory);
     $('sessionHistoryBack')?.addEventListener('click', handleSessionHistoryBack);
     $('sessionHistoryRefresh')?.addEventListener('click', refreshSessionHistory);
@@ -21741,6 +22673,8 @@ ${session.projectName}` : ''}`;
           openSlashPicker('skill');
         } else if (action === 'command') {
           openSlashPicker('command');
+        } else if (action === 'template') {
+          openSlashPicker('template');
         }
       });
     }

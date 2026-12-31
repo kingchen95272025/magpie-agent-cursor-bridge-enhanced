@@ -12,7 +12,7 @@ import platform from '../lib/platform.js';
 import {GIT_STATUS_CACHE_MS} from '../control/execution-git.js';
 import {version as appVersion} from '../version.js';
 import {createExecutionServer, executionAllowedHosts, readWorkspacePreview, listWorkspaceEntries} from '../control/execution-server.js';
-import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE, normalizeExecutionUiHomeSections, sanitizeExecutionUiSetting} from '../control/execution-ui-settings.js';
+import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE, normalizeExecutionUiFavorites, normalizeExecutionUiHomeSections, normalizeExecutionUiPromptTemplates, sanitizeExecutionUiSetting} from '../control/execution-ui-settings.js';
 import {AGENT_MODES} from '../control/agent-host.js';
 import {createControlServer, executionOpenUrl} from '../control/server.js';
 import {normalize as normalizeBridgeSettings} from '../lib/bridge-settings.js';
@@ -1707,6 +1707,76 @@ test('execution UI settings normalize home sections', (t) => {
   const adopted = fresh.migrate({homeSections: {showLast: true, showActive: false, activeCount: 2}});
   assert.deepEqual(adopted.adopted, ['homeSections']);
   assert.deepEqual(adopted.settings.homeSections, {showLast: true, showActive: false, activeCount: 2});
+});
+
+test('execution UI settings normalize prompt templates and favorites', (t) => {
+  assert.deepEqual(normalizeExecutionUiPromptTemplates(undefined), []);
+  assert.deepEqual(normalizeExecutionUiPromptTemplates('nope'), []);
+  const templates = normalizeExecutionUiPromptTemplates([
+    {id: 'a', name: '跑测试', text: '请运行测试', pinned: true},
+    {id: 'a', name: '重复 id', text: '重复条目丢弃', pinned: true},
+    {id: 'b', name: '', text: '看状态\n第二行作为名称兜底', pinned: false},
+    {id: 'c', text: '   ', pinned: true},
+    {id: 'd', name: 'x'.repeat(60), text: '内容'.repeat(2000), pinned: true},
+    {id: '', name: '缺 id', text: '丢弃', pinned: false}
+  ]);
+  assert.equal(templates.length, 3);
+  assert.deepEqual(templates[0], {id: 'a', name: '跑测试', text: '请运行测试', pinned: true});
+  assert.equal(templates[1].id, 'b');
+  assert.equal(templates[1].name, '看状态');
+  assert.equal(templates[1].pinned, false);
+  assert.equal(templates[2].name.length, 40);
+  assert.equal(templates[2].text.length, 2000);
+  // At most five templates stay pinned; the rest are kept unpinned.
+  const manyPinned = Array.from({length: 8}, (_, i) => ({id: `t${i}`, name: `n${i}`, text: `x${i}`, pinned: true}));
+  const capped = normalizeExecutionUiPromptTemplates(manyPinned);
+  assert.equal(capped.length, 8);
+  assert.equal(capped.filter((item) => item.pinned).length, 5);
+  assert.equal(capped[5].pinned, false);
+  assert.equal(normalizeExecutionUiPromptTemplates(Array.from({length: 60}, (_, i) => ({id: `w${i}`, name: 'x', text: 'y'}))).length, 50);
+  assert.deepEqual(sanitizeExecutionUiSetting('promptTemplates', {not: 'an array'}), []);
+  assert.equal(sanitizeExecutionUiSetting('promptTemplates', [{id: 'a', name: 'n', text: 't', pinned: true}]).length, 1);
+
+  assert.deepEqual(normalizeExecutionUiFavorites(null), []);
+  const favorites = normalizeExecutionUiFavorites([
+    {conversationId: 'conv-1', stepId: 'u:m1', kind: 'user', snippet: '关键结论', title: '会话一', createdAt: 123},
+    {conversationId: 'conv-1', stepId: 'u:m1', kind: 'user', snippet: '重复条目丢弃', createdAt: 1},
+    {conversationId: 'conv-2', stepId: 'r:m2', kind: 'round', snippet: '回复片段'},
+    {conversationId: 'conv-3', stepId: 'u:m3', kind: 'tool', snippet: '不支持的消息类型'},
+    {conversationId: 'conv-4', stepId: 'u:m4', kind: 'user', snippet: ''},
+    {conversationId: '', stepId: 'u:m5', kind: 'user', snippet: '缺会话 id'}
+  ]);
+  assert.equal(favorites.length, 2);
+  assert.deepEqual(favorites[0], {conversationId: 'conv-1', stepId: 'u:m1', kind: 'user', snippet: '关键结论', title: '会话一', createdAt: 123});
+  assert.equal(favorites[1].title, '');
+  assert.equal(favorites[1].createdAt, 0);
+  const longSnippet = normalizeExecutionUiFavorites([{conversationId: 'c', stepId: 's', kind: 'user', snippet: '长'.repeat(400), title: '长'.repeat(150)}]);
+  assert.equal(longSnippet[0].snippet.length, 200);
+  assert.equal(longSnippet[0].title.length, 100);
+  assert.equal(normalizeExecutionUiFavorites(Array.from({length: 220}, (_, i) => ({conversationId: 'c', stepId: `s${i}`, kind: 'user', snippet: 'x'}))).length, 200);
+
+  // Round-trip through the settings store and first-run migration from local caches.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-templates-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const store = createExecutionUiSettingsStore({root, now: () => 1});
+  const saved = store.set('promptTemplates', [{id: 'a', name: '跑测试', text: '请运行测试', pinned: true}]);
+  assert.equal(saved.changed, true);
+  assert.equal(store.set('promptTemplates', [{id: 'a', name: '跑测试', text: '请运行测试', pinned: true}]).changed, false);
+  const favSaved = store.set('favorites', favorites);
+  assert.equal(favSaved.changed, true);
+  const reloaded = createExecutionUiSettingsStore({root}).snapshot();
+  assert.deepEqual(reloaded.settings.promptTemplates, [{id: 'a', name: '跑测试', text: '请运行测试', pinned: true}]);
+  assert.deepEqual(reloaded.settings.favorites, favorites);
+  const migrateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-templates-migrate-'));
+  t.after(() => fs.rmSync(migrateRoot, {recursive: true, force: true}));
+  const fresh = createExecutionUiSettingsStore({root: migrateRoot});
+  const adopted = fresh.migrate({
+    promptTemplates: [{id: 'b', name: '看状态', text: '看下当前状态', pinned: false}],
+    favorites: favorites.slice(0, 1)
+  });
+  assert.deepEqual(adopted.adopted.sort(), ['favorites', 'promptTemplates']);
+  assert.equal(adopted.settings.promptTemplates.length, 1);
+  assert.equal(adopted.settings.favorites.length, 1);
 });
 
 test('execution page ships home quick sections (last + active sessions)', () => {
@@ -3639,7 +3709,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -4095,7 +4165,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -5475,6 +5545,152 @@ INSERT INTO messages VALUES ('conv-ws', 'ws-p', 'user', 'prompt', ${S(parts(`<us
   const defaulted = await json('/api/execution/prompt/optimize', {method: 'POST', body: JSON.stringify({prompt: 'x'})});
   assert.equal(defaulted.status, 200);
   assert.equal(calls.at(-1).instructions, '');
+});
+
+test('session summary route builds a user/assistant transcript from the trace', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const calls = [];
+  const ai = {
+    async generateConversationSummary({transcript}) {
+      calls.push({transcript});
+      return '## 目标\n- 实现登录';
+    }
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, ai});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const post = (body) => request(port, {method: 'POST', path: '/api/execution/sessions/summary', headers, body: JSON.stringify(body)});
+
+  // The /api/* guard (token + content type) applies to the summary route too.
+  assert.equal((await request(port, {method: 'POST', path: '/api/execution/sessions/summary', headers: {'content-type': 'application/json'}, body: '{}'})).status, 403);
+  const badId = await post({conversation: 'bad id|'});
+  assert.equal(badId.status, 400);
+  assert.equal(JSON.parse(badId.body).code, 'invalid_request');
+
+  const ok = await post({conversation: 'conv-run'});
+  assert.equal(ok.status, 200, ok.body);
+  const body = JSON.parse(ok.body);
+  assert.equal(body.ok, true);
+  assert.equal(body.summary, '## 目标\n- 实现登录');
+  assert.equal(calls.length, 1);
+  // Only user / assistant text is sent; tool details stay out.
+  assert.match(calls[0].transcript, /\[user\]\n第一轮需求：实现登录/);
+  assert.match(calls[0].transcript, /\[user\]\n第二轮需求：加单测/);
+  assert.match(calls[0].transcript, /\[assistant\]\n开始实现登录/);
+  assert.doesNotMatch(calls[0].transcript, /call_shell|ls -la|\[tool\]/);
+
+  // A conversation without user/assistant text reports an empty conversation.
+  const empty = await post({conversation: 'conv-missing'});
+  assert.equal(empty.status, 409);
+  assert.equal(JSON.parse(empty.body).code, 'empty_conversation');
+  assert.equal(calls.length, 1, 'the model is not called for an empty conversation');
+});
+
+test('new session gets an AI title and records it in the layout alias', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ai-title-'));
+  t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
+  const calls = [];
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: ''}),
+    createSession: async () => ({sessionId: 'conv-ai-title'}),
+    setSessionTitle: async (args) => { calls.push({kind: 'set-title', args}); return {title: args.title}; },
+    sendUserMessage: async () => ({turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUED'}),
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    noteSessionChanged: () => {},
+    close: () => {}
+  };
+  const ai = {
+    async generateSessionTitle({prompt, instructions}) {
+      calls.push({kind: 'ai-title', prompt, instructions});
+      return '修复登录页样式';
+    }
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, ai, agentHost: control, newSessionWaitMs: 0
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const settingsHeaders = {[TOKEN_HEADER_NAME]: token};
+  const getSettings = async () => JSON.parse((await request(port, {path: '/api/execution/settings', headers: settingsHeaders})).body);
+
+  // Quote-prefixed first message: the title only uses the user's own text.
+  const created = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/new', headers,
+    body: JSON.stringify({workspace, text: '> 被引用的旧消息\n\n帮我修复登录页的样式问题，按钮错位了'})
+  });
+  assert.equal(created.status, 200, created.body);
+
+  // The truncated text title lands first; the AI title arrives asynchronously.
+  assert.deepEqual(calls.find((call) => call.kind === 'set-title').args, {
+    sessionId: 'conv-ai-title', title: '帮我修复登录页的样式问题，按钮错位了'
+  });
+  const aiCall = calls.find((call) => call.kind === 'ai-title');
+  assert.equal(aiCall.prompt, '帮我修复登录页的样式问题，按钮错位了');
+
+  let settings = null;
+  for (let i = 0; i < 80; i += 1) {
+    settings = await getSettings();
+    if (settings?.settings?.layout?.sessionNames?.['conv-ai-title']) break;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  assert.equal(settings.settings.layout.sessionNames['conv-ai-title'], '修复登录页样式');
+  assert.equal(settings.settings.layout.sessionOriginalTitles['conv-ai-title'], '帮我修复登录页的样式问题，按钮错位了');
+  const setTitles = calls.filter((call) => call.kind === 'set-title');
+  assert.equal(setTitles.length, 2, 'truncated title first, AI title second');
+  assert.deepEqual(setTitles[1].args, {sessionId: 'conv-ai-title', title: '修复登录页样式'});
+});
+
+test('AI session title gives way to a manual rename made while the title is pending', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ai-title-race-'));
+  t.after(() => fs.rmSync(workspace, {recursive: true, force: true}));
+  const calls = [];
+  let resolveTitle = null;
+  const control = {
+    options: async () => ({available: true, modes: AGENT_MODES, models: [], defaultModelId: ''}),
+    createSession: async () => ({sessionId: 'conv-ai-race'}),
+    setSessionTitle: async (args) => { calls.push({kind: 'set-title', args}); return {title: args.title}; },
+    sendUserMessage: async () => ({turnId: 'turn-1', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUED'}),
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    noteSessionChanged: () => {},
+    close: () => {}
+  };
+  const ai = {
+    generateSessionTitle: () => new Promise((resolve) => { resolveTitle = resolve; })
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, ai, agentHost: control, newSessionWaitMs: 0
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const settingsHeaders = {[TOKEN_HEADER_NAME]: token};
+
+  const created = await request(port, {
+    method: 'POST', path: '/api/execution/sessions/new', headers,
+    body: JSON.stringify({workspace, text: '帮我重构配置加载'})
+  });
+  assert.equal(created.status, 200, created.body);
+  assert.equal(typeof resolveTitle, 'function', 'AI title call started in the background');
+
+  // The user renames the session while the AI call is still pending.
+  const renamed = await request(port, {
+    method: 'PUT', path: '/api/execution/settings', headers,
+    body: JSON.stringify({key: 'layout', value: {version: 1, sessionNames: {'conv-ai-race': '用户手改的标题'}}})
+  });
+  assert.equal(renamed.status, 200, renamed.body);
+
+  resolveTitle('配置加载重构');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  // The manual name wins: no AI title lands on Cursor or the layout alias.
+  assert.equal(calls.filter((call) => call.kind === 'set-title').length, 1, 'only the truncated title was set');
+  const settings = JSON.parse((await request(port, {path: '/api/execution/settings', headers: settingsHeaders})).body);
+  assert.equal(settings.settings.layout.sessionNames['conv-ai-race'], '用户手改的标题');
+  assert.equal(settings.settings.layout.sessionOriginalTitles?.['conv-ai-race'], undefined);
 });
 
 test('execution AI assist routes have their own rate-limit bucket', {skip: SKIP}, async (t) => {

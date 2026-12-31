@@ -7,13 +7,20 @@ import {
   COMMIT_DIFF_MAX_CHARS,
   DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS,
   DEFAULT_PROMPT_OPTIMIZE_INSTRUCTIONS,
+  DEFAULT_SESSION_SUMMARY_INSTRUCTIONS,
+  DEFAULT_SESSION_TITLE_INSTRUCTIONS,
   PROMPT_OPTIMIZE_MAX_CHARS,
+  SESSION_SUMMARY_MAX_CHARS,
+  SESSION_TITLE_MAX_CHARS,
   buildCommitMessagePrompt,
   commitMessageInstructions,
   commitMessageOutput,
   createAiAssist,
   promptOptimizeInstructions,
   promptOptimizeOutput,
+  sessionSummaryInstructions,
+  sessionTitleInstructions,
+  sessionTitleOutput,
   truncateCommitDiff
 } from '../lib/ai-assist.js';
 
@@ -204,4 +211,84 @@ test('a timed-out or cancelled call aborts instead of hanging', async (t) => {
   const pending = cancelled.optimizePrompt({prompt: 'x', signal: controller.signal});
   controller.abort();
   await assert.rejects(pending, (error) => error.name === 'AbortError');
+});
+
+test('session title instructions default and custom override', () => {
+  assert.match(DEFAULT_SESSION_TITLE_INSTRUCTIONS, /EXACT SAME LANGUAGE/);
+  assert.match(DEFAULT_SESSION_TITLE_INSTRUCTIONS, /4–8 characters|4–8/);
+  assert.match(DEFAULT_SESSION_TITLE_INSTRUCTIONS, /ONE concise title/);
+  assert.match(DEFAULT_SESSION_SUMMARY_INSTRUCTIONS, /## 目标/);
+  assert.match(DEFAULT_SESSION_SUMMARY_INSTRUCTIONS, /## 已完成/);
+  assert.match(DEFAULT_SESSION_SUMMARY_INSTRUCTIONS, /## 当前状态/);
+  assert.match(DEFAULT_SESSION_SUMMARY_INSTRUCTIONS, /## 下一步/);
+  assert.match(DEFAULT_SESSION_SUMMARY_INSTRUCTIONS, /## 关键文件/);
+  assert.equal(sessionTitleInstructions(''), DEFAULT_SESSION_TITLE_INSTRUCTIONS);
+  assert.equal(sessionTitleInstructions('  '), DEFAULT_SESSION_TITLE_INSTRUCTIONS);
+  assert.equal(sessionTitleInstructions(' own title prompt '), 'own title prompt');
+  assert.equal(sessionSummaryInstructions(null), DEFAULT_SESSION_SUMMARY_INSTRUCTIONS);
+  assert.equal(sessionSummaryInstructions('custom summary'), 'custom summary');
+});
+
+test('sessionTitleOutput cleans model replies into a single short title', () => {
+  assert.equal(sessionTitleOutput('  修复登录页样式  '), '修复登录页样式');
+  assert.equal(sessionTitleOutput('"Fix login page"'), 'Fix login page');
+  assert.equal(sessionTitleOutput('「重构配置加载」'), '重构配置加载');
+  assert.equal(sessionTitleOutput('标题：修复会话标题\n\n说明文字'), '修复会话标题');
+  assert.equal(sessionTitleOutput('Session title: Fix login page.'), 'Fix login page');
+  assert.equal(sessionTitleOutput('```markdown\n重构配置加载\n```'), '重构配置加载');
+  assert.equal(sessionTitleOutput('```\n重构配置加载\n```'), '重构配置加载');
+  assert.equal(sessionTitleOutput('# 重构配置加载\n\n正文'), '重构配置加载');
+  assert.equal(sessionTitleOutput('Add auto session titles**。'), 'Add auto session titles');
+  assert.equal(sessionTitleOutput('修复登录页样式。'), '修复登录页样式');
+
+  // A title longer than the limit is clipped with an ellipsis.
+  const long = sessionTitleOutput('一'.repeat(60));
+  assert.equal(long.length, SESSION_TITLE_MAX_CHARS);
+  assert.ok(long.endsWith('…'));
+
+  // Whitespace-only / empty model output produces an empty title.
+  assert.equal(sessionTitleOutput(''), '');
+  assert.equal(sessionTitleOutput('   \n  '), '');
+  assert.equal(sessionTitleOutput(null), '');
+});
+
+test('generateSessionTitle calls the gateway with the title prompt and cleans the answer', async (t) => {
+  const dir = tempDir(t);
+  const file = writeConnection(dir, CONNECTION);
+  const calls = [];
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch(calls, '「修复登录页样式」')});
+  const title = await ai.generateSessionTitle({prompt: '帮我修复登录页的样式问题，按钮错位了'});
+  assert.equal(title, '修复登录页样式');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.messages[0].content, DEFAULT_SESSION_TITLE_INSTRUCTIONS);
+  assert.equal(calls[0].body.messages[1].content, '帮我修复登录页的样式问题，按钮错位了');
+  assert.equal(calls[0].body.max_tokens, 64);
+
+  // Custom instructions are passed through; an empty prompt is rejected locally.
+  await ai.generateSessionTitle({prompt: '重构配置加载', instructions: 'own rule'});
+  assert.equal(calls[1].body.messages[0].content, 'own rule');
+  await assert.rejects(ai.generateSessionTitle({prompt: '   '}), (error) => error.code === 'invalid_request' && error.statusCode === 400);
+
+  // Model answer that cleans to an empty title reports empty_response.
+  const empty = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch([], '""')});
+  await assert.rejects(empty.generateSessionTitle({prompt: 'x'}), (error) => error.code === 'empty_response');
+});
+
+test('generateConversationSummary sends the transcript and unwraps an outer fence', async (t) => {
+  const dir = tempDir(t);
+  const file = writeConnection(dir, CONNECTION);
+  const calls = [];
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch(calls, '```markdown\n## 目标\n- 修复登录\n```')});
+  const summary = await ai.generateConversationSummary({transcript: '[user]\n修复登录\n\n[assistant]\n已修复'});
+  assert.equal(summary, '## 目标\n- 修复登录');
+  assert.equal(calls[0].body.messages[0].content, DEFAULT_SESSION_SUMMARY_INSTRUCTIONS);
+  assert.equal(calls[0].body.messages[1].content, '[user]\n修复登录\n\n[assistant]\n已修复');
+  assert.equal(calls[0].body.max_tokens, 1024);
+
+  // Long transcripts are clipped to the summary limit; empty transcripts are rejected.
+  const long = 'a'.repeat(SESSION_SUMMARY_MAX_CHARS + 100);
+  await ai.generateConversationSummary({transcript: long, instructions: 'own summary'});
+  assert.equal(calls[1].body.messages[0].content, 'own summary');
+  assert.equal(calls[1].body.messages[1].content.length, SESSION_SUMMARY_MAX_CHARS);
+  await assert.rejects(ai.generateConversationSummary({transcript: '  '}), (error) => error.code === 'invalid_request' && error.statusCode === 409);
 });

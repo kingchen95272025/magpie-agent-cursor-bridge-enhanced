@@ -74,11 +74,13 @@
           <span class="cx-live" id="liveStatus"><span class="cx-dot" id="liveDot" data-state="idle"></span><span id="liveText">读取中…</span></span>
           <button id="displaySettingsOpen" class="cx-display-toggle" type="button" aria-label="设置" title="设置"></button>
           <button id="workspaceOpen" class="cx-ws-open" type="button" aria-label="工作区" title="工作区" hidden></button>
+          <button id="sessionSummaryOpen" class="cx-ws-open" type="button" aria-label="会话总结" title="会话总结" hidden></button>
           <button id="composerVoiceChat" class="cx-voice-btn" type="button" aria-label="语音对话" title="语音对话" hidden></button>
           <button id="sessionHistoryOpen" class="cx-ws-open" type="button" aria-label="历史会话" title="历史会话"></button>
         </div>
       </div>
       <div class="cx-topbar-context">
+        <span class="cx-topbar-title" id="topbarTitle">远程控制</span>
         <span id="crumbMode" class="cx-mode-badge" hidden></span>
         <div class="cx-crumb" id="crumb"></div>
         <div class="cx-fixed-title" id="fixedTitle" hidden></div>
@@ -212,6 +214,7 @@
           <div class="cx-workspace-pop-list" id="composerWorkspaceList"></div>
         </div>
       </div>
+      <div class="cx-quick-phrases" id="composerQuickPhrases" hidden></div>
       <div class="cx-composer-box" id="composerBox">
         <div class="cx-composer-tools">
           <button id="composerUsage" class="cx-context-ring" type="button" aria-label="查看上下文占用"></button>
@@ -227,6 +230,11 @@
           <button id="composerOptimize" class="cx-optimize-btn" type="button" aria-label="优化提示词" title="优化提示词"></button>
           <button id="composerClear" class="cx-optimize-btn cx-clear-btn" type="button" aria-label="清空输入" title="清空输入" hidden></button>
           <button id="composerFold" class="cx-composer-fold" type="button" aria-label="收起输入框" title="收起输入框" aria-controls="composerBox"></button>
+        </div>
+        <div class="cx-composer-quote" id="composerQuote" hidden>
+          <span class="cx-composer-quote-label">引用</span>
+          <span class="cx-composer-quote-text" id="composerQuoteText"></span>
+          <button type="button" class="cx-composer-quote-clear" id="composerQuoteClear" aria-label="取消引用" title="取消引用">✕</button>
         </div>
         <div class="cx-attachments" id="composerAttachments" hidden></div>
         <div class="cx-composer-main">
@@ -477,6 +485,19 @@
         </button>
       </div>
       <div class="cx-field">
+        <span class="cx-field-label">快捷短语</span>
+        <button id="displayPromptTemplates" class="cx-settings-logout cx-settings-link" type="button">
+          <span>管理快捷短语</span>
+        </button>
+        <p class="cx-field-hint">常用话术存为模板：输入 / 或点 + →「快捷短语」一键插入；置顶的模板会显示在输入框上方。</p>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">收藏</span>
+        <button id="displayFavorites" class="cx-settings-logout cx-settings-link" type="button">
+          <span>查看收藏夹</span>
+        </button>
+      </div>
+      <div class="cx-field">
         <span class="cx-field-label">连接</span>
         <button id="displayLogout" class="cx-settings-logout" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
@@ -487,6 +508,72 @@
     <footer class="cx-modal-foot">
       <button id="displaySettingsReset" class="cx-btn" type="button">恢复默认</button>
       <button id="displaySettingsDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="promptTemplatesModal" hidden>
+  <div class="cx-modal-backdrop" id="promptTemplatesBackdrop"></div>
+  <section class="cx-modal-card cx-template-card" role="dialog" aria-modal="true" aria-labelledby="promptTemplatesTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="promptTemplatesTitle">快捷短语</span>
+      <button id="promptTemplatesClose" class="cx-icon-btn" type="button" aria-label="关闭快捷短语"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-template-editor" id="promptTemplateEditor" hidden>
+        <strong class="cx-template-editor-title" id="promptTemplateEditorTitle">新建快捷短语</strong>
+        <label class="cx-field-label" for="promptTemplateName">名称</label>
+        <input id="promptTemplateName" class="cx-select" maxlength="40" placeholder="例如：跑测试 / 看状态" autocomplete="off" spellcheck="false">
+        <label class="cx-field-label" for="promptTemplateText">内容</label>
+        <textarea id="promptTemplateText" class="cx-template-textarea" maxlength="2000" rows="4" placeholder="点选后插入输入框的完整文本"></textarea>
+        <label class="cx-toggle-row" for="promptTemplatePinned">
+          <span class="cx-toggle-copy"><strong>置顶到输入框上方</strong><span>最多置顶 5 条，点一下直接插入输入框</span></span>
+          <input id="promptTemplatePinned" class="cx-switch" type="checkbox" aria-label="置顶到输入框上方">
+        </label>
+        <p class="cx-field-error" id="promptTemplateError" hidden></p>
+        <div class="cx-template-editor-actions">
+          <button id="promptTemplateCancel" class="cx-btn" type="button">取消</button>
+          <button id="promptTemplateSave" class="cx-btn cx-btn-primary" type="button">添加快捷短语</button>
+        </div>
+      </div>
+      <div class="cx-template-list" id="promptTemplatesList"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="promptTemplateAdd" class="cx-btn" type="button">新建</button>
+      <button id="promptTemplatesDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="favoritesModal" hidden>
+  <div class="cx-modal-backdrop" id="favoritesBackdrop"></div>
+  <section class="cx-modal-card cx-favorites-card" role="dialog" aria-modal="true" aria-labelledby="favoritesTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="favoritesTitle">收藏夹</span>
+      <span class="cx-favorites-subtitle" id="favoritesSubtitle"></span>
+      <button id="favoritesClose" class="cx-icon-btn" type="button" aria-label="关闭收藏夹"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-favorites-list" id="favoritesList"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="favoritesDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="sessionSummaryModal" hidden>
+  <div class="cx-modal-backdrop" id="sessionSummaryBackdrop"></div>
+  <section class="cx-modal-card cx-summary-card" role="dialog" aria-modal="true" aria-labelledby="sessionSummaryTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="sessionSummaryTitle">会话总结</span>
+      <button id="sessionSummaryClose" class="cx-icon-btn" type="button" aria-label="关闭会话总结"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-summary-status" id="sessionSummaryStatus" hidden></div>
+      <div class="cx-summary-content" id="sessionSummaryContent"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="sessionSummaryRegenerate" class="cx-btn" type="button">重新生成</button>
+      <button id="sessionSummaryCopy" class="cx-btn" type="button">复制</button>
+      <button id="sessionSummaryContinue" class="cx-btn cx-btn-primary" type="button">在新会话中继续</button>
     </footer>
   </section>
 </div>
@@ -625,6 +712,11 @@
     <div class="cx-slash-menu cx-slash-dock" id="composerFullscreenMention" hidden></div>
   </div>
   <div class="cx-fullscreen-foot">
+    <div class="cx-composer-quote cx-composer-quote-full" id="composerFullscreenQuote" hidden>
+      <span class="cx-composer-quote-label">引用</span>
+      <span class="cx-composer-quote-text" id="composerFullscreenQuoteText"></span>
+      <button type="button" class="cx-composer-quote-clear" id="composerFullscreenQuoteClear" aria-label="取消引用" title="取消引用">✕</button>
+    </div>
     <div class="cx-attachments cx-attachments-full" id="composerFullscreenAttachments" hidden></div>
     <div class="cx-fullscreen-foot-row">
       <span class="cx-fullscreen-meta" id="composerFullscreenMeta"></span>
@@ -742,6 +834,10 @@
       <button type="button" class="cx-attach-sheet-item" data-attach-action="command" role="menuitem">
         <span class="cx-attach-sheet-icon" data-icon="command"></span>
         <span class="cx-attach-sheet-label">命令</span>
+      </button>
+      <button type="button" class="cx-attach-sheet-item" data-attach-action="template" role="menuitem">
+        <span class="cx-attach-sheet-icon" data-icon="quote"></span>
+        <span class="cx-attach-sheet-label">快捷短语</span>
       </button>
     </div>
     <div class="cx-attach-sheet-group">

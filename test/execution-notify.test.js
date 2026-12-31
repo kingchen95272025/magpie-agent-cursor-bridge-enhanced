@@ -12,7 +12,8 @@ import {
   notificationEventType,
   notificationEventFromRun,
   notificationPendingItem,
-  notificationActiveItem
+  notificationActiveItem,
+  pendingInteractionSummary
 } from '../control/execution-server.js';
 import {readFinishedRuns} from '../control/execution.js';
 
@@ -581,4 +582,82 @@ test('notifications endpoint caps the live-activity snapshot at the 20 newest se
   assert.equal(body.active[0].state, 'waiting');
   assert.equal(body.active[19].conversationId, 'conv-many-19');
   assert.equal(body.active.some((item) => item.conversationId === 'conv-many-20'), false, 'the oldest session is dropped');
+});
+
+test('pendingInteractionSummary aggregates per target conversation with dedupe and bubbling', () => {
+  const watches = [
+    {id: 'conv-a', interactions: [
+      {interactionId: 'turn-1:approval-1', kind: 'exec_approval'},
+      // Same interaction listed twice must collapse into one count.
+      {interactionId: 'turn-1:approval-1', kind: 'exec_approval'},
+      {interactionId: 'turn-1:ask-1', kind: 'ask_question'},
+      {interactionId: 'turn-1:other-1', kind: 'other_kind'},
+      {interactionId: '', kind: 'ask_question'}
+    ]},
+    {id: 'conv-b', interactions: [
+      {interactionId: 'turn-2:approval-1', kind: 'exec_approval'},
+      {interactionId: 'turn-2:approval-2', kind: 'exec_approval'}
+    ]},
+    // A child watch carrying the parent's bubbled interaction with an explicit
+    // owner redirects to the parent and is deduped if the parent also reports it.
+    {id: 'conv-child', interactions: [
+      {interactionId: 'turn-3:sub:child:q-1', kind: 'ask_question', ownerConversationId: 'conv-a'},
+      {interactionId: 'turn-1:ask-1', kind: 'ask_question', ownerConversationId: 'conv-a'}
+    ]},
+    // Invalid targets are ignored.
+    {id: 'bad id|', interactions: [{interactionId: 'turn-4:ask', kind: 'ask_question'}]},
+    null,
+    {}
+  ];
+  const summary = pendingInteractionSummary(watches);
+  const byId = new Map(summary.map((item) => [item.conversationId, item]));
+  assert.deepEqual(byId.get('conv-a'), {conversationId: 'conv-a', approval: 1, question: 2});
+  assert.deepEqual(byId.get('conv-b'), {conversationId: 'conv-b', approval: 2, question: 0});
+  assert.equal(byId.has('conv-child'), false, 'bubbled items land on the owner conversation');
+  assert.equal(byId.has('bad id|'), false);
+  assert.equal(summary.length, 2);
+  assert.deepEqual(pendingInteractionSummary(null), []);
+  assert.deepEqual(pendingInteractionSummary('nope'), []);
+});
+
+test('interactions pending endpoint returns per-conversation approval/question counts', {skip: SKIP}, async (t) => {
+  const layout = seedServer(t);
+  const pendingByConversation = new Map([
+    ['conv-active', [
+      {interactionId: 'turn-a:approval-1', kind: 'exec_approval'},
+      {interactionId: 'turn-a:approval-1', kind: 'exec_approval'},
+      {interactionId: 'turn-a:ask-1', kind: 'ask_question'}
+    ]],
+    ['conv-active-sub', [
+      // A subagent approval targets the parent conversation.
+      {interactionId: 'turn-p:subagent:conv-child:call-9:q-1:scope:0', kind: 'exec_approval', ownerConversationId: 'conv-active'}
+    ]]
+  ]);
+  const control = {
+    interactionsFor: (id) => ({interactions: pendingByConversation.get(id) || [], version: 1, error: ''}),
+    listQueuedTurns: async () => ({turns: [], queueRevision: 1}),
+    noteSessionChanged: () => {},
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({
+    home: layout.home, port: 0, log: () => {}, now: () => FIXED, agentHost: control, newSessionWaitMs: 0
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token};
+
+  // Same token gate as every other /api/execution route.
+  const denied = await request(port, {path: '/api/execution/interactions/pending'});
+  assert.equal(denied.status, 403);
+
+  const response = await request(port, {path: '/api/execution/interactions/pending', headers});
+  assert.equal(response.status, 200, response.body);
+  const body = JSON.parse(response.body);
+  assert.equal(body.ok, true);
+  assert.equal(body.now, FIXED);
+  const pending = body.pending;
+  assert.equal(pending.length, 1, `pending: ${JSON.stringify(pending)}`);
+  assert.deepEqual(pending[0], {conversationId: 'conv-active', approval: 2, question: 1});
+  // The lightweight snapshot carries no feed fields.
+  for (const key of ['events', 'cursor', 'active']) assert.equal(Object.hasOwn(body, key), false, key);
 });

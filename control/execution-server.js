@@ -813,6 +813,33 @@ export function notificationPendingItem(item, {conversationId = '', conversation
   return out;
 }
 
+// Per-conversation pending-interaction counts for the Web session list.
+// `watches` is [{id, interactions}] built from each running main conversation
+// (data.active). Subagent items bubble to the parent conversation that owns
+// the approval card (ownerConversationId); duplicate interactionIds collapse.
+// Returns [{conversationId, approval, question}] — only non-zero counts.
+export function pendingInteractionSummary(watches) {
+  const out = new Map();
+  const seen = new Set();
+  for (const watch of Array.isArray(watches) ? watches : []) {
+    const source = String(watch?.id || '').trim();
+    for (const item of Array.isArray(watch?.interactions) ? watch.interactions : []) {
+      const key = String(item?.interactionId || '').trim();
+      const kind = String(item?.kind || '').trim();
+      if (!key || seen.has(key)) continue;
+      if (kind !== 'exec_approval' && kind !== 'ask_question') continue;
+      const target = String(item?.ownerConversationId || source).trim();
+      if (!target || !CONVERSATION_ID.test(target)) continue;
+      seen.add(key);
+      const entry = out.get(target) || {conversationId: target, approval: 0, question: 0};
+      if (kind === 'exec_approval') entry.approval += 1;
+      else entry.question += 1;
+      out.set(target, entry);
+    }
+  }
+  return [...out.values()];
+}
+
 // One running main conversation as a live-activity feed item. `session` is an
 // overviewSnapshot().data.active entry ({id, title, projectName, updatedAt})
 // and `live` is readExecutionLiveState()'s result. This is a current-state
@@ -1243,8 +1270,19 @@ export function createExecutionServer({
   // through the remote page starts with an empty title and would read「新建智能体」.
   // Mirror the trace list's first-message snippet as the title right after the
   // first message is sent (fork already passes its own title).
+  // 引用回复的发送文本形如「> 被引用内容\n\n用户输入」：生成会话标题时剥掉
+  // 引用块，只用用户自己写的正文（避免标题变成被引用的旧消息）。
+  function stripQuotedPrefix(text) {
+    const value = String(text || '').replace(/\r\n/g, '\n');
+    const lines = value.split('\n');
+    let i = 0;
+    while (i < lines.length && /^\s*>/.test(lines[i])) i += 1;
+    if (!i) return value;
+    while (i < lines.length && !lines[i].trim()) i += 1;
+    return lines.slice(i).join('\n');
+  }
   function sessionTitleFromText(text, cap = 96) {
-    const line = String(text || '').replace(/\s+/g, ' ').trim();
+    const line = stripQuotedPrefix(text).replace(/\s+/g, ' ').trim();
     if (!line) return '';
     return line.length > cap ? `${line.slice(0, cap)}…` : line;
   }
@@ -1256,7 +1294,55 @@ export function createExecutionServer({
     } catch (error) {
       log(`execution session auto title failed conversation=${sessionId}: ${error?.message || error}`);
     }
+    // 后台用 AI 把截断标题改写成 4–8 字摘要标题（未连接/失败时保留上面的截断标题）。
+    void scheduleAiSessionTitle(sessionId, text);
     return title;
+  }
+
+  // AI 自动会话标题：生成成功后写回 Cursor（SetSessionTitle）并记录到 ui settings
+  // 的 layout 别名（sessionNames / sessionOriginalTitles），前端通过 settings-changed
+  // 自动重渲染。用户在生成期间手动改名（layout.sessionNames[id] 已存在）则放弃。
+  function scheduleAiSessionTitle(sessionId, text) {
+    const prompt = stripQuotedPrefix(text).trim() || String(text || '').trim();
+    if (!sessionId || !prompt || !aiAssist || typeof aiAssist.generateSessionTitle !== 'function') return null;
+    return (async () => {
+      const started = now();
+      let title = '';
+      try {
+        title = await aiAssist.generateSessionTitle({prompt});
+      } catch (error) {
+        log(`execution session ai title skipped conversation=${sessionId} code=${error?.code || ''}`);
+        return;
+      }
+      if (!title) return;
+      const layoutNames = () => {
+        const layout = settingsStore.snapshot().settings?.layout || {};
+        return layout.sessionNames && typeof layout.sessionNames === 'object' ? layout.sessionNames : {};
+      };
+      // 用户先手改了名：不再覆盖。
+      if (layoutNames()[sessionId]) {
+        log(`execution session ai title skipped conversation=${sessionId} reason=renamed`);
+        return;
+      }
+      try {
+        await control.setSessionTitle({sessionId, title});
+      } catch (error) {
+        log(`execution session ai title sync failed conversation=${sessionId}: ${error?.message || error}`);
+      }
+      const latest = settingsStore.snapshot().settings?.layout || {};
+      const latestNames = latest.sessionNames && typeof latest.sessionNames === 'object' ? latest.sessionNames : {};
+      if (latestNames[sessionId]) return;
+      const original = sessionTitleFromText(text);
+      const saved = settingsStore.set('layout', {
+        ...latest,
+        sessionNames: {...latestNames, [sessionId]: title},
+        sessionOriginalTitles: {...(latest.sessionOriginalTitles || {}), [sessionId]: original}
+      });
+      if (saved?.changed) broadcastStreamSettings();
+      sessionsMemo.clear();
+      try { void ideSync.renameSession(sessionId, title); } catch { /* best effort */ }
+      log(`execution session ai title ok conversation=${sessionId} length=${title.length} ms=${now() - started}`);
+    })();
   }
   async function voiceSendTask(sessionId, request, workspace) {
     let target = String(sessionId || '').trim();
@@ -3547,6 +3633,54 @@ export function createExecutionServer({
     return sendJson(res, status, payload);
   }
 
+  // 会话总结 / 交接：从 trace steps 抽 user / assistant 文本（跳过工具输出与思考），
+  // 超长时保留前段 + 最近一段，避免上下文爆掉。
+  const SUMMARY_TRANSCRIPT_MAX = 24000;
+  const SUMMARY_TRANSCRIPT_HEAD = 8000;
+
+  function transcriptFromSteps(steps) {
+    const blocks = [];
+    for (const step of Array.isArray(steps) ? steps : []) {
+      if (!step) continue;
+      const kind = step.kind === 'user' ? 'user' : (step.kind === 'round' ? 'assistant' : '');
+      if (!kind) continue;
+      const text = String(step.text?.text || '').trim();
+      if (!text) continue;
+      blocks.push(`[${kind}]\n${text}`);
+    }
+    return blocks.join('\n\n');
+  }
+
+  function clipSummaryTranscript(text, max = SUMMARY_TRANSCRIPT_MAX) {
+    const value = String(text || '');
+    if (value.length <= max) return value;
+    const head = Math.min(SUMMARY_TRANSCRIPT_HEAD, Math.max(0, max - 100));
+    const tail = Math.max(0, max - head - 30);
+    return `${value.slice(0, head)}\n\n...[中间部分已省略]...\n\n${value.slice(value.length - tail)}`;
+  }
+
+  async function sessionTranscriptFor(conversation) {
+    let steps = [];
+    try {
+      const result = await ensureTraceEntry(conversation);
+      const entry = result?.entry || null;
+      steps = entry?.trace?.steps || entry?.light?.steps || [];
+    } catch { steps = []; }
+    if (!steps.length) {
+      try {
+        const preview = await readForkPreviewTrace(conversation);
+        steps = preview?.light?.steps || [];
+      } catch { steps = []; }
+    }
+    if (!steps.length) {
+      try {
+        const trace = await readExecutionTrace(database, {conversationId: conversation});
+        steps = trace?.steps || [];
+      } catch { steps = []; }
+    }
+    return clipSummaryTranscript(transcriptFromSteps(steps));
+  }
+
   async function readWorkspaceJsonBody(req) {
     const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     if (contentType !== 'application/json') throw workspaceRouteError('请求格式无效：需要 application/json', 415, 'unsupported_media_type');
@@ -4030,6 +4164,28 @@ export function createExecutionServer({
           });
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取通知事件失败：${error.message}`});
+        }
+      }
+
+      // Lightweight pending-interaction counts for the Web session list badges.
+      // Unlike the App notification feed it carries no cursor / events / active
+      // snapshot — only per-conversation {approval, question} counts of running
+      // main conversations. The page polls it on its own short cadence.
+      if (req.method === 'GET' && url.pathname === '/api/execution/interactions/pending') {
+        const stamp = Math.floor(Number(now()) || Date.now());
+        try {
+          const snapshot = await overviewSnapshot();
+          const data = snapshot.data || {};
+          const watches = [];
+          for (const active of Array.isArray(data.active) ? data.active : []) {
+            const id = String(active?.id || '').trim();
+            if (!id || !CONVERSATION_ID.test(id)) continue;
+            const watch = interactionsWatchFor(id);
+            watches.push({id, interactions: Array.isArray(watch?.interactions) ? watch.interactions : []});
+          }
+          return sendJson(res, 200, {ok: true, now: stamp, pending: pendingInteractionSummary(watches)});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取待处理交互失败：${error.message}`});
         }
       }
 
@@ -4847,6 +5003,37 @@ export function createExecutionServer({
           }
           log(`workspace git commit-message failed conversation=${conversation} code=${error?.code || ''}`);
           return sendGitRouteError(res, error, workspace);
+        }
+      }
+
+      // 会话总结 / 交接：读取会话 trace → user/assistant 文本 → AI 生成交接摘要。
+      if (req.method === 'POST' && url.pathname === '/api/execution/sessions/summary') {
+        if (!enforceWorkspaceRate(res, 'ai', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        const conversation = String(body.conversation || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+        if (typeof aiAssist.generateConversationSummary !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持会话总结'});
+        }
+        const controller = aiRouteAbort(res);
+        const started = now();
+        try {
+          const transcript = await sessionTranscriptFor(conversation);
+          if (!transcript) return sendJson(res, 409, {ok: false, code: 'empty_conversation', error: '这个会话还没有可总结的消息'});
+          const summary = await aiAssist.generateConversationSummary({
+            transcript,
+            signal: controller.signal
+          });
+          log(`session summary ok conversation=${conversation} transcript=${transcript.length} result=${summary.length} ms=${now() - started}`);
+          return sendJson(res, 200, {ok: true, summary});
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            log(`session summary cancelled conversation=${conversation}`);
+            return;
+          }
+          log(`session summary failed conversation=${conversation} code=${error?.code || ''} ms=${now() - started}`);
+          return sendAiRouteError(res, error);
         }
       }
 
