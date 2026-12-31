@@ -207,3 +207,4 @@
 | 升级/初始化不再被 180 秒超时截断：引擎下载支持断点续传、自动重试、进度展示与手动导入；控制台分别显示插件包、已安装后台与引擎版本并标注「升级未完成」；切换中断自动恢复旧后台（issue #43） | ✅ 0.2.95 |
 | 轻量模式极致轻量化（诊断/遥测明细/Cursor trace 关闭、单连接内存库）与多工具调用工具轮 settled 竞态修复（`settled tool round has no completion barrier`） | ✅ 0.3.0 / 0.3.1（引擎 0.2.47 / 0.2.48） |
 | 控制台启动/重启/自动初始化优先使用已安装的较新安装源，旧 Magpie 插件宿主副本不会再降级后台；旧引擎打不开被新引擎迁移过的 `bridge.db`（`Migration(VersionMissing)`）时明确提示恢复路径并指数退避重试；控制台区分旧插件副本与已安装后台版本 | ✅ 0.3.13（引擎 0.2.55） |
+| Android App 配套与壳模式：远程控制页 `?shell=1` 壳模式（跳过首页守卫与首页滑动退出，覆盖层返回栈不变），新增 `window.__bridgeShellBack()` 返回助手（顶层弹窗/覆盖层 → 侧栏抽屉 → 会话详情回列表 → 返回 false 交还宿主），仅壳模式生效、默认浏览器/PWA 行为不变；配套 Android App `cursor-bridge-app`（Cursor Bridge v0.1.0：Mygo Go 原生壳 + 全屏 WebView 多设备管理/状态/Keystore 凭据/免登录/语音/上传，独立仓库发布 v0.1.0）；官网新增 App 端介绍与下载入口；新增 [docs/project-layers.md](project-layers.md) 说明桥接层 / 引擎层 / App 端三项目关系 | ✅ 0.3.80（引擎 0.2.75 不变） |
