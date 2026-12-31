@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http2 from 'node:http2';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {cursorDirFor} from '../lib/platform.js';
+import {cursorDirFor, cursorSettingsFor} from '../lib/platform.js';
+import {document as settingsDocument, protocolFromSettings} from '../lib/settings.js';
 import {cursorProxyEnv} from '../lib/agents-window-repair.js';
 import {decodeJwtPayload, readCursorAccessToken} from '../lib/cursor-credentials.js';
 import {sqlite} from './database.js';
@@ -838,11 +839,15 @@ export function spawnAgentHostDaemon({
     const proxy = bridgeProxyFromRoot(root);
     const caPath = root ? path.join(root, 'data', 'ca', 'ca.crt') : '';
     const proxyEnv = proxy ? cursorProxyEnv({proxy, caPath: caPath && fs.existsSync(caPath) ? caPath : null}) : {};
+    const identity = agentHostDaemonIdentityForSpawn({
+      home, root, environment, platform, appPath: resolvedApp, sandboxHelper: bundle.sandboxHelper || ''
+    });
     const env = {
       ...environment,
       ...proxyEnv,
       HOME: home,
-      NODE_COMPILE_CACHE: textOf(environment.NODE_COMPILE_CACHE).trim() || path.join(daemonRoot, 'node-compile-cache')
+      NODE_COMPILE_CACHE: textOf(environment.NODE_COMPILE_CACHE).trim() || path.join(daemonRoot, 'node-compile-cache'),
+      ...(identity ? {[AGENT_HOST_BUILD_IDENTITY_ENV]: identity} : {})
     };
     const args = [
       bundle.daemonScript,
@@ -875,6 +880,399 @@ export function spawnAgentHostDaemon({
   }
 }
 
+// Cursor 3.37+ replaces an outdated Agent Host daemon by itself, but its
+// ShutdownDaemon request carries `only_if_no_other_client`: every other open
+// surface channel — including this keepalive — makes the daemon refuse it
+// (`ShutdownDaemon(only_if_no_other_client=true) refused:
+// otherOpenSurfaceChannels=1`). The old daemon then stays alive (the keepalive
+// holds its idle-exit clock) and the app reports 「本地智能体不可用」until
+// someone kills grok-agents by hand (issue #74). The helpers below let the
+// keepalive reconcile the daemon build itself: compare daemon.json with the
+// app's product.json, ask the daemon to stop only when idle, release our
+// channel once that is accepted, then start the daemon of the app now on disk.
+const DAEMON_VERSION_CHECK_MS = 30 * 1000;
+const DAEMON_STOP_WAIT_MS = 15 * 1000;
+const DAEMON_STOP_SIGNAL_MS = 10 * 1000;
+const DAEMON_STOP_POLL_MS = 250;
+const DAEMON_RECONCILE_REASON = 'magpie-bridge: replace stale daemon after app update';
+
+function parseSemver(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(textOf(value).trim());
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+function compareSemver(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return left[index] < right[index] ? -1 : 1;
+  }
+  return 0;
+}
+
+// product.json rewrites the last character of `commit` to commitLastCharacter
+// (Cursor 3.37: `…ee90` while the daemon reports the real `…ee92`); the true
+// value lives in `realCommit`. Accept the rewritten form too so the same build
+// is never mistaken for a different one.
+function buildCommitMatches(daemonCommit, appBuild) {
+  const daemon = textOf(daemonCommit).trim();
+  const app = textOf(appBuild?.commit).trim();
+  if (!daemon || !app) return false;
+  if (daemon === app) return true;
+  const last = textOf(appBuild?.commitLastCharacter).trim();
+  return Boolean(last)
+    && daemon.length === app.length
+    && app.slice(-1) === last
+    && daemon.slice(0, -1) === app.slice(0, -1);
+}
+
+// Mirrors the Cursor engine's own build comparison (Gu in engine.cjs): commit
+// first, then the cursor version, then the build date.
+export function compareAgentHostBuilds(daemon, app) {
+  if (!daemon || !app) return 'unknown';
+  if (buildCommitMatches(daemon.commit, app)) return 'same';
+  const daemonVersion = parseSemver(daemon.cursorVersion);
+  const appVersion = parseSemver(app.version);
+  if (daemonVersion && appVersion) {
+    const order = compareSemver(daemonVersion, appVersion);
+    if (order !== 0) return order < 0 ? 'older' : 'newer';
+  }
+  const daemonTime = Date.parse(textOf(daemon.buildDate));
+  const appTime = Date.parse(textOf(app.date));
+  if (Number.isFinite(daemonTime) && Number.isFinite(appTime) && daemonTime !== appTime) {
+    return daemonTime < appTime ? 'older' : 'newer';
+  }
+  return 'unknown';
+}
+
+export function readCursorAppBuild(appPath) {
+  const root = textOf(appPath).trim();
+  if (!root) return null;
+  for (const base of [
+    path.join(root, 'Contents', 'Resources', 'app'),
+    path.join(root, 'resources', 'app'),
+    root
+  ]) {
+    let data = null;
+    try { data = JSON.parse(fs.readFileSync(path.join(base, 'product.json'), 'utf8')); } catch { continue; }
+    const version = textOf(data?.version).trim();
+    const commit = textOf(data?.realCommit).trim() || textOf(data?.commit).trim();
+    if (!version && !commit) continue;
+    return {
+      version,
+      commit,
+      commitLastCharacter: textOf(data?.commitLastCharacter).trim(),
+      date: textOf(data?.date).trim()
+    };
+  }
+  return null;
+}
+
+export function readAgentHostDaemonBuild(daemonRoot) {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(daemonRoot, 'daemon.json'), 'utf8'));
+    if (!data || typeof data !== 'object') return null;
+    // A version file without build fields cannot be compared: leave it alone.
+    if (!textOf(data.cursorVersion).trim() && !textOf(data.commit).trim()) return null;
+    return {
+      pid: Number(data.pid) || 0,
+      cursorVersion: textOf(data.cursorVersion).trim(),
+      commit: textOf(data.commit).trim(),
+      buildDate: textOf(data.buildDate).trim(),
+      hostname: textOf(data.hostname).trim(),
+      built: data.built !== false
+    };
+  } catch {
+    return null;
+  }
+}
+
+function posixAgentHostDaemonPids() {
+  try {
+    const result = spawnSync('pgrep', ['-x', 'grok-agents'], {encoding: 'utf8', timeout: 2000, windowsHide: true});
+    if (result.status !== 0 || !result.stdout) return [];
+    return String(result.stdout).trim().split(/\s+/).map(Number).filter((pid) => Number.isInteger(pid) && pid > 0);
+  } catch {
+    return [];
+  }
+}
+
+// The Cursor app only accepts an Agent Host daemon it can attribute to itself:
+// it spawns its daemon with AGENT_HOST_DAEMON_BUILD_IDENTITY and parses that
+// string (cvn() in the app's engine) into launcher + bundle + contract
+// fingerprint. A daemon the bridge starts without it reports
+// `1.0.0+start:<pid>` and the app rejects it as a foreign daemon, showing
+// 「智能体主机不可用」 (issue #74). Rebuild the identity the app expects for
+// its detached molten-glass daemon, and remember the identity of a daemon the
+// app started whenever the keepalive sees one.
+const AGENT_HOST_BUILD_IDENTITY_ENV = 'AGENT_HOST_DAEMON_BUILD_IDENTITY';
+const AGENT_HOST_IDENTITY_FILE = 'agent-host-daemon-identity.json';
+
+function realpathOrSelf(file) {
+  try { return fs.realpathSync(file); } catch { return file; }
+}
+
+function cursorRipgrepBin(appPath, platform = process.platform) {
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const target = `${platform}-${arch}`;
+  const exe = platform === 'win32' ? 'rg.exe' : 'rg';
+  for (const base of [
+    path.join(appPath, 'Contents', 'Resources', 'app'),
+    path.join(appPath, 'resources', 'app'),
+    appPath
+  ]) {
+    for (const rel of [
+      path.join('node_modules', '@cursor', `ripgrep-${target}`, 'bin', exe),
+      path.join('node_modules', '@vscode', 'ripgrep', 'bin', exe)
+    ]) {
+      const candidate = path.join(base, rel);
+      try { if (fs.existsSync(candidate)) return candidate; } catch { /* try next */ }
+    }
+  }
+  return '';
+}
+
+// Mirrors fvn()/OLi() in the app's engine for the launcher=molten-glass,
+// mode=detached daemon the bridge starts. Optional gates this build does not
+// set (localLoop, updater, localDataRetention, hooks, ...) stay out.
+export function buildAgentHostDaemonIdentity({
+  appPath = '',
+  home = os.homedir(),
+  environment = process.env,
+  platform = process.platform,
+  appBuild = null,
+  sandboxHelper = '',
+  httpCompatibility = ''
+} = {}) {
+  const resolvedApp = textOf(appPath).trim() || cursorDirFor(home, platform, environment);
+  const build = appBuild || readCursorAppBuild(resolvedApp);
+  if (!build || !build.version || !build.commit) return '';
+  const helper = textOf(sandboxHelper).trim() || agentHostDaemonResources(resolvedApp)?.sandboxHelper || '';
+  const helperReal = helper && platform !== 'win32' ? realpathOrSelf(helper) : '';
+  let protocol = textOf(httpCompatibility).trim();
+  if (!protocol) {
+    protocol = 'http2';
+    try {
+      protocol = protocolFromSettings(settingsDocument(cursorSettingsFor(home, platform, environment)).data);
+    } catch { /* unreadable settings follow the app default */ }
+  }
+  const parts = [
+    '--conversation-state-layout', 'linear',
+    '--end-command-groups-at-exit', 'on',
+    '--canvas-kit', 'cursor-pages',
+    '--turn-mode-read-only', 'on',
+    '--trusted-workspaces', 'on',
+    '--third-party-extensibility', 'off',
+    ...(protocol === 'http2' ? [] : ['--http-compatibility', protocol]),
+    ...(helperReal ? ['--sandbox-helper'] : []),
+    '--metrics'
+  ];
+  const contract = parts.join(':').replace(
+    /^--conversation-state-layout:linear:/,
+    '--conversation-state-layout:linear:--detached:'
+  );
+  const rg = cursorRipgrepBin(resolvedApp, platform) ? ':rg' : '';
+  const launcherExtra = helperReal ? `:--sandbox-helper:${helperReal}` : '';
+  return `molten-glass:${build.version}:${build.commit}${rg}:${contract}${launcherExtra}`;
+}
+
+function agentHostIdentityCacheFile(root) {
+  return root ? path.join(root, 'data', AGENT_HOST_IDENTITY_FILE) : '';
+}
+
+function readCachedAgentHostIdentity(root, appBuild) {
+  const file = agentHostIdentityCacheFile(root);
+  if (!file || !appBuild?.version || !appBuild?.commit) return '';
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (data?.version === appBuild.version && data?.commit === appBuild.commit && textOf(data?.identity).trim()) {
+      return textOf(data.identity).trim();
+    }
+  } catch { /* no cache yet */ }
+  return '';
+}
+
+// The identity the app itself gives its daemon is the ground truth (it moves
+// with settings and gates). Remember it while the keepalive is connected so a
+// later bridge restart can spawn a daemon the app still accepts.
+export async function rememberAgentHostDaemonIdentity({
+  root = '',
+  socketPath = '',
+  appBuild = null
+} = {}) {
+  const file = agentHostIdentityCacheFile(root);
+  const sock = textOf(socketPath).trim();
+  if (!file || !sock || !appBuild?.version || !appBuild?.commit) return '';
+  try {
+    const info = await rpcCall(sock, 'GetDaemonInfo', {expectedApiSchemaRevision: '1'}, {timeoutMs: 5000});
+    const identity = textOf(info?.buildIdentity).trim();
+    if (!/^(?:molten-glass|cursor-ide-shared):/.test(identity)) return '';
+    const prefix = `${appBuild.version}:${appBuild.commit}`;
+    if (!identity.startsWith(`molten-glass:${prefix}`) && !identity.startsWith(`cursor-ide-shared:${prefix}`)) return '';
+    try {
+      fs.mkdirSync(path.dirname(file), {recursive: true});
+      const temporary = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(temporary, JSON.stringify({
+        version: appBuild.version,
+        commit: appBuild.commit,
+        identity,
+        updatedAt: new Date().toISOString()
+      }), {mode: 0o600});
+      fs.renameSync(temporary, file);
+    } catch { /* best effort */ }
+    return identity;
+  } catch {
+    return '';
+  }
+}
+
+export function agentHostDaemonIdentityForSpawn({
+  home = os.homedir(),
+  root = '',
+  environment = process.env,
+  platform = process.platform,
+  appPath = '',
+  sandboxHelper = ''
+} = {}) {
+  const resolvedApp = textOf(appPath).trim() || cursorDirFor(home, platform, environment);
+  const build = readCursorAppBuild(resolvedApp);
+  return readCachedAgentHostIdentity(root, build)
+    || buildAgentHostDaemonIdentity({appPath: resolvedApp, home, environment, platform, appBuild: build, sandboxHelper});
+}
+
+function daemonProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
+}
+
+// Decides whether the running daemon should be replaced by the build of the
+// app currently on disk. File reads only (plus one `pgrep` once the daemon is
+// actually older), so the keepalive can call it on every check without side
+// effects.
+export function planAgentHostDaemonReconcile({
+  home = os.homedir(),
+  environment = process.env,
+  platform = process.platform,
+  socketPath = '',
+  appPath = '',
+  daemonPids = posixAgentHostDaemonPids,
+  hostname = os.hostname()
+} = {}) {
+  if (platform === 'win32') return {action: 'skip', reason: 'unsupported-platform'};
+  if (textOf(environment.CURSOR_BRIDGE_AGENT_HOST_SOCKET).trim()
+    || textOf(environment.MOLTEN_GLASS_DAEMON_DIR).trim()) {
+    return {action: 'skip', reason: 'custom-daemon-dir'};
+  }
+  const socket = textOf(socketPath).trim();
+  if (!socket) return {action: 'skip', reason: 'no-socket'};
+  const daemonRoot = path.dirname(socket);
+  const daemon = readAgentHostDaemonBuild(daemonRoot);
+  if (!daemon) return {action: 'skip', reason: 'daemon-build-unreadable'};
+  const resolvedApp = textOf(appPath).trim() || cursorDirFor(home, platform, environment);
+  const app = readCursorAppBuild(resolvedApp);
+  if (!app) return {action: 'skip', reason: 'app-build-unreadable'};
+  const relation = compareAgentHostBuilds(daemon, app);
+  if (relation !== 'older') return {action: 'none', reason: relation, daemon, app};
+  if (daemon.built === false) return {action: 'skip', reason: 'daemon-not-built'};
+  if (daemon.hostname && hostname && daemon.hostname.toLowerCase() !== String(hostname).toLowerCase()) {
+    return {action: 'skip', reason: 'other-host'};
+  }
+  if (!Number.isInteger(daemon.pid) || daemon.pid <= 0 || daemon.pid === process.pid) {
+    return {action: 'skip', reason: 'daemon-pid-invalid'};
+  }
+  let pids = null;
+  try { pids = typeof daemonPids === 'function' ? daemonPids() : null; } catch { pids = null; }
+  if (!Array.isArray(pids) || !pids.map(Number).includes(daemon.pid)) {
+    return {action: 'skip', reason: 'daemon-pid-not-running'};
+  }
+  return {action: 'replace', reason: 'older-build', daemonRoot, socketPath: socket, pid: daemon.pid, daemon, app};
+}
+
+// Stops a daemon that is strictly older than the app on disk (only when the
+// daemon itself confirms it is idle) and starts the app's current daemon. The
+// request deliberately omits onlyIfNoOtherClient: the replacement must succeed
+// while other surface channels — the app's own or ours — are open, and the
+// daemon's only-if-idle checks already refuse to interrupt running work.
+export async function reconcileAgentHostDaemonBuild({
+  home = os.homedir(),
+  root = '',
+  environment = process.env,
+  platform = process.platform,
+  socketPath = '',
+  appPath = '',
+  log = () => {},
+  spawnDaemon = spawnAgentHostDaemon,
+  rpc = rpcCall,
+  isAlive = daemonProcessAlive,
+  terminate = (pid, signal) => process.kill(pid, signal),
+  daemonPids = posixAgentHostDaemonPids,
+  hostname = os.hostname(),
+  stopWaitMs = DAEMON_STOP_WAIT_MS,
+  stopSignalMs = DAEMON_STOP_SIGNAL_MS,
+  pollMs = DAEMON_STOP_POLL_MS,
+  now = () => Date.now(),
+  sleep = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); }),
+  onShutdownAccepted = null,
+  plan: presetPlan = null
+} = {}) {
+  const plan = presetPlan || planAgentHostDaemonReconcile({
+    home, environment, platform, socketPath, appPath, daemonPids, hostname
+  });
+  if (plan.action !== 'replace') return plan;
+  const {daemon, app, pid, daemonRoot, socketPath: sock} = plan;
+  const from = {version: daemon.cursorVersion, commit: daemon.commit};
+  const to = {version: app.version, commit: app.commit};
+  let reply = null;
+  try {
+    reply = await rpc(sock, 'ShutdownDaemon', {
+      reason: DAEMON_RECONCILE_REASON,
+      onlyIfIdle: true,
+      onlyIfNoRunningWork: true,
+      stopLimitMs: stopWaitMs
+    }, {timeoutMs: 5000});
+  } catch (error) {
+    return {action: 'waiting', reason: errorMessage(error), from, to, pid};
+  }
+  if (reply?.refusedOtherClient === true) {
+    return {action: 'waiting', reason: textOf(reply?.refusalReason) || 'refused-other-client', from, to, pid};
+  }
+  if (reply?.shutdownScheduled !== true) {
+    return {action: 'waiting', reason: textOf(reply?.refusalReason) || 'shutdown-not-scheduled', from, to, pid};
+  }
+  if (typeof onShutdownAccepted === 'function') {
+    try { onShutdownAccepted(); } catch { /* caller cleanup must not break the stop */ }
+  }
+  let deadline = now() + stopWaitMs;
+  let signalled = false;
+  for (;;) {
+    if (!isAlive(pid)) break;
+    const current = readAgentHostDaemonBuild(daemonRoot);
+    if (current && current.pid && current.pid !== pid) break; // another daemon already took over
+    const time = now();
+    if (!signalled && time >= deadline) {
+      signalled = true;
+      try { terminate(pid, 'SIGTERM'); } catch { /* already stopped */ }
+      try { log(`agent host daemon 未在 ${Math.round(stopWaitMs / 1000)}s 内退出，已发送 SIGTERM（pid=${pid}）`); } catch { /* logging guard */ }
+      deadline = time + stopSignalMs;
+    } else if (signalled && time >= deadline) {
+      return {action: 'waiting', reason: 'stop-timeout', from, to, pid};
+    }
+    await sleep(pollMs);
+  }
+  const current = readAgentHostDaemonBuild(daemonRoot);
+  if (current && current.pid !== pid && compareAgentHostBuilds(current, app) === 'same') {
+    return {action: 'replaced', reason: 'started-by-app', from, to, pid: current.pid || null};
+  }
+  let launched = null;
+  try {
+    launched = spawnDaemon({home, root, environment, platform, socketPath: sock, log});
+  } catch (error) {
+    launched = {ok: false, reason: errorMessage(error)};
+  }
+  if (!launched?.ok) {
+    return {action: 'failed', reason: textOf(launched?.reason) || 'spawn-failed', from, to, pid};
+  }
+  return {action: 'replaced', reason: 'restarted', from, to, pid: launched.pid || null};
+}
+
 // Keeps the Agent Host daemon alive while the remote control service runs:
 //   1) holds an OpenAgentHostSurfaceChannel stream (beats every 15 s);
 //   2) when the socket is missing, starts Cursor's bundled daemon and polls
@@ -898,13 +1296,19 @@ export function createAgentHostKeepalive({
   wakeUnavailableMs = KEEPALIVE_WAKE_UNAVAILABLE_MS,
   autoWake = true,
   log = () => {},
-  now = () => Date.now()
+  now = () => Date.now(),
+  appPath = '',
+  versionCheckMs = DAEMON_VERSION_CHECK_MS,
+  daemonPids = posixAgentHostDaemonPids,
+  reconcileDaemon = reconcileAgentHostDaemonBuild
 } = {}) {
   const userName = defaultUserName(environment);
   const channelClientId = textOf(clientInstanceId).trim()
     || `${AGENT_HOST_KEEPALIVE_CLIENT}-${process.pid}-${randomUUID().slice(0, 8)}`;
   let stopped = true;
   let channel = null;
+  let reconciling = false;
+  let lastVersionCheckAt = 0;
   let timer = null;
   let opening = false;
   let failures = 0;
@@ -995,8 +1399,82 @@ export function createAgentHostKeepalive({
     return {started: false, reason: wakeUnavailableReason};
   }
 
+  // Cursor's own daemon replacement is refused while another surface channel
+  // (ours) is open, so a daemon left over from the previous app build would
+  // never be replaced and the app stays on 「本地智能体不可用」(issue #74).
+  // Every heartbeat calls onReady; check the daemon build there (throttled)
+  // and act only when the daemon is strictly older than the app on disk.
+  function versionTick() {
+    if (stopped || reconciling) return;
+    if (!channel || state !== 'connected') return;
+    const time = now();
+    if (lastVersionCheckAt && time - lastVersionCheckAt < versionCheckMs) return;
+    lastVersionCheckAt = time;
+    const sock = socket();
+    if (!sock) return;
+    let plan = null;
+    try {
+      plan = planAgentHostDaemonReconcile({home, environment, platform, socketPath: sock, appPath, daemonPids});
+    } catch {
+      return;
+    }
+    if (plan?.action !== 'replace') {
+      if (plan?.action === 'none') {
+        rememberAgentHostDaemonIdentity({root, socketPath: sock, appBuild: plan.app}).catch(() => {});
+      } else if (plan?.action === 'skip' && plan.reason === 'daemon-pid-not-running') {
+        logLimited('version-stale', 'agent host daemon 版本落后但旧进程已不在运行；将按需拉起当前应用自带的 daemon', 60 * 1000);
+      }
+      return;
+    }
+    reconciling = true;
+    const fromLabel = `${plan.daemon.cursorVersion || 'unknown'}（commit ${(plan.daemon.commit || 'unknown').slice(0, 8)}）`;
+    const toLabel = `${plan.app.version || 'unknown'}`;
+    const releaseChannel = () => {
+      // Only release the channel once the daemon accepted the stop: a refused
+      // request (running work) must not interrupt the keepalive.
+      const current = channel;
+      channel = null;
+      try { current?.close?.(); } catch { /* already closed */ }
+    };
+    reconcileDaemon({
+      home,
+      root,
+      environment,
+      platform,
+      socketPath: sock,
+      appPath,
+      log,
+      plan,
+      daemonPids,
+      onShutdownAccepted: releaseChannel
+    }).then((result) => {
+      reconciling = false;
+      if (stopped) return;
+      if (result?.action === 'replaced') {
+        try {
+          log(`agent host daemon 已按新版应用重建（${fromLabel} → ${toLabel}，pid=${result.pid || 'unknown'}）`);
+        } catch { /* logging guard */ }
+        wakeUntil = now() + wakeWaitMs;
+        state = 'waking';
+        schedule(wakePollMs);
+        return;
+      }
+      if (result?.action === 'waiting') {
+        logLimited('version-waiting', `agent host daemon 版本落后（${fromLabel} → ${toLabel}）但暂不可替换：${textOf(result.reason) || 'busy'}；稍后重试`, 60 * 1000);
+      } else if (result?.action === 'failed') {
+        logLimited('version-failed', `agent host daemon 版本替换失败（${textOf(result.reason) || 'unknown'}）；稍后重试`, 60 * 1000);
+      }
+      schedule(0);
+    }).catch((error) => {
+      reconciling = false;
+      if (stopped) return;
+      logLimited('version-failed', `agent host daemon 版本替换异常：${errorMessage(error)}`, 60 * 1000);
+      schedule(0);
+    });
+  }
+
   async function ensure() {
-    if (stopped || opening || channel) return;
+    if (stopped || opening || channel || reconciling) return;
     opening = true;
     try {
       const sock = socket();
@@ -1015,6 +1493,7 @@ export function createAgentHostKeepalive({
           if (!wasConnected) {
             try { log('agent host keepalive connected（远程控制运行期间 daemon 不会空闲退出）'); } catch { /* logging guard */ }
           }
+          versionTick();
         };
         const onClosed = (error) => {
           if (!active || stopped) return;

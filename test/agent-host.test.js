@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http2 from 'node:http2';
 import os from 'node:os';
 import path from 'node:path';
-import {createAgentHostControl, createAgentHostKeepalive, openAgentHostSurfaceKeepalive, spawnAgentHostDaemon, AGENT_MODES, agentHostWindowsPipe, agentHostSocketCandidates, windowsAgentHostPipeCandidates, findAgentHostSocket, normalizeInteractions} from '../control/agent-host.js';
+import {createAgentHostControl, createAgentHostKeepalive, openAgentHostSurfaceKeepalive, spawnAgentHostDaemon, compareAgentHostBuilds, planAgentHostDaemonReconcile, reconcileAgentHostDaemonBuild, readCursorAppBuild, readAgentHostDaemonBuild, buildAgentHostDaemonIdentity, agentHostDaemonIdentityForSpawn, rememberAgentHostDaemonIdentity, AGENT_MODES, agentHostWindowsPipe, agentHostSocketCandidates, windowsAgentHostPipeCandidates, findAgentHostSocket, normalizeInteractions} from '../control/agent-host.js';
 
 const SKIP = process.platform === 'win32' ? 'Agent Host Unix socket tests run on POSIX only' : false;
 const WIN_SKIP = process.platform === 'win32' ? false : 'Agent Host Windows named-pipe tests run on Windows only';
@@ -73,6 +73,21 @@ function startFakeDaemon(t, handlers) {
     fs.rmSync(dir, {recursive: true, force: true});
   });
   return {ready, socket, calls, dir};
+}
+
+// Creates the two build records the daemon version reconcile reads: the
+// daemon's daemon.json next to its socket and the app's product.json.
+function writeAgentHostBuilds(base, {daemon = null, app = null} = {}) {
+  const daemonRoot = path.join(base, 'daemon');
+  fs.mkdirSync(daemonRoot, {recursive: true});
+  const daemonFile = path.join(daemonRoot, 'daemon.json');
+  if (daemon) fs.writeFileSync(daemonFile, JSON.stringify(daemon), 'utf8');
+  const appRoot = path.join(base, 'Cursor.app');
+  const productDir = path.join(appRoot, 'Contents', 'Resources', 'app');
+  fs.mkdirSync(productDir, {recursive: true});
+  const productFile = path.join(productDir, 'product.json');
+  if (app) fs.writeFileSync(productFile, JSON.stringify(app), 'utf8');
+  return {daemonRoot, daemonFile, sessionSocket: path.join(daemonRoot, 'daemon.sock'), appRoot, productFile};
 }
 
 function writeSkill(home, workspace, name, content) {
@@ -1305,6 +1320,549 @@ test('agent host keepalive throttles unavailable daemon wake attempts', {skip: S
   assert.equal(guard.status().state, 'waiting');
   assert.ok(logs.some((line) => /暂不可用（cursor-bundle-not-found）/.test(line)));
   guard.stop();
+});
+
+test('agent host build comparison follows Cursor commit, version and build date rules', () => {
+  const real = '7dd8d6c50e5b31703f6680c0f888041fe403ee92';
+  const app = {version: '3.37.9', commit: real, commitLastCharacter: '0', date: '2026-12-30T18:43:50.055Z'};
+  assert.equal(compareAgentHostBuilds({cursorVersion: '3.36.17', commit: real}, app), 'same');
+  // product.json keeps only commit with its last character rewritten to
+  // commitLastCharacter; the daemon reports the real commit.
+  const rewritten = {version: '3.37.9', commit: `${real.slice(0, -1)}0`, commitLastCharacter: '0', date: app.date};
+  assert.equal(compareAgentHostBuilds({cursorVersion: '3.37.9', commit: real}, rewritten), 'same');
+  assert.equal(compareAgentHostBuilds({cursorVersion: '3.36.17', commit: 'be9b735cfbfa6dbd3e7a13d4dc8ec8b7f98e3d6e'}, app), 'older');
+  assert.equal(compareAgentHostBuilds({cursorVersion: '3.38.0', commit: 'ffff'}, app), 'newer');
+  // Same version, different build cut: fall back to the build date.
+  assert.equal(compareAgentHostBuilds({cursorVersion: '3.37.9', commit: 'aaaa', buildDate: '2026-12-30T18:27:40.000Z'}, app), 'older');
+  assert.equal(compareAgentHostBuilds({cursorVersion: '3.37.9', commit: 'aaaa', buildDate: '2026-12-30T19:00:00.000Z'}, app), 'newer');
+  assert.equal(compareAgentHostBuilds({cursorVersion: '3.37.9', commit: 'aaaa'}, app), 'unknown');
+  assert.equal(compareAgentHostBuilds(null, app), 'unknown');
+  assert.equal(compareAgentHostBuilds({cursorVersion: '3.37.9'}, {}), 'unknown');
+});
+
+test('agent host build readers accept the macOS product.json layout and daemon.json', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-build-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'be9b735cfbfa6dbd3e7a13d4dc8ec8b7f98e3d6e', buildDate: '2026-12-30T01:37:23.000Z', hostname: 'host.local', built: true},
+    app: {version: '3.37.9', commit: '7dd8d6c50e5b31703f6680c0f888041fe403ee90', realCommit: '7dd8d6c50e5b31703f6680c0f888041fe403ee92', commitLastCharacter: '0', date: '2026-12-30T18:43:50.055Z'}
+  });
+  const app = readCursorAppBuild(files.appRoot);
+  assert.equal(app.version, '3.37.9');
+  assert.equal(app.commit, '7dd8d6c50e5b31703f6680c0f888041fe403ee92');
+  const daemon = readAgentHostDaemonBuild(files.daemonRoot);
+  assert.equal(daemon.pid, 4242);
+  assert.equal(daemon.cursorVersion, '3.36.17');
+  assert.equal(readCursorAppBuild(path.join(base, 'missing')), null);
+  fs.writeFileSync(files.daemonFile, JSON.stringify({pid: 1, built: true}), 'utf8');
+  assert.equal(readAgentHostDaemonBuild(files.daemonRoot), null);
+});
+
+test('agent host daemon reconcile plan only selects a strictly older daemon process', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-plan-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  let cases = 0;
+  const write = (daemon, app) => writeAgentHostBuilds(fs.mkdtempSync(path.join(base, `case-${cases += 1}-`)), {daemon, app});
+  const app = {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'};
+  const older = {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', hostname: 'host.local', built: true};
+  const options = (files, extra = {}) => ({
+    home: base,
+    environment: {},
+    platform: 'darwin',
+    appPath: files.appRoot,
+    socketPath: files.sessionSocket,
+    daemonPids: () => [4242],
+    hostname: 'host.local',
+    ...extra
+  });
+  const same = write({...older, cursorVersion: '3.37.9', commit: 'bbbb2222'}, app);
+  assert.equal(planAgentHostDaemonReconcile(options(same)).action, 'none');
+  const stale = write(older, app);
+  const plan = planAgentHostDaemonReconcile(options(stale));
+  assert.equal(plan.action, 'replace');
+  assert.equal(plan.pid, 4242);
+  assert.equal(plan.daemon.cursorVersion, '3.36.17');
+  assert.equal(plan.daemonRoot, stale.daemonRoot);
+  assert.equal(planAgentHostDaemonReconcile(options(stale, {daemonPids: () => [9999]})).reason, 'daemon-pid-not-running');
+  assert.equal(planAgentHostDaemonReconcile(options(stale, {environment: {MOLTEN_GLASS_DAEMON_DIR: base}})).reason, 'custom-daemon-dir');
+  assert.equal(planAgentHostDaemonReconcile(options(stale, {environment: {CURSOR_BRIDGE_AGENT_HOST_SOCKET: stale.sessionSocket}})).reason, 'custom-daemon-dir');
+  assert.equal(planAgentHostDaemonReconcile(options(stale, {platform: 'win32'})).reason, 'unsupported-platform');
+  assert.equal(planAgentHostDaemonReconcile(options(stale, {appPath: path.join(base, 'missing-app')})).reason, 'app-build-unreadable');
+  assert.equal(planAgentHostDaemonReconcile(options(stale, {hostname: 'another-host'})).reason, 'other-host');
+  assert.equal(planAgentHostDaemonReconcile(options(stale, {socketPath: ''})).reason, 'no-socket');
+  const newer = write({...older, cursorVersion: '3.38.0', commit: 'cccc3333'}, app);
+  assert.equal(planAgentHostDaemonReconcile(options(newer)).action, 'none');
+});
+
+test('agent host daemon reconcile stops an idle older daemon and starts the current app build', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-reconcile-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', hostname: 'host.local', built: true},
+    app: {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'}
+  });
+  const rpcCalls = [];
+  const spawnCalls = [];
+  const events = [];
+  let alive = true;
+  const result = await reconcileAgentHostDaemonBuild({
+    home: base,
+    environment: {},
+    platform: 'darwin',
+    socketPath: files.sessionSocket,
+    appPath: files.appRoot,
+    daemonPids: () => [4242],
+    hostname: 'host.local',
+    rpc: async (sock, method, body, options) => {
+      events.push('rpc');
+      rpcCalls.push({sock, method, body, options});
+      alive = false; // the daemon exits right after accepting the stop
+      return {shutdownScheduled: true};
+    },
+    isAlive: () => alive,
+    spawnDaemon: (options) => { spawnCalls.push(options); return {ok: true, pid: 5555}; },
+    terminate: () => { throw new Error('must not signal an idle daemon'); },
+    onShutdownAccepted: () => events.push('accepted'),
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    stopWaitMs: 50,
+    pollMs: 5
+  });
+  assert.equal(result.action, 'replaced');
+  assert.equal(result.pid, 5555);
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0].sock, files.sessionSocket);
+  assert.equal(rpcCalls[0].method, 'ShutdownDaemon');
+  assert.equal(rpcCalls[0].body.onlyIfIdle, true);
+  assert.equal(rpcCalls[0].body.onlyIfNoRunningWork, true);
+  assert.equal('onlyIfNoOtherClient' in rpcCalls[0].body, false);
+  assert.equal(rpcCalls[0].body.requesterClientInstanceId, undefined);
+  assert.match(rpcCalls[0].body.reason, /replace stale daemon/);
+  assert.deepEqual(events, ['rpc', 'accepted']);
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].socketPath, files.sessionSocket);
+});
+
+test('agent host daemon reconcile keeps the daemon when it refuses because work is running', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-reconcile-busy-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', built: true},
+    app: {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'}
+  });
+  let spawnCalls = 0;
+  let accepted = 0;
+  const result = await reconcileAgentHostDaemonBuild({
+    home: base,
+    environment: {},
+    platform: 'darwin',
+    socketPath: files.sessionSocket,
+    appPath: files.appRoot,
+    daemonPids: () => [4242],
+    hostname: 'host.local',
+    rpc: async () => {
+      throw Object.assign(new Error('ShutdownDaemon(only_if_idle=true) refused: running_session_count=1'), {rpcCode: 'failed_precondition'});
+    },
+    isAlive: () => true,
+    spawnDaemon: () => { spawnCalls += 1; return {ok: true, pid: 5555}; },
+    terminate: () => { throw new Error('must not signal a busy daemon'); },
+    onShutdownAccepted: () => { accepted += 1; },
+    sleep: async () => {}
+  });
+  assert.equal(result.action, 'waiting');
+  assert.match(result.reason, /refused/);
+  assert.equal(spawnCalls, 0);
+  assert.equal(accepted, 0);
+});
+
+test('agent host daemon reconcile signals a daemon that ignores an accepted stop', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-reconcile-sigterm-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', built: true},
+    app: {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'}
+  });
+  let clock = 0;
+  let alive = true;
+  const signals = [];
+  const result = await reconcileAgentHostDaemonBuild({
+    home: base,
+    environment: {},
+    platform: 'darwin',
+    socketPath: files.sessionSocket,
+    appPath: files.appRoot,
+    daemonPids: () => [4242],
+    hostname: 'host.local',
+    rpc: async () => ({shutdownScheduled: true}),
+    isAlive: () => alive,
+    terminate: (pid, signal) => { signals.push(`${pid}:${signal}`); alive = false; },
+    spawnDaemon: () => ({ok: true, pid: 777}),
+    log: () => {},
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    stopWaitMs: 30,
+    stopSignalMs: 30,
+    pollMs: 10
+  });
+  assert.equal(result.action, 'replaced');
+  assert.equal(result.pid, 777);
+  assert.deepEqual(signals, ['4242:SIGTERM']);
+});
+
+test('agent host daemon reconcile gives up when the daemon never exits', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-reconcile-timeout-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', built: true},
+    app: {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'}
+  });
+  let clock = 0;
+  const signals = [];
+  const result = await reconcileAgentHostDaemonBuild({
+    home: base,
+    environment: {},
+    platform: 'darwin',
+    socketPath: files.sessionSocket,
+    appPath: files.appRoot,
+    daemonPids: () => [4242],
+    hostname: 'host.local',
+    rpc: async () => ({shutdownScheduled: true}),
+    isAlive: () => true,
+    terminate: (pid, signal) => { signals.push(`${pid}:${signal}`); },
+    spawnDaemon: () => { throw new Error('must not spawn while the old daemon is alive'); },
+    log: () => {},
+    now: () => clock,
+    sleep: async (ms) => { clock += ms; },
+    stopWaitMs: 30,
+    stopSignalMs: 30,
+    pollMs: 10
+  });
+  assert.equal(result.action, 'waiting');
+  assert.equal(result.reason, 'stop-timeout');
+  assert.deepEqual(signals, ['4242:SIGTERM']);
+});
+
+test('agent host daemon reconcile adopts a newer daemon that another client already started', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-reconcile-adopt-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const app = {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'};
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', built: true},
+    app
+  });
+  const result = await reconcileAgentHostDaemonBuild({
+    home: base,
+    environment: {},
+    platform: 'darwin',
+    socketPath: files.sessionSocket,
+    appPath: files.appRoot,
+    daemonPids: () => [4242],
+    hostname: 'host.local',
+    rpc: async () => {
+      fs.writeFileSync(files.daemonFile, JSON.stringify({pid: 8888, cursorVersion: '3.37.9', commit: 'bbbb2222', built: true}), 'utf8');
+      return {shutdownScheduled: true};
+    },
+    isAlive: () => false,
+    spawnDaemon: () => { throw new Error('must not spawn when a matching daemon already answers'); },
+    terminate: () => { throw new Error('must not signal an already exited daemon'); },
+    sleep: async () => {}
+  });
+  assert.equal(result.action, 'replaced');
+  assert.equal(result.reason, 'started-by-app');
+  assert.equal(result.pid, 8888);
+});
+
+test('agent host daemon reconcile reports a spawn failure without crashing', async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-reconcile-spawn-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', built: true},
+    app: {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'}
+  });
+  const result = await reconcileAgentHostDaemonBuild({
+    home: base,
+    environment: {},
+    platform: 'darwin',
+    socketPath: files.sessionSocket,
+    appPath: files.appRoot,
+    daemonPids: () => [4242],
+    hostname: 'host.local',
+    rpc: async () => ({shutdownScheduled: true}),
+    isAlive: () => false,
+    spawnDaemon: () => ({ok: false, reason: 'cursor-bundle-not-found'}),
+    terminate: () => {},
+    sleep: async () => {}
+  });
+  assert.equal(result.action, 'failed');
+  assert.equal(result.reason, 'cursor-bundle-not-found');
+});
+
+test('agent host keepalive leaves a matching daemon build alone', {skip: SKIP}, async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-keepalive-build-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.37.9', commit: 'bbbb2222', built: true},
+    app: {version: '3.37.9', realCommit: 'bbbb2222'}
+  });
+  let reconcileCalls = 0;
+  let openCalls = 0;
+  const handles = [];
+  const guard = createAgentHostKeepalive({
+    home: base,
+    root: '',
+    environment: {},
+    platform: 'darwin',
+    appPath: files.appRoot,
+    resolveSocket: () => files.sessionSocket,
+    daemonPids: () => [4242],
+    reconcileDaemon: async () => { reconcileCalls += 1; return {action: 'waiting', reason: 'should not run'}; },
+    openChannel: (sock, options) => {
+      openCalls += 1;
+      const handle = {
+        closed: false,
+        ready() { options.onReady(); },
+        fail(message) { options.onError(new Error(message)); },
+        close() { handle.closed = true; }
+      };
+      handles.push(handle);
+      setTimeout(() => handle.ready(), 0);
+      return handle;
+    },
+    retryMs: [10],
+    wakePollMs: 5,
+    wakeWaitMs: 50
+  });
+  t.after(() => guard.stop());
+  guard.start();
+  await waitFor(() => guard.status().state === 'connected');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(reconcileCalls, 0);
+  assert.equal(openCalls, 1);
+  assert.equal(handles[0].closed, false);
+});
+
+test('agent host keepalive reconciles an older daemon build and reconnects to the restarted one', {skip: SKIP}, async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-keepalive-build-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', built: true},
+    app: {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'}
+  });
+  const reconcileCalls = [];
+  const handles = [];
+  const logs = [];
+  let openCalls = 0;
+  const guard = createAgentHostKeepalive({
+    home: base,
+    root: '',
+    environment: {},
+    platform: 'darwin',
+    appPath: files.appRoot,
+    resolveSocket: () => files.sessionSocket,
+    daemonPids: () => [4242],
+    log: (line) => logs.push(line),
+    reconcileDaemon: async (options) => {
+      reconcileCalls.push(options);
+      options.onShutdownAccepted?.();
+      return {action: 'replaced', pid: 5555, from: options.plan.daemon, to: options.plan.app};
+    },
+    openChannel: (sock, options) => {
+      openCalls += 1;
+      const handle = {
+        closed: false,
+        ready() { options.onReady(); },
+        fail(message) { options.onError(new Error(message)); },
+        close() { handle.closed = true; }
+      };
+      handles.push(handle);
+      setTimeout(() => handle.ready(), 0);
+      return handle;
+    },
+    retryMs: [10],
+    wakePollMs: 5,
+    wakeWaitMs: 200
+  });
+  t.after(() => guard.stop());
+  guard.start();
+  await waitFor(() => reconcileCalls.length === 1 && openCalls === 2 && guard.status().state === 'connected');
+  assert.equal(handles[0].closed, true, 'the keepalive channel is released before the daemon stops');
+  assert.equal(handles[1].closed, false);
+  assert.equal(reconcileCalls[0].plan.daemon.cursorVersion, '3.36.17');
+  assert.equal(reconcileCalls[0].plan.app.version, '3.37.9');
+  assert.ok(logs.some((line) => /已按新版应用重建/.test(line)));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(reconcileCalls.length, 1, 'version checks are throttled after reconciling');
+});
+
+test('agent host keepalive keeps its channel when the daemon refuses the version replace', {skip: SKIP}, async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-keepalive-build-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const files = writeAgentHostBuilds(base, {
+    daemon: {pid: 4242, cursorVersion: '3.36.17', commit: 'aaaa1111', buildDate: '2026-12-30T01:37:23.000Z', built: true},
+    app: {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'}
+  });
+  const reconcileCalls = [];
+  const handles = [];
+  const logs = [];
+  let openCalls = 0;
+  const guard = createAgentHostKeepalive({
+    home: base,
+    root: '',
+    environment: {},
+    platform: 'darwin',
+    appPath: files.appRoot,
+    resolveSocket: () => files.sessionSocket,
+    daemonPids: () => [4242],
+    log: (line) => logs.push(line),
+    reconcileDaemon: async (options) => {
+      reconcileCalls.push(options);
+      return {action: 'waiting', reason: 'ShutdownDaemon(only_if_idle=true) refused'};
+    },
+    openChannel: (sock, options) => {
+      openCalls += 1;
+      const handle = {
+        closed: false,
+        ready() { options.onReady(); },
+        fail(message) { options.onError(new Error(message)); },
+        close() { handle.closed = true; }
+      };
+      handles.push(handle);
+      setTimeout(() => handle.ready(), 0);
+      return handle;
+    },
+    retryMs: [10],
+    wakePollMs: 5,
+    wakeWaitMs: 50
+  });
+  t.after(() => guard.stop());
+  guard.start();
+  await waitFor(() => reconcileCalls.length === 1);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(handles[0].closed, false, 'a refused replace must not drop the keepalive channel');
+  assert.equal(openCalls, 1);
+  assert.equal(guard.status().state, 'connected');
+  assert.ok(logs.some((line) => /暂不可替换/.test(line)));
+});
+
+test('agent host daemon identity matches the Cursor app molten-glass contract', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-identity-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const real = '7dd8d6c50e5b31703f6680c0f888041fe403ee92';
+  const files = writeAgentHostBuilds(base, {app: {version: '3.37.9', realCommit: real, date: '2026-12-30T18:43:50.055Z'}});
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+  const rg = path.join(files.appRoot, 'Contents', 'Resources', 'app', 'node_modules', '@cursor', `ripgrep-darwin-${arch}`, 'bin', 'rg');
+  const helper = path.join(files.appRoot, 'Contents', 'Resources', 'app', 'resources', 'helpers', 'cursorsandbox');
+  for (const file of [rg, helper]) {
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.writeFileSync(file, 'x');
+  }
+  const identity = buildAgentHostDaemonIdentity({
+    appPath: files.appRoot,
+    home: base,
+    environment: {},
+    platform: 'darwin',
+    sandboxHelper: helper,
+    httpCompatibility: 'http2'
+  });
+  assert.equal(identity,
+    `molten-glass:3.37.9:${real}:rg`
+    + ':--conversation-state-layout:linear:--detached:--end-command-groups-at-exit:on:--canvas-kit:cursor-pages'
+    + ':--turn-mode-read-only:on:--trusted-workspaces:on:--third-party-extensibility:off:--sandbox-helper:--metrics'
+    + `:--sandbox-helper:${fs.realpathSync(helper)}`);
+  // HTTP/1.1 compatibility comes from the two Cursor settings keys.
+  const settingsDir = path.join(base, 'Library', 'Application Support', 'Cursor', 'User');
+  fs.mkdirSync(settingsDir, {recursive: true});
+  fs.writeFileSync(path.join(settingsDir, 'settings.json'), JSON.stringify({'cursor.general.disableHttp2': true}), 'utf8');
+  const http11 = buildAgentHostDaemonIdentity({
+    appPath: files.appRoot, home: base, environment: {}, platform: 'darwin', sandboxHelper: helper
+  });
+  assert.match(http11, /--third-party-extensibility:off:--http-compatibility:http1\.1:--sandbox-helper:--metrics/);
+  // No ripgrep bundle -> no :rg suffix on the bundle key.
+  fs.rmSync(rg);
+  const noRg = buildAgentHostDaemonIdentity({
+    appPath: files.appRoot, home: base, environment: {}, platform: 'darwin', sandboxHelper: helper, httpCompatibility: 'http2'
+  });
+  assert.ok(noRg.startsWith(`molten-glass:3.37.9:${real}:--conversation-state-layout:linear:--detached:`));
+  // No sandbox helper -> neither the contract flag nor the launcher extra.
+  const bare = buildAgentHostDaemonIdentity({
+    appPath: files.appRoot, home: base, environment: {}, platform: 'darwin', httpCompatibility: 'http2'
+  });
+  assert.ok(bare.endsWith(':--third-party-extensibility:off:--metrics'));
+  assert.equal(bare.includes('--sandbox-helper'), false);
+});
+
+test('agent host daemon identity cache is reused only for the same app build', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-identity-cache-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const root = path.join(base, 'root');
+  const files = writeAgentHostBuilds(base, {app: {version: '3.37.9', realCommit: 'bbbb2222', date: '2026-12-30T18:43:50.055Z'}});
+  fs.mkdirSync(path.join(root, 'data'), {recursive: true});
+  const cached = 'molten-glass:3.37.9:bbbb2222:rg:--from-app';
+  const cacheFile = path.join(root, 'data', 'agent-host-daemon-identity.json');
+  fs.writeFileSync(cacheFile, JSON.stringify({version: '3.37.9', commit: 'bbbb2222', identity: cached}), 'utf8');
+  assert.equal(agentHostDaemonIdentityForSpawn({home: base, root, environment: {}, platform: 'darwin', appPath: files.appRoot}), cached);
+  fs.writeFileSync(cacheFile, JSON.stringify({version: '3.36.17', commit: 'aaaa1111', identity: cached}), 'utf8');
+  const rebuilt = agentHostDaemonIdentityForSpawn({home: base, root, environment: {}, platform: 'darwin', appPath: files.appRoot});
+  assert.match(rebuilt, /^molten-glass:3\.37\.9:bbbb2222:--conversation-state-layout:linear:--detached:/);
+});
+
+test('agent host identity remembers what the Cursor app gave its own daemon', {skip: SKIP}, async (t) => {
+  const daemon = startFakeDaemon(t, {
+    GetDaemonInfo: ({stream}) => respondJson(stream, {buildIdentity: 'molten-glass:3.37.9:bbbb2222:rg:--contract'})
+  });
+  await daemon.ready;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-identity-remember-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const appBuild = {version: '3.37.9', commit: 'bbbb2222'};
+  const saved = await rememberAgentHostDaemonIdentity({root, socketPath: daemon.socket, appBuild});
+  assert.equal(saved, 'molten-glass:3.37.9:bbbb2222:rg:--contract');
+  const data = JSON.parse(fs.readFileSync(path.join(root, 'data', 'agent-host-daemon-identity.json'), 'utf8'));
+  assert.equal(data.identity, saved);
+  assert.equal(data.version, '3.37.9');
+  assert.equal(data.commit, 'bbbb2222');
+  // A daemon the bridge itself started carries no app identity: nothing is cached.
+  const other = startFakeDaemon(t, {
+    GetDaemonInfo: ({stream}) => respondJson(stream, {buildIdentity: '1.0.0+start:4242'})
+  });
+  await other.ready;
+  const root2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-identity-remember2-'));
+  t.after(() => fs.rmSync(root2, {recursive: true, force: true}));
+  assert.equal(await rememberAgentHostDaemonIdentity({root: root2, socketPath: other.socket, appBuild}), '');
+  assert.equal(fs.existsSync(path.join(root2, 'data', 'agent-host-daemon-identity.json')), false);
+});
+
+test('agent host daemon spawn injects the identity the Cursor app accepts', {skip: SKIP}, (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-spawn-identity-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const home = path.join(base, 'home');
+  const app = path.join(base, 'Cursor.app');
+  const resApp = path.join(app, 'Contents', 'Resources', 'app');
+  const nodePath = path.join(resApp, 'resources', 'helpers', 'node');
+  const daemonScript = path.join(resApp, 'extensions', 'cursor-agent-host', 'dist', 'agent-host-daemon', 'dist', 'bin', 'daemon.cjs');
+  const sandboxHelper = path.join(resApp, 'resources', 'helpers', 'cursorsandbox');
+  for (const file of [nodePath, daemonScript, sandboxHelper]) {
+    fs.mkdirSync(path.dirname(file), {recursive: true});
+    fs.writeFileSync(file, 'x');
+  }
+  fs.writeFileSync(path.join(resApp, 'product.json'), JSON.stringify({
+    version: '3.37.9',
+    realCommit: '7dd8d6c50e5b31703f6680c0f888041fe403ee92'
+  }), 'utf8');
+  let captured = null;
+  const result = spawnAgentHostDaemon({
+    home,
+    root: '',
+    environment: {PATH: '/usr/bin'},
+    platform: 'darwin',
+    appPath: app,
+    spawnImpl: (command, args, options) => {
+      captured = {command, args, options};
+      return {pid: 4243, on() {}, unref() {}};
+    }
+  });
+  assert.equal(result.ok, true);
+  const identity = captured.options.env.AGENT_HOST_DAEMON_BUILD_IDENTITY;
+  assert.match(identity, /^molten-glass:3\.37\.9:7dd8d6c50e5b31703f6680c0f888041fe403ee92:--conversation-state-layout:linear:--detached:/);
+  assert.match(identity, /--sandbox-helper:--metrics:--sandbox-helper:/);
 });
 
 test('agent host daemon spawn builds a detached Cursor launch with the bridge proxy environment', {skip: SKIP}, async (t) => {
