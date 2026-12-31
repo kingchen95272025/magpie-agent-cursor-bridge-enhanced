@@ -5,6 +5,27 @@ description: 查询 Magpie 插件（Discover）使用数据并输出美化 Markd
 
 # Magpie 插件使用数据
 
+## 快速执行（推荐：一条命令出报告）
+
+在仓库根目录直接运行配套脚本，stdout 即最终模板（含时间戳与全部计算），不要手改数字：
+
+```bash
+python3 .claude/skills/magpie-plugin-usage/scripts/report.py                # 当前仓库对应插件
+python3 .claude/skills/magpie-plugin-usage/scripts/report.py <key或名称>      # 指定插件：精确键或大小写不敏感子串
+```
+
+- 脚本 `scripts/report.py` 已固化全流程：`curl` 拉取 → `git remote get-url origin` 定位键 → 排名 / 邻近 / 同名分支分组 → 条形图 → 按下方模板打印。`.claude/skills/...` 与 `.cursor/skills/...` 两份同步，路径等价。
+- 直接用脚本 stdout 作为回复正文，前后可加 1–3 句简短解读。
+- 子串命中多个候选时脚本会列出候选（key + users）并以非零退出，选定后传精确键重跑；无候选即未收录。
+
+## 实测经验（2026-12-31）
+
+- 首次执行靠手工分步计算（7 次 shell）；现全部固化进 `scripts/report.py`，一次 `python3` 调用即可产出完整报告。
+- 显示名：当前仓库取 `agent.js` 的 `name:` 字段（`Grok Build（Cursor）· Magpie Bridge`），回退仓库名；其它插件用仓库名 / 包名。
+- 名称列：`github:` 键显示去前缀的 `owner/repo`，npm 键显示包名；超过 46 列截断加 `…`（本仓库名 52 列会触发）。
+- 口径：全站分母 = `plugins` 总条目数（实测 1418，其中 `users>0` 1414）；GitHub 类分母 = `github:` 条目数（实测 889，全部 `users>0`）；`new` / `likes` 缺失按 0；同名/分支组包含本插件自身行并标 `[◀ 本插件]`；非 GitHub 插件在 GitHub 类排名与同名/分支两处输出 `—`。
+- 基线（2026-12-31，本仓库）：users 858 / new 190 / likes 0，全站 #83/1418，GitHub 类 #11/889；数据明显偏离时可先查接口是否变化。
+
 ## 数据源
 
 - 接口：`GET https://usemagpie.ai/api/plugins/stats`（Magpie `internal/stats/plugins.go:86` `stats.PluginCounts`）
@@ -20,7 +41,7 @@ description: 查询 Magpie 插件（Discover）使用数据并输出美化 Markd
 2. **排名**：`plugins` 中 `users > 0` 的条目按 `users` 降序（同数按 key 升序），当前条目序号即全站排名，分母为 `plugins` 总条目数；`github:` 开头条目同法单独排名。
 3. **排名邻近**：全站排序中当前条目前后各 3 名（含自己共 7 行）。
 4. **同名/分支**：`github:` 键的仓库名去掉 `magpie`/`enhanced`/`plugin`/`plugins` 后按 `-` 分词，与当前仓库词干集合重合 ≥ 2 个词的条目。
-5. **条形图**：22 格 `█`/`░`，按组内最大 `users` 等比取整（`round`）；新用户构成用 28 格。名称超过 46 列截断加 `…`。
+5. **条形图**：22 格 `█`/`░`，按组内最大 `users` 等比取整（`round`）；新用户构成用 28 格。名称（`github:` 键显示去前缀的 `owner/repo`，npm 键显示包名）超过 46 列截断加 `…`。
 
 ## 输出模板
 
