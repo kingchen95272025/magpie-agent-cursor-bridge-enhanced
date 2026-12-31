@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.80（引擎 0.2.75 不变：远程控制页 `?shell=1` 壳模式完善 + Cursor Bridge Android App 配套 / 官网 App 介绍 / 三项目关系文档）
+
+- **远程控制页壳模式返回助手**（`control/execution-ui.js`、`test/execution.test.js`）：`?shell=1` 壳模式下新增 `window.__bridgeShellBack()`，供 Cursor Bridge Android App 等 WebView 宿主经 `Page.Eval` 询问——依次处理顶层弹窗 / 覆盖层 → 关闭侧栏抽屉 → 会话详情回列表；返回 `false` 表示已在首页且无浮层，由宿主接管（关闭设备页回设备列表）。覆盖层返回栈、首页守卫跳过与首页滑动退出禁用逻辑保持不变；不带 `shell=1` 的网页端 / 浏览器 / PWA 默认行为完全不变。
+- **Android App 配套（独立仓库 `cursor-bridge-app` v0.1.0）**：基于 Mygo 的 Android 客户端——多设备管理 / 状态监控 / Keystore 凭据 / 默认设备，设备页全屏 WebView 加载 `/?shell=1`，免二次登录、语音输入、图片 / 文件上传与返回逐层处理；已发布 v0.1.0 APK / AAB。本插件 0.3.80+ 提供完整返回体验，旧版执行服务自动降级（首页第一下返回打开网页侧栏）。
+- **官网新增 App 端介绍**（`demo/index.html`、`demo/assets/shot-app-page.png`、`demo/README.md`）：新增「Android App：Cursor Bridge」区块——多设备管理 / 凭据安全 / 状态监控 / 全屏远程控制 / 返回键与壳模式 / 沉浸式界面、App 真机截图、下载与源码链接、使用前提与版本要求；顶部导航、快速上手与文档入口同步，页面版本更新为 v0.3.80。
+- **文档**：新增 `docs/project-layers.md`（桥接层 / 引擎层 / App 端三个项目的关系、职责边界、总体关系图、版本配对与发布关系、凭据边界与联调方式）；README 新增「三个项目：桥接层 · 引擎层 · App 端」总览与 Android App 入口；`docs/remote-control.md` 新增 Android App 使用说明；`docs/README.md` 与 `docs/capabilities.md` 同步。此前入库的 `docs/next-batch-features.md` 调研与 `magpie-plugin-usage` 仓库技能一并随本版发布。
+- **测试**：`test/execution.test.js` 增加 `window.__bridgeShellBack` 相关断言；壳模式与远程控制相关用例通过。
+
 ## 0.3.79（引擎 0.2.75 不变：远程控制 AI 辅助——输入框「优化提示词」、提交信息「生成提交信息」、Alma 默认提示词与控制台自定义提示词）
 
 - **远程控制页「优化提示词」**（`control/execution.html`、`control/execution-ui.js`、`control/execution.css`、`control/execution-server.js`）：输入框上方工具栏（模型信息 chips 之后、收起按钮之前）与全屏输入底部新增 ✨ 按钮；点击调用 `POST /api/execution/prompt/optimize` 重写当前草稿（草稿作为 user 消息，系统提示词取内置默认或控制台自定义；上限 24,000 字符、超时 45 秒），进行中变为旋转环且再次点击取消（`AbortController`，客户端断开即中止上游），完成后写回输入框（同步高度、关闭 `/` `@` 菜单、光标到末尾）并保留一次「撤销优化」；手动编辑清除撤销；请求期间用户改过文本则丢弃结果不覆盖（Alma 同款）；失败居中 toast，不新增页内提示条。默认系统提示词取自 Alma `PROMPT_OPTIMIZE_BASE_INSTRUCTIONS` + `PROMPT_OPTIMIZE_HERDR_SUFFIX`（最小适配：去掉 Alma 专用 `@[label](alma://...)` 一行，保留 `@`/`/` 标记与编码场景语境）；优化器重写草稿前会读取服务端按会话构建的 `<workspace_context>`（`lib/ai-context.js`）：当前工作区现状（路径、分支、未提交/已暂存/冲突文件清单、近期提交、顶层目录布局）与规则——全局 User Rules（`~/.grok/AGENTS.md`、`~/.grok/CLAUDE.md`、`~/.claude/CLAUDE.md`、`~/.grok/rules`、`~/.claude/rules`、`~/.cursor/rules` 与 `~/.grok/config.toml` 的 `extra_rule_dirs`）及项目 Cursor Rules（`AGENTS.md`/`CLAUDE.md`/`.cursorrules`（含完整业务模块清单）与 `.cursor/rules`、`.grok/rules`、`.claude/rules` 索引 + 按草稿关键词选取的相关规则正文，内容去重并按预算截断），系统提示词要求据此对齐规范并在有用时引用具体规则文件/分层/路径，但不得把规则原文抄进优化结果；默认提示词同时要求实现/改需求类草稿按工程简报重写：一行目标 + 分点「对标与参考」（优先对标系统已有最佳实践，点名可参考的模块/功能/规则文件，必要时要求助手先定位最接近的现有实现再动手）、「功能点」、「需求范围」（范围内外与约束），简单问题保持简短；`POST /api/execution/prompt/optimize` 支持可选 `conversation`（前端自动携带当前会话，首页草稿映射到该工作区的会话）用于定位工作区，无会话或无工作区时退化为无上下文优化；输出清洗移植 Alma `promptOptimizeOutput`（去外层代码围栏/成对引号，空结果回退原文）。
