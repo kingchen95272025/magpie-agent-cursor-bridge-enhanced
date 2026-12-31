@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.88（引擎 0.2.75 不变：项目说明与约束注入、项目组拖动排序、新建会话选择服务端目录、侧栏层次优化 + 配套 Android App 0.2.6）
+
+- **项目与项目组说明 / 约束**（`control/execution-ui-settings.js`、`control/execution-ui.js`、`control/execution.html`、`control/execution.css`）：ui settings `layout` 扩展 `projectNotes`（按项目 key 即工作区绝对路径存，≤200 项、每项 500 字）与 `groups[].note` / `groups[].constraints`（各 ≤1000 字，空字段省略保持旧数据形状）；服务端 normalize 与前端 `normalizeProjectLayout` 同步支持，跨端同步沿用 `layout` 设置。侧栏项目行名称下显示一行项目说明、项目组行显示「说明 · 约束」摘要；**长按项目名称**或项目菜单「编辑项目说明…」、「编辑项目组（名称/说明/约束）…」/ 长按组名打开编辑弹窗（创建项目组时也可填写说明与约束）。
+- **会话输入框注入项目说明**（`control/execution-ui.js`、`control/execution.html`、`control/execution.css`）：输入框工具栏新增「项目说明」按钮，同时「+」添加到消息面板新增「项目说明」项（会话详情与首页草稿均可用）；弹窗按项目组分节——当前会话所属项目组置顶（项目组说明与约束默认勾选、可一键全选本组项目、项目多选），其他项目组列后可选其项目说明（每组可全选）；确认后按分组小节式模板插入输入框：首行 `【相关项目说明】`，其后 `项目组：/ 说明：/ 约束：` 与 `项目：/ 路径：/ 说明：`（项目绝对路径 + 说明，多行说明保留原文），选中项目按列表顺序罗列。
+- **新建会话选择服务端任意目录**（`control/execution-server.js`、`control/execution-ui.js`、`control/execution.html`、`control/execution.css`）：新增 `GET /api/execution/dirs?path=`（位于既有 `/api` 鉴权与令牌校验之后；只列直接子目录、过滤隐藏目录、支持 `~` 与绝对路径、≤400 项截断；返回的路径保留用户看到的形状而不展开符号链接，从而与会话项目路径 / 项目组匹配保持一致；初始目录不存在时前端自动回退用户主目录）。新增「选择服务端目录」弹窗（上一级 / 主目录 / 路径输入回车跳转 / 目录列表 / 选择当前目录）；入口：首页草稿工作目录切换 pop 的「浏览服务端目录…」、新建会话弹窗工作区的「浏览」按钮。
+- **左侧栏层次与把手**（`control/execution.css`）：项目组淡蓝区块 → 项目浅灰蓝标题块 → 会话透明缩进（不使用左侧强调竖条）三层结构，项目/项目组拖动把手加深加大常显可见；项目说明与项目组摘要单行省略并带完整文本提示。
+- **项目组拖动排序**（`control/execution-ui.js`、`control/execution.css`）：项目组 summary 新增拖动把手，拖动时幽灵块 + 插入指示线，松手调整 `layout.groups` 顺序并跨端同步；组菜单新增「上移 / 下移」与「编辑项目组…」。
+- **配套 Android App 0.2.6（独立仓库 `cursor-bridge-app`）**：默认设备冷启动实时探测（Overview，6 秒超时）——在线直接进入远程控制页首页、不在线停留设备列表；通知跳转目标与当前页面相同（同会话，或首页目标且当前就在首页）时不重新加载 WebView；编辑设备只改名称/平台/图标/默认设备时本地直接保存（沿用已保存的连接密钥 / Cookie / 认证方式，不再要求补填凭据）；扫码改为独立全屏「扫码添加」页面（相机预览全屏 + 顶部提示 + 底部取消扫码，返回键/取消只关闭扫码页回编辑页）。
+- **测试与文档**：`test/execution.test.js` 新增 layout 新字段规范化、`listServerDirectories` 纯函数与 `GET /api/execution/dirs` 路由用例；全量 `npm test` 896 项 / 866 通过 / 30 跳过 / 0 失败；`demo/` 前端与官网版本同步（v0.3.88 / Cursor Bridge v0.2.6），`README.md`、`README.en.md`、`docs/capabilities.md`、`docs/project-layers.md`、`docs/remote-control.md`、`docs/geo.md`、推广文案版本号同步。
+
 ## 0.3.87（引擎 0.2.75 不变：修复「会话总结 → 在新会话中继续」新建会话无法启动）
 
 - **根因**：会话总结弹层的「在新会话中继续」调用 `POST /api/execution/sessions/new` 时只传了 `{workspace, mode, text}`、**没有传 `modelId`**。新会话还没有 `requestedModel`，Agent Host 的 `sendUserMessage` 在缺省模型时会回退到它自己的官方默认模型（桥接不提供该模型），于是会话既不进入执行也不写入 `bridge.db`——接口仍返回 200，页面先显示「新建会话启动中…」，等待超时后变成「尚无执行记录」空态。

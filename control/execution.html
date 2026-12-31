@@ -226,6 +226,7 @@
             <div class="cx-tool"><span>推理</span><select id="composerEffort" class="cx-tool-select" aria-label="推理深度"></select></div>
             <div class="cx-tool"><span>Fast</span><select id="composerFast" class="cx-tool-select" aria-label="Fast 模式"></select></div>
           </div>
+          <button id="composerProjectNotes" class="cx-optimize-btn cx-project-notes-btn" type="button" aria-label="注入项目说明" title="注入项目说明"></button>
           <button id="composerOptimizeUndo" class="cx-optimize-btn cx-optimize-undo" type="button" aria-label="撤销优化" title="撤销优化" hidden></button>
           <button id="composerOptimize" class="cx-optimize-btn" type="button" aria-label="优化提示词" title="优化提示词"></button>
           <button id="composerClear" class="cx-optimize-btn cx-clear-btn" type="button" aria-label="清空输入" title="清空输入" hidden></button>
@@ -284,6 +285,7 @@
           <label class="cx-field-label" for="newSessionWorkspace">工作区</label>
           <div class="cx-workspace-picker">
             <input id="newSessionWorkspace" class="cx-select" placeholder="输入或选择工作区路径" autocomplete="off" spellcheck="false">
+            <button id="newSessionWorkspaceBrowse" class="cx-picker-browse" type="button" aria-label="浏览服务端目录" title="浏览服务端电脑的任意目录">浏览</button>
             <button id="newSessionWorkspaceToggle" class="cx-picker-toggle" type="button" aria-label="展开工作区列表" title="选择已有工作区">▾</button>
             <div class="cx-workspace-menu" id="newSessionWorkspaceMenu" hidden></div>
           </div>
@@ -629,6 +631,14 @@
         <span class="cx-field-label">项目组名称</span>
         <input id="projectGroupName" class="cx-select" placeholder="例如：工作 / 个人 / 关联项目" autocomplete="off">
       </div>
+      <div class="cx-field">
+        <label class="cx-field-label" for="projectGroupNote">项目组说明（可选）</label>
+        <textarea id="projectGroupNote" class="cx-template-textarea" maxlength="1000" rows="3" placeholder="例如：交易相关项目集合，说明会在注入项目说明时写入会话输入框"></textarea>
+      </div>
+      <div class="cx-field">
+        <label class="cx-field-label" for="projectGroupConstraints">项目组约束（可选）</label>
+        <textarea id="projectGroupConstraints" class="cx-template-textarea" maxlength="1000" rows="3" placeholder="例如：禁止修改公共库；提交前必须跑全量测试"></textarea>
+      </div>
       <div class="cx-field" id="projectGroupProjectsField">
         <span class="cx-field-label">包含项目 <span class="cx-field-hint-inline">可多选，之后也可拖动或通过项目菜单调整</span></span>
         <div class="cx-group-project-list" id="projectGroupProjects"></div>
@@ -674,6 +684,71 @@
     <footer class="cx-modal-foot">
       <button id="sessionRenameCancel" class="cx-btn" type="button">取消</button>
       <button id="sessionRenameSave" class="cx-btn cx-btn-primary" type="button">保存</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="projectNoteModal" hidden>
+  <div class="cx-modal-backdrop" id="projectNoteBackdrop"></div>
+  <section class="cx-modal-card cx-confirm-card cx-rename-card" role="dialog" aria-modal="true" aria-labelledby="projectNoteTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="projectNoteTitle">项目说明</span>
+      <button id="projectNoteClose" class="cx-icon-btn" type="button" aria-label="关闭项目说明" title="关闭"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-field">
+        <strong class="cx-project-note-name" id="projectNoteName"></strong>
+        <p class="cx-field-hint cx-project-note-path" id="projectNotePath"></p>
+      </div>
+      <div class="cx-field">
+        <label class="cx-field-label" for="projectNoteInput">项目说明（用于会话输入框的项目说明注入）</label>
+        <textarea id="projectNoteInput" class="cx-template-textarea" maxlength="500" rows="4" placeholder="例如：核心撮合与订单服务；改动需同步跑集成测试"></textarea>
+      </div>
+      <p class="cx-field-error" id="projectNoteError" hidden></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="projectNoteClear" class="cx-btn" type="button">清空</button>
+      <button id="projectNoteCancel" class="cx-btn" type="button">取消</button>
+      <button id="projectNoteSave" class="cx-btn cx-btn-primary" type="button">保存</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="projectNotesModal" hidden>
+  <div class="cx-modal-backdrop" id="projectNotesBackdrop"></div>
+  <section class="cx-modal-card cx-notes-card" role="dialog" aria-modal="true" aria-labelledby="projectNotesTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="projectNotesTitle">注入项目说明</span>
+      <button id="projectNotesClose" class="cx-icon-btn" type="button" aria-label="关闭注入项目说明" title="关闭"></button>
+    </header>
+    <div class="cx-modal-body">
+      <p class="cx-field-hint cx-notes-hint">选择要注入输入框的所属项目组说明/约束与项目说明（同项目组优先，可一键全选本组，也可引入其他项目组的项目）；注入内容以【相关项目说明】开头，包含项目绝对路径与说明。</p>
+      <div class="cx-notes-body" id="projectNotesBody"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="projectNotesCancel" class="cx-btn" type="button">取消</button>
+      <button id="projectNotesInsert" class="cx-btn cx-btn-primary" type="button">注入到输入框</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="dirPickerModal" hidden>
+  <div class="cx-modal-backdrop" id="dirPickerBackdrop"></div>
+  <section class="cx-modal-card cx-dir-card" role="dialog" aria-modal="true" aria-labelledby="dirPickerTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="dirPickerTitle">选择服务端目录</span>
+      <button id="dirPickerClose" class="cx-icon-btn" type="button" aria-label="关闭目录选择" title="关闭"></button>
+    </header>
+    <div class="cx-modal-body cx-dir-body">
+      <div class="cx-dir-bar">
+        <button id="dirPickerUp" class="cx-btn cx-dir-nav" type="button" title="上一级目录">上一级</button>
+        <button id="dirPickerHome" class="cx-btn cx-dir-nav" type="button" title="用户主目录">主目录</button>
+        <input id="dirPickerPath" class="cx-select cx-dir-path-input" placeholder="输入绝对路径后回车跳转" autocomplete="off" spellcheck="false">
+        <button id="dirPickerGo" class="cx-btn cx-dir-nav" type="button">前往</button>
+      </div>
+      <p class="cx-field-hint" id="dirPickerHint"></p>
+      <div class="cx-dir-list" id="dirPickerList"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="dirPickerCancel" class="cx-btn" type="button">取消</button>
+      <button id="dirPickerSelect" class="cx-btn cx-btn-primary" type="button">选择当前目录</button>
     </footer>
   </section>
 </div>
@@ -838,6 +913,10 @@
       <button type="button" class="cx-attach-sheet-item" data-attach-action="template" role="menuitem">
         <span class="cx-attach-sheet-icon" data-icon="quote"></span>
         <span class="cx-attach-sheet-label">快捷短语</span>
+      </button>
+      <button type="button" class="cx-attach-sheet-item" data-attach-action="project-notes" role="menuitem">
+        <span class="cx-attach-sheet-icon" data-icon="list"></span>
+        <span class="cx-attach-sheet-label">项目说明</span>
       </button>
     </div>
     <div class="cx-attach-sheet-group">

@@ -469,6 +469,57 @@ export function listWorkspaceEntries(workspace, query = '', {limit = WORKSPACE_L
 
 const WORKSPACE_TREE_LIMIT = 1000;
 
+// 新建会话的目录选择器：列出服务端电脑某个目录的直接子目录（只返回目录名，
+// 不读文件）。path 为空或 ~ 指向系统用户主目录；支持 ~ 前缀与绝对路径。
+// 返回的路径保留用户看到的路径形状（不展开符号链接），这样选出的工作目录能
+// 与会话项目的路径（如 /tmp/xxx 而不是 /private/tmp/xxx）对齐；验证目录存在
+// 时才解析符号链接。隐藏目录（以 . 开头）不列出。
+const SERVER_DIRS_LIMIT = 400;
+export function listServerDirectories(requested = '', {homeDir = os.homedir(), limit = SERVER_DIRS_LIMIT} = {}) {
+  const raw = String(requested ?? '').trim();
+  if (raw.length > 2048 || raw.includes('\0')) throw filePreviewError(400, '目录路径无效');
+  let display;
+  if (!raw || raw === '~') display = path.resolve(homeDir);
+  else if (raw.startsWith('~/') || raw.startsWith('~\\')) display = path.resolve(path.join(homeDir, raw.slice(1)));
+  else if (path.isAbsolute(raw)) display = path.resolve(raw);
+  else throw filePreviewError(400, '请输入绝对路径');
+  let real;
+  try {
+    real = fs.realpathSync(display);
+    if (!fs.statSync(real).isDirectory()) throw new Error('not a directory');
+  } catch {
+    throw filePreviewError(404, `目录不存在：${raw || display}`);
+  }
+  let dirents;
+  try {
+    dirents = fs.readdirSync(real, {withFileTypes: true});
+  } catch (error) {
+    throw filePreviewError(403, `无法读取目录：${error?.code || error?.message || error}`);
+  }
+  const max = Math.max(1, Math.min(1000, Number(limit) || SERVER_DIRS_LIMIT));
+  const dirs = [];
+  let truncated = false;
+  for (const dirent of dirents) {
+    if (dirent.name.startsWith('.')) continue;
+    let isDir = dirent.isDirectory();
+    if (!isDir && dirent.isSymbolicLink()) {
+      try { isDir = fs.statSync(path.join(real, dirent.name)).isDirectory(); } catch { isDir = false; }
+    }
+    if (!isDir) continue;
+    if (dirs.length >= max) { truncated = true; break; }
+    dirs.push({name: dirent.name, path: path.join(display, dirent.name)});
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name));
+  const parentDir = path.dirname(display);
+  return {
+    path: display,
+    parent: parentDir && parentDir !== display ? parentDir : '',
+    home: path.resolve(homeDir),
+    dirs,
+    truncated
+  };
+}
+
 // Directory argument for the file tree: same lexical rules as the git path
 // validation (no absolute paths, no `..`, no `.git` segments) but directories
 // are allowed and the empty string means the workspace root.
@@ -4812,6 +4863,18 @@ export function createExecutionServer({
         } catch (error) {
           const status = Number(error?.statusCode) || 500;
           return sendJson(res, status, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      // 新建会话：浏览服务端电脑的任意目录（目录选择器）
+      if (req.method === 'GET' && url.pathname === '/api/execution/dirs') {
+        const requested = url.searchParams.get('path') || '';
+        try {
+          const listed = listServerDirectories(requested, {homeDir: os.homedir()});
+          return sendJson(res, 200, {ok: true, ...listed});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, error: `读取目录失败：${error?.message || error}`});
         }
       }
 

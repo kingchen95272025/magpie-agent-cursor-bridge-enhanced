@@ -4208,6 +4208,8 @@
     if (composerExpand && !composerExpand.firstChild) composerExpand.append(svgIcon('expand'));
     const composerOptimize = $('composerOptimize');
     if (composerOptimize && !composerOptimize.firstChild) composerOptimize.append(svgIcon('sparkle'));
+    const composerProjectNotes = $('composerProjectNotes');
+    if (composerProjectNotes && !composerProjectNotes.firstChild) composerProjectNotes.append(svgIcon('list'));
     const composerOptimizeUndo = $('composerOptimizeUndo');
     if (composerOptimizeUndo && !composerOptimizeUndo.firstChild) composerOptimizeUndo.append(svgIcon('undo'));
     const composerClear = $('composerClear');
@@ -4238,6 +4240,12 @@
     if (fileViewerClose && !fileViewerClose.firstChild) fileViewerClose.append(svgIcon('close'));
     const projectGroupClose = $('projectGroupClose');
     if (projectGroupClose && !projectGroupClose.firstChild) projectGroupClose.append(svgIcon('close'));
+    const projectNoteClose = $('projectNoteClose');
+    if (projectNoteClose && !projectNoteClose.firstChild) projectNoteClose.append(svgIcon('close'));
+    const projectNotesClose = $('projectNotesClose');
+    if (projectNotesClose && !projectNotesClose.firstChild) projectNotesClose.append(svgIcon('close'));
+    const dirPickerClose = $('dirPickerClose');
+    if (dirPickerClose && !dirPickerClose.firstChild) dirPickerClose.append(svgIcon('close'));
     const confirmClose = $('confirmClose');
     if (confirmClose && !confirmClose.firstChild) confirmClose.append(svgIcon('close'));
     const sessionRenameClose = $('sessionRenameClose');
@@ -5830,6 +5838,20 @@
     if (!filtered.length && !looksAbsolute) {
       list.append(el('div', 'cx-workspace-pop-empty', choices.length ? '没有匹配的工作目录' : '暂无已有工作区，可输入绝对路径'));
     }
+    // 选择服务端电脑上的任意目录：打开目录浏览器，选完即切换草稿工作目录
+    const browse = document.createElement('button');
+    browse.type = 'button';
+    browse.className = 'cx-workspace-pop-browse';
+    browse.append(
+      el('span', 'cx-workspace-pop-item-name', '浏览服务端目录…'),
+      el('span', 'cx-workspace-pop-item-path', '选择电脑上的任意目录路径')
+    );
+    browse.addEventListener('click', () => {
+      const initial = looksAbsolute ? query : current;
+      closeComposerWorkspacePop();
+      openDirPicker({initial, onSelect: (path) => { void switchHomeWorkspace(path); }});
+    });
+    list.append(browse);
   }
 
   function openComposerWorkspacePop() {
@@ -10027,6 +10049,327 @@
     }
   }
 
+  // ---------- 会话输入框 · 项目说明注入（项目组说明/约束 + 项目绝对路径与说明） ----------
+  const projectNotesUi = {selected: new Set(), includeGroup: false, workspace: '', currentGroupId: ''};
+
+  function composerWorkspaceTarget() {
+    const context = composerContext();
+    return String(context?.workspace || state.newSessionDraft?.workspace || '').trim();
+  }
+
+  // 把项目按所属项目组分组：当前会话所属项目组排最前（同项目组优先），
+  // 其余按 layout.groups 顺序，未分组项目放最后。
+  function projectGroupsForInjection(workspace) {
+    const projects = expandedProjectEntries().map((entry) => entry.project).filter((project) => project && project.key);
+    const byGroup = new Map();
+    const ungrouped = [];
+    for (const project of projects) {
+      const groupId = projectGroupIdFor(project.key);
+      if (groupId && projectGroupById(groupId)) {
+        if (!byGroup.has(groupId)) byGroup.set(groupId, []);
+        byGroup.get(groupId).push(project);
+      } else {
+        ungrouped.push(project);
+      }
+    }
+    const currentGroupId = workspace ? projectGroupIdFor(workspace) : '';
+    const result = [];
+    for (const group of state.projectLayout?.groups || []) {
+      const list = byGroup.get(group.id) || [];
+      if (!list.length && group.id !== currentGroupId) continue;
+      result.push({groupId: group.id, group, projects: list});
+    }
+    result.sort((a, b) => (a.groupId === currentGroupId ? 0 : 1) - (b.groupId === currentGroupId ? 0 : 1));
+    if (ungrouped.length) {
+      result.push({groupId: '', group: {id: '', name: '未分组项目', note: '', constraints: ''}, projects: ungrouped});
+    }
+    return result;
+  }
+
+  function openProjectNotesModal() {
+    const modal = $('projectNotesModal');
+    if (!modal) return;
+    const workspace = composerWorkspaceTarget();
+    const currentGroupId = workspace ? projectGroupIdFor(workspace) : '';
+    projectNotesUi.workspace = workspace;
+    projectNotesUi.currentGroupId = currentGroupId;
+    projectNotesUi.selected = new Set();
+    const group = projectGroupById(currentGroupId);
+    projectNotesUi.includeGroup = Boolean(group && (group.note || group.constraints));
+    if (workspace && (state.data?.projects || []).some((project) => project.key === workspace)) {
+      projectNotesUi.selected.add(workspace);
+    }
+    renderProjectNotesBody();
+    modal.hidden = false;
+    trackOverlayOpen('projectNotesModal', closeProjectNotesModal);
+  }
+
+  function closeProjectNotesModal() {
+    const modal = $('projectNotesModal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    trackOverlayClosed('projectNotesModal');
+  }
+
+  function projectNotesCheckItem(project) {
+    const label = document.createElement('label');
+    label.className = 'cx-notes-item';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = projectNotesUi.selected.has(project.key);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) projectNotesUi.selected.add(project.key);
+      else projectNotesUi.selected.delete(project.key);
+      updateProjectNotesFooter();
+    });
+    const text = el('span', 'cx-notes-item-body');
+    const head = el('span', 'cx-notes-item-head');
+    head.append(el('span', 'cx-notes-item-name', project.name || '未识别项目'));
+    if (project.key === projectNotesUi.workspace) head.append(el('span', 'cx-notes-item-tag', '当前会话'));
+    text.append(head);
+    text.append(el('span', 'cx-notes-item-path', project.path || project.key));
+    const note = projectNoteFor(project.key);
+    if (note) {
+      const noteNode = el('span', 'cx-notes-item-note', note.replace(/\s+/g, ' '));
+      noteNode.title = note;
+      text.append(noteNode);
+    } else {
+      text.append(el('span', 'cx-notes-item-note is-empty', '未设置项目说明'));
+    }
+    label.append(checkbox, text);
+    return label;
+  }
+
+  function renderProjectNotesBody() {
+    const body = $('projectNotesBody');
+    if (!body) return;
+    body.textContent = '';
+    const blocks = projectGroupsForInjection(projectNotesUi.workspace);
+    if (!blocks.length) {
+      body.append(el('p', 'cx-notes-empty', '还没有可用项目：请先在左侧栏添加项目并设置项目说明。'));
+      updateProjectNotesFooter();
+      return;
+    }
+    const currentGroupId = projectNotesUi.currentGroupId;
+    for (const block of blocks) {
+      const isCurrentGroup = Boolean(block.groupId && block.groupId === currentGroupId);
+      const section = el('section', 'cx-notes-section');
+      if (isCurrentGroup) section.dataset.current = '1';
+      const head = el('div', 'cx-notes-section-head');
+      head.append(el('strong', 'cx-notes-section-title', block.group.name || '项目组'));
+      if (isCurrentGroup) head.append(el('span', 'cx-notes-item-tag', '本项目组'));
+      section.append(head);
+      // 所属项目组的说明与约束：仅当前会话所属项目组提供注入
+      if (isCurrentGroup && (block.group.note || block.group.constraints)) {
+        const groupBox = document.createElement('label');
+        groupBox.className = 'cx-notes-group-box';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = projectNotesUi.includeGroup;
+        checkbox.addEventListener('change', () => {
+          projectNotesUi.includeGroup = checkbox.checked;
+          updateProjectNotesFooter();
+        });
+        const info = el('span', 'cx-notes-group-info');
+        info.append(el('strong', 'cx-notes-group-title', '项目组说明与约束'));
+        if (block.group.note) info.append(el('span', 'cx-notes-group-line', `说明：${block.group.note}`));
+        if (block.group.constraints) info.append(el('span', 'cx-notes-group-line', `约束：${block.group.constraints}`));
+        groupBox.append(checkbox, info);
+        section.append(groupBox);
+      }
+      if (block.projects.length) {
+        const keys = block.projects.map((project) => project.key);
+        const allSelected = keys.every((key) => projectNotesUi.selected.has(key));
+        const tools = el('div', 'cx-notes-section-tools');
+        const selectAll = document.createElement('button');
+        selectAll.type = 'button';
+        selectAll.className = 'cx-notes-select-all';
+        selectAll.textContent = allSelected ? '取消全选本组' : `全选本组（${countText(block.projects.length)}）`;
+        selectAll.addEventListener('click', () => {
+          if (allSelected) for (const key of keys) projectNotesUi.selected.delete(key);
+          else for (const key of keys) projectNotesUi.selected.add(key);
+          renderProjectNotesBody();
+        });
+        tools.append(selectAll);
+        section.append(tools);
+        const listBox = el('div', 'cx-notes-list');
+        for (const project of block.projects) listBox.append(projectNotesCheckItem(project));
+        section.append(listBox);
+      } else if (block.groupId) {
+        section.append(el('div', 'cx-notes-group-empty', '该组暂无项目'));
+      }
+      body.append(section);
+    }
+    updateProjectNotesFooter();
+  }
+
+  function projectNotesPayload() {
+    let group = null;
+    if (projectNotesUi.includeGroup) {
+      const current = projectGroupById(projectNotesUi.currentGroupId);
+      if (current && (current.note || current.constraints)) group = current;
+    }
+    const projects = [];
+    const seen = new Set();
+    for (const block of projectGroupsForInjection(projectNotesUi.workspace)) {
+      for (const project of block.projects) {
+        if (!projectNotesUi.selected.has(project.key) || seen.has(project.key)) continue;
+        seen.add(project.key);
+        projects.push(project);
+      }
+    }
+    return {group, projects};
+  }
+
+  // 注入文本：标题固定【相关项目说明】，项目组小节在前、项目小节按选择顺序罗列（分组小节式）。
+  function buildProjectNotesText({group, projects}) {
+    const lines = ['【相关项目说明】'];
+    if (group) {
+      lines.push('', `项目组：${group.name || '项目组'}`);
+      if (group.note) lines.push(`说明：${group.note}`);
+      if (group.constraints) lines.push(`约束：${group.constraints}`);
+    }
+    for (const project of projects) {
+      lines.push('', `项目：${project.name || '未识别项目'}`, `路径：${project.path || project.key}`);
+      const note = projectNoteFor(project.key);
+      if (note) lines.push(`说明：${note}`);
+    }
+    return lines.join('\n');
+  }
+
+  function updateProjectNotesFooter() {
+    const button = $('projectNotesInsert');
+    if (!button) return;
+    const payload = projectNotesPayload();
+    button.disabled = !payload.group && !payload.projects.length;
+  }
+
+  function insertProjectNotes() {
+    const payload = projectNotesPayload();
+    if (!payload.group && !payload.projects.length) return;
+    const text = buildProjectNotesText(payload);
+    closeProjectNotesModal();
+    const target = insertComposerText(text);
+    if (target) {
+      try { target.focus(); } catch { /* ignore */ }
+    }
+    showCenterTip('已注入项目说明', 'info');
+  }
+
+  // ---------- 服务端目录选择器（新建会话：选择服务端电脑上的任意目录路径） ----------
+  const dirPickerUi = {path: '', parent: '', home: '', dirs: [], truncated: false, loading: false, error: '', onSelect: null, token: 0};
+
+  function openDirPicker({initial = '', onSelect = null} = {}) {
+    const modal = $('dirPickerModal');
+    if (!modal) return;
+    dirPickerUi.onSelect = typeof onSelect === 'function' ? onSelect : null;
+    const input = $('dirPickerPath');
+    if (input) input.value = '';
+    dirPickerUi.path = '';
+    dirPickerUi.parent = '';
+    dirPickerUi.dirs = [];
+    dirPickerUi.error = '';
+    modal.hidden = false;
+    trackOverlayOpen('dirPickerModal', closeDirPicker);
+    void loadDirPicker(initial || '', {fallback: true});
+  }
+
+  function closeDirPicker() {
+    const modal = $('dirPickerModal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    dirPickerUi.token += 1;
+    dirPickerUi.onSelect = null;
+    trackOverlayClosed('dirPickerModal');
+  }
+
+  async function loadDirPicker(path, {fallback = false} = {}) {
+    const token = ++dirPickerUi.token;
+    dirPickerUi.loading = true;
+    dirPickerUi.error = '';
+    renderDirPicker();
+    try {
+      const query = path ? `?path=${encodeURIComponent(path)}` : '';
+      const data = await apiJson(`api/execution/dirs${query}`);
+      if (token !== dirPickerUi.token) return;
+      dirPickerUi.path = String(data?.path || '');
+      dirPickerUi.parent = String(data?.parent || '');
+      dirPickerUi.home = String(data?.home || '');
+      dirPickerUi.dirs = Array.isArray(data?.dirs) ? data.dirs : [];
+      dirPickerUi.truncated = Boolean(data?.truncated);
+      dirPickerUi.loading = false;
+      renderDirPicker();
+    } catch (error) {
+      if (token !== dirPickerUi.token) return;
+      // 初始目录不可用（工作目录已被删除等）：自动回退到主目录，仍可浏览选择。
+      if (fallback && String(path || '').trim()) {
+        void loadDirPicker('');
+        return;
+      }
+      dirPickerUi.loading = false;
+      dirPickerUi.error = String(error?.message || error);
+      renderDirPicker();
+    }
+  }
+
+  function renderDirPicker() {
+    const pathInput = $('dirPickerPath');
+    if (pathInput && document.activeElement !== pathInput) pathInput.value = dirPickerUi.path;
+    const up = $('dirPickerUp');
+    if (up) up.disabled = !dirPickerUi.parent || dirPickerUi.loading;
+    const home = $('dirPickerHome');
+    if (home) home.disabled = !dirPickerUi.home || dirPickerUi.loading;
+    const choose = $('dirPickerSelect');
+    if (choose) {
+      choose.disabled = !dirPickerUi.path || dirPickerUi.loading;
+      choose.title = dirPickerUi.path ? `选择目录：${dirPickerUi.path}` : '请先打开一个目录';
+    }
+    const hint = $('dirPickerHint');
+    if (hint) hint.textContent = dirPickerUi.path ? `当前目录：${dirPickerUi.path}` : '';
+    const list = $('dirPickerList');
+    if (!list) return;
+    list.textContent = '';
+    if (dirPickerUi.loading) {
+      list.append(el('div', 'cx-dir-empty', '正在读取目录…'));
+      return;
+    }
+    if (dirPickerUi.error) {
+      list.append(el('div', 'cx-dir-empty cx-dir-error', dirPickerUi.error));
+      return;
+    }
+    if (!dirPickerUi.dirs.length) {
+      list.append(el('div', 'cx-dir-empty', '该目录下没有子目录，可直接选择当前目录'));
+      return;
+    }
+    for (const dir of dirPickerUi.dirs) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'cx-dir-item';
+      item.title = dir.path || dir.name || '';
+      item.append(svgIcon('folder'), el('span', 'cx-dir-name', dir.name || dir.path || ''));
+      item.addEventListener('click', () => { void loadDirPicker(dir.path || dir.name); });
+      list.append(item);
+    }
+    if (dirPickerUi.truncated) {
+      list.append(el('div', 'cx-dir-empty', '子目录过多，仅显示前一部分；可直接输入路径跳转'));
+    }
+  }
+
+  function submitDirPickerInput() {
+    const input = $('dirPickerPath');
+    const value = String(input?.value || '').trim();
+    if (!value) return;
+    void loadDirPicker(value);
+  }
+
+  function confirmDirPicker() {
+    if (!dirPickerUi.path || dirPickerUi.loading) return;
+    const onSelect = dirPickerUi.onSelect;
+    const path = dirPickerUi.path;
+    closeDirPicker();
+    if (onSelect) onSelect(path);
+  }
+
   // ---------- 消息引用回复（纯前端文本引用：发送时拼 > 引用块） ----------
   const QUOTE_TEXT_MAX = 300;
 
@@ -12316,7 +12659,7 @@ ${session.projectName}` : ''}`;
   const PROJECT_LAYOUT_STORAGE = 'bridge-execution-project-layout';
 
   function defaultProjectLayout() {
-    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, sessionNames: {}, sessionOriginalTitles: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: []};
+    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, sessionNames: {}, sessionOriginalTitles: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: [], projectNotes: {}};
   }
 
   function sessionDisplayName(conversationId, fallback = '') {
@@ -12334,7 +12677,25 @@ ${session.projectName}` : ''}`;
           const name = String(group?.name || '').trim().slice(0, 60);
           if (!id || !name || seen.has(id)) continue;
           seen.add(id);
-          layout.groups.push({id, name});
+          const entry = {id, name};
+          // 项目组说明与约束：多行文本，空的省略字段（保持旧数据形状）
+          const note = String(group?.note || '').trim().slice(0, 1000);
+          const constraints = String(group?.constraints || '').trim().slice(0, 1000);
+          if (note) entry.note = note;
+          if (constraints) entry.constraints = constraints;
+          layout.groups.push(entry);
+        }
+      }
+      // 项目说明（按项目 key 即工作区绝对路径存）：仅保留非空文本，最多 200 项、每项 500 字
+      if (raw.projectNotes && typeof raw.projectNotes === 'object' && !Array.isArray(raw.projectNotes)) {
+        let count = 0;
+        for (const [key, note] of Object.entries(raw.projectNotes)) {
+          if (count >= 200) break;
+          const cleanKey = String(key || '').trim().slice(0, 500);
+          const text = typeof note === 'string' ? note.trim().slice(0, 500) : '';
+          if (!cleanKey || !text) continue;
+          layout.projectNotes[cleanKey] = text;
+          count += 1;
         }
       }
       if (raw.assignments && typeof raw.assignments === 'object') {
@@ -12430,6 +12791,30 @@ ${session.projectName}` : ''}`;
     return groupId && layout.groups.some((group) => group.id === groupId) ? groupId : '';
   }
 
+  function projectGroupById(groupId) {
+    if (!groupId) return null;
+    return (state.projectLayout?.groups || []).find((group) => group.id === groupId) || null;
+  }
+
+  // 项目说明：按项目 key（工作区绝对路径）存在 layout.projectNotes 里，跨端同步。
+  function projectNoteFor(projectKey) {
+    const key = String(projectKey || '').trim();
+    if (!key) return '';
+    return String(state.projectLayout?.projectNotes?.[key] || '');
+  }
+
+  function setProjectNote(projectKey, note) {
+    const key = String(projectKey || '').trim();
+    if (!key) return;
+    const layout = state.projectLayout || defaultProjectLayout();
+    if (!layout.projectNotes || typeof layout.projectNotes !== 'object') layout.projectNotes = {};
+    const text = String(note || '').trim().slice(0, 500);
+    if (text) layout.projectNotes[key] = text;
+    else delete layout.projectNotes[key];
+    state.projectLayout = layout;
+    bumpProjectLayout();
+  }
+
   function containerOrder(containerId) {
     const key = containerId ? `group:${containerId}` : '__ungrouped__';
     const list = state.projectLayout?.orders?.[key];
@@ -12517,6 +12902,40 @@ ${session.projectName}` : ''}`;
     if (index < 0 || target < 0 || target >= keys.length) return;
     [keys[index], keys[target]] = [keys[target], keys[index]];
     setContainerOrder(groupId, keys);
+    bumpProjectLayout();
+  }
+
+  // 项目组顺序即 layout.groups 数组顺序：按偏移上下移动（菜单「上移/下移」）。
+  function moveGroupByOffset(groupId, delta) {
+    const groups = state.projectLayout?.groups || [];
+    const index = groups.findIndex((group) => group.id === groupId);
+    const target = index + delta;
+    if (index < 0 || target < 0 || target >= groups.length) return;
+    [groups[index], groups[target]] = [groups[target], groups[index]];
+    bumpProjectLayout();
+  }
+
+  // 拖动项目组：把 groupId 移到 targetId 的前/后（targetId 为空时移到末尾）。
+  function moveGroupLayout(groupId, targetId, before = false) {
+    const groups = state.projectLayout?.groups || [];
+    const from = groups.findIndex((group) => group.id === groupId);
+    if (from < 0) return;
+    if (!targetId) {
+      nextGroupLayout(groups, from, groups.length);
+      return;
+    }
+    const targetIndex = groups.findIndex((group) => group.id === targetId);
+    if (targetIndex < 0 || targetIndex === from) return;
+    let insertAt = before ? targetIndex : targetIndex + 1;
+    if (from < insertAt) insertAt -= 1;
+    nextGroupLayout(groups, from, Math.max(0, Math.min(groups.length - 1, insertAt)));
+  }
+
+  function nextGroupLayout(groups, from, insertAt) {
+    if (insertAt === from) return;
+    const [moved] = groups.splice(from, 1);
+    if (!moved) return;
+    groups.splice(Math.max(0, Math.min(groups.length, insertAt)), 0, moved);
     bumpProjectLayout();
   }
 
@@ -12687,6 +13106,7 @@ ${session.projectName}` : ''}`;
   const projectMenuUi = {layer: null, panel: null};
   const projectGroupUi = {mode: 'create', groupId: '', selected: new Set()};
   let projectDrag = null;
+  let groupDrag = null;
 
   function ensureProjectMenu() {
     if (projectMenuUi.layer) return;
@@ -12761,6 +13181,8 @@ ${session.projectName}` : ''}`;
     const entries = sortedProjectEntries(expandedProjectEntries().filter((entry) => (projectGroupIdFor(entry.project.key) || '') === groupId), groupId);
     const index = entries.findIndex((entry) => entry.project.key === project.key);
     const items = [
+      {label: '编辑项目说明…', action: () => openProjectNoteModal(project)},
+      {separator: true},
       {label: pinned ? '取消钉住' : '钉住到顶部', action: () => toggleProjectPin(project.key)},
       {separator: true},
       {label: '上移', disabled: index <= 0, action: () => moveProjectByOffset(project.key, -1)},
@@ -12781,10 +13203,57 @@ ${session.projectName}` : ''}`;
   }
 
   function openGroupMenu(group, anchor) {
+    const groups = state.projectLayout?.groups || [];
+    const index = groups.findIndex((item) => item.id === group.id);
     openSidebarMenu([
-      {label: '重命名项目组', action: () => openProjectGroupModal({mode: 'rename', groupId: group.id})},
+      {label: '编辑项目组（名称/说明/约束）…', action: () => openProjectGroupModal({mode: 'edit', groupId: group.id})},
+      {separator: true},
+      {label: '上移', disabled: index <= 0, action: () => moveGroupByOffset(group.id, -1)},
+      {label: '下移', disabled: index < 0 || index >= groups.length - 1, action: () => moveGroupByOffset(group.id, 1)},
+      {separator: true},
       {label: '删除项目组（项目移出）', danger: true, action: () => deleteProjectGroup(group.id)}
     ], anchor);
+  }
+
+  // ---------- 项目说明编辑弹窗 ----------
+  const projectNoteUi = {projectKey: ''};
+
+  function openProjectNoteModal(project) {
+    const key = String(project?.key || '').trim();
+    if (!key) return;
+    const modal = $('projectNoteModal');
+    if (!modal) return;
+    closeProjectMenu();
+    projectNoteUi.projectKey = key;
+    const nameNode = $('projectNoteName');
+    if (nameNode) nameNode.textContent = project.name || '未识别项目';
+    const pathNode = $('projectNotePath');
+    if (pathNode) pathNode.textContent = project.path || '';
+    const input = $('projectNoteInput');
+    if (input) input.value = projectNoteFor(key);
+    const error = $('projectNoteError');
+    if (error) { error.hidden = true; error.textContent = ''; }
+    modal.hidden = false;
+    trackOverlayOpen('projectNoteModal', closeProjectNoteModal);
+    setTimeout(() => { try { input?.focus(); } catch { /* ignore */ } }, 20);
+  }
+
+  function closeProjectNoteModal() {
+    const modal = $('projectNoteModal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    projectNoteUi.projectKey = '';
+    trackOverlayClosed('projectNoteModal');
+  }
+
+  function saveProjectNoteModal() {
+    const key = projectNoteUi.projectKey;
+    if (!key) return;
+    const input = $('projectNoteInput');
+    const note = String(input?.value || '').trim().slice(0, 500);
+    setProjectNote(key, note);
+    closeProjectNoteModal();
+    showCenterTip(note ? '已保存项目说明' : '已清空项目说明', 'info');
   }
 
   function renderProjectGroupProjectList() {
@@ -12819,19 +13288,24 @@ ${session.projectName}` : ''}`;
     const modal = $('projectGroupModal');
     if (!modal) return;
     closeProjectMenu();
-    projectGroupUi.mode = mode;
+    const editing = mode !== 'create';
+    projectGroupUi.mode = editing ? 'edit' : 'create';
     projectGroupUi.groupId = groupId;
     projectGroupUi.selected = new Set(selected);
-    const group = mode === 'rename' ? state.projectLayout.groups.find((item) => item.id === groupId) : null;
-    if (mode === 'rename' && !group) return;
+    const group = editing ? state.projectLayout.groups.find((item) => item.id === groupId) : null;
+    if (editing && !group) return;
     const title = $('projectGroupTitle');
-    if (title) title.textContent = mode === 'rename' ? '重命名项目组' : '新建项目组';
+    if (title) title.textContent = editing ? '编辑项目组' : '新建项目组';
     const nameInput = $('projectGroupName');
     if (nameInput) nameInput.value = group?.name || '';
+    const noteInput = $('projectGroupNote');
+    if (noteInput) noteInput.value = group?.note || '';
+    const constraintsInput = $('projectGroupConstraints');
+    if (constraintsInput) constraintsInput.value = group?.constraints || '';
     const field = $('projectGroupProjectsField');
-    if (field) field.hidden = mode === 'rename';
+    if (field) field.hidden = editing;
     const submit = $('projectGroupSubmit');
-    if (submit) submit.textContent = mode === 'rename' ? '保存' : '创建项目组';
+    if (submit) submit.textContent = editing ? '保存' : '创建项目组';
     const error = $('projectGroupError');
     if (error) { error.hidden = true; error.textContent = ''; }
     renderProjectGroupProjectList();
@@ -12851,6 +13325,8 @@ ${session.projectName}` : ''}`;
   function submitProjectGroupModal() {
     const nameInput = $('projectGroupName');
     const name = String(nameInput?.value || '').trim();
+    const note = String($('projectGroupNote')?.value || '').trim().slice(0, 1000);
+    const constraints = String($('projectGroupConstraints')?.value || '').trim().slice(0, 1000);
     const errorNode = $('projectGroupError');
     const fail = (message) => {
       if (errorNode) {
@@ -12865,13 +13341,20 @@ ${session.projectName}` : ''}`;
       fail('已存在同名项目组');
       return;
     }
-    if (projectGroupUi.mode === 'rename') {
+    if (projectGroupUi.mode !== 'create') {
       const group = layout.groups.find((item) => item.id === projectGroupUi.groupId);
       if (!group) { fail('项目组不存在'); return; }
       group.name = name;
+      if (note) group.note = note;
+      else delete group.note;
+      if (constraints) group.constraints = constraints;
+      else delete group.constraints;
     } else {
       const groupId = `grp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-      layout.groups.push({id: groupId, name});
+      const entry = {id: groupId, name};
+      if (note) entry.note = note;
+      if (constraints) entry.constraints = constraints;
+      layout.groups.push(entry);
       const projectKeys = new Set((state.data?.projects || []).map((project) => project.key));
       const selected = [...projectGroupUi.selected].filter((key) => projectKeys.has(key));
       if (selected.length) {
@@ -13105,7 +13588,7 @@ ${session.projectName}` : ''}`;
     });
     handle.addEventListener('pointerdown', (event) => {
       if (event.button !== undefined && event.button !== 0) return;
-      if (projectDrag) return;
+      if (projectDrag || groupDrag) return;
       event.preventDefault();
       event.stopPropagation();
       const pointerId = event.pointerId;
@@ -13170,6 +13653,144 @@ ${session.projectName}` : ''}`;
       window.addEventListener('pointerup', finish);
       window.addEventListener('pointercancel', finish);
     });
+  }
+
+  // 项目组拖动：目标位置按各组 summary 的中线判断（插到该组前/后），
+  // 超过最后一个组则放到末尾。
+  function resolveGroupDrop(sourceId, clientY) {
+    const list = $('sessionList');
+    if (!list) return null;
+    const nodes = [...list.querySelectorAll('.cx-project-group')].filter((node) => node.dataset.groupId !== sourceId);
+    if (!nodes.length) return null;
+    for (const node of nodes) {
+      const rect = (node.querySelector('summary') || node).getBoundingClientRect();
+      if (clientY < rect.top + rect.height / 2) {
+        return {groupId: node.dataset.groupId || '', before: true, element: node};
+      }
+    }
+    const last = nodes[nodes.length - 1];
+    return {groupId: last.dataset.groupId || '', before: false, element: last};
+  }
+
+  function bindGroupDragHandle(handle, group) {
+    handle.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    handle.addEventListener('pointerdown', (event) => {
+      if (event.button !== undefined && event.button !== 0) return;
+      if (projectDrag || groupDrag) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const pointerId = event.pointerId;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      let active = false;
+      let ghost = null;
+      let target = null;
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+        clearProjectDropMarks();
+        if (ghost) ghost.remove();
+        ghost = null;
+        document.body.classList.remove('cx-project-dragging');
+        groupDrag = null;
+      };
+      const onMove = (moveEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
+        if (!active && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 5) return;
+        if (!active) {
+          active = true;
+          groupDrag = group;
+          document.body.classList.add('cx-project-dragging');
+          ghost = el('div', 'cx-project-drag-ghost');
+          ghost.append(svgIcon('layers'), el('span', '', group.name || '项目组'));
+          document.body.append(ghost);
+        }
+        moveEvent.preventDefault();
+        if (ghost) {
+          const z = displayTotalZoom();
+          ghost.style.left = `${Math.min(window.innerWidth / z - 40, (moveEvent.clientX + 12) / z)}px`;
+          ghost.style.top = `${Math.min(window.innerHeight / z - 36, (moveEvent.clientY + 12) / z)}px`;
+        }
+        clearProjectDropMarks();
+        target = resolveGroupDrop(group.id, moveEvent.clientY);
+        if (target?.element) target.element.classList.add(target.before ? 'is-drop-before' : 'is-drop-after');
+      };
+      const finish = (finishEvent) => {
+        if (finishEvent.pointerId !== pointerId) return;
+        const dropTarget = target;
+        const wasActive = active;
+        cleanup();
+        if (!wasActive || !dropTarget) return;
+        moveGroupLayout(group.id, dropTarget.groupId, dropTarget.before);
+      };
+      window.addEventListener('pointermove', onMove, {passive: false});
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    });
+  }
+
+  // 项目 / 项目组名称长按（550ms）打开说明编辑；触发后拦截紧接着的 click，
+  // 避免 details 的 summary 被误触切换展开状态。
+  const nameLongPressUi = {ignoreClickUntil: 0};
+
+  function bindNameLongPress(nameEl, detailsEl, onLongPress) {
+    if (!nameEl) return;
+    let timer = 0;
+    let highlight = 0;
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    const cancel = () => {
+      clearTimeout(timer);
+      clearTimeout(highlight);
+      timer = 0;
+      highlight = 0;
+      pointerId = null;
+      try { nameEl.classList.remove('is-pressing'); } catch { /* ignore */ }
+    };
+    nameEl.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (event.isPrimary === false) return;
+      cancel();
+      pointerId = event.pointerId;
+      startX = event.clientX;
+      startY = event.clientY;
+      highlight = setTimeout(() => {
+        try { nameEl.classList.add('is-pressing'); } catch { /* ignore */ }
+      }, 220);
+      timer = setTimeout(() => {
+        timer = 0;
+        highlight = 0;
+        nameLongPressUi.ignoreClickUntil = Date.now() + 900;
+        try { nameEl.classList.remove('is-pressing'); } catch { /* ignore */ }
+        try { navigator.vibrate?.(10); } catch { /* optional */ }
+        onLongPress();
+      }, 550);
+    });
+    nameEl.addEventListener('pointermove', (event) => {
+      if (!timer) return;
+      if (pointerId !== null && event.pointerId !== pointerId) return;
+      if (Math.hypot(event.clientX - startX, event.clientY - startY) > 10) cancel();
+    });
+    nameEl.addEventListener('pointerup', cancel);
+    nameEl.addEventListener('pointercancel', cancel);
+    nameEl.addEventListener('pointerleave', cancel);
+    nameEl.addEventListener('contextmenu', (event) => {
+      if (!window.matchMedia?.('(pointer: coarse)')?.matches) return;
+      event.preventDefault();
+    });
+    if (detailsEl) {
+      detailsEl.addEventListener('click', (event) => {
+        if (Date.now() >= nameLongPressUi.ignoreClickUntil) return;
+        if (!event.target?.closest?.('.cx-project-name, .cx-project-group-name')) return;
+        event.preventDefault();
+        event.stopPropagation();
+      }, true);
+    }
   }
 
   function renderSessionRow(session, selectedMain, nowMs, entry, {pinned = false} = {}) {
@@ -13687,9 +14308,18 @@ ${session.projectName}` : ''}`;
       dot.dataset.state = 'running';
       summary.append(dot);
     }
+    const titleBox = el('span', 'cx-project-title');
     const name = el('span', 'cx-project-name', project.name || '未识别项目');
-    name.title = project.path || project.name || '';
-    summary.append(name);
+    name.title = `${project.path || project.name || ''}${project.path || project.name ? '\n' : ''}长按编辑项目说明`;
+    bindNameLongPress(name, details, () => openProjectNoteModal(project));
+    titleBox.append(name);
+    const projectNote = projectNoteFor(project.key);
+    if (projectNote) {
+      const note = el('span', 'cx-project-note', projectNote.replace(/\s+/g, ' '));
+      note.title = `项目说明：${projectNote}`;
+      titleBox.append(note);
+    }
+    summary.append(titleBox);
     const pin = document.createElement('button');
     pin.type = 'button';
     pin.className = 'cx-project-pin';
@@ -13829,6 +14459,7 @@ ${session.projectName}` : ''}`;
         orders: state.projectLayout?.orders || {},
         pinnedSessions: state.projectLayout?.pinnedSessions || {},
         sessionNames: state.projectLayout?.sessionNames || {},
+        projectNotes: state.projectLayout?.projectNotes || {},
         collapsedProjects: [...state.collapsedProjects],
         collapsedGroups: [...state.collapsedGroups]
       },
@@ -13893,10 +14524,36 @@ ${session.projectName}` : ''}`;
       const summary = document.createElement('summary');
       const chev = el('span', 'cx-project-chevron');
       chev.append(svgIcon('chevron'));
+      const handle = document.createElement('button');
+      handle.type = 'button';
+      handle.className = 'cx-project-handle cx-group-handle';
+      handle.title = '拖动调整项目组顺序';
+      handle.setAttribute('aria-label', `拖动 ${group.name} 项目组`);
+      handle.append(svgIcon('grip'));
+      if (!filtering) bindGroupDragHandle(handle, group);
+      else handle.style.display = 'none';
       const icon = el('span', 'cx-project-group-icon');
       icon.append(svgIcon('layers'));
+      const titleBox = el('span', 'cx-project-title');
       const name = el('span', 'cx-project-group-name', group.name);
-      name.title = group.name;
+      name.title = `${group.name}\n长按编辑项目组说明与约束`;
+      bindNameLongPress(name, details, () => openProjectGroupModal({mode: 'edit', groupId: group.id}));
+      titleBox.append(name);
+      const groupSummaryBits = [];
+      const groupNoteFull = [];
+      if (group.note) {
+        groupSummaryBits.push(`说明：${group.note.replace(/\s+/g, ' ')}`);
+        groupNoteFull.push(`说明：${group.note}`);
+      }
+      if (group.constraints) {
+        groupSummaryBits.push(`约束：${group.constraints.replace(/\s+/g, ' ')}`);
+        groupNoteFull.push(`约束：${group.constraints}`);
+      }
+      if (groupSummaryBits.length) {
+        const groupNoteEl = el('span', 'cx-project-group-note', groupSummaryBits.join(' · '));
+        groupNoteEl.title = groupNoteFull.join('\n');
+        titleBox.append(groupNoteEl);
+      }
       const count = el('span', 'cx-project-group-count', `${countText(groupEntries.length)} 项${sessionsTotal ? ` · ${countText(sessionsTotal)}` : ''}`);
       count.title = `${countText(groupEntries.length)} 个项目 · ${countText(sessionsTotal)} 个会话`;
       const menu = document.createElement('button');
@@ -13910,7 +14567,7 @@ ${session.projectName}` : ''}`;
         event.stopPropagation();
         openGroupMenu(group, menu);
       });
-      summary.append(chev, icon, name, count, menu);
+      summary.append(chev, handle, icon, titleBox, count, menu);
       details.append(summary);
       const body = el('div', 'cx-project-group-body');
       if (!groupEntries.length && !filtering) body.append(el('div', 'cx-project-group-empty', '暂无项目，可拖动项目到这里或通过项目菜单移入'));
@@ -22395,6 +23052,49 @@ ${session.projectName}` : ''}`;
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') closeProjectGroupModal();
     });
+    $('projectNoteClose')?.addEventListener('click', closeProjectNoteModal);
+    $('projectNoteCancel')?.addEventListener('click', closeProjectNoteModal);
+    $('projectNoteBackdrop')?.addEventListener('click', closeProjectNoteModal);
+    $('projectNoteSave')?.addEventListener('click', saveProjectNoteModal);
+    $('projectNoteClear')?.addEventListener('click', () => {
+      const key = projectNoteUi.projectKey;
+      if (!key) return;
+      setProjectNote(key, '');
+      closeProjectNoteModal();
+      showCenterTip('已清空项目说明', 'info');
+    });
+    $('projectNoteInput')?.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); saveProjectNoteModal(); }
+    });
+    $('projectNoteModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeProjectNoteModal();
+    });
+    $('projectNotesClose')?.addEventListener('click', closeProjectNotesModal);
+    $('projectNotesCancel')?.addEventListener('click', closeProjectNotesModal);
+    $('projectNotesBackdrop')?.addEventListener('click', closeProjectNotesModal);
+    $('projectNotesInsert')?.addEventListener('click', insertProjectNotes);
+    $('projectNotesModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeProjectNotesModal();
+    });
+    $('dirPickerClose')?.addEventListener('click', closeDirPicker);
+    $('dirPickerCancel')?.addEventListener('click', closeDirPicker);
+    $('dirPickerBackdrop')?.addEventListener('click', closeDirPicker);
+    $('dirPickerSelect')?.addEventListener('click', confirmDirPicker);
+    $('dirPickerUp')?.addEventListener('click', () => { if (dirPickerUi.parent) void loadDirPicker(dirPickerUi.parent); });
+    $('dirPickerHome')?.addEventListener('click', () => { if (dirPickerUi.home) void loadDirPicker(dirPickerUi.home); });
+    $('dirPickerGo')?.addEventListener('click', submitDirPickerInput);
+    $('dirPickerPath')?.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); submitDirPickerInput(); }
+      else if (event.key === 'Escape') { event.preventDefault(); closeDirPicker(); }
+    });
+    $('dirPickerModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeDirPicker();
+    });
     $('sessionRenameClose')?.addEventListener('click', closeSessionRename);
     $('sessionRenameCancel')?.addEventListener('click', closeSessionRename);
     $('sessionRenameBackdrop')?.addEventListener('click', () => {
@@ -22461,6 +23161,10 @@ ${session.projectName}` : ''}`;
       if (menu && !menu.hidden) { closeWorkspaceMenu(); return; }
       workspaceInput.focus();
       openWorkspaceMenu(false);
+    });
+    $('newSessionWorkspaceBrowse')?.addEventListener('click', () => {
+      closeWorkspaceMenu();
+      openDirPicker({initial: state.newSessionWorkspace.trim(), onSelect: (path) => chooseWorkspace(path)});
     });
     $('newSessionModel').addEventListener('change', () => {
       state.newSessionModel = $('newSessionModel').value;
@@ -22649,6 +23353,7 @@ ${session.projectName}` : ''}`;
     $('composerFullscreenClear')?.addEventListener('click', () => composerInputClear('fullscreen'));
     $('composerPlus')?.addEventListener('click', () => openAttachSheet());
     $('composerFullscreenAttach')?.addEventListener('click', () => openAttachSheet());
+    $('composerProjectNotes')?.addEventListener('click', openProjectNotesModal);
     $('attachSheetBackdrop')?.addEventListener('click', closeAttachSheet);
     $('messageSheetBackdrop')?.addEventListener('click', closeMessageSheet);
     $('messageEditBackdrop')?.addEventListener('click', () => closeMessageEdit());
@@ -22692,6 +23397,8 @@ ${session.projectName}` : ''}`;
           openSlashPicker('command');
         } else if (action === 'template') {
           openSlashPicker('template');
+        } else if (action === 'project-notes') {
+          openProjectNotesModal();
         }
       });
     }

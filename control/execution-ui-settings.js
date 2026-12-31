@@ -95,7 +95,8 @@ export function normalizeExecutionUiLayout(raw) {
     expandedPinnedSessions: [],
     expandedSessionSubagents: [],
     collapsedProjects: [],
-    collapsedGroups: []
+    collapsedGroups: [],
+    projectNotes: {}
   };
   if (!isPlainObject(raw)) return layout;
   if (Array.isArray(raw.groups)) {
@@ -105,7 +106,25 @@ export function normalizeExecutionUiLayout(raw) {
       const name = cleanText(group?.name, 60);
       if (!id || !name || seen.has(id)) continue;
       seen.add(id);
-      layout.groups.push({id, name});
+      const entry = {id, name};
+      // 项目组说明与约束：多行文本，空的省略字段，保持旧数据形状不变
+      const note = cleanText(group?.note, 1000);
+      const constraints = cleanText(group?.constraints, 1000);
+      if (note) entry.note = note;
+      if (constraints) entry.constraints = constraints;
+      layout.groups.push(entry);
+    }
+  }
+  // 项目说明（按项目 key 即工作区绝对路径存）：仅保留非空文本，最多 200 项、每项 500 字
+  if (isPlainObject(raw.projectNotes)) {
+    let count = 0;
+    for (const [key, value] of Object.entries(raw.projectNotes)) {
+      if (count >= 200) break;
+      const cleanKey = String(key ?? '').trim().slice(0, 500);
+      const note = cleanText(value, 500);
+      if (!cleanKey || !note) continue;
+      layout.projectNotes[cleanKey] = note;
+      count += 1;
     }
   }
   if (isPlainObject(raw.assignments)) {

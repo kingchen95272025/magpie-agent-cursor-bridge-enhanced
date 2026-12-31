@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | **桥接层** | `kingchen95272025/magpie-agent-cursor-bridge-enhanced`（本仓库） | Magpie 插件（`agent.js`）、本机控制台（`127.0.0.1:3580`）、远程控制执行服务（`control/execution-server.js`，默认 `3590`）+ 远程控制网页、安装/升级/监管器（`install.js` / `bridge.js` / `supervisor`） | 电脑本机（macOS / Windows / Linux） | 把 Magpie 模型接进 Grok Build（Cursor），并对外提供手机远程控制入口（网页 + HTTPS 隧道 + 鉴权） |
 | **引擎层** | `kingchen95272025/cursor-byok-enhanced`（独立仓库、独立标签） | 原生二进制 `cursor-magpie-bridge`（Rust） | 电脑本机（由桥接层监管器拉起） | 本地协议转译与 Agent 运行核心：Grok Build 私有协议 ↔ Magpie OpenAI 兼容网关、工具循环、会话/检查点/数据库、模型目录与网络代理 |
-| **App 端** | `kingchen95272025/cursor-bridge-app`（独立仓库，当前 v0.2.5） | Android APK（Mygo / Go 原生壳 + WebView） | 手机（Android 8.0+，arm64-v8a） | 一个 App 管理并连接多台电脑：设备列表/状态/凭据/默认设备，进入设备后全屏 WebView 复用桥接层的远程控制网页 |
+| **App 端** | `kingchen95272025/cursor-bridge-app`（独立仓库，当前 v0.2.6） | Android APK（Mygo / Go 原生壳 + WebView） | 手机（Android 8.0+，arm64-v8a） | 一个 App 管理并连接多台电脑：设备列表/状态/凭据/默认设备，进入设备后全屏 WebView 复用桥接层的远程控制网页 |
 
 ## 总体关系图
 
@@ -84,7 +84,7 @@
 - 不直接与手机、浏览器或远程控制网页交互；远程控制页面的读库/控制走桥接层的执行服务；
 - 不做 Magpie 插件注册、控制台 UI、隧道与 App 壳。
 
-### 3. App 端（`cursor-bridge-app`，Cursor Bridge v0.2.5）
+### 3. App 端（`cursor-bridge-app`，Cursor Bridge v0.2.6）
 
 **负责**
 
@@ -97,15 +97,15 @@
 
 - App 不直接连接 Magpie 网关或引擎层，也不读取 `bridge.db`；所有数据与操作只通过桥接层执行服务的 HTTPS 接口与远程控制网页完成；
 - 不保存 Magpie 密钥、引擎配置或隧道 Token（这些只存在电脑本机）；
-- 对桥接层的依赖：v0.2.5 推荐配合桥接层 **≥ 0.3.85**（实况通知需要 0.3.85+ 的通知 feed `active` 字段；侧栏「返回设备列表」入口需要 0.3.84+ 的页面与新 App 钩子配合；系统通知 feed 接口 `GET /api/execution/notifications` 需要 ≥ 0.3.83）；仅返回体验需要 ≥ 0.3.80（`?shell=1` 与 `__bridgeShellBack`）；未升级的旧版服务端自动降级（无系统通知 / 实况通知开关静默并提示升级；侧栏无返回入口；首页返回先触发网页首页守卫打开侧栏，再按一次回设备列表）且不报错。
+- 对桥接层的依赖：v0.2.6 推荐配合桥接层 **≥ 0.3.85**（实况通知需要 0.3.85+ 的通知 feed `active` 字段；侧栏「返回设备列表」入口需要 0.3.84+ 的页面与新 App 钩子配合；系统通知 feed 接口 `GET /api/execution/notifications` 需要 ≥ 0.3.83）；仅返回体验需要 ≥ 0.3.80（`?shell=1` 与 `__bridgeShellBack`）；未升级的旧版服务端自动降级（无系统通知 / 实况通知开关静默并提示升级；侧栏无返回入口；首页返回先触发网页首页守卫打开侧栏，再按一次回设备列表）且不报错。
 
 ## 版本配对与发布关系
 
 | 维度 | 桥接层 | 引擎层 | App 端 |
 |---|---|---|---|
-| 版本节奏 | 独立发版 `v0.3.x`（当前 `v0.3.87`） | 独立标签 `engine-0.2.x`（当前 `0.2.75`，本次不变） | 独立发版 `v0.2.x`（当前 `v0.2.5`） |
+| 版本节奏 | 独立发版 `v0.3.x`（当前 `v0.3.88`） | 独立标签 `engine-0.2.x`（当前 `0.2.75`，本次不变） | 独立发版 `v0.2.x`（当前 `v0.2.6`） |
 | 配对方式 | `integrity.json`：`version` + `engineVersion` + 引擎各平台资产名/摘要 | 由桥接层按标签固定源码构建、作为桥接层 Release 资产分发 | App 的 `mygo.json` 版本 + 对桥接层页面的 `?shell=1` 参数兼容 |
-| 升级方式 | Magpie → Plugins（`github:...#v0.3.87`）或本机源码安装 | 随桥接层发版自动下载/校验/切换，用户无需单独安装 | GitHub Release 下载 APK（当前使用 debug key 签名，正式分发前配置自有 keystore） |
+| 升级方式 | Magpie → Plugins（`github:...#v0.3.88`）或本机源码安装 | 随桥接层发版自动下载/校验/切换，用户无需单独安装 | GitHub Release 下载 APK（当前使用 debug key 签名，正式分发前配置自有 keystore） |
 | 兼容承诺 | 网页端 / PWA / 旧版 App 默认行为不变；不带 `shell=1` 行为与之前完全一致 | 协议/字段保持向后兼容，引擎版本随桥接层锁定 | 旧版桥接（无 `shell=1`）自动降级，不阻塞使用 |
 
 ## 关键数据与凭据边界

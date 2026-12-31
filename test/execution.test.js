@@ -11,7 +11,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import platform from '../lib/platform.js';
 import {GIT_STATUS_CACHE_MS} from '../control/execution-git.js';
 import {version as appVersion} from '../version.js';
-import {createExecutionServer, executionAllowedHosts, readWorkspacePreview, listWorkspaceEntries} from '../control/execution-server.js';
+import {createExecutionServer, executionAllowedHosts, readWorkspacePreview, listWorkspaceEntries, listServerDirectories} from '../control/execution-server.js';
 import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE, normalizeExecutionUiFavorites, normalizeExecutionUiHomeSections, normalizeExecutionUiPromptTemplates, sanitizeExecutionUiSetting} from '../control/execution-ui-settings.js';
 import {AGENT_MODES} from '../control/agent-host.js';
 import {createControlServer, executionOpenUrl} from '../control/server.js';
@@ -1467,6 +1467,58 @@ INSERT INTO messages VALUES ('conv-pending-sse', 'ps-u0', 'user', 'runtime', ${S
   assert.equal(server.listening, false);
 });
 
+test('execution UI layout keeps group notes/constraints and project notes', () => {
+  const layout = sanitizeExecutionUiSetting('layout', {
+    groups: [
+      {id: 'g1', name: '交易', note: '  交易项目集合  ', constraints: '禁止改公共库'},
+      {id: 'g2', name: '个人', note: 'x'.repeat(1200), constraints: '   '},
+      {id: 'g3', name: '无说明'}
+    ],
+    projectNotes: {
+      '/p/a': '  核心撮合  ',
+      '/p/b': '   ',
+      '': '无 key',
+      '/p/c': 'y'.repeat(800),
+      extra: 42
+    }
+  });
+  assert.deepEqual(layout.groups, [
+    {id: 'g1', name: '交易', note: '交易项目集合', constraints: '禁止改公共库'},
+    {id: 'g2', name: '个人', note: 'x'.repeat(1000)},
+    {id: 'g3', name: '无说明'}
+  ]);
+  assert.deepEqual(layout.projectNotes, {'/p/a': '核心撮合', '/p/c': 'y'.repeat(500)});
+  assert.deepEqual(sanitizeExecutionUiSetting('layout', {}).projectNotes, {});
+  assert.deepEqual(sanitizeExecutionUiSetting('layout', {groups: [], projectNotes: []}).projectNotes, {});
+});
+
+test('server directory listing lists subdirectories only and reports navigation', (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-dirs-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  const home = fs.realpathSync(base);
+  fs.mkdirSync(path.join(home, 'Code', 'app'), {recursive: true});
+  fs.mkdirSync(path.join(home, '.hidden'), {recursive: true});
+  fs.mkdirSync(path.join(home, 'notes'), {recursive: true});
+  fs.writeFileSync(path.join(home, 'README.md'), 'x');
+  const root = listServerDirectories('', {homeDir: home});
+  assert.equal(root.path, home);
+  assert.equal(root.home, home);
+  assert.equal(root.parent, path.dirname(home));
+  assert.deepEqual(root.dirs.map((dir) => dir.name), ['Code', 'notes']);
+  assert.equal(root.dirs[0].path, path.join(home, 'Code'));
+  const nested = listServerDirectories('~/Code', {homeDir: home});
+  assert.equal(nested.path, path.join(home, 'Code'));
+  assert.equal(nested.parent, home);
+  assert.deepEqual(nested.dirs.map((dir) => dir.name), ['app']);
+  assert.equal(listServerDirectories('~', {homeDir: home}).path, home);
+  assert.throws(() => listServerDirectories('relative/path', {homeDir: home}), (error) => error.statusCode === 400);
+  assert.throws(() => listServerDirectories(path.join(home, 'missing'), {homeDir: home}), (error) => error.statusCode === 404);
+  assert.throws(() => listServerDirectories(path.join(home, 'README.md'), {homeDir: home}), (error) => error.statusCode === 404);
+  const truncated = listServerDirectories(home, {homeDir: home, limit: 1});
+  assert.equal(truncated.dirs.length, 1);
+  assert.equal(truncated.truncated, true);
+});
+
 test('execution UI settings store persists normalized values and migrates per key', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-settings-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));
@@ -1616,6 +1668,37 @@ test('execution UI settings normalize conversation density', (t) => {
   const later = createExecutionUiSettingsStore({root: migrateRoot});
   assert.equal(later.migrate({conversationDensity: 'compact'}).changed, false);
   assert.equal(later.snapshot().settings.conversationDensity, 'detailed', 'existing server density is not overwritten by later devices');
+});
+
+test('execution dirs endpoint lists server directories for the directory picker', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => {
+    if (!server.listening) return resolve();
+    server.close(() => resolve());
+  }));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token, 'content-type': 'application/json'};
+  assert.equal((await request(port, {path: '/api/execution/dirs'})).status, 403, 'dirs stay behind the token');
+  const home = JSON.parse((await request(port, {path: '/api/execution/dirs?path=~', headers})).body);
+  assert.equal(home.ok, true);
+  assert.equal(home.path, path.resolve(os.homedir()));
+  assert.equal(home.home, os.homedir());
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-dirs-http-'));
+  t.after(() => fs.rmSync(base, {recursive: true, force: true}));
+  fs.mkdirSync(path.join(base, 'alpha'), {recursive: true});
+  fs.mkdirSync(path.join(base, 'beta'), {recursive: true});
+  fs.writeFileSync(path.join(base, 'file.txt'), 'x');
+  const listed = JSON.parse((await request(port, {path: `/api/execution/dirs?path=${encodeURIComponent(base)}`, headers})).body);
+  assert.equal(listed.ok, true);
+  assert.equal(listed.path, base);
+  assert.equal(listed.parent, path.dirname(base));
+  assert.deepEqual(listed.dirs.map((dir) => dir.name), ['alpha', 'beta']);
+  assert.equal(listed.dirs[0].path, path.join(base, 'alpha'));
+  const missing = await request(port, {path: `/api/execution/dirs?path=${encodeURIComponent(path.join(base, 'missing'))}`, headers});
+  assert.equal(missing.status, 404);
+  const relative = await request(port, {path: '/api/execution/dirs?path=relative%2Fpath', headers});
+  assert.equal(relative.status, 400);
 });
 
 test('execution settings endpoints persist display scale values', {skip: SKIP}, async (t) => {

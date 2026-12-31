@@ -437,7 +437,7 @@ test('英文页 JSON-LD：WebSite / SoftwareApplication / FAQPage / HowTo 与可
   assert.ok(enHtml.includes(`v${version}`));
   assert.ok(enHtml.includes(INSTALL));
   assert.ok(enHtml.includes(`Last updated ${enSoftware.dateModified}`));
-  assert.ok(enHtml.includes('Cursor Bridge (v0.2.5)') || enHtml.includes('v0.2.5'));
+  assert.ok(enHtml.includes(`Cursor Bridge (v${appVersion()})`) || enHtml.includes(`v${appVersion()}`));
   assert.ok(enHtml.includes(`cursor-bridge-${appVersion()}.apk`));
 });
 
