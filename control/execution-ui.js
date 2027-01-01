@@ -58,7 +58,7 @@
   const DENSITY_DEFAULT = 'balanced';
   const DENSITY_MODES = ['compact', 'balanced', 'detailed'];
   const SIZE_STEP = 5;
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions'];
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu'];
   // 首页快捷区块（上次会话 / 活跃会话）显示开关与活跃会话数量；默认显示两个区块、
   // 活跃会话展示 3 个，可配置 1–10 个，超出部分点「更多」展开。
   const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';
@@ -91,6 +91,9 @@
   const KEYWORD_HIGHLIGHT_WARN_WORDS = new Set(['warning', 'warnings', 'warn', 'deprecated', '警告', '注意', '风险']);
   // 下轮输入预测（⑨-补）：{enabled}，默认开（AI 未连接 / 超时静默不显示）
   const FOLLOW_UPS_STORAGE = 'bridge-execution-follow-ups';
+  // 顶栏功能菜单显示配置（批次 D 追加）：{hidden: [id]}，默认全部显示；跨端同步。
+  const TOP_MENU_STORAGE = 'cx-top-menu-v1';
+  const TOP_MENU_ITEM_IDS = ['search', 'projectGuide', 'outline', 'replay', 'summary', 'retro', 'distill', 'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice'];
   // 页内提醒（第三批 / ⑦-8）：设备级偏好（不同步服务端），{sound, vibrate, system} 默认全开。
   const PAGE_NOTICE_STORAGE = 'cx-page-notice-v1';
   const PAGE_NOTICE_DEFAULT = Object.freeze({sound: true, vibrate: true, system: true});
@@ -362,6 +365,55 @@
     updateDisplayControls();
     if (sync && changed) queueSettingSync('followUps', normalized);
     return changed;
+  }
+
+  // ---------- 顶栏功能菜单显示配置（ui settings topMenu，跨端同步） ----------
+  function normalizeTopMenu(raw) {
+    const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const list = Array.isArray(source.hidden) ? source.hidden : [];
+    const hidden = [];
+    for (const item of list) {
+      const id = String(item ?? '').trim();
+      if (TOP_MENU_ITEM_IDS.includes(id) && !hidden.includes(id)) hidden.push(id);
+    }
+    return {hidden};
+  }
+
+  function loadTopMenu() {
+    try {
+      const raw = localStorage.getItem(TOP_MENU_STORAGE);
+      if (raw) return normalizeTopMenu(JSON.parse(raw));
+    } catch { /* storage is optional */ }
+    return normalizeTopMenu(null);
+  }
+
+  function saveTopMenuLocal() {
+    try { localStorage.setItem(TOP_MENU_STORAGE, JSON.stringify(state.topMenu)); } catch { /* optional */ }
+  }
+
+  function topMenuVisible(id) {
+    if (!TOP_MENU_ITEM_IDS.includes(id)) return true;
+    return !(state.topMenu?.hidden || []).includes(id);
+  }
+
+  function setTopMenu(next, {sync = false} = {}) {
+    const normalized = normalizeTopMenu(next);
+    const changed = JSON.stringify(normalized) !== JSON.stringify(state.topMenu);
+    if (changed) {
+      state.topMenu = normalized;
+      saveTopMenuLocal();
+    }
+    updateDisplayControls();
+    if (sync && changed) queueSettingSync('topMenu', normalized);
+    return changed;
+  }
+
+  function syncTopMenuItemControls() {
+    for (const input of document.querySelectorAll('#displaySettingsModal [data-top-menu]')) {
+      const id = String(input.dataset.topMenu || '');
+      if (!TOP_MENU_ITEM_IDS.includes(id)) continue;
+      input.checked = topMenuVisible(id);
+    }
   }
 
   let keywordHighlightMatcher = {source: '', regex: null};
@@ -694,6 +746,7 @@
       displayHomeActiveLimit.disabled = activeOff;
       displayHomeActiveLimit.closest('.cx-field')?.classList.toggle('is-disabled', activeOff);
     }
+    syncTopMenuItemControls();
   }
 
   let appliedDisplayZoom = 0;
@@ -927,6 +980,13 @@
       saveFollowUpsLocal();
       updateDisplayControls();
       queueSettingSync('followUps', defaultFollowUps);
+    }
+    const defaultTopMenu = normalizeTopMenu(null);
+    if (JSON.stringify(state.topMenu) !== JSON.stringify(defaultTopMenu)) {
+      state.topMenu = defaultTopMenu;
+      saveTopMenuLocal();
+      updateDisplayControls();
+      queueSettingSync('topMenu', defaultTopMenu);
     }
   }
 
@@ -1319,7 +1379,8 @@
     'cfg', 'conf', 'properties', 'sh', 'bash', 'zsh', 'fish', 'ps1', 'bat', 'cmd', 'sql',
     'graphql', 'gql', 'proto', 'prisma', 'lock', 'txt', 'rst', 'adoc', 'csv', 'tsv',
     'diff', 'patch', 'gradle', 'groovy', 'dart', 'lua', 'pl', 'r', 'scala', 'clj', 'ex',
-    'exs', 'erl', 'elm', 'hs', 'fs', 'fsx', 'vb', 'asm'
+    'exs', 'erl', 'elm', 'hs', 'fs', 'fsx', 'vb', 'asm',
+    'png', 'jpg', 'jpeg', 'jfif', 'webp', 'gif', 'bmp', 'ico', 'avif'
   ]);
   const FILE_REF_SPECIAL = new Set([
     'dockerfile', 'makefile', 'jenkinsfile', 'gemfile', 'rakefile', 'procfile', 'vagrantfile',
@@ -1957,6 +2018,8 @@
     codeFontSize: CODE_FONT_SIZE_DEFAULT,
     keywordHighlight: loadKeywordHighlight(),
     followUps: loadFollowUps(),
+    // 顶栏功能菜单显示配置（批次 D 追加）：{hidden: []}，服务端 ui settings 同步
+    topMenu: loadTopMenu(),
     // 消息内 URL 链接预览（⑬-1）：{enabled}，服务端 ui settings 同步
     linkPreview: loadLinkPreview(),
     // 记忆卡（㉒-2）：[{id, scope, workspace?, text, enabled, updatedAt}]，服务端 ui settings 同步
@@ -4943,6 +5006,12 @@
     if (displaySettingsClose && !displaySettingsClose.firstChild) displaySettingsClose.append(svgIcon('close'));
     const sessionOutlineClose = $('sessionOutlineClose');
     if (sessionOutlineClose && !sessionOutlineClose.firstChild) sessionOutlineClose.append(svgIcon('close'));
+    const globalSearchOpenBtn = $('globalSearchOpen');
+    if (globalSearchOpenBtn && !globalSearchOpenBtn.firstChild) globalSearchOpenBtn.append(svgIcon('search'));
+    const globalSearchClose = $('globalSearchClose');
+    if (globalSearchClose && !globalSearchClose.firstChild) globalSearchClose.append(svgIcon('close'));
+    const globalSearchIcon = $('globalSearchIcon');
+    if (globalSearchIcon && !globalSearchIcon.firstChild) globalSearchIcon.append(svgIcon('search'));
     const sessionSummaryClose = $('sessionSummaryClose');
     if (sessionSummaryClose && !sessionSummaryClose.firstChild) sessionSummaryClose.append(svgIcon('close'));
     const sessionRetroClose = $('sessionRetroClose');
@@ -5167,6 +5236,11 @@
         if (!raw) return undefined;
         try { return normalizeFollowUps(JSON.parse(raw)); } catch { return undefined; }
       }
+      if (key === 'topMenu') {
+        const raw = localStorage.getItem(TOP_MENU_STORAGE);
+        if (!raw) return undefined;
+        try { return normalizeTopMenu(JSON.parse(raw)); } catch { return undefined; }
+      }
       if (key === 'sidebar') {
         const value = localStorage.getItem(SIDEBAR_STORAGE);
         return value === '0' ? false : value === '1' ? true : undefined;
@@ -5289,6 +5363,16 @@
         state.followUps = normalized;
         saveFollowUpsLocal();
         updateSuggestionsUi();
+      }
+      updateDisplayControls();
+      return changed;
+    }
+    if (key === 'topMenu') {
+      const normalized = normalizeTopMenu(value);
+      const changed = JSON.stringify(normalized) !== JSON.stringify(state.topMenu);
+      if (changed) {
+        state.topMenu = normalized;
+        saveTopMenuLocal();
       }
       updateDisplayControls();
       return changed;
@@ -10782,9 +10866,9 @@
   function renderTemplateManager() {
     const link = $('displayPromptTemplates');
     if (link) {
-      const label = link.querySelector('span');
+      const label = link.querySelector('.cx-settings-row-title');
       const count = state.promptTemplates.length;
-      if (label) label.textContent = count ? `管理快捷短语（${count}）` : '管理快捷短语';
+      if (label) label.textContent = count ? `快捷短语（${count}）` : '快捷短语';
     }
     const list = $('promptTemplatesList');
     if (!list) return;
@@ -10997,7 +11081,7 @@
   function renderFavoritesModal() {
     const link = $('displayFavorites');
     if (link) {
-      const label = link.querySelector('span');
+      const label = link.querySelector('.cx-settings-row-title');
       const count = state.favorites.length;
       if (label) label.textContent = count ? `查看收藏夹（${count}）` : '查看收藏夹';
     }
@@ -11404,6 +11488,123 @@
       const textNode = $(textId);
       if (textNode) textNode.textContent = quote.text.replace(/\s+/g, ' ').slice(0, 120);
     }
+  }
+
+  // ---------- 选中文字引用发问（批次 D）：在消息正文选中一段文字 → 浮动「引用」→ 复用引用条 ----------
+  const SELECTION_QUOTE_MAX = 300;
+  const selectionQuoteUi = {pending: null, timer: 0, hideTimer: 0};
+
+  function selectionQuoteButtonEl() { return $('selectionQuoteBtn'); }
+
+  function hideSelectionQuote() {
+    clearTimeout(selectionQuoteUi.hideTimer);
+    selectionQuoteUi.hideTimer = 0;
+    const button = selectionQuoteButtonEl();
+    if (button) button.hidden = true;
+    selectionQuoteUi.pending = null;
+  }
+
+  function selectionStepNode(node) {
+    const element = node && node.nodeType === 1 ? node : node?.parentElement;
+    if (!element || typeof element.closest !== 'function') return null;
+    const stepNode = element.closest('#timeline [data-step-key]');
+    if (!stepNode) return null;
+    const timeline = $('timeline');
+    if (!timeline || !timeline.contains(stepNode)) return null;
+    const key = String(stepNode.dataset.stepKey || '');
+    if (!key || key.startsWith('l:')) return null;
+    return stepNode;
+  }
+
+  function updateSelectionQuote() {
+    if (state.pane !== 'detail') { hideSelectionQuote(); return; }
+    const selection = window.getSelection?.();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      // 点按「引用」按钮时选区可能先折叠：留一个短宽限，等点击完成
+      if (selectionQuoteUi.pending) {
+        clearTimeout(selectionQuoteUi.hideTimer);
+        selectionQuoteUi.hideTimer = setTimeout(() => hideSelectionQuote(), 600);
+      } else {
+        hideSelectionQuote();
+      }
+      return;
+    }
+    const anchor = selection.anchorNode;
+    const anchorEl = anchor && anchor.nodeType === 1 ? anchor : anchor?.parentElement;
+    if (anchorEl?.closest?.('input, textarea, select, [contenteditable="true"]')) { hideSelectionQuote(); return; }
+    const text = String(selection.toString() || '').replace(/\u00a0/g, ' ').trim();
+    if (!text) { hideSelectionQuote(); return; }
+    const range = selection.getRangeAt(0);
+    const stepNode = selectionStepNode(range.commonAncestorContainer) || selectionStepNode(anchor);
+    const button = selectionQuoteButtonEl();
+    if (!stepNode || !button) { hideSelectionQuote(); return; }
+    const stepKey = String(stepNode.dataset.stepKey || '');
+    const clipped = text.length > SELECTION_QUOTE_MAX ? `${text.slice(0, SELECTION_QUOTE_MAX)}…` : text;
+    selectionQuoteUi.pending = {stepKey, kind: stepKey.startsWith('u:') ? 'user' : 'round', text: clipped};
+    clearTimeout(selectionQuoteUi.hideTimer);
+    selectionQuoteUi.hideTimer = 0;
+    button.hidden = false;
+    const rects = range.getClientRects();
+    const rect = rects && rects.length ? rects[rects.length - 1] : range.getBoundingClientRect();
+    const width = button.offsetWidth || 56;
+    const height = button.offsetHeight || 30;
+    const viewWidth = window.innerWidth || document.documentElement.clientWidth || 360;
+    const viewHeight = window.innerHeight || document.documentElement.clientHeight || 640;
+    let left = rect ? rect.right - width : 12;
+    let top = rect ? rect.top - height - 10 : 64;
+    if (top < 8) top = rect ? rect.bottom + 10 : 64;
+    left = Math.max(8, Math.min(left, viewWidth - width - 8));
+    top = Math.max(8, Math.min(top, viewHeight - height - 8));
+    button.style.left = `${Math.round(left)}px`;
+    button.style.top = `${Math.round(top)}px`;
+  }
+
+  function scheduleSelectionQuote() {
+    clearTimeout(selectionQuoteUi.timer);
+    selectionQuoteUi.timer = setTimeout(() => {
+      selectionQuoteUi.timer = 0;
+      updateSelectionQuote();
+    }, 120);
+  }
+
+  function applySelectionQuote() {
+    const pending = selectionQuoteUi.pending;
+    hideSelectionQuote();
+    if (!pending?.text) return;
+    state.composerQuote = {stepId: pending.stepKey, kind: pending.kind, text: pending.text};
+    renderComposerQuote();
+    const input = activeComposerInputTarget();
+    try { input?.focus({preventScroll: true}); } catch { /* ignore */ }
+    try { window.getSelection?.()?.removeAllRanges?.(); } catch { /* ignore */ }
+    showCenterTip('已引用选中的文字，输入回复后发送', 'info');
+  }
+
+  function initSelectionQuote() {
+    const button = selectionQuoteButtonEl();
+    if (button) {
+      // 阻止按下时折叠选中文本（否则按钮会在 click 之前被隐藏）
+      button.addEventListener('pointerdown', (event) => { event.preventDefault(); event.stopPropagation(); });
+      button.addEventListener('mousedown', (event) => { event.preventDefault(); event.stopPropagation(); });
+      button.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        applySelectionQuote();
+      });
+    }
+    document.addEventListener('selectionchange', () => {
+      if (!selectionQuoteButtonEl()) return;
+      scheduleSelectionQuote();
+    });
+    document.addEventListener('pointerdown', (event) => {
+      if (!event.target?.closest?.('#selectionQuoteBtn')) hideSelectionQuote();
+    }, true);
+    $('scroll')?.addEventListener('scroll', () => {
+      if (selectionQuoteUi.pending || !selectionQuoteButtonEl()?.hidden) hideSelectionQuote();
+    }, {passive: true});
+    window.addEventListener('resize', () => hideSelectionQuote());
+    window.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') hideSelectionQuote();
+    });
   }
 
   // ---------- 会话总结 / 交接（POST api/execution/sessions/summary） ----------
@@ -12303,6 +12504,9 @@
     anchor.download = name;
     anchor.rel = 'noopener';
     document.body.append(anchor);
+    // 壳模式（Android App）下载由原生下载通道接管；DownloadListener 拿不到 a[download]
+    // 的文件名，这里把建议名交给壳层读取（window.__bridgeDownloadName）。
+    try { window.__bridgeDownloadName = name; } catch { /* ignore */ }
     anchor.click();
     anchor.remove();
     setTimeout(() => { try { URL.revokeObjectURL(url); } catch { /* ignore */ } }, 60000);
@@ -13279,6 +13483,313 @@
     flashTimelineNode(node);
   }
 
+  // ---------- 全局搜索（跨项目会话标题 + 消息正文；批次 D） ----------
+  const GLOBAL_SEARCH_LIMIT = 20;
+  const globalSearchUi = {open: false, seq: 0, timer: 0, controller: null, loading: false, error: '', query: '', sessions: [], messages: []};
+
+  function globalSearchInput() { return $('globalSearchInput'); }
+
+  function openGlobalSearch() {
+    const modal = $('globalSearchModal');
+    if (!modal) return;
+    globalSearchUi.open = true;
+    modal.hidden = false;
+    void modal.offsetWidth;
+    trackOverlayOpen('globalSearchModal', closeGlobalSearch);
+    syncGlobalSearchClear();
+    renderGlobalSearch();
+    const input = globalSearchInput();
+    if (input) {
+      try { input.focus({preventScroll: true}); input.select?.(); } catch { /* ignore */ }
+    }
+    if (String(input?.value || '').trim()) void runGlobalSearch();
+  }
+
+  function closeGlobalSearch() {
+    const modal = $('globalSearchModal');
+    globalSearchUi.open = false;
+    clearTimeout(globalSearchUi.timer);
+    globalSearchUi.timer = 0;
+    if (globalSearchUi.controller) {
+      try { globalSearchUi.controller.abort(); } catch { /* ignore */ }
+      globalSearchUi.controller = null;
+    }
+    globalSearchUi.loading = false;
+    if (!modal || modal.hidden) { trackOverlayClosed('globalSearchModal'); return; }
+    modal.hidden = true;
+    trackOverlayClosed('globalSearchModal');
+  }
+
+  function syncGlobalSearchClear() {
+    const clear = $('globalSearchClear');
+    const input = globalSearchInput();
+    if (clear) clear.hidden = !String(input?.value || '').length;
+  }
+
+  function resetGlobalSearchResults() {
+    globalSearchUi.query = '';
+    globalSearchUi.sessions = [];
+    globalSearchUi.messages = [];
+    globalSearchUi.error = '';
+    globalSearchUi.loading = false;
+    globalSearchUi.seq += 1;
+    if (globalSearchUi.controller) {
+      try { globalSearchUi.controller.abort(); } catch { /* ignore */ }
+      globalSearchUi.controller = null;
+    }
+  }
+
+  function scheduleGlobalSearch() {
+    clearTimeout(globalSearchUi.timer);
+    globalSearchUi.timer = 0;
+    const query = String(globalSearchInput()?.value || '').trim();
+    if (!query) {
+      resetGlobalSearchResults();
+      renderGlobalSearch();
+      return;
+    }
+    globalSearchUi.timer = setTimeout(() => {
+      globalSearchUi.timer = 0;
+      void runGlobalSearch();
+    }, 220);
+  }
+
+  async function runGlobalSearch() {
+    clearTimeout(globalSearchUi.timer);
+    globalSearchUi.timer = 0;
+    const query = String(globalSearchInput()?.value || '').trim();
+    if (!query) {
+      resetGlobalSearchResults();
+      renderGlobalSearch();
+      return;
+    }
+    if (globalSearchUi.controller) {
+      try { globalSearchUi.controller.abort(); } catch { /* ignore */ }
+    }
+    const seq = ++globalSearchUi.seq;
+    const controller = new AbortController();
+    globalSearchUi.controller = controller;
+    globalSearchUi.query = query;
+    globalSearchUi.loading = true;
+    globalSearchUi.error = '';
+    renderGlobalSearch();
+    try {
+      const data = await apiJson(`api/execution/search?q=${encodeURIComponent(query)}&limit=${GLOBAL_SEARCH_LIMIT}`, {signal: controller.signal});
+      if (seq !== globalSearchUi.seq) return;
+      globalSearchUi.sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+      globalSearchUi.messages = Array.isArray(data?.messages) ? data.messages : [];
+      globalSearchUi.loading = false;
+      globalSearchUi.controller = null;
+      renderGlobalSearch();
+    } catch (error) {
+      if (error?.name === 'AbortError' || seq !== globalSearchUi.seq) return;
+      globalSearchUi.loading = false;
+      globalSearchUi.controller = null;
+      globalSearchUi.error = String(error?.message || error);
+      renderGlobalSearch();
+    }
+  }
+
+  function appendSearchMarked(target, text, terms) {
+    const source = String(text || '');
+    if (!terms.length) {
+      target.textContent = source;
+      return;
+    }
+    const lower = source.toLowerCase();
+    let cursor = 0;
+    while (cursor < source.length) {
+      let hitIndex = -1;
+      let hitTerm = '';
+      for (const term of terms) {
+        const at = lower.indexOf(term, cursor);
+        if (at >= 0 && (hitIndex < 0 || at < hitIndex || (at === hitIndex && term.length > hitTerm.length))) {
+          hitIndex = at;
+          hitTerm = term;
+        }
+      }
+      if (hitIndex < 0) {
+        target.append(document.createTextNode(source.slice(cursor)));
+        break;
+      }
+      if (hitIndex > cursor) target.append(document.createTextNode(source.slice(cursor, hitIndex)));
+      const mark = document.createElement('mark');
+      mark.className = 'cx-search-mark';
+      mark.textContent = source.slice(hitIndex, hitIndex + hitTerm.length);
+      target.append(mark);
+      cursor = hitIndex + hitTerm.length;
+    }
+  }
+
+  function renderGlobalSearch() {
+    const ui = globalSearchUi;
+    const status = $('globalSearchStatus');
+    const results = $('globalSearchResults');
+    const subtitle = $('globalSearchSubtitle');
+    if (!status || !results) return;
+    const query = ui.query || String(globalSearchInput()?.value || '').trim();
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const sessions = ui.sessions.filter((item) => item?.id && !ephemeralHas(item.id));
+    const messages = ui.messages.filter((item) => item?.conversationId && !ephemeralHas(item.conversationId));
+    status.hidden = true;
+    status.dataset.kind = '';
+    status.textContent = '';
+    results.textContent = '';
+    if (subtitle) subtitle.textContent = '';
+    if (ui.loading && !sessions.length && !messages.length) {
+      status.hidden = false;
+      status.dataset.kind = 'loading';
+      status.textContent = '搜索中…';
+      return;
+    }
+    if (ui.error) {
+      status.hidden = false;
+      status.dataset.kind = 'error';
+      status.textContent = `搜索失败：${ui.error} `;
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'cx-btn';
+      retry.textContent = '重试';
+      retry.addEventListener('click', () => { void runGlobalSearch(); });
+      status.append(retry);
+      return;
+    }
+    if (!query) {
+      results.append(el('p', 'cx-search-empty', '输入关键词，搜索所有项目的会话标题与消息内容。桌面端可按 ⌘K / Ctrl+K 快速打开。'));
+      return;
+    }
+    if (ui.loading) {
+      status.hidden = false;
+      status.dataset.kind = 'loading';
+      status.textContent = '搜索中…';
+    }
+    const total = sessions.length + messages.length;
+    if (!total) {
+      if (ui.loading) return;
+      results.append(el('p', 'cx-search-empty', `没有找到与「${query}」匹配的会话或消息。`));
+      return;
+    }
+    if (subtitle) subtitle.textContent = `${sessions.length} 个会话 · ${messages.length} 条消息`;
+    const now = Date.now();
+    if (sessions.length) {
+      const section = el('section', 'cx-search-section');
+      section.append(el('h3', 'cx-search-section-title', '会话'));
+      for (const session of sessions) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'cx-search-row';
+        row.dataset.sessionId = String(session.id || '');
+        const copy = el('span', 'cx-search-row-copy');
+        const head = el('span', 'cx-search-row-head');
+        head.append(el('strong', 'cx-search-row-title', sessionDisplayName(session.id, session.title || '') || '（无标题）'));
+        const metaBits = [session.projectName || '', session.updatedAt ? relativeText(Math.max(0, now - (Number(session.updatedAt) || 0))) : ''].filter(Boolean);
+        if (metaBits.length) head.append(el('span', 'cx-search-row-meta is-grow', metaBits.join(' · ')));
+        copy.append(head);
+        row.append(copy);
+        row.addEventListener('click', () => {
+          closeGlobalSearch();
+          navigateTo(session.id);
+        });
+        section.append(row);
+      }
+      results.append(section);
+    }
+    if (messages.length) {
+      const section = el('section', 'cx-search-section');
+      section.append(el('h3', 'cx-search-section-title', '消息'));
+      for (const hit of messages) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'cx-search-row cx-search-row-msg';
+        row.dataset.messageId = String(hit.messageId || '');
+        const copy = el('span', 'cx-search-row-copy');
+        const head = el('span', 'cx-search-row-head');
+        head.append(el('span', 'cx-search-kind', hit.role === 'user' ? '我' : '助手'));
+        head.append(el('strong', 'cx-search-row-title', sessionDisplayName(hit.conversationId, hit.title || '') || '（无标题）'));
+        const metaBits = [hit.projectName || '', hit.when || ''].filter(Boolean);
+        if (metaBits.length) head.append(el('span', 'cx-search-row-meta is-grow', metaBits.join(' · ')));
+        const snippet = el('span', 'cx-search-row-snippet');
+        appendSearchMarked(snippet, hit.text || '', terms);
+        copy.append(head, snippet);
+        row.append(copy);
+        row.addEventListener('click', () => {
+          closeGlobalSearch();
+          void jumpToSearchHit(hit);
+        });
+        section.append(row);
+      }
+      results.append(section);
+    }
+  }
+
+  function resolveSearchHitStepKey(hit, steps) {
+    const messageId = String(hit?.messageId || '');
+    const keys = [];
+    if (hit?.stepKey) keys.push(String(hit.stepKey));
+    if (messageId) keys.push(`${hit?.role === 'user' ? 'u' : 'r'}:${messageId}`);
+    for (const key of keys) {
+      if (steps.some((step) => stepNodeKey(step) === key)) return key;
+    }
+    const kind = hit?.role === 'user' ? 'user' : 'round';
+    if (messageId) {
+      const exact = steps.find((step) => step.kind === kind && String(step.id) === messageId);
+      if (exact) return stepNodeKey(exact);
+    }
+    const at = Number(hit?.at) || 0;
+    if (at) {
+      let best = null;
+      let bestDiff = Infinity;
+      for (const step of steps) {
+        if (step.kind !== kind) continue;
+        const diff = Math.abs((Number(step.at) || 0) - at);
+        if (diff < bestDiff) { best = step; bestDiff = diff; }
+      }
+      if (best && bestDiff <= 120000) return stepNodeKey(best);
+    }
+    return '';
+  }
+
+  // 搜索命中 → 打开会话并定位到该条消息（分页窗口外自动补拉更早内容，高亮闪烁）
+  async function jumpToSearchHit(hit) {
+    const conversationId = String(hit?.conversationId || '');
+    if (!conversationId) return;
+    if (state.conversation !== conversationId || state.pane !== 'detail') navigateTo(conversationId);
+    let steps = null;
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      if (state.conversation === conversationId && state.pane === 'detail') {
+        const trace = state.data?.trace;
+        if (Array.isArray(trace?.steps) && trace.steps.length) { steps = trace.steps; break; }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    if (!steps) {
+      showCenterTip('已打开会话，消息列表还在加载，可稍后重试', 'info');
+      return;
+    }
+    const key = resolveSearchHitStepKey(hit, steps);
+    if (!key) {
+      showCenterTip('已打开会话，但未在当前时间线中找到这条消息', 'info');
+      return;
+    }
+    let node = outlineStepNode(key);
+    if (!node) {
+      let guard = 0;
+      while (!node && guard < 8) {
+        const entry = state.caches.conversations.get(conversationId);
+        if (!entry?.window?.hasMore) break;
+        const ok = await loadOlder({auto: false});
+        if (!ok) break;
+        guard += 1;
+        node = outlineStepNode(key);
+      }
+    }
+    if (!node) {
+      showCenterTip('已打开会话，未在当前时间线中找到这条消息，可点击顶部「加载更早」', 'info');
+      return;
+    }
+    flashTimelineNode(node);
+  }
+
   function homeSessionCandidates(data) {
     const map = new Map();
     const consider = (session, projectName, projectKey) => {
@@ -13828,9 +14339,9 @@
   function renderMemoryCardsModal() {
     const link = $('displayMemories');
     if (link) {
-      const label = link.querySelector('span');
+      const label = link.querySelector('.cx-settings-row-title');
       const count = (state.memories || []).length;
-      if (label) label.textContent = count ? `管理记忆卡（${count}）` : '管理记忆卡';
+      if (label) label.textContent = count ? `记忆卡（${count}）` : '记忆卡';
     }
     const list = $('memoryCardsList');
     if (!list) return;
@@ -16568,26 +17079,28 @@ ${projectName}` : ''}`;
   }
 
   function topMenuItems() {
+    // 「设置」「工作区」「历史会话」为固定项始终显示；其余按 ui settings topMenu 配置显示。
     const items = [
       {icon: 'gear', label: '设置', action: () => openDisplaySettings()}
     ];
     const wsId = wsConversationId();
     if (state.pane === 'home' || (state.pane === 'detail' && Boolean(wsId))) {
       items.push({icon: 'branch', label: '工作区', action: () => wsOpenPanel()});
-      items.push({icon: 'file', label: '项目指南', action: () => openProjectGuide()});
+      if (topMenuVisible('projectGuide')) items.push({icon: 'file', label: '项目指南', action: () => openProjectGuide()});
     }
     if (state.pane === 'detail' && Boolean(state.conversation || state.activeConversationId)) {
-      items.push({icon: 'list', label: '对话大纲', action: () => openSessionOutline()});
-      items.push({icon: 'refresh', label: '回合回放', action: () => openReplay()});
-      items.push({icon: 'file', label: '会话总结', action: () => openSessionSummary()});
-      items.push({icon: 'history', label: '会话复盘', action: () => openSessionRetro()});
-      items.push({icon: 'sparkle', label: '沉淀为 Rule / 命令', action: () => openDistillModal()});
-      items.push({icon: 'image', label: '导出会话长图', action: () => { void exportCurrentConversationImage(); }});
-      items.push({icon: 'download', label: '导出会话 Markdown', action: () => { void exportCurrentConversationMarkdownFile(); }});
-      items.push({icon: 'copy', label: '复制会话 Markdown', action: () => { void copyCurrentConversationMarkdown(); }});
+      if (topMenuVisible('outline')) items.push({icon: 'list', label: '对话大纲', action: () => openSessionOutline()});
+      if (topMenuVisible('replay')) items.push({icon: 'refresh', label: '回合回放', action: () => openReplay()});
+      if (topMenuVisible('summary')) items.push({icon: 'file', label: '会话总结', action: () => openSessionSummary()});
+      if (topMenuVisible('retro')) items.push({icon: 'history', label: '会话复盘', action: () => openSessionRetro()});
+      if (topMenuVisible('distill')) items.push({icon: 'sparkle', label: '沉淀为 Rule / 命令', action: () => openDistillModal()});
+      if (topMenuVisible('exportImage')) items.push({icon: 'image', label: '导出会话长图', action: () => { void exportCurrentConversationImage(); }});
+      if (topMenuVisible('exportMarkdown')) items.push({icon: 'download', label: '导出会话 Markdown', action: () => { void exportCurrentConversationMarkdownFile(); }});
+      if (topMenuVisible('copyMarkdown')) items.push({icon: 'copy', label: '复制会话 Markdown', action: () => { void copyCurrentConversationMarkdown(); }});
     }
     const voice = topMenuVoiceInfo();
-    if (voice.visible) {
+    // 通话进行中始终提供「结束语音对话」，不受显示配置影响。
+    if (voice.visible && (voice.active || topMenuVisible('voice'))) {
       if (voice.active) {
         items.push({icon: 'wave', label: '结束语音对话', action: () => stopVoiceCall('user')});
       } else {
@@ -16602,6 +17115,7 @@ ${projectName}` : ''}`;
       }
     }
     items.push({separator: true});
+    if (topMenuVisible('search')) items.push({icon: 'search', label: '全局搜索', action: () => openGlobalSearch()});
     items.push({icon: 'clock', label: '历史会话', action: () => openSessionHistory()});
     return items;
   }
@@ -20128,6 +20642,7 @@ ${projectName}` : ''}`;
     anchor.download = `${base}.${ext}`;
     anchor.rel = 'noopener';
     document.body.append(anchor);
+    try { window.__bridgeDownloadName = `${base}.${ext}`; } catch { /* ignore */ }
     anchor.click();
     anchor.remove();
   }
@@ -21503,6 +22018,7 @@ ${projectName}` : ''}`;
     document.body.classList.remove('cx-file-viewer-open');
     const body = $('fileViewerBody');
     if (body) body.textContent = '';
+    if (state.fileViewer) releaseViewerImageUrl(state.fileViewer);
     state.fileViewer = null;
     trackOverlayClosed('fileViewer');
   }
@@ -21742,20 +22258,22 @@ ${projectName}` : ''}`;
       return;
     }
     if (view.mode === 'image') {
-      const url = svgDataUrl(view.image?.svgText || '');
+      const url = view.image?.url || svgDataUrl(view.image?.svgText || '');
       const wrap = el('div', 'cx-svg-preview');
       const img = document.createElement('img');
       img.className = 'cx-svg-preview-img';
-      img.alt = name || 'SVG 图片';
+      img.alt = name || '图片预览';
       img.draggable = false;
       img.src = url;
       img.addEventListener('error', () => {
         wrap.textContent = '';
-        wrap.append(el('div', 'cx-empty-body cx-file-viewer-error', '图片渲染失败，可切换到变更或代码视图查看源码'));
+        wrap.append(el('div', 'cx-empty-body cx-file-viewer-error', '图片渲染失败，可切换到源码或下载查看'));
       });
       img.addEventListener('click', () => {
         if (!img.naturalWidth && !img.naturalHeight) return;
-        openImageViewer({items: [{url, name: name || 'image.svg', label: 'SVG 预览', mimeType: ''}], index: 0});
+        const mimeType = String(view.image?.mimeType || '');
+        const label = mimeType ? `${mimeType.replace(/^image\//i, '').toUpperCase()} 预览` : '图片预览';
+        openImageViewer({items: [{url, name: name || view.image?.name || 'image', label, mimeType}], index: 0});
       });
       wrap.append(img);
       body.append(wrap);
@@ -21879,7 +22397,13 @@ ${projectName}` : ''}`;
       modes: [],
       mode: ''
     };
-    if (!view.loading && !view.errorText) {
+    if (options.imageUrl) {
+      view.image = {
+        url: String(options.imageUrl),
+        mimeType: String(options.imageMime || ''),
+        name: String(options.imageName || splitPath(view.path).name || '图片')
+      };
+    } else if (!view.loading && !view.errorText) {
       const svgText = svgImageText(view);
       if (svgText) view.image = {svgText};
     }
@@ -21902,7 +22426,10 @@ ${projectName}` : ''}`;
     const view = buildViewerModel(options);
     if (!view) return 0;
     view.seq = ++viewerSeq;
+    if (view.image?.url) retainViewerImageUrl(view.image.url);
+    const previous = state.fileViewer;
     state.fileViewer = view;
+    if (previous) releaseViewerImageUrl(previous);
     renderFileViewer();
     viewer.hidden = false;
     document.body.classList.add('cx-file-viewer-open');
@@ -21938,6 +22465,65 @@ ${projectName}` : ''}`;
     return {response, data};
   }
 
+  // ---------- 文件查看器图片预览（常见图片格式；批次 D 追加） ----------
+  // blob URL 引用计数：同一图片可在侧栏预览与全屏查看器同时使用，计数归零才回收。
+  const VIEWER_IMAGE_URL_REFS = new Map();
+
+  function createViewerImageUrl(blob) {
+    const url = URL.createObjectURL(blob);
+    VIEWER_IMAGE_URL_REFS.set(url, 1);
+    return url;
+  }
+
+  function retainViewerImageUrl(url) {
+    if (!String(url || '').startsWith('blob:')) return;
+    if (!VIEWER_IMAGE_URL_REFS.has(url)) return;
+    VIEWER_IMAGE_URL_REFS.set(url, VIEWER_IMAGE_URL_REFS.get(url) + 1);
+  }
+
+  function releaseViewerImageUrl(view) {
+    const url = String(view?.image?.url || '');
+    if (!url || !VIEWER_IMAGE_URL_REFS.has(url)) return;
+    const next = VIEWER_IMAGE_URL_REFS.get(url) - 1;
+    if (next > 0) { VIEWER_IMAGE_URL_REFS.set(url, next); return; }
+    VIEWER_IMAGE_URL_REFS.delete(url);
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  }
+
+  function viewerImageMeta(data) {
+    const bytes = Number(data?.bytes) || 0;
+    const mime = String(data?.mimeType || '').replace(/^image\//i, '').toUpperCase();
+    return [mime, bytes ? formatBytesText(bytes) : ''].filter(Boolean).join(' · ');
+  }
+
+  async function fetchFileRawBlob(conversation, filePath) {
+    const params = new URLSearchParams({conversation, path: filePath});
+    const response = await apiFetch(`api/execution/file/raw?${params.toString()}`, {headers: authHeaders()});
+    if (response.status === 401) noteAccessRequired();
+    if (!response.ok) {
+      let data = null;
+      try { data = await response.json(); } catch { /* ignore */ }
+      throw new Error(data?.error || `HTTP ${response.status}`);
+    }
+    return response.blob();
+  }
+
+  // /api/execution/file 对图片返回 kind:'image' 元数据；像素经 raw 路由取回后转 blob URL。
+  async function viewerOptionsForImage(conversation, data, filePath) {
+    const resolvedPath = String(data?.path || filePath);
+    const blob = await fetchFileRawBlob(conversation, resolvedPath);
+    const imageUrl = createViewerImageUrl(blob);
+    return {
+      path: resolvedPath,
+      title: splitPath(resolvedPath).name,
+      meta: viewerImageMeta(data),
+      imageUrl,
+      imageMime: String(data?.mimeType || blob.type || ''),
+      imageName: splitPath(resolvedPath).name,
+      defaultMode: 'image'
+    };
+  }
+
   async function openFileRef(info) {
     if (!info?.path) return;
     const nav = state.data?.trace?.navigation;
@@ -21963,6 +22549,16 @@ ${projectName}` : ''}`;
       if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
       if (!state.fileViewer || state.fileViewer.seq !== seq) return;
       const filePath = String(data.path || info.path);
+      if (data.kind === 'image') {
+        const imageOptions = await viewerOptionsForImage(conversation, data, filePath);
+        if (!state.fileViewer || state.fileViewer.seq !== seq) {
+          releaseViewerImageUrl({image: {url: imageOptions.imageUrl}});
+          return;
+        }
+        openFileViewer(imageOptions);
+        releaseViewerImageUrl({image: {url: imageOptions.imageUrl}});
+        return;
+      }
       const markdown = isMarkdownPath(filePath);
       const lineCount = Math.max(0, Number(data.lines) || 0);
       const range = info.line ? `第 ${info.line}${info.lineEnd && info.lineEnd !== info.line ? `-${info.lineEnd}` : ''} 行` : '';
@@ -22100,6 +22696,7 @@ ${projectName}` : ''}`;
 
   function wsClearPreview() {
     const ws = wsState();
+    releaseViewerImageUrl(ws.preview?.view);
     ws.preview = null;
     ws.previewSeq += 1;
     ws.sideSig = '';
@@ -22220,6 +22817,7 @@ ${projectName}` : ''}`;
     ws.commitMessage = wsLoadCommitDraft(conversationId);
     ws.busy = '';
     ws.lastSig = '';
+    releaseViewerImageUrl(ws.preview?.view);
     ws.preview = null;
     ws.previewSeq += 1;
     ws.sideSig = '';
@@ -22268,6 +22866,7 @@ ${projectName}` : ''}`;
     if (side) { side.hidden = true; side.textContent = ''; }
     const foot = $('wsFoot');
     if (foot) { foot.hidden = true; foot.textContent = ''; }
+    releaseViewerImageUrl(ws.preview?.view);
     ws.preview = null;
     ws.previewSeq += 1;
     ws.sideSig = '';
@@ -22642,6 +23241,9 @@ ${projectName}` : ''}`;
       diff: view.diff,
       rowCap: view.rowCap,
       terminal: view.terminal,
+      imageUrl: view.image?.url || '',
+      imageMime: view.image?.mimeType || '',
+      imageName: view.image?.name || '',
       defaultMode: view.mode
     });
   }
@@ -24209,6 +24811,16 @@ ${projectName}` : ''}`;
       const {response, data} = await fetchFilePreview(ws.conversationId, filePath);
       if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
       if (!state.fileViewer || state.fileViewer.seq !== seq) return;
+      if (data.kind === 'image') {
+        const imageOptions = await viewerOptionsForImage(ws.conversationId, data, filePath);
+        if (!state.fileViewer || state.fileViewer.seq !== seq) {
+          releaseViewerImageUrl({image: {url: imageOptions.imageUrl}});
+          return;
+        }
+        openFileViewer(imageOptions);
+        releaseViewerImageUrl({image: {url: imageOptions.imageUrl}});
+        return;
+      }
       openFileViewer(workspaceFileViewerOptions(data, filePath));
     } catch (error) {
       if (!state.fileViewer || state.fileViewer.seq !== seq) return;
@@ -24238,9 +24850,19 @@ ${projectName}` : ''}`;
       const {response, data} = await fetchFilePreview(ws.conversationId, filePath);
       if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
       if (!ws.open || ws.previewSeq !== seq || !ws.preview) return;
-      const options = workspaceFileViewerOptions(data, filePath);
+      const options = data.kind === 'image'
+        ? await viewerOptionsForImage(ws.conversationId, data, filePath)
+        : workspaceFileViewerOptions(data, filePath);
+      if (!ws.open || ws.previewSeq !== seq || !ws.preview) {
+        if (options.imageUrl) releaseViewerImageUrl({image: {url: options.imageUrl}});
+        return;
+      }
       const view = buildViewerModel(options);
-      if (!view) throw new Error('无法渲染文件');
+      if (!view) {
+        if (options.imageUrl) releaseViewerImageUrl({image: {url: options.imageUrl}});
+        throw new Error('无法渲染文件');
+      }
+      releaseViewerImageUrl(ws.preview.view);
       const meta = [splitPath(options.path).dir, options.meta].filter(Boolean).join(' · ');
       ws.preview = {...ws.preview, loading: false, view, title: options.title, meta};
     } catch (error) {
@@ -27037,6 +27659,58 @@ ${projectName}` : ''}`;
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') closeFavoritesModal();
     });
+    $('globalSearchOpen')?.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      openGlobalSearch();
+    });
+    $('globalSearchBackdrop')?.addEventListener('click', closeGlobalSearch);
+    $('globalSearchClose')?.addEventListener('click', closeGlobalSearch);
+    $('globalSearchDone')?.addEventListener('click', closeGlobalSearch);
+    $('globalSearchModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeGlobalSearch();
+      }
+    });
+    const globalSearchInputEl = $('globalSearchInput');
+    if (globalSearchInputEl) {
+      globalSearchInputEl.addEventListener('input', () => {
+        syncGlobalSearchClear();
+        scheduleGlobalSearch();
+      });
+      globalSearchInputEl.addEventListener('keydown', (event) => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          void runGlobalSearch();
+        }
+      });
+    }
+    $('globalSearchClear')?.addEventListener('click', () => {
+      const input = globalSearchInput();
+      if (input) {
+        input.value = '';
+        try { input.focus({preventScroll: true}); } catch { /* ignore */ }
+      }
+      syncGlobalSearchClear();
+      scheduleGlobalSearch();
+    });
+    window.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+      if (String(event.key || '').toLowerCase() !== 'k') return;
+      event.preventDefault();
+      if (globalSearchUi.open) {
+        const input = globalSearchInput();
+        try { input?.focus({preventScroll: true}); input?.select?.(); } catch { /* ignore */ }
+        return;
+      }
+      openGlobalSearch();
+    });
+    initSelectionQuote();
     $('composerQuoteClear')?.addEventListener('click', () => clearComposerQuote());
     $('composerFullscreenQuoteClear')?.addEventListener('click', () => clearComposerQuote());
     setupDisplayTips();
@@ -27180,6 +27854,16 @@ ${projectName}` : ''}`;
     $('displayHomeLast')?.addEventListener('change', (event) => setHomeSectionSetting('showLast', event.target?.checked === true, {sync: true}));
     $('displayHomeActive')?.addEventListener('change', (event) => setHomeSectionSetting('showActive', event.target?.checked === true, {sync: true}));
     $('displayHomeActiveLimit')?.addEventListener('change', (event) => setHomeActiveCount(event.target?.value, {sync: true}));
+    for (const input of document.querySelectorAll('#displaySettingsModal [data-top-menu]')) {
+      input.addEventListener('change', () => {
+        const id = String(input.dataset.topMenu || '');
+        if (!TOP_MENU_ITEM_IDS.includes(id)) return;
+        const hidden = new Set(state.topMenu?.hidden || []);
+        if (input.checked) hidden.delete(id);
+        else hidden.add(id);
+        setTopMenu({hidden: [...hidden]}, {sync: true});
+      });
+    }
     $('homeActiveMore')?.addEventListener('click', () => {
       state.homeActiveExpanded = !state.homeActiveExpanded;
       renderHomeSections(state.data);

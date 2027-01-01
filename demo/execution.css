@@ -932,7 +932,6 @@ details[open] > summary .cx-chevron { transform: rotate(90deg); }
 /* 对话密度三段选择 */
 .cx-seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; border: 1px solid var(--cx-line); border-radius: 14px; background: var(--card-2); }
 .cx-seg-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.cx-settings-logout { width: 100%; }
 .cx-seg-btn { appearance: none; height: 36px; padding: 0 8px; border: 0; border-radius: 10px; background: transparent; color: var(--cx-muted); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background .14s, color .14s, box-shadow .14s; }
 .cx-seg-btn:hover { color: var(--cx-fg); }
 .cx-seg-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--cx-accent-wash); }
@@ -2705,12 +2704,17 @@ body:has(.cx-app[data-drawer="shown"]) { overscroll-behavior-y: contain; }
   .cx-voice-call { border-radius: 16px; }
 }
 
-/* ---------- 设置弹窗视觉重设计：统一中性色、细分隔线，减少彩色块与边框堆叠 ---------- */
+/* ---------- 设置弹窗：分组卡片 + 统一行样式（主题 / 显示 / 首页 / 功能菜单 / 输入与智能 / 消息与提醒 / 连接） ---------- */
 #displaySettingsModal .cx-modal-card { max-width: 480px; }
 #displaySettingsModal .cx-modal-head { padding: 18px 22px 14px; border-bottom: 1px solid var(--line); background: transparent; }
 #displaySettingsModal .cx-modal-title { font-size: 17px; }
-#displaySettingsModal .cx-modal-body { padding: 2px 22px 6px; gap: 0; }
-#displaySettingsModal .cx-field { padding: 15px 0; gap: 9px; border-bottom: 1px solid var(--line); }
+#displaySettingsModal .cx-modal-body { padding: 14px 18px 10px; gap: 0; }
+#displaySettingsModal .cx-settings-group { display: flex; flex-direction: column; gap: 6px; }
+#displaySettingsModal .cx-settings-group + .cx-settings-group { margin-top: 16px; }
+#displaySettingsModal .cx-settings-group-title { margin: 0; padding: 0 6px; font-size: 11.5px; font-weight: 700; color: var(--muted-2); letter-spacing: .03em; }
+#displaySettingsModal .cx-settings-group-hint { margin: 0; padding: 0 6px 2px; font-size: 11.5px; line-height: 1.5; color: var(--muted-2); }
+#displaySettingsModal .cx-settings-group-card { border: 1px solid var(--line); border-radius: 16px; background: var(--cx-card); padding: 0 14px; }
+#displaySettingsModal .cx-field { padding: 13px 0; gap: 8px; border-bottom: 1px solid var(--line); }
 #displaySettingsModal .cx-field:last-child { border-bottom: 0; }
 #displaySettingsModal .cx-field.is-disabled { opacity: .55; }
 #displaySettingsModal .cx-field-label { font-size: 12px; font-weight: 600; color: var(--muted-2); letter-spacing: .01em; }
@@ -2721,8 +2725,11 @@ body:has(.cx-app[data-drawer="shown"]) { overscroll-behavior-y: contain; }
 #displaySettingsModal .cx-range-value { color: var(--cx-fg); font-weight: 600; font-size: 12.5px; }
 #displaySettingsModal .cx-range { accent-color: var(--cx-fg); height: 28px; }
 #displaySettingsModal .cx-range-scale { color: var(--muted-2); margin-top: -6px; opacity: .85; }
-#displaySettingsModal .cx-toggle-row { padding: 10px 0; border: 0; border-radius: 0; background: transparent; }
+#displaySettingsModal .cx-toggle-row { padding: 12px 0; border: 0; border-radius: 0; background: transparent; }
 #displaySettingsModal .cx-toggle-row + .cx-toggle-row { margin-top: 0; border-top: 1px solid var(--line); }
+#displaySettingsModal .cx-settings-group-card > .cx-toggle-row { border-bottom: 1px solid var(--line); }
+#displaySettingsModal .cx-settings-group-card > .cx-settings-row { border-bottom: 1px solid var(--line); }
+#displaySettingsModal .cx-settings-group-card > :last-child { border-bottom: 0; }
 #displaySettingsModal .cx-toggle-copy strong { font-size: 13px; font-weight: 600; color: var(--cx-fg); }
 #displaySettingsModal .cx-toggle-copy span { font-size: 11.5px; color: var(--muted-2); }
 #displaySettingsModal .cx-switch { width: 38px; height: 22px; }
@@ -2731,10 +2738,18 @@ body:has(.cx-app[data-drawer="shown"]) { overscroll-behavior-y: contain; }
 #displaySettingsModal .cx-switch:checked::after { transform: translateX(16px); background: var(--cx-card); }
 #displaySettingsModal .cx-tip-btn:hover, #displaySettingsModal .cx-tip-btn.is-open { color: var(--cx-fg); background: var(--card-2); }
 #displaySettingsModal .cx-tip-note { background: transparent; border: 0; padding: 2px 0 0; color: var(--muted-2); font-size: 11.5px; }
-#displaySettingsModal .cx-settings-logout { appearance: none; width: 100%; height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--cx-card); color: var(--red-ink); display: inline-flex; align-items: center; justify-content: center; gap: 8px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background .12s, border-color .12s, color .12s; }
-#displaySettingsModal .cx-settings-logout svg { width: 16px; height: 16px; flex-shrink: 0; }
-#displaySettingsModal .cx-settings-logout:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 7%, var(--cx-card)); border-color: color-mix(in srgb, var(--red) 26%, var(--line)); color: var(--red-ink); }
-#displaySettingsModal .cx-settings-logout:active:not(:disabled) { background: color-mix(in srgb, var(--red) 11%, var(--cx-card)); }
+/* 统一设置行（链接入口 / 退出连接）：标题 + 说明 + 右侧箭头 */
+#displaySettingsModal .cx-settings-row { appearance: none; width: 100%; min-height: 56px; padding: 11px 0; border: 0; border-radius: 0; background: transparent; color: var(--cx-fg); display: flex; align-items: center; gap: 10px; font: inherit; text-align: left; cursor: pointer; }
+#displaySettingsModal .cx-settings-row-copy { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+#displaySettingsModal .cx-settings-row-title { font-size: 13px; font-weight: 600; color: var(--cx-fg); }
+#displaySettingsModal .cx-settings-row-desc { font-size: 11.5px; line-height: 1.45; color: var(--muted-2); }
+#displaySettingsModal .cx-settings-row-arrow { flex: 0 0 auto; font-size: 18px; line-height: 1; color: var(--muted-2); }
+#displaySettingsModal .cx-settings-row:hover .cx-settings-row-title,
+#displaySettingsModal .cx-settings-row:hover .cx-settings-row-arrow { color: var(--cx-accent); }
+#displaySettingsModal .cx-settings-row:active { opacity: .72; }
+#displaySettingsModal .cx-settings-row-danger .cx-settings-row-title,
+#displaySettingsModal .cx-settings-row-danger .cx-settings-row-arrow { color: var(--red-ink); }
+#displaySettingsModal .cx-settings-row-danger:hover .cx-settings-row-title { color: var(--red-ink); }
 #displaySettingsModal .cx-modal-foot { padding: 14px 22px 18px; border-top: 1px solid var(--line); background: transparent; gap: 10px; }
 #displaySettingsModal #displaySettingsReset { border-color: transparent; background: transparent; color: var(--muted); box-shadow: none; }
 #displaySettingsModal #displaySettingsReset:hover:not(:disabled) { background: var(--card-2); color: var(--cx-fg); }
@@ -2864,11 +2879,6 @@ body:has(.cx-app[data-drawer="shown"]) { overscroll-behavior-y: contain; }
 @media (max-width: 860px) {
   .cx-composer-side { margin-left: 8px; }
 }
-
-/* 设置弹窗：语音记录入口（中性按钮，与退出按钮同规格） */
-#displaySettingsModal .cx-settings-link { color: var(--cx-fg); }
-#displaySettingsModal .cx-settings-link:hover:not(:disabled) { background: var(--card-2); border-color: var(--line-strong); color: var(--cx-fg); }
-#displaySettingsModal .cx-settings-link:active:not(:disabled) { background: var(--surface-3); }
 
 /* ==========================================================================
  * 消息操作（长按 / 更多）：复制、编辑并重新发送、创建分支；用户消息检查点标识
@@ -3372,3 +3382,39 @@ body:has(.cx-app[data-drawer="shown"]) { overscroll-behavior-y: contain; }
 .cx-replay-play { border-color: var(--cx-accent-line); background: var(--cx-accent-wash); color: var(--cx-accent); }
 .cx-replay-progress { flex-shrink: 0; min-width: 44px; text-align: center; font: 600 12px var(--font); font-variant-numeric: tabular-nums; color: var(--cx-fg); }
 .cx-replay-exit { color: var(--muted); }
+
+/* ---------- 批次 D · 全局搜索（跨项目会话标题 + 消息正文） ---------- */
+.cx-top-search svg { width: 18px; height: 18px; }
+@media (max-width: 860px) {
+  .cx-top-search svg { width: 22px; height: 22px; }
+}
+.cx-search-card { max-height: min(84dvh, 720px); width: min(620px, 100%); }
+.cx-search-body { display: flex; flex-direction: column; gap: 10px; }
+.cx-search-inputwrap { flex-shrink: 0; }
+.cx-search-status { padding: 8px 11px; border-radius: 12px; font-size: 12.5px; line-height: 1.55; color: var(--cx-muted); background: var(--card-2); border: 1px solid var(--cx-line); }
+.cx-search-status[data-kind="error"] { color: var(--red-ink); background: var(--cx-bad-wash); border-color: var(--cx-bad-line); }
+.cx-search-status[hidden] { display: none; }
+.cx-search-results { display: flex; flex-direction: column; gap: 12px; min-height: 60px; }
+.cx-search-section { display: flex; flex-direction: column; gap: 6px; }
+.cx-search-section-title { margin: 0; padding: 0 2px; font-size: 11px; font-weight: 700; letter-spacing: .02em; color: var(--muted-2); }
+.cx-search-row { appearance: none; display: flex; align-items: flex-start; gap: 9px; width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 13px; background: var(--card-2); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.cx-search-row:hover { border-color: var(--cx-accent-line); background: var(--cx-accent-wash); }
+.cx-search-row-copy { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.cx-search-row-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.cx-search-row-title { flex: 0 1 auto; min-width: 0; font-size: 12.5px; font-weight: 600; color: var(--cx-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cx-search-row-meta { flex: 0 0 auto; font-size: 10.5px; color: var(--muted-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cx-search-row-meta.is-grow { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cx-search-row-snippet { font-size: 12px; line-height: 1.55; color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.cx-search-kind { flex: 0 0 auto; padding: 0 5px; border-radius: 6px; background: var(--cx-accent-wash); color: var(--cx-accent); font-size: 10px; font-weight: 600; line-height: 1.6; }
+.cx-search-mark { padding: 0 1px; border-radius: 3px; background: color-mix(in srgb, var(--cx-accent) 24%, transparent); color: var(--cx-fg); }
+.cx-search-empty { margin: 0; padding: 18px 8px; text-align: center; font-size: 12.5px; line-height: 1.6; color: var(--muted-2); }
+.cx-search-hint { margin-right: auto; font-size: 11px; color: var(--muted-2); }
+@media (max-width: 860px) {
+  .cx-search-hint { display: none; }
+  .cx-search-inputwrap .cx-ws-search-input { font-size: 16px; }
+}
+
+/* ---------- 批次 D · 选中文字引用发问（浮动「引用」按钮） ---------- */
+.cx-selection-quote { position: fixed; z-index: 70; appearance: none; padding: 5px 12px; border: 1px solid var(--cx-accent-line); border-radius: 999px; background: var(--cx-card); color: var(--cx-accent); font: 600 12px var(--font); box-shadow: var(--sh-pop); cursor: pointer; touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.cx-selection-quote:hover { background: var(--cx-accent-wash); }
+.cx-selection-quote[hidden] { display: none; }

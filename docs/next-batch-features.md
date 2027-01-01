@@ -1,7 +1,7 @@
 # 下一批功能需求记录（2026-12-30）
 
-> 状态：**需求已记录，未开工**。本文件只记录需求与已调研的落点，等指令后再实施。
-> 相关：`docs/task-notification-design.md`（上一轮任务事件通知，验证后回滚暂缓）
+> 状态：**已收尾（2027-01-01）**。已选需求已全部实现并发布（0.3.86 第一批、0.3.89 批次 A、0.3.90 批次 B、0.3.91 批次 C、0.3.92 批次 D）；其余未选 / 搁置候选已由用户确认**放弃，不再做**（见文末「放弃清单」）。本文件仅作历史记录保留。
+> 相关：`docs/task-notification-design.md`（任务事件通知，验证后回滚，已放弃）
 >
 > 实施进度（2026-12-31，第一批 7 项已实现，随 0.3.86 发布）：补充记录「会话列表待授权/待提问提示」、② AI 自动会话标题、③ 快捷短语/提示词模板、⑥-6 常用命令快捷按钮、第五批 消息引用回复、⑥-3 会话总结/交接、⑦-1 收藏消息；另加 桌面端顶栏标题栏（手机端不变）。其余需求仍未开工。
 >
@@ -10,6 +10,8 @@
 > 实施进度（2027-01-01，批次 B · 效率与工作区已实现，随 0.3.90 发布）：⑮-4 文件下载到手机、⑧-5 GitHub Issue → 会话、⑧-6 斜杠命令 / 技能管理 UI、⑩-1 对话沉淀为 Cursor Rule / 命令、⑩-4 提示词微调快捷动作、㉒-6 会话复盘、㉒-8 项目使用指南、⑨-补 下轮输入预测候选、⑨-3 发图前标注、⑧-2 会话导出长图。实现要点：服务端新增 `GET /api/execution/file/raw`、`GET /api/execution/git/issues|issue`、`GET /api/execution/commands`、`POST /api/execution/cursor/save|delete`、`POST /api/execution/sessions/retro|distill`、`POST /api/execution/project/guide`、`POST /api/execution/suggestions`，`prompt/optimize` 支持 `mode`（shorter/detailed/translate_en/translate_zh，服务端固定映射）；ui settings 新键 `followUps`；`lib/ai-assist.js` 新增复盘/指南/建议/沉淀方法与 `followUpOutput`/`distillOutput`。测试：`npm test` 917 项 887 通过 0 失败；Web（ego-browser 移动视口）与 Android 模拟器 App（AVD cursor-bridge-api36 + tunnel-test + WebView CDP）双端 E2E 通过；App WebView 无下载监听（既有平台限制），长图/文件下载仅验证流程与 toast。重新评估结论：⑲-7「继续上次会话」已由 0.3.81 首页「上次会话 / 活跃会话」快捷区块等价实现（剔除）；㉒-2 记忆卡与 0.3.88「项目说明注入」重合，重新定位为批次 D 候选；页内提醒设计文档可从 Orca checkpoint `53722e4` 找回（批次 C 实施时恢复）。
 >
 > 实施进度（2027-01-01，批次 C · 10 项 + 2 追加已实现，随 0.3.91 发布）：⑪-3 文件历史版本、⑬-1 URL 链接预览、⑧-8 回合回放、⑩-5 Mermaid + 公式渲染、⑮-6 会话 @ 引用、㉖-3 引导式新建会话、㉒-2 记忆卡、㉓-7 无痕会话、页内提醒 + ⑦-8 系统通知、㉔-1 上下文来源清单；另加用户追加的 导出会话长图 / Markdown 保存到电脑（选择保存路径）与 沉淀 Rule / 命令作用域（当前项目 / 用户全局）。设计文档 docs/page-notice-design.md 已从 Orca checkpoint 53722e4 恢复并随批实施。测试：`npm test` 924 项 894 通过 0 失败；Web（ego-browser 移动视口）与 Android 模拟器 App（AVD cursor-bridge-api36 + tunnel-test + WebView CDP）双端 E2E 通过。
+>
+> 实施进度（2027-01-01，批次 D · 首批 2 项 + 2 追加已实现，0.3.92）：重新评估记录需求（此前 35 项 + 6 追加已全部在 0.3.86–0.3.91 实现；剔除已被覆盖的 项目别名 / 分支对比 / 模型预设 / 继续上次会话 / 耗时分解）。用户多选 **1 全局搜索**（`GET /api/execution/search`，跨项目会话标题 + 消息正文，命中跳转定位）、**3 选中文字引用发问**（浮动「引用」按钮复用引用条）；另追加 2 项：**顶栏功能菜单显示配置**（除 设置 / 工作区 / 历史会话 外 11 项可逐项开关，ui settings `topMenu`）与 **设置弹窗分组归类重设计**（7 个分组卡片 + 统一行样式）。另追加修复 2 项：**文件查看器图片预览**（png/jpg/jpeg/jfif/webp/gif/bmp/ico/avif；raw→blob URL；图片文件名可点击；CSP `connect-src blob:`）与 **保存到手机修复**（App 0.2.7：Mygo Android WebWindow 本地补丁下载通道 + 页面 `window.__bridgeDownloadName`，导出长图/Markdown/查看器下载落盘 `/sdcard/Download`）。测试：`npm test` 929 项 899 通过 0 失败；Web（ego-browser）与 Android 模拟器 App（AVD cursor-bridge-api36 + tunnel-test + WebView CDP）双端 E2E 通过。其余批次 D 候选项未选；用户已确认剩余需求全部放弃、不再做（见文末「放弃清单」）。
 
 ## 背景
 
@@ -1052,8 +1054,12 @@ Markdown 代码块（```` ``` ````）：
 - App 端设备列表已有「N 个等待输入」；App 目前无原生会话列表（由 WebView 页面承载），跟随 Web 方案即可；
 - 方案 A / B 取舍（额外轻量请求 vs 扩 overview 字段与 etag）。
 
-## 搁置 / 不做清单
+## 放弃清单（2027-01-01 用户确认：放弃，不再做）
 
-- 任务事件通知（Web Push / 邮件等通道）：验证后已回滚，暂缓（`docs/task-notification-design.md`）
-- 上一批四个候选：用量与成本看板、工作区一键创建 PR、全局搜索、定时/计划任务 —— 用户暂不做
-- 下一批其余候选：会话归档 + 导出、双模型对比、桌面 ⌘K 命令面板、PWA 长按快捷方式 —— 未选
+> 以下为历次未选 / 搁置的需求候选；2027-01-01 用户明确决定「剩余需求标记放弃，不再做」，此清单仅作历史存档，后续不再排期。
+
+- 任务事件通知（Web Push / 邮件等通道）：验证后已回滚（`docs/task-notification-design.md`）
+- 上一批四个候选：用量与成本看板、工作区一键创建 PR、定时/计划任务（全局搜索已在 0.3.92 批次 D 实现）
+- 下一批其余候选：会话归档 + 导出（导出已实现）、双模型对比、桌面 ⌘K 命令面板、PWA 长按快捷方式
+- 批次 D 其余候选：会话回收站、审批白名单、发送键设置、朗读回复（TTS）、设置导出 / 导入、模型收藏、会话草稿保留、日期分组、diff 并排、全停、未读分割线、多会话群发、回合变更审阅 + 回滚、AI 代码评审、本机 IDE 打开、TodoWrite 勾选、批量操作、排序切换、电脑剪贴板、git stash、分支管理增强、错误面板、本地服务预览 iframe、改动聚合、AI 续写、性能模式、会话标签栏、快捷键帮助、跨设备查看同步、工作区内容搜索、站内事件中心、URL 深链带 prompt、只读模式、表情回应、分享目标、角标、worktree 会话、耗时分解
+- 已实现功能的延伸可选小项：重命名弹层 ✨ 生成标题、发图标注裁剪、重新生成换模型、timeline 收藏星标、标签筛选

@@ -2194,8 +2194,10 @@ function searchLocalStamp(ms) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export async function searchExecutionMessages(dbPath, {sessionId = '', query: rawQuery = '', scope = 'everything', id = '', from = '', to = ''} = {}) {
+export async function searchExecutionMessages(dbPath, {sessionId = '', query: rawQuery = '', scope = 'everything', id = '', from = '', to = '', limit = 0} = {}) {
   if (!fs.existsSync(dbPath)) return {hits: []};
+  // 语音工具默认 6 条；全局搜索可调高上限（最多 50 条）。
+  const resultLimit = Math.min(50, Math.max(1, Math.floor(Number(limit)) || 6));
   const current = validConversationId(sessionId) ? String(sessionId) : '';
   const q = String(rawQuery || '').trim();
   const messageId = String(id || '').trim();
@@ -2252,7 +2254,7 @@ export async function searchExecutionMessages(dbPath, {sessionId = '', query: ra
     let score = 0;
     for (const term of lowerTerms) if (term && lower.includes(term)) score += 1;
     return {row, text, score};
-  }).sort((a, b) => b.score - a.score || (Number(b.row.created_at_ms) || 0) - (Number(a.row.created_at_ms) || 0)).slice(0, 6);
+  }).sort((a, b) => b.score - a.score || (Number(b.row.created_at_ms) || 0) - (Number(a.row.created_at_ms) || 0)).slice(0, resultLimit);
   const hits = [];
   const titleCache = new Map();
   for (const item of ranked) {
@@ -2276,6 +2278,126 @@ export async function searchExecutionMessages(dbPath, {sessionId = '', query: ra
     });
   }
   return {hits, query: q, scope: scopeValue};
+}
+
+// ---------- global search: cross-project session titles + message text ----------
+const SEARCH_QUERY_MAX = 100;
+const SEARCH_LIMIT_DEFAULT = 20;
+const SEARCH_LIMIT_MAX = 50;
+
+function cleanSearchExcerpt(text) {
+  return String(text || '')
+    .replace(/<system_reminder>[\s\S]*?<\/system_reminder>/g, ' ')
+    .replace(/<\/?user_query>/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// 全局搜索（跨项目）：会话标题（含用户自定义别名）匹配 + 消息正文匹配。
+// 消息命中附带 stepKey，前端打开会话后可直接定位并高亮该条消息；
+// 别名优先于数据库标题，与远程控制页列表显示保持一致。
+export async function searchExecution(dbPath, {query: rawQuery = '', limit = SEARCH_LIMIT_DEFAULT, sessionNames = {}, projectNames = {}} = {}) {
+  const queryText = String(rawQuery || '').trim().slice(0, SEARCH_QUERY_MAX);
+  const cap = Math.min(SEARCH_LIMIT_MAX, Math.max(1, Math.floor(Number(limit)) || SEARCH_LIMIT_DEFAULT));
+  const empty = {query: queryText, sessions: [], messages: []};
+  if (!queryText || !fs.existsSync(dbPath)) return empty;
+  const needle = queryText.toLowerCase();
+  const aliasOf = (map, id) => (map && typeof map === 'object' ? String(map[id] || '').trim() : '');
+
+  let allProjects = [];
+  try {
+    const overview = await readExecutionOverview(dbPath, {limit: PROJECT_LIMIT_MAX});
+    allProjects = Array.isArray(overview?.allProjects) ? overview.allProjects : [];
+  } catch (error) {
+    if (!isMissingSchema(error)) throw error;
+  }
+  const sessionMeta = new Map();
+  const sessionHits = [];
+  for (const project of allProjects) {
+    const projectNameRaw = String(project?.name || '');
+    const projectName = aliasOf(projectNames, project?.key) || projectNameRaw || '未识别项目';
+    const projectPath = String(project?.path || '');
+    for (const session of project?.sessions || []) {
+      const id = String(session?.id || '');
+      if (!id) continue;
+      const alias = aliasOf(sessionNames, id);
+      const title = alias || String(session.title || '') || '（无标题）';
+      if (!sessionMeta.has(id)) sessionMeta.set(id, {title, projectName, projectPath});
+      const titleHit = title.toLowerCase().includes(needle) || String(session.title || '').toLowerCase().includes(needle);
+      const projectHit = projectNameRaw.toLowerCase().includes(needle)
+        || projectName.toLowerCase().includes(needle)
+        || projectPath.toLowerCase().includes(needle);
+      if (!titleHit && !projectHit) continue;
+      sessionHits.push({
+        id,
+        title,
+        projectName,
+        projectPath,
+        updatedAt: Number(session.updatedAt) || 0,
+        running: Boolean(session.running),
+        status: String(session.status || ''),
+        matched: titleHit ? 'title' : 'project'
+      });
+    }
+  }
+  sessionHits.sort((a, b) => Number(b.matched === 'title') - Number(a.matched === 'title')
+    || b.updatedAt - a.updatedAt
+    || a.id.localeCompare(b.id));
+  const sessions = sessionHits.slice(0, cap);
+
+  let hits = [];
+  try {
+    const result = await searchExecutionMessages(dbPath, {sessionId: '', query: queryText, scope: 'everything', limit: cap});
+    hits = Array.isArray(result?.hits) ? result.hits : [];
+  } catch { hits = []; }
+
+  // 助手消息命中携带的是 bridge 消息 ID；时间线上的 round 步在工具轮次场景下
+  // 以 tool_round_id 为键，这里批量取回以便前端精确跳转。
+  const roundIdByMessage = new Map();
+  const assistantByConversation = new Map();
+  for (const hit of hits) {
+    if (hit.role !== 'assistant' || !hit.id || !hit.conversationId) continue;
+    const list = assistantByConversation.get(hit.conversationId) || [];
+    list.push(hit.id);
+    assistantByConversation.set(hit.conversationId, list);
+  }
+  for (const [conversationId, ids] of assistantByConversation) {
+    try {
+      const list = ids.map(quoteText).join(', ');
+      const rows = await query(dbPath, `SELECT message_id, COALESCE(json_extract(payload_json,'$.content.tool_round_id'),'') AS tool_round_id
+        FROM messages WHERE conversation_id = ${quoteText(conversationId)} AND message_id IN (${list}) AND json_valid(payload_json);`);
+      for (const row of rows) {
+        const roundId = String(row.tool_round_id || '').trim();
+        if (roundId) roundIdByMessage.set(`${conversationId}\u0000${row.message_id}`, roundId);
+      }
+    } catch { /* stepKey 退回消息 ID */ }
+  }
+  const messages = hits.map((hit) => {
+    const conversationId = String(hit.conversationId || '');
+    const meta = sessionMeta.get(conversationId);
+    const alias = aliasOf(sessionNames, conversationId);
+    const title = alias || meta?.title || String(hit.title || '') || '（无标题）';
+    let stepKey = '';
+    if (hit.role === 'user' && hit.id) stepKey = `u:${hit.id}`;
+    else if (hit.role === 'assistant' && hit.id) {
+      const roundId = roundIdByMessage.get(`${conversationId}\u0000${hit.id}`) || '';
+      stepKey = `r:${roundId || hit.id}`;
+    }
+    return {
+      messageId: String(hit.id || ''),
+      conversationId,
+      title,
+      projectName: meta?.projectName || '',
+      projectPath: meta?.projectPath || '',
+      role: String(hit.role || ''),
+      at: Number(hit.at) || 0,
+      when: String(hit.when || ''),
+      text: cleanSearchExcerpt(hit.text),
+      truncated: Boolean(hit.truncated),
+      stepKey
+    };
+  });
+  return {query: queryText, sessions, messages};
 }
 
 // ---------- P1: lightweight trace, window slicing, on-demand call details ----------

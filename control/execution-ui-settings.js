@@ -15,7 +15,7 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu'
 ]);
 // 快捷短语 / 提示词模板：{id, name, text, pinned}，最多 50 条；置顶最多 5 条
 // （置顶的在输入框上方显示为快捷按钮）。单条正文最多 2000 字符。
@@ -458,6 +458,25 @@ export function normalizeExecutionUiEphemeralSessions(raw) {
   return out;
 }
 
+// 顶栏功能菜单显示配置（批次 D 追加）：{hidden: [id]}，默认全部显示。
+// 可配置项见 EXECUTION_UI_TOP_MENU_ITEMS；「设置」「工作区」「历史会话」为必选项始终显示。
+export const EXECUTION_UI_TOP_MENU_ITEMS = Object.freeze([
+  'search', 'projectGuide', 'outline', 'replay', 'summary', 'retro', 'distill',
+  'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice'
+]);
+
+export function normalizeExecutionUiTopMenu(value) {
+  const source = isPlainObject(value) ? value : {};
+  const list = Array.isArray(source.hidden) ? source.hidden : [];
+  const hidden = [];
+  for (const raw of list) {
+    const id = String(raw ?? '').trim();
+    if (!EXECUTION_UI_TOP_MENU_ITEMS.includes(id) || hidden.includes(id)) continue;
+    hidden.push(id);
+  }
+  return {hidden};
+}
+
 // Validate + normalize one setting value. Throws an Error with statusCode 400
 // for unknown keys or malformed payloads; callers (migrate) may skip invalid
 // entries instead.
@@ -523,6 +542,8 @@ export function sanitizeExecutionUiSetting(key, value) {
       return normalizeExecutionUiLinkPreview(value);
     case 'ephemeralSessions':
       return normalizeExecutionUiEphemeralSessions(value);
+    case 'topMenu':
+      return normalizeExecutionUiTopMenu(value);
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }

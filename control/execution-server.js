@@ -40,6 +40,7 @@ import {
   executionEtag,
   deleteExecutionConversations,
   searchExecutionMessages,
+  searchExecution,
   computeDiffRows,
   cleanWorkspace,
   projectKeyFor,
@@ -262,7 +263,7 @@ function originAllowed(port, access, origin) {
 }
 
 function pageCsp() {
-  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' blob:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }
 
 function readJson(file) {
@@ -401,8 +402,12 @@ const RAW_FILE_MIME_TYPES = new Map(Object.entries({
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.jfif': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.avif': 'image/avif',
   '.svg': 'image/svg+xml',
   '.pdf': 'application/pdf',
   '.zip': 'application/zip',
@@ -428,6 +433,38 @@ function rawFileDisposition(name) {
   const base = String(name || 'file');
   const fallback = base.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file';
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(base)}`;
+}
+
+// 文件查看器的常见图片格式预览：/api/execution/file 只返回元数据（kind=image），
+// 像素数据由前端经 /api/execution/file/raw 取回后转 blob URL 渲染。
+// SVG 是文本，仍走 readWorkspacePreview（查看器内以图片模式渲染并保留源码 / 变更标签）。
+const WORKSPACE_IMAGE_MIME_TYPES = new Map(Object.entries({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.jfif': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.avif': 'image/avif'
+}));
+
+export function readWorkspaceImagePreview(workspace, requested, {homeDir = os.homedir(), limit = RAW_FILE_LIMIT} = {}) {
+  const {real, stat, displayPath} = resolveWorkspaceFile(workspace, requested, {homeDir});
+  const mimeType = WORKSPACE_IMAGE_MIME_TYPES.get(path.extname(real).toLowerCase());
+  if (!mimeType) return null;
+  const maxBytes = Math.max(1, Number(limit) || RAW_FILE_LIMIT);
+  if (stat.size > maxBytes) {
+    throw filePreviewError(413, `图片过大（最大 ${Math.round(maxBytes / 1024 / 1024)}MB），请下载后查看`);
+  }
+  return {
+    kind: 'image',
+    mimeType,
+    path: displayPath,
+    bytes: stat.size,
+    modifiedAt: Math.round(Number(stat.mtimeMs) || 0)
+  };
 }
 
 function buildWorkspaceIndex(workspaceReal, {maxEntries = WORKSPACE_SCAN_MAX, deadlineMs = WORKSPACE_SCAN_DEADLINE} = {}) {
@@ -5379,6 +5416,8 @@ export function createExecutionServer({
         if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
         try {
           const workspace = await resolveConversationWorkspace(conversation);
+          const image = readWorkspaceImagePreview(workspace, requested, {homeDir});
+          if (image) return sendJson(res, 200, {ok: true, ...image});
           const preview = readWorkspacePreview(workspace, requested, {homeDir});
           return sendJson(res, 200, {ok: true, ...preview});
         } catch (error) {
@@ -6015,6 +6054,31 @@ export function createExecutionServer({
             } catch { attachments = []; }
           }
           return sendJson(res, 200, {ok: true, workspace, rules, memories, attachments});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
+        }
+      }
+
+      // 全局搜索（批次 D）：跨项目会话标题（含别名）+ 消息正文；消息命中带 stepKey 供前端跳转定位。
+      if (req.method === 'GET' && url.pathname === '/api/execution/search') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const q = String(url.searchParams.get('q') || '').trim();
+        if (q.length > 100) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '搜索词过长（最多 100 字）'});
+        }
+        const rawLimit = Number(url.searchParams.get('limit') || 20);
+        const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.floor(rawLimit))) : 20;
+        if (!q) return sendJson(res, 200, {ok: true, query: '', sessions: [], messages: []});
+        try {
+          const layout = settingsStore.snapshot().settings?.layout || {};
+          const result = await searchExecution(database, {
+            query: q,
+            limit,
+            sessionNames: layout.sessionNames || {},
+            projectNames: layout.projectNames || {}
+          });
+          return sendJson(res, 200, {ok: true, query: result.query, sessions: result.sessions, messages: result.messages});
         } catch (error) {
           const status = Number(error?.statusCode) || 500;
           return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});

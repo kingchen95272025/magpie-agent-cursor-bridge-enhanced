@@ -37,7 +37,8 @@ import {
   toolSummary,
   promptsMatch,
   subagentIdFromResult,
-  searchExecutionMessages
+  searchExecutionMessages,
+  searchExecution
 } from '../control/execution.js';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -805,7 +806,7 @@ test('standalone execution server serves the page and state API on its own port'
   assert.equal(page.status, 200);
   assert.match(page.headers['content-security-policy'], /script-src 'self';/);
   assert.doesNotMatch(page.headers['content-security-policy'], /script-src[^;]*'unsafe-inline'/);
-  assert.match(page.headers['content-security-policy'], /connect-src 'self'/);
+  assert.match(page.headers['content-security-policy'], /connect-src 'self' blob:/);
   assert.match(page.headers['content-security-policy'], /manifest-src 'self'/);
   assert.match(page.headers['content-security-policy'], /worker-src 'self'/);
   assert.doesNotMatch(page.headers['content-security-policy'], /frame-ancestors 'self'/);
@@ -3967,7 +3968,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -4208,11 +4209,11 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-ws-side-head \{[^}]*border-bottom: 1px solid transparent; background: var\(--cx-bg\); \}/);
   assert.match(page, /id="homeWorkspaceBar" hidden/);
   assert.match(script, /value\.replace\(\/\^\\\/\(\?:Users\|home\)\\\/\[\^\/\]\+\\\/\/, '~\/'/);
-  assert.match(css, /#displaySettingsModal \.cx-settings-logout \{ appearance: none; width: 100%; height: 44px;/);
-  assert.match(page, /id="displayLogout" class="cx-settings-logout" type="button">\n\s+<svg/);
+  assert.match(css, /#displaySettingsModal \.cx-settings-row \{ appearance: none; width: 100%; min-height: 56px;/);
+  assert.match(page, /id="displayLogout" class="cx-settings-row cx-settings-row-danger" type="button"/);
   assert.match(css, /#displaySettingsModal \.cx-modal-card \{ max-width: 480px; \}/);
-  assert.match(css, /#displaySettingsModal \.cx-field \{ padding: 15px 0;/);
-  assert.match(css, /#displaySettingsModal \.cx-settings-logout/);
+  assert.match(css, /#displaySettingsModal \.cx-field \{ padding: 13px 0;/);
+  assert.match(css, /#displaySettingsModal \.cx-settings-group-card \{/);
   assert.match(script, /const releaseStop = \(\) => \{/);
   assert.match(script, /toggleVoiceInput\(\{hold: true\}\)/);
   assert.match(script, /正在聆听，可以说话了/);
@@ -4223,7 +4224,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-side-resize \{ display: none; \}/);
   assert.match(css, /body\.cx-sidebar-resizing/);
   assert.match(css, /\.cx-seg-2 \{ grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); \}/);
-  assert.match(css, /\.cx-settings-logout \{ width: 100%; \}/);
+  assert.match(css, /\.cx-settings-group-card \{ border: 1px solid var\(--line\); border-radius: 16px;/);
   assert.doesNotMatch(css, /\.cx-theme-toggle/);
   assert.doesNotMatch(css, /\.cx-logout-btn/);
   assert.match(css, /\.cx-fixed-title \{ display: none; \}/);
@@ -4424,7 +4425,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -4814,6 +4815,53 @@ test('voice search finds message hits by scope, date window and id', {skip: SKIP
   assert.equal(future.hits.length, 0);
   const empty = await searchExecutionMessages(dbPath, {sessionId: 'conv-run', query: '  '});
   assert.equal(empty.hits.length, 0);
+  // limit raises/lowers the hit cap (voice default stays 6)
+  const many = await searchExecutionMessages(dbPath, {sessionId: '', query: '批量', scope: 'everything', limit: 3});
+  assert.equal(many.hits.length, 3);
+});
+
+test('global search: cross-project titles, message hits with stepKey and aliases', {skip: SKIP}, async (t) => {
+  const {dbPath} = fakeRoot(t);
+  seedDatabase(dbPath);
+  const byTitle = await searchExecution(dbPath, {query: '整理项目文档'});
+  assert.equal(byTitle.query, '整理项目文档');
+  assert.equal(byTitle.sessions.length, 1);
+  assert.equal(byTitle.sessions[0].id, 'conv-extra');
+  assert.equal(byTitle.sessions[0].projectName, 'demo/project');
+  const userHit = byTitle.messages.find((item) => item.messageId === 'e-u');
+  assert.ok(userHit, 'user message hit');
+  assert.equal(userHit.role, 'user');
+  assert.equal(userHit.stepKey, 'u:e-u');
+  assert.match(userHit.text, /整理项目文档/);
+  assert.ok(!/<user_query>/.test(userHit.text), 'wrapper tags are stripped from the excerpt');
+  assert.equal(userHit.projectName, 'demo/project');
+
+  // 项目名命中返回该项目下会话；limit 同时限制两类结果
+  const byProject = await searchExecution(dbPath, {query: 'second'});
+  assert.ok(byProject.sessions.length >= 1 && byProject.sessions.every((s) => s.id === 'conv-other'));
+  const limited = await searchExecution(dbPath, {query: '批量会话', limit: 3});
+  assert.equal(limited.sessions.length, 3);
+  assert.equal(limited.messages.length, 3);
+
+  // 别名（会话标题与项目名）优先于数据库标题
+  const aliased = await searchExecution(dbPath, {query: '别名标题', sessionNames: {'conv-extra': '别名标题'}});
+  assert.equal(aliased.sessions.length, 1);
+  assert.equal(aliased.sessions[0].id, 'conv-extra');
+  assert.equal(aliased.sessions[0].title, '别名标题');
+  const aliasedProject = await searchExecution(dbPath, {query: '二组', projectNames: {'/Users/demo/second': '二组'}});
+  assert.ok(aliasedProject.sessions.some((s) => s.id === 'conv-other'));
+
+  // 助手消息经 tool_round_id 解析到 round 步键
+  sql(dbPath, `INSERT INTO messages VALUES ('conv-run', 'a-tool-1', 'assistant', 'assistant', ${S(JSON.stringify({role: 'assistant', content: {kind: 'assistant', text: '工具轮次回答：登录完成', tool_round_id: 'run-a:round:0', tool_calls: [{}]}}))}, NULL, ${T(7000)});`);
+  const assistant = await searchExecution(dbPath, {query: '工具轮次回答'});
+  const assistantHit = assistant.messages.find((item) => item.messageId === 'a-tool-1');
+  assert.ok(assistantHit, 'assistant message hit');
+  assert.equal(assistantHit.role, 'assistant');
+  assert.equal(assistantHit.stepKey, 'r:run-a:round:0');
+
+  // 空查询 / 不存在的库返回空结果
+  assert.deepEqual((await searchExecution(dbPath, {query: '   '})).sessions, []);
+  assert.deepEqual((await searchExecution(path.join(os.tmpdir(), 'missing-bridge-open.db'), {query: 'x'})).messages, []);
 });
 
 test('session history quick switcher and single-line composer placeholder are wired', () => {
@@ -4926,7 +4974,7 @@ test('voice call grok-build parity: waveform, config menu, records and audio pip
   assert.match(styleSheet, /\.cx-voice-call-wave span \{/);
   assert.match(styleSheet, /\.cx-voice-config-row \{/);
   assert.match(styleSheet, /\.cx-voice-msg\[data-role="user"\]/);
-  assert.match(styleSheet, /#displaySettingsModal \.cx-settings-link \{ color: var\(--cx-fg\); \}/);
+  assert.match(styleSheet, /#displaySettingsModal \.cx-settings-row-title \{ font-size: 13px; font-weight: 600; color: var\(--cx-fg\); \}/);
   // 全屏默认、可切半屏；配置菜单 fixed 锚定；播放抖动缓冲 + 流式上传 + 半双工
   assert.match(styleSheet, /\.cx-voice-call\[data-mode="full"\] \{ position: fixed; inset: 0; z-index: 67;/);
   assert.match(styleSheet, /\.cx-voice-call-hero \{ display: none; \}/);
@@ -6169,6 +6217,74 @@ INSERT INTO messages VALUES ('conv-raw', 'raw-p', 'user', 'prompt', ${S(parts(`<
   assert.equal((await rawGet(rawUrl('README.md'), {[TOKEN_HEADER_NAME]: 'wrong'})).status, 403);
 });
 
+test('file preview supports common image formats via raw download', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-imgpreview-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(workspace, {recursive: true});
+  // 1x1 PNG（真实像素字节），其余格式用最小签名头即可验证 MIME 路由
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  fs.writeFileSync(path.join(workspace, 'shot.png'), png);
+  fs.writeFileSync(path.join(workspace, 'photo.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+  fs.writeFileSync(path.join(workspace, 'anim.gif'), Buffer.from('GIF89a', 'ascii'));
+  fs.writeFileSync(path.join(workspace, 'pic.webp'), Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'binary'));
+  fs.writeFileSync(path.join(workspace, 'icon.bmp'), Buffer.from('BM', 'ascii'));
+  fs.writeFileSync(path.join(workspace, 'logo.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"></svg>');
+  fs.writeFileSync(path.join(workspace, 'data.bin'), Buffer.from([0, 1, 2, 3, 250, 255]));
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-img', NULL, ${T(520000)});
+INSERT INTO runs VALUES ('run-img', 'conv-img', 'completed', ${T(519000)}, ${T(520000)}, NULL, NULL);
+INSERT INTO messages VALUES ('conv-img', 'img-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${workspace}\n</user_info>`))}, NULL, ${T(518900)});
+`);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token};
+  const json = async (pathname) => {
+    const response = await request(port, {path: pathname, headers});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+  const rawGet = (pathname) => new Promise((resolve, reject) => {
+    const req = http.request({host: '127.0.0.1', port, path: pathname, method: 'GET', headers}, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({status: res.statusCode, headers: res.headers, buffer: Buffer.concat(chunks)}));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  const fileUrl = (rel) => `/api/execution/file?conversation=conv-img&path=${encodeURIComponent(rel)}`;
+  const rawUrl = (rel) => `/api/execution/file/raw?conversation=conv-img&path=${encodeURIComponent(rel)}`;
+
+  // 常见图片格式：返回 kind=image 元数据（不再 415），无需读取文本
+  for (const [name, mime] of [['shot.png', 'image/png'], ['photo.jpg', 'image/jpeg'], ['anim.gif', 'image/gif'], ['pic.webp', 'image/webp'], ['icon.bmp', 'image/bmp']]) {
+    const res = await json(fileUrl(name));
+    assert.equal(res.status, 200, `${name}: ${JSON.stringify(res.data)}`);
+    assert.equal(res.data.ok, true);
+    assert.equal(res.data.kind, 'image');
+    assert.equal(res.data.mimeType, mime);
+    assert.equal(res.data.path, name);
+    assert.equal(res.data.bytes, fs.statSync(path.join(workspace, name)).size);
+    assert.equal(res.data.text, undefined, 'image preview carries no text payload');
+  }
+  // raw 路由按图片类型返回 Content-Type，字节与原文件一致
+  const pngRaw = await rawGet(rawUrl('shot.png'));
+  assert.equal(pngRaw.status, 200);
+  assert.equal(pngRaw.headers['content-type'], 'image/png');
+  assert.ok(pngRaw.buffer.equals(png));
+  assert.equal((await rawGet(rawUrl('icon.bmp'))).headers['content-type'], 'image/bmp');
+  assert.equal((await rawGet(rawUrl('photo.jpg'))).headers['content-type'], 'image/jpeg');
+
+  // SVG 仍走文本预览（查看器内以图片模式渲染并保留源码）
+  const svg = await json(fileUrl('logo.svg'));
+  assert.equal(svg.status, 200);
+  assert.equal(svg.data.kind, undefined);
+  assert.match(svg.data.text, /<svg/);
+  // 其它二进制仍拒绝预览（保留原有 415 行为）
+  assert.equal((await json(fileUrl('data.bin'))).status, 415);
+});
+
 test('commands manager API lists commands and writes .cursor files with boundary checks', {skip: SKIP}, async (t) => {
   const layout = fakeServer(t);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-cmds-'));
@@ -6541,4 +6657,128 @@ test('batch C ui wiring: new modals, buttons and helpers are present', () => {
   assert.match(css, /\.cx-replay-bar \{/);
   assert.match(css, /\.cx-context-sources \{/);
   assert.match(css, /\.cx-export-save-info \{/);
+});
+
+test('batch D global search route: aliases, validation and message hits', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const getJson = async (pathname) => {
+    const response = await request(port, {path: pathname, headers});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+  const putSetting = async (key, value) => {
+    const response = await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key, value})});
+    let data = null;
+    try { data = JSON.parse(response.body); } catch { data = null; }
+    return {status: response.status, data};
+  };
+
+  const found = await getJson(`/api/execution/search?q=${encodeURIComponent('整理项目文档')}`);
+  assert.equal(found.status, 200, JSON.stringify(found.data));
+  assert.equal(found.data.ok, true);
+  assert.equal(found.data.query, '整理项目文档');
+  assert.equal(found.data.sessions[0].id, 'conv-extra');
+  assert.equal(found.data.sessions[0].projectName, 'demo/project');
+  assert.ok(found.data.messages.some((m) => m.messageId === 'e-u' && m.stepKey === 'u:e-u'));
+
+  const empty = await getJson('/api/execution/search?q=');
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.data.sessions, []);
+  assert.deepEqual(empty.data.messages, []);
+  const tooLong = await getJson(`/api/execution/search?q=${'a'.repeat(101)}`);
+  assert.equal(tooLong.status, 400);
+
+  // 会话别名来自 ui settings layout，搜索会话标题时生效
+  assert.equal((await putSetting('layout', {version: 1, sessionNames: {'conv-extra': '文档整理别名'}})).status, 200);
+  const aliased = await getJson(`/api/execution/search?q=${encodeURIComponent('别名')}`);
+  assert.equal(aliased.status, 200, JSON.stringify(aliased.data));
+  assert.equal(aliased.data.sessions[0].id, 'conv-extra');
+  assert.equal(aliased.data.sessions[0].title, '文档整理别名');
+
+  // limit 同时限制会话与消息命中数量
+  const limited = await getJson(`/api/execution/search?q=${encodeURIComponent('批量会话')}&limit=2`);
+  assert.equal(limited.status, 200);
+  assert.equal(limited.data.sessions.length, 2);
+  assert.equal(limited.data.messages.length, 2);
+
+  // 顶栏功能菜单显示配置：归一（去重 / 忽略未知 id）并随设置保存
+  const menu = await putSetting('topMenu', {hidden: ['outline', 'outline', 'nonsense']});
+  assert.equal(menu.status, 200, JSON.stringify(menu.data));
+  assert.deepEqual(menu.data.settings.topMenu, {hidden: ['outline']});
+});
+
+test('batch D ui wiring: global search modal and selection quote helper', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const server = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
+  for (const id of [
+    'globalSearchOpen', 'globalSearchModal', 'globalSearchBackdrop', 'globalSearchInput',
+    'globalSearchClear', 'globalSearchStatus', 'globalSearchResults', 'globalSearchClose', 'globalSearchDone', 'selectionQuoteBtn'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  for (const fn of [
+    'openGlobalSearch', 'closeGlobalSearch', 'runGlobalSearch', 'renderGlobalSearch', 'appendSearchMarked',
+    'resolveSearchHitStepKey', 'jumpToSearchHit', 'updateSelectionQuote', 'applySelectionQuote',
+    'hideSelectionQuote', 'initSelectionQuote'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /api\/execution\/search\?q=/);
+  assert.match(script, /icon: 'search', label: '全局搜索'/);
+  assert.match(server, /'\/api\/execution\/search'/);
+  assert.match(css, /\.cx-search-card \{/);
+  assert.match(css, /\.cx-search-row \{/);
+  assert.match(css, /\.cx-search-mark \{/);
+  assert.match(css, /\.cx-selection-quote \{/);
+  // 文件查看器图片预览：图片走 raw 路由 + blob URL 渲染
+  for (const fn of ['viewerOptionsForImage', 'fetchFileRawBlob', 'createViewerImageUrl', 'releaseViewerImageUrl', 'viewerImageMeta']) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /data\.kind === 'image'/);
+  assert.match(server, /function readWorkspaceImagePreview/);
+  assert.match(server, /'\.bmp': 'image\/bmp'/);
+  assert.match(server, /'\.avif': 'image\/avif'/);
+  // 图片文件名可作为文件引用点击预览；壳模式下载把建议文件名交给 App 下载通道
+  assert.match(script, /'png', 'jpg', 'jpeg', 'jfif', 'webp', 'gif', 'bmp', 'ico', 'avif'/);
+  assert.match(script, /window\.__bridgeDownloadName = name/);
+});
+
+test('batch D top menu config and grouped settings wiring', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // topMenu 归一：去重、去空白、忽略未知 id
+  assert.deepEqual(sanitizeExecutionUiSetting('topMenu', {hidden: ['outline', 'outline', 'bogus', ' search ', 42]}), {hidden: ['outline', 'search']});
+  assert.deepEqual(sanitizeExecutionUiSetting('topMenu', null), {hidden: []});
+  assert.deepEqual(sanitizeExecutionUiSetting('topMenu', 'bad'), {hidden: []});
+  // 设置弹窗分组
+  for (const group of ['appearance', 'display', 'home', 'topMenu', 'input', 'messages', 'connection']) {
+    assert.match(html, new RegExp(`data-group="${group}"`), `设置弹窗缺少分组 ${group}`);
+  }
+  assert.match(html, /class="cx-settings-group-title">外观</);
+  assert.match(html, /class="cx-settings-group-title">功能菜单</);
+  assert.match(html, /class="cx-settings-group-title">消息与提醒</);
+  assert.match(html, /class="cx-settings-group-title">连接</);
+  // 功能菜单可配置项：除「设置」「工作区」「历史会话」三个固定项外全部可开关
+  for (const id of ['search', 'projectGuide', 'outline', 'replay', 'summary', 'retro', 'distill', 'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice']) {
+    assert.match(html, new RegExp(`data-top-menu="${id}"`), `execution.html 缺少功能菜单开关 ${id}`);
+  }
+  assert.doesNotMatch(html, /data-top-menu="(settings|workspace|history)"/);
+  for (const fn of ['topMenuVisible', 'setTopMenu', 'normalizeTopMenu', 'syncTopMenuItemControls']) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /topMenuVisible\('projectGuide'\)/);
+  assert.match(script, /topMenuVisible\('outline'\)/);
+  assert.match(script, /topMenuVisible\('search'\)/);
+  assert.match(script, /queueSettingSync\('topMenu'/);
+  assert.match(css, /#displaySettingsModal \.cx-settings-group \{/);
+  assert.match(css, /\.cx-settings-group-title \{/);
+  assert.match(css, /#displaySettingsModal \.cx-settings-row \{/);
+  assert.match(css, /#displaySettingsModal \.cx-settings-group-card \{ border: 1px solid var\(--line\); border-radius: 16px;/);
+  assert.doesNotMatch(css, /cx-settings-logout|cx-settings-link/);
 });

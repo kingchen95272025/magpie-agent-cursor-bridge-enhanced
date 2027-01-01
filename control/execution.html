@@ -72,6 +72,7 @@
         <div class="cx-top-right">
           <span class="cx-host-tag cx-top-host" id="topHostTag" hidden></span>
           <span class="cx-live" id="liveStatus"><span class="cx-dot" id="liveDot" data-state="idle"></span><span id="liveText">读取中…</span></span>
+          <button id="globalSearchOpen" class="cx-ws-open cx-top-search" type="button" aria-label="全局搜索" title="全局搜索（⌘K）"></button>
           <button id="topMoreOpen" class="cx-ws-open cx-top-more" type="button" aria-label="功能菜单" title="功能菜单" aria-haspopup="menu" aria-expanded="false"></button>
         </div>
       </div>
@@ -443,172 +444,244 @@
       <span class="cx-modal-title" id="displaySettingsTitle">设置</span>
       <button id="displaySettingsClose" class="cx-icon-btn" type="button" aria-label="关闭设置"></button>
     </header>
-    <div class="cx-modal-body">
-      <div class="cx-field">
-        <span class="cx-field-label" id="displayThemeLabel">主题</span>
-        <div class="cx-seg cx-seg-2" id="displayTheme" role="group" aria-labelledby="displayThemeLabel">
-          <button type="button" class="cx-seg-btn" data-theme-choice="light" aria-pressed="false">浅色</button>
-          <button type="button" class="cx-seg-btn" data-theme-choice="dark" aria-pressed="false">深色</button>
+    <div class="cx-modal-body cx-settings-body">
+      <section class="cx-settings-group" data-group="appearance">
+        <h3 class="cx-settings-group-title">外观</h3>
+        <div class="cx-settings-group-card">
+          <div class="cx-field">
+            <span class="cx-field-label" id="displayThemeLabel">主题</span>
+            <div class="cx-seg cx-seg-2" id="displayTheme" role="group" aria-labelledby="displayThemeLabel">
+              <button type="button" class="cx-seg-btn" data-theme-choice="light" aria-pressed="false">浅色</button>
+              <button type="button" class="cx-seg-btn" data-theme-choice="dark" aria-pressed="false">深色</button>
+            </div>
+          </div>
+          <div class="cx-field">
+            <div class="cx-field-head">
+              <span class="cx-field-label" id="displayDensityLabel">对话密度</span>
+              <button class="cx-tip-btn" type="button" data-tip="displayDensityHint" aria-label="对话密度说明" aria-expanded="false" aria-controls="displayDensityHint" title="对话密度说明"></button>
+            </div>
+            <div class="cx-seg" id="displayDensity" role="group" aria-labelledby="displayDensityLabel">
+              <button type="button" class="cx-seg-btn" data-density="compact" aria-pressed="false" title="工具调用只显示单行摘要，不展开细节">精简</button>
+              <button type="button" class="cx-seg-btn" data-density="balanced" aria-pressed="true" title="默认折叠，可按需展开查看参数与结果（默认）">平衡</button>
+              <button type="button" class="cx-seg-btn" data-density="detailed" aria-pressed="false" title="所有思考过程与工具调用全部展开，显示完整细节">详细</button>
+            </div>
+            <p class="cx-field-hint cx-display-hint cx-tip-note" id="displayDensityHint" hidden>选择 Agent 工具调用在对话中显示的详细程度。平衡（默认）：工具调用默认折叠，可按需展开查看参数与结果。</p>
+          </div>
         </div>
-      </div>
-      <div class="cx-field">
-        <div class="cx-field-head">
-          <span class="cx-field-label" id="displayDensityLabel">对话密度</span>
-          <button class="cx-tip-btn" type="button" data-tip="displayDensityHint" aria-label="对话密度说明" aria-expanded="false" aria-controls="displayDensityHint" title="对话密度说明"></button>
+      </section>
+      <section class="cx-settings-group" data-group="display">
+        <h3 class="cx-settings-group-title">显示与字号</h3>
+        <div class="cx-settings-group-card">
+          <div class="cx-field">
+            <div class="cx-range-head">
+              <label class="cx-field-label" for="displayFontSize">字体大小</label>
+              <output class="cx-range-value" id="displayFontSizeValue" for="displayFontSize">100%</output>
+            </div>
+            <input id="displayFontSize" class="cx-range" type="range" min="80" max="160" step="5" value="100" aria-label="字体大小">
+            <div class="cx-range-scale"><span>80%</span><span>160%</span></div>
+          </div>
+          <div class="cx-field">
+            <div class="cx-range-head">
+              <span class="cx-range-label">
+                <label class="cx-field-label" for="displayZoom">缩放比例</label>
+                <button class="cx-tip-btn" type="button" data-tip="displayScaleTip" aria-label="缩放说明" aria-expanded="false" aria-controls="displayScaleTip" title="缩放说明"></button>
+              </span>
+              <output class="cx-range-value" id="displayZoomValue" for="displayZoom">100%</output>
+            </div>
+            <input id="displayZoom" class="cx-range" type="range" min="50" max="200" step="5" value="100" aria-label="缩放比例">
+            <div class="cx-range-scale"><span>50%</span><span>200%</span></div>
+            <p class="cx-field-hint cx-display-hint cx-tip-note" id="displayScaleTip" hidden>字体大小与缩放比例均为整体界面缩放，两者叠加生效；当前总缩放 100%。手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。</p>
+          </div>
+          <div class="cx-field">
+            <div class="cx-range-head">
+              <label class="cx-field-label" for="displayCodeFontSize">代码字号</label>
+              <output class="cx-range-value" id="displayCodeFontSizeValue" for="displayCodeFontSize">100%</output>
+            </div>
+            <input id="displayCodeFontSize" class="cx-range" type="range" min="80" max="160" step="5" value="100" aria-label="代码字号">
+            <div class="cx-range-scale"><span>80%</span><span>160%</span></div>
+            <p class="cx-field-hint">只影响代码块（回复代码块、文件预览、diff、终端输出等），与整体字体 / 缩放独立叠加。</p>
+          </div>
         </div>
-        <div class="cx-seg" id="displayDensity" role="group" aria-labelledby="displayDensityLabel">
-          <button type="button" class="cx-seg-btn" data-density="compact" aria-pressed="false" title="工具调用只显示单行摘要，不展开细节">精简</button>
-          <button type="button" class="cx-seg-btn" data-density="balanced" aria-pressed="true" title="默认折叠，可按需展开查看参数与结果（默认）">平衡</button>
-          <button type="button" class="cx-seg-btn" data-density="detailed" aria-pressed="false" title="所有思考过程与工具调用全部展开，显示完整细节">详细</button>
+      </section>
+      <section class="cx-settings-group" data-group="home">
+        <h3 class="cx-settings-group-title">首页</h3>
+        <div class="cx-settings-group-card">
+          <label class="cx-toggle-row" for="displayHomeLast">
+            <span class="cx-toggle-copy"><strong>显示上次会话</strong><span>最近更新的会话 · 点击直接进入</span></span>
+            <input id="displayHomeLast" class="cx-switch" type="checkbox" aria-label="显示上次会话">
+          </label>
+          <label class="cx-toggle-row" for="displayHomeActive">
+            <span class="cx-toggle-copy"><strong>显示活跃会话</strong><span>运行中与 24 小时内更新的会话</span></span>
+            <input id="displayHomeActive" class="cx-switch" type="checkbox" aria-label="显示活跃会话">
+          </label>
+          <div class="cx-field">
+            <label class="cx-field-label" for="displayHomeActiveLimit">活跃会话显示数量</label>
+            <select id="displayHomeActiveLimit" class="cx-select" aria-label="活跃会话显示数量">
+              <option value="1">1 个</option>
+              <option value="2">2 个</option>
+              <option value="3">3 个</option>
+              <option value="4">4 个</option>
+              <option value="5">5 个</option>
+              <option value="6">6 个</option>
+              <option value="7">7 个</option>
+              <option value="8">8 个</option>
+              <option value="9">9 个</option>
+              <option value="10">10 个</option>
+            </select>
+            <p class="cx-field-hint">超出数量的活跃会话可通过「更多」展开查看</p>
+          </div>
         </div>
-        <p class="cx-field-hint cx-display-hint cx-tip-note" id="displayDensityHint" hidden>选择 Agent 工具调用在对话中显示的详细程度。平衡（默认）：工具调用默认折叠，可按需展开查看参数与结果。</p>
-      </div>
-      <div class="cx-field">
-        <div class="cx-range-head">
-          <label class="cx-field-label" for="displayFontSize">字体大小</label>
-          <output class="cx-range-value" id="displayFontSizeValue" for="displayFontSize">100%</output>
+      </section>
+      <section class="cx-settings-group" data-group="topMenu">
+        <h3 class="cx-settings-group-title">功能菜单</h3>
+        <p class="cx-settings-group-hint">控制右上角「⋯」功能菜单里显示的选项；「设置」「工作区」「历史会话」始终显示。</p>
+        <div class="cx-settings-group-card" id="displayTopMenuList">
+          <label class="cx-toggle-row" for="displayMenuSearch">
+            <span class="cx-toggle-copy"><strong>全局搜索</strong><span>跨项目搜索会话标题与消息正文</span></span>
+            <input id="displayMenuSearch" class="cx-switch" type="checkbox" data-top-menu="search" aria-label="功能菜单显示全局搜索" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuProjectGuide">
+            <span class="cx-toggle-copy"><strong>项目指南</strong><span>AI 生成项目安装 / 构建 / 测试速查</span></span>
+            <input id="displayMenuProjectGuide" class="cx-switch" type="checkbox" data-top-menu="projectGuide" aria-label="功能菜单显示项目指南" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuOutline">
+            <span class="cx-toggle-copy"><strong>对话大纲</strong><span>按每轮用户消息快捷跳转</span></span>
+            <input id="displayMenuOutline" class="cx-switch" type="checkbox" data-top-menu="outline" aria-label="功能菜单显示对话大纲" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuReplay">
+            <span class="cx-toggle-copy"><strong>回合回放</strong><span>按时间线逐步回放执行过程</span></span>
+            <input id="displayMenuReplay" class="cx-switch" type="checkbox" data-top-menu="replay" aria-label="功能菜单显示回合回放" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuSummary">
+            <span class="cx-toggle-copy"><strong>会话总结</strong><span>交接摘要并可带到新会话</span></span>
+            <input id="displayMenuSummary" class="cx-switch" type="checkbox" data-top-menu="summary" aria-label="功能菜单显示会话总结" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuRetro">
+            <span class="cx-toggle-copy"><strong>会话复盘</strong><span>卡点、耗时与下一步建议</span></span>
+            <input id="displayMenuRetro" class="cx-switch" type="checkbox" data-top-menu="retro" aria-label="功能菜单显示会话复盘" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuDistill">
+            <span class="cx-toggle-copy"><strong>沉淀为 Rule / 命令</strong><span>把结论存为 .cursor 规则或命令</span></span>
+            <input id="displayMenuDistill" class="cx-switch" type="checkbox" data-top-menu="distill" aria-label="功能菜单显示沉淀为 Rule 或命令" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuExportImage">
+            <span class="cx-toggle-copy"><strong>导出会话长图</strong><span>整场会话导出为 PNG 长图</span></span>
+            <input id="displayMenuExportImage" class="cx-switch" type="checkbox" data-top-menu="exportImage" aria-label="功能菜单显示导出会话长图" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuExportMarkdown">
+            <span class="cx-toggle-copy"><strong>导出会话 Markdown</strong><span>保存会话 Markdown 到电脑</span></span>
+            <input id="displayMenuExportMarkdown" class="cx-switch" type="checkbox" data-top-menu="exportMarkdown" aria-label="功能菜单显示导出会话 Markdown" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuCopyMarkdown">
+            <span class="cx-toggle-copy"><strong>复制会话 Markdown</strong><span>复制整场会话 Markdown 到剪贴板</span></span>
+            <input id="displayMenuCopyMarkdown" class="cx-switch" type="checkbox" data-top-menu="copyMarkdown" aria-label="功能菜单显示复制会话 Markdown" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayMenuVoice">
+            <span class="cx-toggle-copy"><strong>语音对话</strong><span>顶部菜单里的实时语音对话入口（需先开启语音对话按钮）</span></span>
+            <input id="displayMenuVoice" class="cx-switch" type="checkbox" data-top-menu="voice" aria-label="功能菜单显示语音对话" checked>
+          </label>
         </div>
-        <input id="displayFontSize" class="cx-range" type="range" min="80" max="160" step="5" value="100" aria-label="字体大小">
-        <div class="cx-range-scale"><span>80%</span><span>160%</span></div>
-      </div>
-      <div class="cx-field">
-        <div class="cx-range-head">
-          <span class="cx-range-label">
-            <label class="cx-field-label" for="displayZoom">缩放比例</label>
-            <button class="cx-tip-btn" type="button" data-tip="displayScaleTip" aria-label="缩放说明" aria-expanded="false" aria-controls="displayScaleTip" title="缩放说明"></button>
-          </span>
-          <output class="cx-range-value" id="displayZoomValue" for="displayZoom">100%</output>
+      </section>
+      <section class="cx-settings-group" data-group="input">
+        <h3 class="cx-settings-group-title">输入与智能</h3>
+        <div class="cx-settings-group-card">
+          <label class="cx-toggle-row" for="displayFollowUpsEnabled">
+            <span class="cx-toggle-copy"><strong>回合结束后给出建议回复</strong><span>输入框上方显示 2–4 条「下一句可能想说」，点一下填入输入框</span></span>
+            <input id="displayFollowUpsEnabled" class="cx-switch" type="checkbox" aria-label="下轮输入预测" checked>
+          </label>
+          <div class="cx-field">
+            <span class="cx-field-label">语音按钮</span>
+            <label class="cx-toggle-row" for="displayVoiceInput">
+              <span class="cx-toggle-copy"><strong>显示语音输入按钮</strong><span>输入框左侧 · 语音转文字</span></span>
+              <input id="displayVoiceInput" class="cx-switch" type="checkbox" aria-label="显示语音输入按钮">
+            </label>
+            <label class="cx-toggle-row" for="displayVoiceChat">
+              <span class="cx-toggle-copy"><strong>显示语音对话按钮</strong><span>页面右上角 · 实时语音对话</span></span>
+              <input id="displayVoiceChat" class="cx-switch" type="checkbox" aria-label="显示语音对话按钮">
+            </label>
+          </div>
+          <button id="displayPromptTemplates" class="cx-settings-row" type="button">
+            <span class="cx-settings-row-copy">
+              <strong class="cx-settings-row-title">快捷短语</strong>
+              <span class="cx-settings-row-desc">常用话术模板，输入 / 或点 + 插入；置顶显示在输入框上方</span>
+            </span>
+            <span class="cx-settings-row-arrow" aria-hidden="true">›</span>
+          </button>
+          <button id="displayMemories" class="cx-settings-row" type="button">
+            <span class="cx-settings-row-copy">
+              <strong class="cx-settings-row-title">记忆卡</strong>
+              <span class="cx-settings-row-desc">跨会话长期偏好（如「回答用中文」），发送消息时自动注入上下文</span>
+            </span>
+            <span class="cx-settings-row-arrow" aria-hidden="true">›</span>
+          </button>
+          <button id="displayCommands" class="cx-settings-row" type="button">
+            <span class="cx-settings-row-copy">
+              <strong class="cx-settings-row-title">命令与技能</strong>
+              <span class="cx-settings-row-desc">管理 .cursor/commands 斜杠命令与技能列表</span>
+            </span>
+            <span class="cx-settings-row-arrow" aria-hidden="true">›</span>
+          </button>
         </div>
-        <input id="displayZoom" class="cx-range" type="range" min="50" max="200" step="5" value="100" aria-label="缩放比例">
-        <div class="cx-range-scale"><span>50%</span><span>200%</span></div>
-        <p class="cx-field-hint cx-display-hint cx-tip-note" id="displayScaleTip" hidden>字体大小与缩放比例均为整体界面缩放，两者叠加生效；当前总缩放 100%。手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。</p>
-      </div>
-      <div class="cx-field">
-        <div class="cx-range-head">
-          <label class="cx-field-label" for="displayCodeFontSize">代码字号</label>
-          <output class="cx-range-value" id="displayCodeFontSizeValue" for="displayCodeFontSize">100%</output>
+      </section>
+      <section class="cx-settings-group" data-group="messages">
+        <h3 class="cx-settings-group-title">消息与提醒</h3>
+        <div class="cx-settings-group-card">
+          <div class="cx-field">
+            <label class="cx-toggle-row" for="displayKeywordEnabled">
+              <span class="cx-toggle-copy"><strong>提醒词高亮</strong><span>消息里出现提醒词时高亮标出（代码块内不提示）</span></span>
+              <input id="displayKeywordEnabled" class="cx-switch" type="checkbox" aria-label="自动高亮提醒词" checked>
+            </label>
+            <label class="cx-field-label" for="displayKeywords">提醒词列表</label>
+            <textarea id="displayKeywords" class="cx-template-textarea" rows="2" placeholder="用逗号或换行分隔，例如：error, 失败, 报错" autocomplete="off" spellcheck="false"></textarea>
+            <p class="cx-field-hint">最多 20 个词，每个不超过 24 字；清空后恢复默认词表。</p>
+          </div>
+          <label class="cx-toggle-row" for="displayLinkPreview">
+            <span class="cx-toggle-copy"><strong>链接预览</strong><span>消息内链接显示预览卡片；关闭后不发任何外网请求</span></span>
+            <input id="displayLinkPreview" class="cx-switch" type="checkbox" aria-label="链接预览" checked>
+          </label>
+          <div class="cx-field">
+            <span class="cx-field-label">提醒</span>
+            <label class="cx-toggle-row" for="displayNoticeSound">
+              <span class="cx-toggle-copy"><strong>提示音</strong><span>任务完成 / 等待授权 / 等待回答时响铃（页面开着时生效）</span></span>
+              <input id="displayNoticeSound" class="cx-switch" type="checkbox" aria-label="提示音" checked>
+            </label>
+            <label class="cx-toggle-row" for="displayNoticeVibrate">
+              <span class="cx-toggle-copy"><strong>震动</strong><span>手机端提醒时震动（iOS 不支持，自动忽略）</span></span>
+              <input id="displayNoticeVibrate" class="cx-switch" type="checkbox" aria-label="震动" checked>
+            </label>
+            <label class="cx-toggle-row" for="displayNoticeSystem">
+              <span class="cx-toggle-copy"><strong>系统通知</strong><span>页面开着时用浏览器通知弹出提醒（首次开启需授权）</span></span>
+              <input id="displayNoticeSystem" class="cx-switch" type="checkbox" aria-label="系统通知" checked>
+            </label>
+          </div>
+          <button id="displayFavorites" class="cx-settings-row" type="button">
+            <span class="cx-settings-row-copy">
+              <strong class="cx-settings-row-title">查看收藏夹</strong>
+              <span class="cx-settings-row-desc">跨会话查看收藏的消息</span>
+            </span>
+            <span class="cx-settings-row-arrow" aria-hidden="true">›</span>
+          </button>
+          <button id="displayVoiceRecords" class="cx-settings-row" type="button">
+            <span class="cx-settings-row-copy">
+              <strong class="cx-settings-row-title">语音记录</strong>
+              <span class="cx-settings-row-desc">查看历史语音对话</span>
+            </span>
+            <span class="cx-settings-row-arrow" aria-hidden="true">›</span>
+          </button>
         </div>
-        <input id="displayCodeFontSize" class="cx-range" type="range" min="80" max="160" step="5" value="100" aria-label="代码字号">
-        <div class="cx-range-scale"><span>80%</span><span>160%</span></div>
-        <p class="cx-field-hint">只影响代码块（回复代码块、文件预览、diff、终端输出等），与整体字体 / 缩放独立叠加。</p>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">首页快捷入口</span>
-        <label class="cx-toggle-row" for="displayHomeLast">
-          <span class="cx-toggle-copy"><strong>显示上次会话</strong><span>最近更新的会话 · 点击直接进入</span></span>
-          <input id="displayHomeLast" class="cx-switch" type="checkbox" aria-label="显示上次会话">
-        </label>
-        <label class="cx-toggle-row" for="displayHomeActive">
-          <span class="cx-toggle-copy"><strong>显示活跃会话</strong><span>运行中与 24 小时内更新的会话</span></span>
-          <input id="displayHomeActive" class="cx-switch" type="checkbox" aria-label="显示活跃会话">
-        </label>
-      </div>
-      <div class="cx-field">
-        <label class="cx-field-label" for="displayHomeActiveLimit">活跃会话显示数量</label>
-        <select id="displayHomeActiveLimit" class="cx-select" aria-label="活跃会话显示数量">
-          <option value="1">1 个</option>
-          <option value="2">2 个</option>
-          <option value="3">3 个</option>
-          <option value="4">4 个</option>
-          <option value="5">5 个</option>
-          <option value="6">6 个</option>
-          <option value="7">7 个</option>
-          <option value="8">8 个</option>
-          <option value="9">9 个</option>
-          <option value="10">10 个</option>
-        </select>
-        <p class="cx-field-hint">超出数量的活跃会话可通过「更多」展开查看</p>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">语音按钮</span>
-        <label class="cx-toggle-row" for="displayVoiceInput">
-          <span class="cx-toggle-copy"><strong>显示语音输入按钮</strong><span>输入框左侧 · 语音转文字</span></span>
-          <input id="displayVoiceInput" class="cx-switch" type="checkbox" aria-label="显示语音输入按钮">
-        </label>
-        <label class="cx-toggle-row" for="displayVoiceChat">
-          <span class="cx-toggle-copy"><strong>显示语音对话按钮</strong><span>页面右上角 · 实时语音对话</span></span>
-          <input id="displayVoiceChat" class="cx-switch" type="checkbox" aria-label="显示语音对话按钮">
-        </label>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">语音记录</span>
-        <button id="displayVoiceRecords" class="cx-settings-logout cx-settings-link" type="button">
-          <span>查看历史语音对话</span>
-        </button>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">提醒词高亮</span>
-        <label class="cx-toggle-row" for="displayKeywordEnabled">
-          <span class="cx-toggle-copy"><strong>自动高亮提醒词</strong><span>消息里出现提醒词时高亮标出（代码块内不提示）</span></span>
-          <input id="displayKeywordEnabled" class="cx-switch" type="checkbox" aria-label="自动高亮提醒词" checked>
-        </label>
-        <label class="cx-field-label" for="displayKeywords">提醒词列表</label>
-        <textarea id="displayKeywords" class="cx-template-textarea" rows="2" placeholder="用逗号或换行分隔，例如：error, 失败, 报错" autocomplete="off" spellcheck="false"></textarea>
-        <p class="cx-field-hint">最多 20 个词，每个不超过 24 字；清空后恢复默认词表。</p>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">快捷短语</span>
-        <button id="displayPromptTemplates" class="cx-settings-logout cx-settings-link" type="button">
-          <span>管理快捷短语</span>
-        </button>
-        <p class="cx-field-hint">常用话术存为模板：输入 / 或点 + →「快捷短语」一键插入；置顶的模板会显示在输入框上方。</p>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">记忆卡</span>
-        <button id="displayMemories" class="cx-settings-logout cx-settings-link" type="button">
-          <span>管理记忆卡</span>
-        </button>
-        <p class="cx-field-hint">跨会话长期偏好（如「回答用中文」）：发送消息时自动把生效的记忆卡注入上下文。</p>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">输入建议</span>
-        <label class="cx-toggle-row" for="displayFollowUpsEnabled">
-          <span class="cx-toggle-copy"><strong>回合结束后给出建议回复</strong><span>输入框上方显示 2–4 条「下一句可能想说」，点一下填入输入框</span></span>
-          <input id="displayFollowUpsEnabled" class="cx-switch" type="checkbox" aria-label="下轮输入预测" checked>
-        </label>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">提醒</span>
-        <label class="cx-toggle-row" for="displayNoticeSound">
-          <span class="cx-toggle-copy"><strong>提示音</strong><span>任务完成 / 等待授权 / 等待回答时响铃（页面开着时生效）</span></span>
-          <input id="displayNoticeSound" class="cx-switch" type="checkbox" aria-label="提示音" checked>
-        </label>
-        <label class="cx-toggle-row" for="displayNoticeVibrate">
-          <span class="cx-toggle-copy"><strong>震动</strong><span>手机端提醒时震动（iOS 不支持，自动忽略）</span></span>
-          <input id="displayNoticeVibrate" class="cx-switch" type="checkbox" aria-label="震动" checked>
-        </label>
-        <label class="cx-toggle-row" for="displayNoticeSystem">
-          <span class="cx-toggle-copy"><strong>系统通知</strong><span>页面开着时用浏览器通知弹出提醒（首次开启需授权）</span></span>
-          <input id="displayNoticeSystem" class="cx-switch" type="checkbox" aria-label="系统通知" checked>
-        </label>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">链接预览</span>
-        <label class="cx-toggle-row" for="displayLinkPreview">
-          <span class="cx-toggle-copy"><strong>消息内链接显示预览卡片</strong><span>服务端抓取标题 / 摘要 / 站点图标；关闭后不发任何外网请求</span></span>
-          <input id="displayLinkPreview" class="cx-switch" type="checkbox" aria-label="链接预览" checked>
-        </label>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">命令与技能</span>
-        <button id="displayCommands" class="cx-settings-logout cx-settings-link" type="button">
-          <span>管理自定义命令</span>
-        </button>
-        <p class="cx-field-hint">管理 .cursor/commands 斜杠命令（工作区级可新建/编辑/删除，用户级只读）；技能列表只读展示。</p>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">收藏</span>
-        <button id="displayFavorites" class="cx-settings-logout cx-settings-link" type="button">
-          <span>查看收藏夹</span>
-        </button>
-      </div>
-      <div class="cx-field">
-        <span class="cx-field-label">连接</span>
-        <button id="displayLogout" class="cx-settings-logout" type="button">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>
-          <span>退出当前连接</span>
-        </button>
-      </div>
+      </section>
+      <section class="cx-settings-group" data-group="connection">
+        <h3 class="cx-settings-group-title">连接</h3>
+        <div class="cx-settings-group-card">
+          <button id="displayLogout" class="cx-settings-row cx-settings-row-danger" type="button">
+            <span class="cx-settings-row-copy">
+              <strong class="cx-settings-row-title">退出当前连接</strong>
+              <span class="cx-settings-row-desc">清除本设备保存的连接密钥与登录会话</span>
+            </span>
+            <span class="cx-settings-row-arrow" aria-hidden="true">›</span>
+          </button>
+        </div>
+      </section>
     </div>
     <footer class="cx-modal-foot">
       <button id="displaySettingsReset" class="cx-btn" type="button">恢复默认</button>
@@ -695,6 +768,29 @@
     </div>
     <footer class="cx-modal-foot">
       <button id="sessionOutlineDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="globalSearchModal" hidden>
+  <div class="cx-modal-backdrop" id="globalSearchBackdrop"></div>
+  <section class="cx-modal-card cx-search-card" role="dialog" aria-modal="true" aria-labelledby="globalSearchTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="globalSearchTitle">全局搜索</span>
+      <span class="cx-favorites-subtitle" id="globalSearchSubtitle"></span>
+      <button id="globalSearchClose" class="cx-icon-btn" type="button" aria-label="关闭全局搜索"></button>
+    </header>
+    <div class="cx-modal-body cx-search-body">
+      <div class="cx-ws-search cx-search-inputwrap">
+        <span class="cx-icon" id="globalSearchIcon"></span>
+        <input id="globalSearchInput" class="cx-ws-search-input" type="search" placeholder="搜索会话标题或消息内容…" autocomplete="off" aria-label="全局搜索会话与消息">
+        <button id="globalSearchClear" class="cx-ws-search-clear" type="button" aria-label="清空搜索" title="清空搜索" hidden>✕</button>
+      </div>
+      <div class="cx-search-status" id="globalSearchStatus" hidden></div>
+      <div class="cx-search-results" id="globalSearchResults"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <span class="cx-search-hint">⌘K / Ctrl+K 打开 · 点击结果跳转定位</span>
+      <button id="globalSearchDone" class="cx-btn cx-btn-primary" type="button">关闭</button>
     </footer>
   </section>
 </div>
@@ -985,6 +1081,7 @@
   <div class="cx-file-viewer-body" id="fileViewerBody"></div>
   <footer class="cx-file-viewer-foot" id="fileViewerFoot"></footer>
 </div>
+<button id="selectionQuoteBtn" class="cx-selection-quote" type="button" hidden>引用</button>
 <div class="cx-zoom-hud" id="zoomHud" aria-hidden="true"><span id="zoomHudText">缩放 100%</span></div>
 <div class="cx-access-gate" id="accessGate" hidden>
   <form class="cx-access-card" id="accessGateForm" autocomplete="off">
