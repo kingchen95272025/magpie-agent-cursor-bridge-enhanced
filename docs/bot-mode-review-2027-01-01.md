@@ -129,6 +129,12 @@
 | 原型演示边界 | 原型 | Bot 通知 4 开关仅保存配置、不做真实推送；`botsAvailable=false` 降级未做交互演示；创建第 4 步无「上一步」；`chatTail` 静态文案；删除后 `runs` 记录保留显示 |
 | `keepFiles` 传参 | 桥接 M3 | 实现以 query `?keepFiles=1` 为准，body `{keepFiles:true}` 兼容 |
 
-## 八、提交状态
+## 八、提交与推送状态
 
-本轮修订尚未提交 / 推送，等待确认后按开发分支推送（`feat/bot-mode`）；不触碰 `master` / `main`。
+本轮修订已提交并推送至三仓开发分支 `feat/bot-mode`（`master` / `main` 未改动，远端 SHA 经 GitHub API 校验一致）：
+
+| 仓库 | 提交 | 说明 |
+|---|---|---|
+| 桥接 | `docs(bot-mode): 多子代理复核后修订设计文档与交互原型并新增复核记录` + 本记录状态更新提交 | 原型 `design/bot-layer/`、总体设计、E2E、复核记录、`docs/README.md` |
+| 引擎 | `84fe393` `docs(bot-mode): 修正 reminder 为单值 string 契约并记录 break_messages 修复项` | `docs/BOT-MODE.md` |
+| App | `ba86394` `docs(bot-mode): 对齐通知签名与文案、saveLocked 补键及「通知」组开关位置` | `docs/bot-mode.md` |
