@@ -77,6 +77,8 @@
     toast: null,
     chatDraft: '',
     memDraft: '',
+    memoryTab: 'memories',
+    memoryTopic: null,
 
     wizard: null,
     newBot: null,
@@ -191,6 +193,36 @@
   function isMobile() {
     var app = document.getElementById('appViewport');
     return !!app && app.getAttribute('data-device') === 'mobile';
+  }
+
+  /* ---------- 长期记忆辅助（归一化去重 / 字符估算 / 时间戳） ---------- */
+  var MEM_DATE_TODAY = '2027-01-01';
+  var MEM_INJECT_BUDGET = 6000;
+  function normMemText(text) {
+    return String(text == null ? '' : text).trim().replace(/\s+/g, ' ');
+  }
+  function hasMemory(entries, text) {
+    var key = normMemText(text);
+    var list = entries || [];
+    for (var i = 0; i < list.length; i++) {
+      if (normMemText(list[i] && list[i].text) === key) return true;
+    }
+    return false;
+  }
+  function memLineText(e) {
+    if (!e) return '';
+    return '- ' + (e.date || '') + '：' + (e.text || '') + (e.source ? ' · from: ' + e.source : '');
+  }
+  function memoryChars(entries) {
+    var n = 0;
+    var list = entries || [];
+    for (var i = 0; i < list.length; i++) n += memLineText(list[i]).length;
+    return n;
+  }
+  function nowStamp() {
+    var d = new Date();
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
   }
 
   /* ---------- 默认构建器（向导 / 语音） ---------- */
@@ -355,6 +387,13 @@
     botPendingCount: botPendingCount,
     isMobile: isMobile,
     botsOn: botsOn,
+    MEM_DATE_TODAY: MEM_DATE_TODAY,
+    MEM_INJECT_BUDGET: MEM_INJECT_BUDGET,
+    normMemText: normMemText,
+    hasMemory: hasMemory,
+    memLineText: memLineText,
+    memoryChars: memoryChars,
+    nowStamp: nowStamp,
     freshWizard: freshWizard,
     freshNewBot: freshNewBot,
     freshVoice: freshVoice,

@@ -39,6 +39,17 @@
     state.messages[key].push(msg);
   }
 
+  /* 记忆历史：每次添加 / 删除 / 采纳写入一条，撤销回退对应变更 */
+  var histSeq = 0;
+  function newHistoryId() {
+    histSeq++;
+    return 'h-' + Date.now().toString(36) + '-' + histSeq;
+  }
+  function pushMemoryHistory(bot, h) {
+    if (!bot.memoryHistory) bot.memoryHistory = [];
+    bot.memoryHistory.unshift(h);
+  }
+
   /* ===================== 场景切换 ===================== */
   function openScene(scene, opts) {
     var blockedToast = '';
@@ -60,6 +71,7 @@
       if (state.scene !== 'voice') state.voiceFrom = state.scene || 'bots';
       state.voice = BX.freshVoice();
     }
+    if (scene === 'botSettings') { state.memoryTab = 'memories'; state.memoryTopic = null; }
     if (scene === 'chat' || scene === 'botSettings' || scene === 'voice') ensureActiveBot();
     state.scene = scene;
     if (blockedToast) { showToast(blockedToast); return; }
@@ -76,6 +88,8 @@
     state.autoMenu = null;
     state.aiSoul = null;
     state.aiMemorySuggest = null;
+    state.memoryTab = 'memories';
+    state.memoryTopic = null;
     state.sidebarOpen = false;
     commit();
   }
@@ -115,6 +129,48 @@
     state.chatDraft = '';
     state.overlay = null;
     commit();
+  }
+
+  /* 新建 Home Chat：旧 home 改 id 归档保留原消息；新 home 从欢迎语开始；SOUL / 记忆 / 记忆历史不动 */
+  function resetHome() {
+    var bot = BX.activeBot();
+    if (!bot) return;
+    if (!state.chats[bot.id]) state.chats[bot.id] = [];
+    var list = state.chats[bot.id];
+    var home = null;
+    for (var i = 0; i < list.length; i++) if (list[i].id === 'home') { home = list[i]; break; }
+    var oldNewId = '';
+    if (home) {
+      var stamp = Date.now().toString(36);
+      var seq = 0;
+      oldNewId = 'home-old-' + stamp;
+      while (state.messages[bot.id + ':' + oldNewId] || list.some(function (c) { return c.id === oldNewId; })) {
+        seq++;
+        oldNewId = 'home-old-' + stamp + '-' + seq;
+      }
+      var oldKey = bot.id + ':home';
+      if (state.messages[oldKey]) {
+        state.messages[bot.id + ':' + oldNewId] = state.messages[oldKey];
+        delete state.messages[oldKey];
+      }
+      home.id = oldNewId;
+      home.title = '旧 Home Chat · 归档';
+      home.home = false;
+      home.isOldHome = true;
+      home.last = '已归档 · 原消息保留';
+      // 旧会话的待办（回答 / 授权）跟随旧会话，避免出现在新 Home Chat 底部
+      state.needs.forEach(function (n) {
+        if (n.botId === bot.id && (n.chatId || 'home') === 'home') n.chatId = oldNewId;
+      });
+    }
+    list.unshift({ id: 'home', title: 'Home Chat', home: true, last: '刚刚 · 新建' });
+    state.messages[bot.id + ':home'] = [
+      { kind: 'bot', time: '刚刚', html: '<p>新的 Home Chat 已开始；SOUL 与记忆保留。</p>' }
+    ];
+    state.activeChatId = 'home';
+    state.chatDraft = '';
+    state.overlay = null;
+    showToast('已开始新的 Home Chat，旧会话保留在历史');
   }
 
   /* ===================== 待办 ===================== */
@@ -419,7 +475,9 @@
       codeWork: nb.codeWork,
       questions: nb.questions,
       soul: nb.soul || '',
-      memories: []
+      memories: [],
+      memoryHistory: [],
+      memoryTopics: []
     });
     state.chats[id] = [{ id: 'home', title: 'Home Chat', home: true, last: '刚刚 · 已创建' }];
     state.messages[id + ':home'] = [];
@@ -559,10 +617,12 @@
       case 'openOverlay':
         state.overlay = d.overlay;
         if (d.overlay === 'aiSoul') state.aiSoul = { intent: '', custom: '', busy: false, preview: '', genKey: '' };
+        state.memoryTopic = d.overlay === 'memoryTopic' ? (d.topic || '') : null;
         commit();
         return;
       case 'closeOverlay':
         state.overlay = null;
+        state.memoryTopic = null;
         commit();
         return;
       case 'toggleSidebar':
@@ -613,6 +673,9 @@
         return;
       case 'newChat':
         newChat();
+        return;
+      case 'confirmResetHome':
+        resetHome();
         return;
 
       /* --- 待办 --- */
@@ -952,8 +1015,18 @@
         commit();
         return;
       }
-      case 'saveSoul':
+      case 'saveSoul': {
+        var sbS = BX.activeBot();
+        if (sbS && String(sbS.soul || '').length > 4000) {
+          showToast('SOUL 超过 4000 字符，请精简后再保存');
+          return;
+        }
         showToast('SOUL 已保存');
+        return;
+      }
+      case 'setMemoryTab':
+        state.memoryTab = d.tab === 'history' ? 'history' : 'memories';
+        commit();
         return;
       case 'addMemory': {
         var mb = BX.activeBot();
@@ -961,7 +1034,16 @@
         var text = String(state.memDraft || '').trim();
         if (!text) return;
         if (!mb.memories) mb.memories = [];
-        mb.memories.push(text);
+        if (BX.hasMemory(mb.memories, text)) {
+          showToast('已在记忆中');
+          return;
+        }
+        var newEntry = { date: BX.MEM_DATE_TODAY, text: text, source: '手动添加' };
+        mb.memories.unshift(newEntry);
+        pushMemoryHistory(mb, {
+          id: newHistoryId(), at: BX.nowStamp(), by: { kind: 'manual', actor: '你' },
+          added: [BX.clone(newEntry)], removed: [], undoable: true, undone: false
+        });
         state.memDraft = '';
         showToast('已添加记忆');
         return;
@@ -970,14 +1052,31 @@
         var rb2 = BX.activeBot();
         if (!rb2 || !rb2.memories) return;
         var idx = Number(d.index);
-        if (idx >= 0 && idx < rb2.memories.length) rb2.memories.splice(idx, 1);
-        commit();
+        if (!(idx >= 0 && idx < rb2.memories.length)) return;
+        var gone = rb2.memories[idx];
+        var goneSnap = { date: gone.date || '', text: gone.text || '', source: gone.source || '', index: idx };
+        rb2.memories.splice(idx, 1);
+        pushMemoryHistory(rb2, {
+          id: newHistoryId(), at: BX.nowStamp(), by: { kind: 'manual', actor: '你' },
+          added: [], removed: [goneSnap], undoable: true, undone: false
+        });
+        showToast('已删除记忆，可在历史里撤销');
         return;
       }
       case 'aiMemories': {
         var mbA = BX.activeBot();
         if (!mbA) return;
-        var srcA = D.aiMemories[mbA.id] || D.aiMemories['default'];
+        state.memoryTab = 'memories';
+        state.overlay = 'aiMemoriesConfirm';
+        commit();
+        return;
+      }
+      case 'confirmAiMemories': {
+        var mbC = BX.activeBot();
+        if (!mbC) return;
+        state.overlay = null;
+        state.memoryTab = 'memories';
+        var srcA = D.aiMemories[mbC.id] || D.aiMemories['default'];
         state.aiMemorySuggest = BX.clone(srcA || []);
         commit();
         return;
@@ -989,7 +1088,18 @@
         var itemA = state.aiMemorySuggest[ia];
         if (!itemA) return;
         if (!mbB.memories) mbB.memories = [];
-        mbB.memories.push(itemA.text);
+        if (BX.hasMemory(mbB.memories, itemA.text)) {
+          state.aiMemorySuggest.splice(ia, 1);
+          if (!state.aiMemorySuggest.length) state.aiMemorySuggest = null;
+          showToast('已在记忆中');
+          return;
+        }
+        var adopted = { date: itemA.date || BX.MEM_DATE_TODAY, text: itemA.text, source: 'AI 整理' };
+        mbB.memories.unshift(adopted);
+        pushMemoryHistory(mbB, {
+          id: newHistoryId(), at: BX.nowStamp(), by: { kind: 'ai', actor: 'AI 整理', action: '采纳' },
+          added: [BX.clone(adopted)], removed: [], undoable: true, undone: false
+        });
         state.aiMemorySuggest.splice(ia, 1);
         if (!state.aiMemorySuggest.length) state.aiMemorySuggest = null;
         showToast('已采纳记忆');
@@ -1000,6 +1110,54 @@
         state.aiMemorySuggest.splice(Number(d.index), 1);
         if (!state.aiMemorySuggest.length) state.aiMemorySuggest = null;
         commit();
+        return;
+      }
+      case 'undoMemory': {
+        var ub = BX.activeBot();
+        if (!ub) return;
+        var hid = d.dataId || d.id || '';
+        var hist = ub.memoryHistory || [];
+        var h = null;
+        for (var hi = 0; hi < hist.length; hi++) if (hist[hi].id === hid) { h = hist[hi]; break; }
+        if (!h || !h.undoable || h.undone) return;
+        if (!ub.memories) ub.memories = [];
+        var addedList = h.added || [];
+        var removedList = h.removed || [];
+        var foundIdx = [];
+        var failed = false;
+        for (var ai = 0; ai < addedList.length; ai++) {
+          var want = BX.normMemText(addedList[ai].text);
+          var fi = -1;
+          for (var mi = 0; mi < ub.memories.length; mi++) {
+            if (BX.normMemText(ub.memories[mi].text) === want) { fi = mi; break; }
+          }
+          if (fi < 0) { failed = true; break; }
+          foundIdx.push(fi);
+        }
+        if (!failed) {
+          foundIdx.sort(function (a, b) { return b - a; });
+          for (var fi2 = 0; fi2 < foundIdx.length; fi2++) ub.memories.splice(foundIdx[fi2], 1);
+          for (var ri = 0; ri < removedList.length; ri++) {
+            var rem = removedList[ri];
+            if (BX.hasMemory(ub.memories, rem.text)) continue;
+            var restore = { date: rem.date || '', text: rem.text || '', source: rem.source || '手动添加' };
+            if (typeof rem.index === 'number' && rem.index >= 0) {
+              ub.memories.splice(Math.min(rem.index, ub.memories.length), 0, restore);
+            } else {
+              ub.memories.unshift(restore);
+            }
+          }
+        }
+        if (failed) {
+          h.undoable = false;
+          h.undone = false;
+          h.note = '之后已被修改，不可撤销';
+          showToast('这条记忆已变化，无法撤销');
+        } else {
+          h.undoable = false;
+          h.undone = true;
+          showToast('已撤销');
+        }
         return;
       }
       case 'aiSoulPick': {
@@ -1072,6 +1230,8 @@
         if (!BX.botsOn()) { showToast('Bot 模式已关闭，可在设置中开启'); return; }
         state.overlay = null;
         state.scene = 'botSettings';
+        state.memoryTab = 'memories';
+        state.memoryTopic = null;
         ensureActiveBot();
         commit();
         return;
@@ -1111,6 +1271,7 @@
     var t = e.target;
     if (t.classList && (t.classList.contains('bx-overlay-backdrop') || t.classList.contains('bx-overlay'))) {
       state.overlay = null;
+      state.memoryTopic = null;
       commit();
       return;
     }
@@ -1173,6 +1334,19 @@
     var el = t.closest ? t.closest('[data-model]') : null;
     if (!el) return;
     setModel(el.dataset.model, el.value);
+    if (el.dataset.model === 'bot.soul') {
+      var len = el.value.length;
+      var over = len > 4000;
+      var cnt = app.querySelector('[data-soul-count]');
+      if (cnt) {
+        cnt.textContent = len + ' / 4000';
+        cnt.classList.toggle('is-over', over);
+      }
+      var warn = app.querySelector('[data-soul-warn]');
+      if (warn) warn.hidden = !over;
+      var saveBtn = app.querySelector('[data-act="saveSoul"]');
+      if (saveBtn) saveBtn.disabled = over;
+    }
   }
 
   /* ===================== 启动 ===================== */
@@ -1260,6 +1434,7 @@
       }
       if (e.key === 'Escape' && state.overlay) {
         state.overlay = null;
+        state.memoryTopic = null;
         commit();
       }
     });

@@ -1,8 +1,9 @@
 # Bot 层与现有远程控制前端 · 深度兼容总体设计
 
 > 状态：**总体设计（2027-01-01）**，配套静态交互原型 `design/bot-layer/`（已按本设计改造为「现有远程控制页外壳 + Bot 层融合」形态）。未改动 `control/` 生产代码。
-> 实施级蓝图（数据/接口/调度器/时序/三仓库文件级改动/测试验收）见 **[Bot 模式端到端全流程打通详细设计](bot-mode-e2e-design.md)**。
-> 相关：[Orca bot 与语音通话调研](orca-bot-vs-remote-voice.md) · [远程控制实现技术方案](remote-control-design.md) · [消息提醒重设计方案](notifications-design.md) · [远程控制页语音能力方案](remote-voice-design.md) · 原型说明 [`design/bot-layer/README.md`](../design/bot-layer/README.md)
+> 修订：2027-01-01 记忆与上下文细化（完整 Orca 分层记忆、两层注入 + 会话指纹、记忆 / 历史页签、AI 整理外发确认、新建 Home Chat）。
+> 实施级蓝图（数据/接口/调度器/时序/三仓库文件级改动/测试验收）见 **[Bot 模式端到端全流程打通详细设计](bot-mode-e2e-design.md)**；记忆与上下文完整契约见 **[记忆与上下文详细设计](bot-memory-context-design.md)**（§2 记忆模型、§3 注入、§4 上下文、§5 写入/历史、§6 tidy-up、§7 接口、§8 前端交互）。
+> 相关：[Orca bot 与语音通话调研](orca-bot-vs-remote-voice.md) · [Orca 记忆与上下文调研](orca-bot-memory-context.md) · [远程控制实现技术方案](remote-control-design.md) · [消息提醒重设计方案](notifications-design.md) · [远程控制页语音能力方案](remote-voice-design.md) · 原型说明 [`design/bot-layer/README.md`](../design/bot-layer/README.md)
 
 ## 目录
 
@@ -137,7 +138,15 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 普通会话消息是否注入 Bot reminder | ✅ 仅当 `sessionId` 命中 `bot-sessions` 映射且 Bot 模式开启；普通会话不受影响 |
 | 普通会话 ↔ Bot 会话的转换 / 交接（Orca handoff / workspace chats） | ❌ 本期不做（列入后续，见 [端到端详细设计](bot-mode-e2e-design.md) §1.3 Out） |
 | 在普通会话中 @Bot / 把 Bot 拉进普通会话 | ❌ 本期不做 |
-| Bot 读取普通会话内容 | ⚠️ 仅模型主动调用现有只读工具（`search_conversations` 全局搜索等）；「AI 记忆整理」只读 Bot 自己的会话历史 |
+| Bot 读取普通会话内容 | ❌ 无直接工具通道：**Cursor agent 没有会话 / 记忆检索工具**（`search_conversations` / `recall_text_messages` 仅语音实时模型可用）；跨会话回忆靠 Bot 的 MEMORY / memory 主题注入 + 手动 @会话引用 / 全局搜索（人找）；「AI 记忆整理」只读 Bot 自己的 SOUL / MEMORY 与最近 Bot 会话摘录（[记忆与上下文详细设计](bot-memory-context-design.md) §4、§5）；二期再评估只读记忆工具通道（`bot_memory_search` / `bot_memory_read`，先做工具通道可行性 spike） |
+
+**Bot 长期记忆 vs 全局记忆卡（边界，两套记忆互不替代）**
+
+| 维度 | 全局 / 工作区记忆卡（现有「记忆卡」） | Bot 长期记忆（Bot 专属） |
+|---|---|---|
+| 归属与范围 | 设置弹窗「记忆卡」（`memories` ui 设置）：全局卡所有会话共享、工作区卡限于该工作区；**Bot 会话 = 普通会话，同样生效** | `bots/<id>/MEMORY.md` + `memory/<topic>.md`，只注入该 Bot 的会话，不影响普通会话 |
+| 注入通道 | 现有 `extraContext`（`activeMemoriesFor` 结果）；**手动发送与 `bot-runner` 自动发送必须一致**——`bot-runner` 补齐与手动相同的记忆卡 `extraContext`（附件 / @ 引用不补） | `UserMessage.subagent_system_reminder`（Bot reminder，两层注入 + 会话指纹，见 §7.3） |
+| 文案区分 | 设置弹窗「记忆卡」行描述：「全局记忆卡（所有会话 / Bot 共享；Bot 专属长期记忆在 Bot 设置里）」（见 §4.8） | Bot 设置 →「长期记忆」区（记忆 / 历史页签 + 记忆主题，见 §4.6） |
 
 **开关边界（`botMode.enabled` 是「呈现 + 触发」门，不是数据开关）**
 
@@ -145,7 +154,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 - **开启**：首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化、Bot 详情头（summary / Chat 切换）等渲染；调度器按计划 / 事件唤醒；Bot 通知 4 类型生效；Bot 会话消息注入 reminder。
 - **关闭**：以上 Bot 入口不渲染；侧栏 Bot 分组隐藏；调度器到点 skip（`skipped` run）、事件不派发、hook 入站返回 202 skip 不重放；通知 feed 过滤 Bot 项；Bot 会话消息不注入 reminder（按普通会话处理）；in-flight 运行跑完不中断；`/api/execution/bots/*` 仍可访问供管理 / 重新开启；历史 / 搜索仍可按普通会话打开 Bot 会话。
 - **暂停（Bot `paused`）**：只暂停自动唤醒（定时 / 一次性 / 事件跳过并记录 `skipped`）；手动消息、语音 `send_task`、自动化页「立即运行」仍可用（`runNow` 忽略 `botMode` / `active` / `paused`）；Bot 模式关闭或暂停时，in-flight 运行跑完不中断。
-- **删除 Bot（级联）**：删除时级联清理该 Bot 的 automations、取消 pending needs、默认删除 `bots/<id>/`（`keepFiles` 可选保留），保留 sessions / runs / events；in-flight 先 `interrupt` 再删。
+- **删除 Bot（级联）**：删除时级联清理该 Bot 的 automations、待办（pending needs）、默认删除 `bots/<id>/`（含 `memory/`、`memory-history.json` 与 `context-state.json`），`keepFiles` 可选保留 SOUL / MEMORY / memory；保留会话与运行历史（sessions / runs / events）；in-flight 先 `interrupt` 再删。
 - **侧栏归属（定案）**：Bot 会话**始终不进「项目与会话」分组**，只在侧栏「Bot」独立分组展示（位于「活跃会话」之后、「项目与会话」之前，Bot 模式开启时）；Bot 模式关闭时侧栏即现有结构，Bot 会话仍可通过历史会话 / 全局搜索打开（按普通会话展示）。分组头部「待办 N」计数可点击进入待办页，且不受 `homeSections.showBots` 影响。详见 [端到端详细设计](bot-mode-e2e-design.md) §1.4。
 
 ## 4. 融合设计逐项
@@ -163,7 +172,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 现有详情元素 | Bot 会话的扩展 |
 |---|---|
 | topbar crumb | 父级 `项目名`（不变）；当前标题 = Chat 标题（Home Chat / 指定 Chat）；Bot 名作为 summary 卡首行（不塞进 crumb，避免窄屏挤出） |
-| summary 概览卡 | 首行：`Bot 头像 + Bot 名 + 状态点`；右侧：`Chat 切换 ▾`（打开浮层：Home Chat + 其他 Chat + 新建 Chat）与 `⋯`（chatMore 面板：切换 Chat / Bot 设置 / 渠道连接 / 暂停 Bot）；**手机端隐藏 Chat 切换按钮**，改由 `⋯` 面板提供「切换 Chat」；meta 行：`工作区 · 模型 · Chat 数`；统计/用量区按需沿用 |
+| summary 概览卡 | 首行：`Bot 头像 + Bot 名 + 状态点`；右侧：`Chat 切换 ▾`（打开浮层：Home Chat + 其他 Chat + 新建 Chat）与 `⋯`（chatMore 面板：切换 Chat / **新建 Home Chat…** / 刷新上下文（可选） / Bot 设置 / 渠道连接 / 暂停 Bot）；**手机端隐藏 Chat 切换按钮**，改由 `⋯` 面板提供「切换 Chat」；meta 行：`工作区 · 模型 · Chat 数`；统计/用量区按需沿用 |
 | timeline 卡片 | 唤醒来源：居中小胶囊「定时 · Issue 巡检 · 今天 09:30」/「事件 · GitHub ci_failed」/「手动 · 你发起了…」；Bot 消息 = 普通助手消息；任务结果 = 普通工具卡（运行摘要 3 项统计复用现有工具卡头部的统计胶囊位） |
 | 待回答 | **现有 `#askDock`**：标题「等待回答 · #75 修复方案」+ meta「待回答」+ 选项列表（复用现有 ask 选项样式）+ 底部提交；提交后 dock 消失、时间线追加 Bot 回复；支持现有最小化为胶囊 |
 | 工具授权 | **现有 `#approvalDock`**：标题「需要授权 · 运行命令：npm test」+ 命令体 + 允许 / 拒绝；允许后 dock 消失、Bot 继续 |
@@ -171,9 +180,17 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | composer | 复用现有输入框与参数胶囊行（模式 / 模型 / 上下文 / 推理 / Fast、上下文圆环）；placeholder「给 <Bot 名> 发消息…」；输入栏麦克风（`voiceButtons.input`）与顶栏波形（`voiceButtons.chat`）沿用现有按钮与开关，**默认都关闭**；`Enter` 发送忽略输入法组合态（`isComposing`）；在 Bot 会话里发起的语音自动绑定该 Bot |
 | 会话列表 | Bot 会话**始终不进「项目与会话」分组**（`renderSessions` 按 `bot-sessions` 映射过滤，不参与项目分组与排序）；只在侧栏「Bot」独立分组展示（Bot 模式开启时；位于「活跃会话」之后、「项目与会话」之前，沿用 `.cx-active` 样式）。Bot 模式关闭时 Bot 分组隐藏、侧栏即现有结构；Bot 会话仍可通过历史会话 / 全局搜索打开（按普通会话展示） |
 
+**⋯（chatMore）面板新增项**
+
+- **新建 Home Chat…**：副说明「忘掉当前对话，保留 SOUL 与记忆」（与 Orca `new-chat` 语义一致）→ 先弹确认弹层 → 确认后调用 `POST /api/execution/bots/:id/chats/reset-home {home:true}`：旧 Home 解除 home 映射并移入历史（旧会话保留、可读，`isOldHome:true`）、新建空 Home（标题 `Home Chat`）、SOUL / MEMORY / memory 主题全部保留、清理该 Bot 会话的 `context-state`（新 Home 首轮全量注入）；完成后切到新 Home 并 toast「已开始新的 Home Chat，旧会话保留在历史」。Bot 设置页亦可放入口（可选）。原型有演示（见 §11）。
+- **刷新上下文（可选）**：`⋯` 菜单或 Bot 设置内的入口，调用 `POST /api/execution/bots/:id/chats/:chatId/context/refresh` 清该会话指纹，强制下次发送全量注入 SOUL / MEMORY / 主题（长会话或引擎自动压缩后兜底）；接口一期支持，原型不演示。
+- **上下文来源浮层扩展（可选，Phase 3 / E2E M3）**：Bot 会话的上下文来源清单（`context-sources`）可追加「Bot 上下文」组（SOUL / MEMORY / 主题摘要 / 最近刷新时间），见 §7.1 / §7.4。
+
 > 关键语义：**Bot 会话的「待回答 / 授权」与普通会话完全同构**（就是现有 `ask_question` / `exec_approval` pending），所以 App 系统通知、页内提醒、AskQuestion 交互、工具授权交互不需要任何新链路——只需要在 pending 上带 `botId`、`botName` 供展示。
 >
-> **暂停语义**：暂停只停自动唤醒（定时 / 一次性 / 事件跳过）；手动消息、语音 `send_task` 与自动化页「立即运行」仍可用（原型内暂停后仍可发消息并获得回复）；状态点显示 `paused`。**删除 Bot**：确认弹层后级联清理（见 §3.1 / §4.6）；原型内同时移除该 Bot 的自动化与待办并回到首页，真实服务保留会话 / 运行历史（按普通会话展示）。
+> **注入不可见**：Bot 的 SOUL / MEMORY / memory 主题经 `UserMessage.subagent_system_reminder` 注入（引擎并入 `action_context`，模型可见并随会话历史保留），**对用户气泡不可见**——用户看到的仍是自己发送的那句话，时间线不展示 reminder 原文。
+>
+> **暂停语义**：暂停只停自动唤醒（定时 / 一次性 / 事件跳过）；手动消息、语音 `send_task` 与自动化页「立即运行」仍可用（原型内暂停后仍可发消息并获得回复）；状态点显示 `paused`。**删除 Bot**：确认弹层后级联清理（见 §3.1 / §4.6）；原型内同时移除该 Bot 的自动化与待办并回到首页，真实服务级联删除 automations、待办与 `bots/<id>/`（含 `memory/`、记忆历史与 `context-state`），保留会话 / 运行历史（按普通会话展示）。
 
 ### 4.3 待办（Needs you）聚合页 — 现有「历史会话整页」模式
 
@@ -200,17 +217,23 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 
 ### 4.6 Bot 设置（整页）+ 渠道连接（设置子页）
 
-- Bot 设置：从 Bot 会话 summary 的 `⋯` / chatMore 面板，或「设置 → Bot 模式 → Bot 设置」入口行进入；整页浮层：身份（名称 / 头像 / 暂停）、SOUL（+ AI 优化）、长期记忆（+ AI 整理）、工作方式（代码工作 / 提问位置）、默认（模型 / 工作区）、危险区（删除确认）。
-  - **SOUL AI 优化**：选方向（更简洁 / 补充禁区 / 语气更沉稳）后自动重新生成预览，也可补充自定义要求再生成；「应用到 SOUL」校验 `genKey`（预览必须对应当前方向/输入，避免旧预览误应用）。
-  - **长期记忆**：AI 整理给出建议记忆（含来源）→ 采纳 / 忽略；手动增删；保存上限见 §7。
+- Bot 设置：从 Bot 会话 summary 的 `⋯` / chatMore 面板，或「设置 → Bot 模式 → Bot 设置」入口行进入；整页浮层：身份（名称 / 头像 / 暂停）、SOUL（+ AI 优化）、**长期记忆（「记忆 | 历史」页签 + AI 整理 + 记忆主题）**、工作方式（代码工作 / 提问位置）、默认（模型 / 工作区）、危险区（删除确认）。
+  - **SOUL**：文本域实时字符计数 `xxx / 4000`（超 4000 禁止保存，服务端同样校验 400）；保存成功反馈（toast「SOUL 已保存」）；**AI 优化**：选方向（更简洁 / 补充禁区 / 语气更沉稳）后自动重新生成预览，也可补充自定义要求再生成；「应用到 SOUL」校验 `genKey`（预览必须对应当前方向/输入，避免旧预览误应用）；点击 AI 优化前给**轻量外发提示**（会读取 SOUL 并发送给模型；轻量说明即可，不弹重确认）。
+  - **长期记忆（「记忆 | 历史」页签）**：页签用 `cx-seg` 切换；数据来自 `GET /api/execution/bots/:id/memory` 与 `.../memory/history`，写入统一走接口（不直接改文件）；完整接口见 §7.2 与 [记忆与上下文详细设计](bot-memory-context-design.md) §7，交互细则见其 §8。
+    - **记忆页 · 统计行**：`N 条 · M 字符 / 6000 注入预算`（`stats.lines / stats.chars` 来自接口；注入窗口 200 行且 6000 字符，文件硬上限 200 事实行且 16000 字符；B 档降级 100 行 / 3000 见 §7.3）。
+    - **记忆页 · 条目卡**：每条显示日期 + 文本 + 来源小字 `from: …`（无来源不显示）；**新条目前插**（newest first，插到第一条列表行之前）；添加时前端按归一化文本（去日期、去来源、空白归一化）去重，重复则提示「已在记忆中」不新增（服务端 409 `memory_duplicate` 兜底）；编辑 / 删除走 `PATCH` / `DELETE .../memory/entries/:entryId`（编辑保留原日期与来源；删除写历史，可撤销）；**手动归档**（`POST .../memory/archive`，移到 `memory/archive.md` 并从 MEMORY 移除；接口一期支持，原型不演示）；超限（409 `memory_full`）提示「记忆已满：请删除、归档，或等待二期自动整理」；外部手改文件被读取检测到时记 `by:{kind:'file'}` 历史（不回填）。
+    - **「AI 整理」**：点击先弹**外发确认弹层**——说明「会读取 SOUL、MEMORY 与最近 Bot 会话摘要（≤5 个 Chat 摘录，总 ≤6000 字符）并发送给模型」，按钮「继续 / 取消」；**取消不发起请求**；确认后调用 `POST /api/execution/bots/ai/memories` v2 `{botId, confirmed:true}` → 生成建议（≤5 条，服务端过滤与现有 MEMORY / SOUL 重复项；每条含来源小字，对应会话如 `会话 · #72 根因分析`，无来源记 `AI 整理`）→ 采纳（写入口 `POST .../memory/entries`，来源记 `AI 整理`，前端再按归一化文本去重）/ 忽略。
+    - **记忆主题（memory/）**：列表只读展示 `memory/*.md`（含 `archive.md`，标注归档）→ 点击打开只读查看弹层；说明文案「主题文件不直接全文注入，按预算附摘要；新建 / 编辑属接口能力（`PUT .../memory/topics/:name`，≤50 文件、单文件 ≤16000 字符），原型从简」；`archive.md` 不注入。
+    - **历史页**：按时间倒序列出变更（Added / Removed 行、来源与时间）；来源分类：**你**（手动）、**AI 整理**、**整理**（二期 tidy-up）、**文件变更**（外部手改）；可撤销条目带「撤销」按钮——撤销成功刷新记忆与历史并 toast「已撤销」（`POST .../memory/history/:entryId/undo`）；不可撤销的条目置灰并写明原因：**已被改动**（`undo_stale`：那些行此后已变化）/ **含密钥**（`undoable:false`，写入时已替换为 `[line left out: it looked like it held a secret]`）；历史保留 90 天 / 1000 条。
+    - **二期（标注「二期·不在原型演示」）**：① **候选记忆**——`memoryAutoCapture` 默认关，会话 / run 结束由后台 AI 提炼候选（`memory-candidates.json`），用户在 Bot 设置或待办确认采纳 / 忽略，不自动写入；② **tidy-up「整理」**——`memoryTidy` 定时（默认夜间 03:00，窗口 03:00–08:00 + 按 botId 抖动 ≤1h）与手动 `POST .../memory/tidy-up`，结果摘要（learned / replaced / filed / moved / merged / skipped / 耗时）、可整体撤销（只回滚 MEMORY.md）、失败 10 次自动关闭并经通知告知；③ **主题新建 / 编辑**。
   - **暂停**：只停自动唤醒，聊天记录保留；手动消息、语音与「立即运行」仍可用。
-  - **删除（级联）**：确认弹层（含级联说明 +「保留 SOUL / MEMORY 文件（keepFiles）」勾选）；级联清理该 Bot 的 automations、取消 pending needs、默认删除 `bots/<id>/`（`keepFiles` 可选保留），保留 sessions / runs / events；in-flight 运行先 `interrupt` 再删；Bot 模式关闭或暂停时 in-flight 运行跑完不中断。原型内同时移除该 Bot 的自动化与待办并回到首页。
+  - **删除（级联）**：确认弹层（含级联说明 +「保留 SOUL / MEMORY / memory 文件（keepFiles）」勾选）；级联清理该 Bot 的 automations、待办（pending needs）、默认删除 `bots/<id>/`（**含 `memory/`、记忆历史 `memory-history.json` 与 `context-state.json`**）；**保留会话与运行历史**（sessions / runs / events）；`keepFiles` 时保留 SOUL / MEMORY / memory（删除其余目录与状态）；in-flight 运行先 `interrupt` 再删；Bot 模式关闭或暂停时 in-flight 运行跑完不中断。原型内同时移除该 Bot 的自动化与待办并回到首页。
 - 渠道连接：整页或设置子页（与「命令与技能」「记忆卡」等现有 modal 同模式）：服务卡（已连接 / 未连接 + 身份说明 + 连接 / 断开）+ Connect 弹层；GitHub 复用本机 `gh` 连接状态检测（`gh api` 封装），其余渠道暂为未连接 / 敬请期待，避免假连接。
 
 ### 4.7 语音入口（完全复用）
 
 - 现有 `voiceButtons` 两个开关（`input` / `chat`，**默认都关闭**；原型对应 `ui.voiceInput` / `ui.voiceChat`）、顶栏功能菜单「语音对话」项、全屏语音面板（波形 / 转写 / 静音 / 设置 / 记录 / 挂断）全部不变。顶栏波形按钮（wave）由「语音对话」开关（`voiceChat`）控制，输入栏麦克风（mic）由「语音输入」开关（`voiceInput`）控制。
-- 唯一扩展：在 Bot 会话里发起的通话，`send_task` 的目标默认绑定该 Bot 的 Home Chat；`search_conversations` / `recall_text_messages` 天然覆盖 Bot 会话。语音面板标题显示「与 <Bot 名> 对话中」、副标「语音任务会发送到 <Bot 名> · Home Chat」；`send_task` 结果动态显示当前 Bot 名；收起回到进入前的场景（原型 `voiceFrom`）；挂断进入通话结束态（查看 Bot 会话 / 再次通话）。语音入口受 Bot 模式门控（`/api/execution/voice/call/start` 可带 `botId` 并 ensure Home Chat，见 §7）。
+- 唯一扩展：在 Bot 会话里发起的通话，`send_task` 的目标默认绑定该 Bot 的 Home Chat；`search_conversations` / `recall_text_messages`（**仅语音实时模型可用**的工具，Cursor agent 无此工具，见 §3.1）天然覆盖 Bot 会话。语音面板标题显示「与 <Bot 名> 对话中」、副标「语音任务会发送到 <Bot 名> · Home Chat」；`send_task` 结果动态显示当前 Bot 名；收起回到进入前的场景（原型 `voiceFrom`）；挂断进入通话结束态（查看 Bot 会话 / 再次通话）。语音入口受 Bot 模式门控（`/api/execution/voice/call/start` 可带 `botId` 并 ensure Home Chat，见 §7）。
 
 ### 4.8 设置弹窗（#displaySettingsModal）
 
@@ -219,6 +242,11 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 首页（`data-group="home"`） | **显示 Bot 区块**（`homeSections.showBots`，默认开） | 与「上次会话 / 活跃会话 / 活跃会话显示数量」同级开关；Bot 模式关闭时置灰禁用 |
 | 功能菜单（`data-group="topMenu"`） | **Bot**（`bot`）、**自动化**（`automation`） | 复用 `displayMenu*` 复选框渲染与 `topMenu` 同步；Bot 模式关闭时两行置灰禁用，功能菜单里也不出现 |
 | **Bot 模式（新组 `data-group="bot"`）** | **Bot 模式**（`botMode.enabled`，**默认关闭**）、默认模型、默认工作区、**「Bot 设置」入口行**（打开 Bot 设置页）、**Bot 通知** 4 开关（`botNotify`：Bot 自动任务完成 / Bot 自动任务失败 / Bot 等待回答 / Bot 等待授权，默认全开） | 总开关：**未开启时页面与现有 chat 模式版本完全一致**（无任何 Bot 入口）；开启后出现首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化与 Bot 会话。开关对全局生效（多端同步）；关闭后隐藏 Bot 入口并回到首页（若正在 Bot 会话内则转为普通会话视图展示），自动化暂停、数据保留，历史 / 搜索可按普通会话找回 Bot 会话。Bot 通知 4 类型与 App 端通知偏好各自独立配置（App 存本地 `notifications.json`；Web 存 `botNotify` ui 设置，多端同步）；**原型仅做配置演示（4 开关只保存偏好，不做真实推送/调度）** |
+
+**「记忆卡」行与 Bot 模式组（本轮定案）**：
+
+- 设置弹层既有「记忆卡」行（`#displayMemories`，位于「输入与智能」组）描述更新为「**全局记忆卡（所有会话 / Bot 共享；Bot 专属长期记忆在 Bot 设置里）**」，与 Bot 设置页「长期记忆」区文案呼应；记忆卡弹层与 `normalizeExecutionUiMemories` 归一化不变。
+- **Bot 模式组无新设置键**：本轮记忆与上下文细化**不新增** `EXECUTION_UI_SETTING_KEYS` 键（顶层仍只有 `botMode`、`botNotify`，见 §6）；`memoryTidy`（定时整理，二期）暂存 Bot 记录（`bots.json` 的 Bot 字段）或设置，落地前再定，不进本轮 ui 设置。与「Bot 通知 4 开关」无交叉，上一轮定案不变。
 
 **模式约定（chat 模式 / Bot 模式）**：现有版本即 **chat 模式**；**Bot 模式是新功能且默认关闭**。「Bot 模式」开关放在设置弹层的「Bot 模式」分组；关闭时不影响任何现有功能（首页、会话、输入卡、功能菜单、通知等行为不变）。设置弹层本身补齐现有全部配置项（外观 / 显示与字号 / 首页 / 功能菜单 / 输入与智能 / 消息与提醒 / 连接），新增配置与现有项同风格。
 
@@ -242,6 +270,8 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 
 **禁止**：新增配色 token、新增圆角体系、左侧彩色强调条、emoji 图标（沿用 `svgIcon` 线性图标）、独立 AppBar/侧栏/TabBar。
 
+**记忆与上下文小件（复用既有组件，不新增体系）**：Bot 设置记忆页签（`cx-seg`）、统计行、条目卡、日期 / `from:` 来源小字、历史列表与撤销按钮、主题只读查看弹层、外发确认弹层（`cx-modal` / `cx-modal-card`）全部复用现有 `cx-*` / `.bx-*` 组件与 `--cx-*` token，**不新增配色 / 圆角体系**；序号 / 日期 / 来源层级用既有 muted 文本；**禁用左侧强调条**（来源、引用、不可撤销原因用内联小字或圆角卡片承载）。
+
 ## 6. 设置、开关与降级
 
 新增 ui settings 键（`control/execution-ui-settings.js` → `EXECUTION_UI_SETTING_KEYS`；持久化在 `execution-ui-settings.json`，兼容既有 localStorage 首屏缓存）：
@@ -254,6 +284,8 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | `topMenu` 增 `'bot'` / `'automation'` | 显示 | 并入现有 `topMenu` 归一化与设置弹窗渲染（Bot 模式关闭时设置项置灰禁用，菜单不出现） |
 | `voiceButtons`（既有） | `{ input: false, chat: false }` | 语音输入 / 语音对话按钮开关，**默认关闭、不改键名**；原型用 `ui.voiceInput` / `ui.voiceChat` 对应（顶栏 wave 由 `voiceChat` 控制、输入栏 mic 由 `voiceInput` 控制） |
 
+> 本轮（2027-01-01 记忆与上下文细化）**不新增 ui 设置键**：记忆条目 / 主题 / 历史存服务端 `bots/<id>/`，不走 ui settings；`memoryTidy`（二期）暂存 Bot 记录或设置，落地前再定；`botNotify` 4 开关不变。
+
 **Bot 通知语义（4 类）**：`bot_done`（Bot 自动任务完成）/ `bot_failed`（Bot 自动任务失败）/ `bot_ask`（Bot 等待回答）/ `bot_approval`（Bot 等待授权）。Web 端 4 开关走 `botNotify`，App 端走 `NotifyPrefs` 4 项；仅在 Bot 模式开启时生效。服务端 `bot-notify` 负责分类与过滤（不做类型开关过滤）：Bot 自动 run 用 `sendUserMessage` 返回的 `turnId` 关联 `bridge.db` run；`timeout` / `cancelled` 由 `runs.jsonl` 终态合成 `botrun:<runId>` 事件；**抑制自动化 run 的通用 `done` / `failed`**（避免与 `bot_done` / `bot_failed` 重复），手动 Bot 会话运行仍走通用 `done` / `failed` + `botName`。
 
 **降级矩阵**：
@@ -262,14 +294,15 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 |---|---|
 | **Bot 模式关闭（默认）** | 不渲染首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化与 Bot 会话入口；**Bot 会话不进项目分组、侧栏即现有结构**（历史会话 / 全局搜索仍可打开，按普通会话展示）；调度器到点 skip（`skipped` run）、事件不派发、hook 入站返回 202 skip 不重放；通知 feed 过滤 Bot 项；Bot 会话消息不注入 reminder（按普通会话处理）；in-flight 运行跑完不中断；`/api/execution/bots/*` 仍可访问（管理 / 重新开启）；数据全部保留，重新开启恢复；其它现有功能零变化 |
 | 旧桥接（无 `/api/execution/bots` / 接口 404） | 同 Bot 模式关闭：不渲染任何 Bot 入口，设置组提示「当前版本不支持」 |
+| 旧桥接（`/memory` 新字段或新接口 404） | Bot 设置按基础形态展示：长期记忆退回「全文编辑 + AI 建议」基础版，**隐藏记忆 / 历史页签、记忆主题列表、外发确认后的新能力、新建 Home Chat、刷新上下文**；`context-sources` 无 `bot` 块时不渲染「Bot 上下文」组；不报错、不阻塞其它设置项 |
 | 无 Bot（0 个） | 首页 Bot 区块显示一行引导卡「用一句话描述，AI 帮你创建一个 Bot →」；侧栏 Bot 分组仅显示「＋ 新建 Bot」 |
 | `homeSections.showBots=false` | 首页不显示 Bot 区块；入口仍在侧栏 / 功能菜单，且侧栏 Bot 分组头部「待办 N」计数仍可点击进入待办页 |
 | Bot 暂停（`paused`） | 只停自动唤醒（到点 skip）；手动消息 / 语音 / 「立即运行」仍可用（`runNow` 忽略 `botMode` / `active` / `paused`）；in-flight 运行跑完不中断 |
-| 删除 Bot | 级联删除 automations、取消 pending needs、默认删除 `bots/<id>/`（`keepFiles` 可选保留）、保留 sessions / runs / events；in-flight 先 `interrupt` 再删 |
+| 删除 Bot | 级联删除 automations、待办（pending needs）、默认删除 `bots/<id>/`（含 `memory/`、`memory-history.json`、`context-state.json`）；`keepFiles` 保留 SOUL / MEMORY / memory；保留会话与运行历史（sessions / runs / events）；in-flight 先 `interrupt` 再删 |
 
 ## 7. 数据与接口兼容
 
-完整实施级契约见 [Bot 模式端到端全流程打通详细设计](bot-mode-e2e-design.md) §4；本节给出前端接入所依赖的最终口径。
+完整实施级契约见 [Bot 模式端到端全流程打通详细设计](bot-mode-e2e-design.md) §4；记忆与上下文的完整契约见 [记忆与上下文详细设计](bot-memory-context-design.md) §7；本节给出前端接入所依赖的最终口径。
 
 ### 7.1 现有接口扩展（只加字段，不破坏旧端）
 
@@ -277,10 +310,11 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 |---|---|
 | `GET /api/execution/overview` | 返回结构保持 `{exists, selected, projects, active}`；Bot 注解挂在 `projects[].sessions[]` 与 `active[]` 的会话项上——命中 `bot-sessions.json` 映射时增可选 `botId` / `chatId` / `botName`。**不在 overview 顶层新增 `bots` 字段**（Bot 摘要由独立接口提供） |
 | sessions / 搜索接口 | `GET /api/execution/sessions`（分页）/ `GET /api/execution/search` 返回的会话对象命中 Bot 映射时同样注入 `botId` / `chatId` / `botName`（与 overview 同一注解器；历史会话整页、全局搜索、@ 会话引用可直接展示 Bot 归属） |
-| `POST /api/execution/message` | 沿用现有字段 `body.conversation` 指定会话；Bot 会话在唯一入口按 `sessionId` 注入 reminder（Bot 模式开启且命中映射时）；**取消消息端点的 Home Chat 懒创建**——前端点开 Bot 前先调用 `POST /api/execution/bots/:id/chats {home:true}` 幂等 ensure-home |
+| `POST /api/execution/message` | 沿用现有字段 `body.conversation` 指定会话；Bot 会话在唯一入口按 `sessionId` 注入 reminder（Bot 模式开启且命中映射时；**两层注入 + 会话指纹**，`sendUserMessage` 成功后回写 `context-state`，见 §7.3）；**取消消息端点的 Home Chat 懒创建**——前端点开 Bot 前先调用 `POST /api/execution/bots/:id/chats {home:true}` 幂等 ensure-home |
 | `GET /api/execution/notifications` | `pending[]` 增可选 `botId`、`botName`；`events[]` 增可选 `botId`、`botName`、`automationName`，`type` 新增 `bot_done` / `bot_failed`（自动化 run 终态；手动 Bot 会话运行仍为 `done` / `failed` + `botId` / `botName`）；`active[]` 增可选 `botId`、`botName`。**不新带头像字段**（头像由前端按 Bot 列表本地渲染）。botMode 关闭时服务端过滤全部 Bot 项；通知类型开关不在服务端过滤（由 Web `botNotify` 与 App `NotifyPrefs` 各自过滤） |
 | 通知事件关联与合成 | Bot 自动 run 用 `sendUserMessage` 返回的 `turnId` 关联 `bridge.db` run（`turnId` 记入 `runs.jsonl`，供 `bot-notify` 分类）；`timeout` / `cancelled` 由 `runs.jsonl` 终态合成 `botrun:<runId>` 事件；**抑制自动化 run 的通用 `done` / `failed`**，避免与 `bot_done` / `bot_failed` 重复 |
 | `GET / PUT /api/execution/settings` | 无新接口，仅新增键（见 §6）：`botMode`、`botNotify`、`homeSections.showBots`、`topMenu` 增 `bot` / `automation` |
+| `GET /api/execution/context-sources` | **（可选，Phase 3 / E2E M3）** 会话属 Bot 时响应追加 `bot` 块：`{kind:'bot', soul:{chars,hash,injected}, memory:{lines,chars,truncated}, topics:[…], refreshedAt}`；前端 `loadContextSources` / `renderContextSources` 追加「Bot 上下文」组 |
 
 ### 7.2 新增接口（全部挂现有 `/api/execution/*` 鉴权）
 
@@ -290,15 +324,34 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/execution/bots` | **Bot 摘要独立列表**：`{ok, available:true, bots:[{id,name,glyph,tone,desc,soulSummary,workspace,modelId,paused,channels,status,activity,pending:{question,approval},createdAt,updatedAt}], pending:{question,approval}}`；`status`: `paused|running|idle` |
-| POST | `/api/execution/bots` | 创建：`{name, soul, glyph?, tone?, workspace, modelId?, parameters?, codeWork?, questions?, channels?}` → `{ok, bot}`（同时写 `bots/<id>/SOUL.md` 与空 `MEMORY.md`） |
+| GET | `/api/execution/bots` | **Bot 摘要独立列表**：`{ok, available:true, bots:[{id,name,glyph,tone,desc,soulSummary,workspace,modelId,paused,channels,status,activity,pending:{question,approval},createdAt,updatedAt}], pending:{question,approval}}`；`status`: `paused\|running\|idle` |
+| POST | `/api/execution/bots` | 创建：`{name, soul, glyph?, tone?, workspace, modelId?, parameters?, codeWork?, questions?, channels?}` → `{ok, bot}`（同时写 `bots/<id>/SOUL.md` 与空 `MEMORY.md`（含固定头行），初始化 `memory/` 目录） |
 | GET | `/api/execution/bots/:id` | 详情：`{ok, bot, soul, memory, chats:[…], automationsCount}` |
 | PATCH | `/api/execution/bots/:id` | 更新：`{name?, soul?, workspace?, modelId?, parameters?, codeWork?, questions?, channels?, paused?, glyph?, tone?}` |
-| DELETE | `/api/execution/bots/:id` | **级联删除**：删除该 Bot 的 automations、取消 / 移除 pending needs、默认删除 `bots/<id>/`（`?keepFiles=1` 或 body `{keepFiles:true}` 保留文件）、清理 `bot-sessions.json` 映射；保留 sessions / runs / events；in-flight 运行先 `interrupt` 再删；Bot 模式关闭 / 暂停时 in-flight 跑完不中断 |
-| GET/PUT | `/api/execution/bots/:id/memory` | 读写 `MEMORY.md` 全文（详见 §7.3 限额） |
+| DELETE | `/api/execution/bots/:id` | **级联删除**：删除该 Bot 的 automations、取消 / 移除待办（pending needs）、默认删除 `bots/<id>/`（**含 `memory/`、`memory-history.json`、`context-state.json`**）、清理 `bot-sessions.json` 映射；`?keepFiles=1` 或 body `{keepFiles:true}` 保留 SOUL / MEMORY / memory；**保留会话与运行历史**（sessions / runs / events）；in-flight 运行先 `interrupt` 再删；Bot 模式关闭 / 暂停时 in-flight 跑完不中断 |
 | GET | `/api/execution/bots/:id/chats` | `{ok, chats:[…], home}` |
 | POST | `/api/execution/bots/:id/chats` | `{title?}` 新建 Chat；**`{home:true}` 幂等 ensure-home**（已存在直接返回现有 Home Chat 的 `sessionId`，不存在则 `createSession` + `setSessionTitle` + 登记）；前端点开 Bot 前先调用，取消消息端点懒创建 |
+| POST | `/api/execution/bots/:id/chats/reset-home` | **新建 Home Chat**：`{home:true}` → `{ok, chat:{chatId,sessionId,title:'Home Chat'}, oldChatId}`；旧 Home 解除 home 映射但保留历史（`isOldHome:true` 可读）、新建会话设为 home（`setSessionTitle('Home Chat')`）、清理该 Bot 会话 `context-state`；SOUL / MEMORY / memory 保留 |
+| POST | `/api/execution/bots/:id/chats/:chatId/context/refresh` | **刷新上下文（可选）**：清该会话指纹 / 强制下次全量注入 → `{ok}`（见 §7.3） |
 | PATCH | `/api/execution/bots/:id/chats/:chatId` | 重命名 Chat（同步 `setSessionTitle`） |
+
+**长期记忆（Bot 专属；完整契约见 [记忆与上下文详细设计](bot-memory-context-design.md) §7）**
+
+| 方法 | 路径 | 用途 / 关键字段 |
+|---|---|---|
+| GET | `/api/execution/bots/:id/memory` | 读取记忆（扩展字段）：`{ok, memory, memoryHash, entries:[{id,date,text,source,line}], stats:{lines,chars,lineLimit:200,charLimit:16000}, topics:[{name,bytes,updatedAt,isArchive?}], inject:{lines,chars,truncated}}`（保留 `memory` 全文兼容） |
+| PUT | `/api/execution/bots/:id/memory` | 全文覆盖（兼容入口）：`{memory, expectedHash?}` → 规范化 + 校验；409 `memory_conflict` / `memory_full`；返回 `{ok, memory, entries, warnings, hash}` |
+| POST | `/api/execution/bots/:id/memory/entries` | 添加条目：`{text, date?, source?, actor?}` → `{ok, entry, memory}`（`- <今天>：<text>` 前插；409 `memory_duplicate` / `memory_full`；写历史 `by:{kind:'manual'}`） |
+| PATCH | `/api/execution/bots/:id/memory/entries/:entryId` | 编辑条目：`{text}` → `{ok, entry, memory}`（保留原日期 / 来源，写历史） |
+| DELETE | `/api/execution/bots/:id/memory/entries/:entryId` | 删除条目 → `{ok, memory}`（写历史 removed，可撤销） |
+| POST | `/api/execution/bots/:id/memory/archive` | 手动归档：`{entryIds:[…]}` 移到 `memory/archive.md` 并从 MEMORY 移除（写历史） |
+| GET | `/api/execution/bots/:id/memory/topics` | 记忆主题列表（`memory/*.md`，含 `archive.md`） |
+| GET / PUT | `/api/execution/bots/:id/memory/topics/:name` | 读取 / 写入主题文件：`{content}` ≤16000；文件名校验 `[a-z0-9][a-z0-9-]*\.md`；≤50 个文件 |
+| GET | `/api/execution/bots/:id/memory/history?limit=&before=` | 记忆历史（保留 90 天 / 1000 条）→ `{ok, entries:[{id,at,by,change:{added,removed},undoable}], undoableCount}` |
+| POST | `/api/execution/bots/:id/memory/history/:entryId/undo` | 撤销某条历史 → `{ok, memory, entryId}`；409 `undo_stale` / `undo_not_possible`（生成反向条目 `by:{kind:'undo', of:<id>}`） |
+| POST | `/api/execution/bots/:id/memory/tidy-up` | **二期**：手动触发 tidy-up 整理（完整设计见 [记忆与上下文详细设计](bot-memory-context-design.md) §6） |
+
+> 错误码：409 `memory_conflict`（`expectedHash` 不一致）/ `memory_full`（超 200 事实行或 16000 字符）/ `memory_duplicate`（归一化文本重复）/ `undo_stale` / `undo_not_possible`；二期另有 `changed` / `undo_superseded`。
 
 **自动化 / 运行 / 事件**
 
@@ -315,15 +368,15 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/api/execution/bots/ai/generate` | 创建 Bot 草稿（名称 / glyph / tone / soul / 工作方式 / 建议渠道 / 建议自动化 / 示例第一条消息） |
-| POST | `/api/execution/bots/ai/rewrite-soul` | 改写 SOUL（方向 / 自定义要求 → 新 SOUL 全文） |
-| POST | `/api/execution/bots/ai/memories` | 记忆建议（≤5 条，含来源；服务端读 SOUL 与近期 Bot 会话摘要） |
+| POST | `/api/execution/bots/ai/rewrite-soul` | 改写 SOUL（方向 / 自定义要求 → 新 SOUL 全文；读取 SOUL，前端先展示轻量外发提示） |
+| POST | `/api/execution/bots/ai/memories` | **v2 记忆建议**：`{botId, confirmed:true, chatLimit?}` → `{ok, suggestions:[{text, date?, reason?, source:{chatId,title,at}\|null}]}`，≤5 条；输入 = SOUL（≤4000）+ MEMORY 注入窗口（≤6000）+ **现算**最近 ≤5 个 Bot Chat 转录摘录（单 chat ≤1500、总 ≤6000）；服务端过滤与现有 MEMORY / SOUL 重复项；未 `confirmed:true` 返回 409 `confirm_required` |
 | POST | `/api/execution/bots/ai/automation` | 一句话解析自动化（触发 / 提示词 / 运行位置 / `notes` 依据；无 `resultTo`） |
 | POST | `/api/execution/bots/ai/polish-prompt` | 润色自动化提示词（补边界与输出格式） |
 
 - 实现：`lib/ai-assist.js` 的 `createAiAssist` 目前没有导出通用 `complete`，本次新增 5 个**具名方法**（`generateBot` / `rewriteSoul` / `suggestMemories` / `generateAutomation` / `polishPrompt`，内部复用私有 `complete`）；沿用 ai-assist 的 Magpie 网关与连接校验。
-- 错误码：`400`（参数非法）/ `499`（客户端已断开，沿用 `abortError`）/ `504`（模型超时）；其余沿用 ai-assist 既有 `502` / `503` 错误码；失败时前端提示「AI 生成失败，可手动填写」并保留手动模板 / 表单路径。
+- 错误码：`400`（参数非法）/ `409`（`confirm_required`、`empty_input` 等，详见 [记忆与上下文详细设计](bot-memory-context-design.md) §7.4）/ `499`（客户端已断开，沿用 `abortError`）/ `504`（模型超时）；其余沿用 ai-assist 既有 `502` / `503` 错误码；失败时前端提示「AI 生成失败，可手动填写」并保留手动模板 / 表单路径。
 - 接入现有 `enforceWorkspaceRate(res, 'ai')` 限流。
-- 字段校验：automation `name ≤ 60`、`prompt ≤ 2000`；SOUL ≤ 4000 字；MEMORY 保存 ≤ 16000 字，reminder 注入提示 30 条 / 2000 字；Bot `workspace` 校验 `isAbsolute + realpathSync + statSync().isDirectory()`；`questions` / `codeWork` 仅为偏好提示（写入 reminder，不改变工具权限）；记忆建议读取 SOUL 与近期 Bot 会话摘要（≤6000 字符），界面须提示「会读取 SOUL 与近期会话摘要并发送给模型」。
+- 字段校验：automation `name ≤ 60`、`prompt ≤ 2000`；SOUL ≤ 4000 字；MEMORY 文件硬上限 **200 事实行且 16000 字符**（reminder 注入窗口 ≤200 行且 ≤6000 字符；B 档 ≤100 行 / 3000；总长 16000 / 降级 8000，见 §7.3）；Bot `workspace` 校验 `isAbsolute + realpathSync + statSync().isDirectory()`；`questions` / `codeWork` 仅为偏好提示（写入 reminder，不改变工具权限）；记忆建议 v2 输入 = SOUL（≤4000）+ MEMORY 注入窗口（≤6000）+ **现算**最近 ≤5 个 Bot Chat 转录摘录（单 chat ≤1500、总 ≤6000，复用 `sessionTranscriptFor` / `clipSummaryTranscript`，不依赖持久化会话摘要），界面先弹**外发确认弹层**（会读取 SOUL、MEMORY 与最近 Bot 会话摘要并发送给模型；`confirmed:true` 才调用，未确认 409 `confirm_required`）；`rewrite-soul` 展示轻量外发提示；`ai/generate` 仅发送用户输入，无需确认。
 
 **Hooks（事件入站 + 管理）与渠道**
 
@@ -337,7 +390,22 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 ### 7.3 会话映射与 Reminder 契约
 
 - **会话映射**：`bot-sessions.json` 登记 `sessionId ↔ botId / chatId / chatTitle / kind`，**不改 `bridge.db` schema**；删除 Bot 时清理 `bot-sessions.json` 中该 Bot 的映射条目（含 `home[botId]`），保留的会话按普通历史展示（`overview` 等不再附 `botId`）。
-- **Reminder（引擎层契约）**：`subagent_system_reminder` 实为 `optional string`（单值）；桥接写 `userMessage.subagentSystemReminder = botContext`（多段用 `\n\n` 拼接）；仅 `UserMessageAction` 消费并并入 `action_context`；**不写 repeated、不写子代理继承**。reminder 内容上限：SOUL 4000 字、记忆 30 条 / 2000 字、总长按端到端设计裁剪。
+- **Reminder 与注入规范 v2（引擎层契约）**：`subagent_system_reminder` 实为 `optional string`（单值）；桥接写 `userMessage.subagentSystemReminder = botContext`（多段 `\n\n` 拼接）；仅 `UserMessageAction` 消费并并入 `action_context`（**模型可见、随会话历史保留；用户气泡不可见**）；**不写 repeated、不写子代理继承**；引擎协议不变（引擎侧仅更新 `docs/BOT-MODE.md`）。**两层注入 + 会话指纹**：首次 / SOUL·MEMORY·主题变化 / 兜底刷新（距上次全量 ≥24h、本会话已注入 ≥50 轮、用户手动刷新）注入全文；其余轮次只注入变化段（SOUL 更新全文；MEMORY 小变化给 `Added:` / `Removed:`，大变化给全文；主题摘要）；每会话指纹存 `bots/<id>/context-state.json`（`soulHash / memoryHash / topics / lastFullAt / turns`），`sendUserMessage` 成功后回写、失败不回写；`/api/execution/message`、队列发送、`bot-runner`、语音 `sendTask` 统一走同一注入包装。**预算 A 档（默认）**：总长 ≤16000 字符（SOUL ≤4000、MEMORY 注入窗口 ≤200 行且 ≤6000 字符、主题摘要 ≤3000（单文件 ≤1200）、prompt / event / Home 摘要各 ≤2000）；**B 档（降级）**（`contextWindowTokens` < 100000 或 A 档裁剪后仍超限）：总长 ≤8000、MEMORY ≤100 行且 ≤3000、主题仅索引 ≤500、Home 摘要 ≤1000；裁剪顺序 `untrusted_event → prompt → 主题降索引 → MEMORY 截行 → Home 摘要`（SOUL 不截，B 档仍超限再截到 2000）。注入点门控：Bot 模式关闭不注入、不读写 context-state（保留原指纹）。块顺序、措辞、动态围栏与 `runIn=new` Home 摘要等完整规范见 [记忆与上下文详细设计](bot-memory-context-design.md) §3。
+- **context-state 清理**：`context-state.json` 只用于注入差异与兜底刷新，不纳入 overview etag；会话删除 / 清理、Bot 删除、新建 Home Chat 时清理对应会话指纹。
+
+### 7.4 前端数据流（调用点）
+
+| 交互 | 前端位置 | 调用 | 说明 |
+|---|---|---|---|
+| Bot 设置整页（记忆 / 历史页签） | `control/execution-ui.js`（Bot 设置整页浮层，沿用 `trackOverlayOpen` 返回栈）；节点可由 JS 渲染，静态壳在 `control/execution.html` | 打开时 `GET /bots/:id/memory` + `GET /bots/:id/memory/history`；添加 / 编辑 / 删除条目 → `POST / PATCH / DELETE .../memory/entries`（用返回的 `memory` 重渲染条目与统计）；全文兜底编辑 → `PUT .../memory`（可带 `expectedHash`） | 记忆条目存 `bots/<id>/MEMORY.md`，**不走** ui settings；`control/execution-ui-settings.js` 的 `normalizeExecutionUiMemories` 与 `memories` 键**不改**（那是全局记忆卡）；`EXECUTION_UI_SETTING_KEYS` 不新增键 |
+| AI 整理 | 同上（记忆页签「AI 整理」按钮） | 先弹外发确认弹层（`cx-modal`）；确认后 `POST /api/execution/bots/ai/memories {botId, confirmed:true}`；采纳 → `POST .../memory/entries`（`source:'AI 整理'`） | 取消**不发起请求**；采纳前按归一化文本与服务端当前条目去重；忽略仅前端移除建议 |
+| 记忆主题 | 同上（记忆页签底部「记忆主题（memory/）」） | `GET .../memory/topics`；点开 `GET .../memory/topics/:name` 只读查看弹层 | 新建 / 编辑一期仅接口（`PUT .../memory/topics/:name`），原型从简 |
+| 历史 / 撤销 | 同上（历史页签） | `GET .../memory/history`；点「撤销」→ `POST .../memory/history/:entryId/undo`，成功后重拉 `GET .../memory` 与 history 并 toast「已撤销」 | 409 `undo_stale` / `undo_not_possible` → 置灰并展示原因文案（已被改动 / 含密钥） |
+| 新建 Home Chat | `control/execution-ui.js` 会话 `⋯`（chatMore 面板） | 确认弹层 → `POST /api/execution/bots/:id/chats/reset-home {home:true}` → 重新拉 chats / overview 并切到新 Home | 旧 Home 保留在历史；SOUL / MEMORY / memory 不变；toast 提示 |
+| 刷新上下文（可选） | `⋯` 菜单 / Bot 设置 | `POST /api/execution/bots/:id/chats/:chatId/context/refresh` | 成功 toast；原型不演示 |
+| SOUL 字符计数 / 外发提示 | Bot 设置 SOUL 区 | 本地实时计数 `xxx / 4000`；调用 `ai/rewrite-soul` 前轻量外发提示 | 与 AI 整理的重确认弹层区分 |
+| 上下文来源（可选） | `control/execution-ui.js` `loadContextSources` / `renderContextSources` | `GET /api/execution/context-sources` | 响应含 `bot` 块时追加「Bot 上下文」组；无则维持现状 |
+| 设置弹层记忆卡行 | `control/execution.html`（`#displayMemories` 行描述） | — | 仅文案更新（见 §4.8）；记忆卡弹层 `#memoryCards*` 不变 |
 
 **向后兼容**：所有新字段可缺省；前端一律「有则显示、无则退回现有形态」；Bot 会话的 `botId` 仅在 Bot 模式开启且映射命中时参与 Bot 头部渲染。
 
@@ -345,7 +413,8 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 
 - 沿用现有移动端形态：侧栏抽屉（☰ 打开，**满屏 100% 宽**，头部含设备列表 / 设置 / ✘ 关闭）、整页浮层带返回（复用 `trackOverlayOpen` 返回栈）、底部 sheet / 居中 dialog。
 - 首页 Bot 区块：单列 `cx-home-card`（与上次/活跃会话同宽同卡）；待办摘要条置区块首。
-- Bot 会话：summary 卡首行自适应——**手机端隐藏 Chat 切换按钮**，改由 `⋯`（chatMore 面板）提供「切换 Chat」/ Bot 设置 / 渠道连接 / 暂停 Bot；dock 与 composer 沿用现有底部布局（不再出现自定义底部 Tab）。
+- Bot 会话：summary 卡首行自适应——**手机端隐藏 Chat 切换按钮**，改由 `⋯`（chatMore 面板）提供「切换 Chat」/ 新建 Home Chat… / Bot 设置 / 渠道连接 / 暂停 Bot；dock 与 composer 沿用现有底部布局（不再出现自定义底部 Tab）。
+- Bot 设置 · 长期记忆：全宽单列；「记忆 | 历史」页签（`cx-seg`）全宽可点、长条可横向滚动；条目卡全宽、正文自然换行，来源 `from:` 小字过长时单行截断（`…` + `title` 全量）；历史列表的 Added / Removed 长文本单行截断、点击展开或查看；**外发确认弹层 / 主题查看弹层 / 新建 Home Chat 确认弹层**在手机端用**底部 sheet**（全宽、上圆角、内容超高时内部滚动、按钮固定底部），桌面端居中 `cx-modal`；SOUL 字符计数 `xxx / 4000` 放在文本域下方右对齐的小字行，**不与标题同行、不挤压标题**。
 - 所有新增触控目标 ≥ 现有移动端标准（36–42px）。
 
 ## 9. 分期实施与验收
@@ -353,9 +422,12 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 期 | 范围 | 验收 |
 |---|---|---|
 | **Phase 0** | 首页 Bot 区块（含 0 Bot 引导卡）+ 侧栏 Bot 分组（待办计数可点击）+ 功能菜单 Bot 项 + Bot 会话（summary 卡 + Chat 切换 / chatMore + 复用 askDock/approvalDock）+ 设置弹窗「首页 / 功能菜单」新增开关 + 「Bot 模式」组（总开关 · 默认模型/工作区 · 「Bot 设置」入口行 · Bot 通知 4 开关） | 无 Bot 数据时与现页面像素级一致；有 Bot 时：首页区块 → Bot 会话 → 用现有 askDock 回答 → 通知与列表状态一致；关闭 Bot 模式入口隐藏并恢复现状（数据保留，历史 / 搜索可按普通会话找回） |
-| **Phase 1** | 待办整页（入口：首页待办卡 + 侧栏 Bot 分组待办计数）+ 自动化整页（功能菜单）+ 自动化 5 步向导（无 `resultTo`；默认 `plan` + `allowWrite`）+ 通知 `botId / botName / automationName` 与 `bot_done / bot_failed` 类型 + `botrun:<runId>` 合成事件 + 抑制自动化 run 通用 `done/failed` | 自动化规则列表 / 开关 / 立即运行（忽略 `botMode` / `active` / `paused`）；运行完成后首页最近活动与通知联动 |
-| **Phase 2** | 创建 Bot AI 向导（整页，第 4 步前落库 `createdBot`）+ 渠道连接页（「去渠道连接」分支）+ **App 端需要改动**：`notify_prefs.go` 4 键（`BotDone/BotFailed/BotAsk/BotApproval`，默认 true）+ `saveLocked` 写回补 4 键、`notify.go` 4 类 kind 映射 / 文案 / `botrun:<runId>` 合成事件过滤与自动化通用 done/failed 抑制、`list.go` 通知分组下 4 开关插入位置（与 E2E 里程碑 M5 一致）；其余页面 WebView 复用 | AI 生成 → 创建 → 一键建自动化 / 去渠道连接 / 预填第一条消息；App 收到 4 类 Bot 通知，4 开关按类型生效 |
-| **Phase 3** | Bot 设置整页（SOUL AI 优化 / 记忆 AI 整理 / 工作方式 / 删除级联）+ 语音绑定 Bot（`/api/execution/voice/call/start` 带 `botId` 并 ensure home、受 `botMode` 门控）+ hooks 管理 API + 多 Bot | 语音在 Bot 会话发起后 `send_task` 落到该 Bot Home Chat；暂停 / 删除 / 级联行为与降级矩阵一致 |
+| **Phase 1** | 待办整页（入口：首页待办卡 + 侧栏 Bot 分组待办计数）+ 自动化整页（功能菜单）+ 自动化 5 步向导（无 `resultTo`；默认 `plan` + `allowWrite`）+ 通知 `botId / botName / automationName` 与 `bot_done / bot_failed` 类型 + `botrun:<runId>` 合成事件 + 抑制自动化 run 通用 `done/failed` + **桥接记忆与上下文 v2**：`control/bot-memory.js`（MEMORY 解析 / 规范化 / 去重 / 围栏 / 密钥扫描 / 历史 / 归档）、`control/bot-context.js`（`context-state` 指纹、两层注入、主题摘要、Home 摘要、刷新）、`bot-store` 改造、记忆接口（§7.2 长期记忆全表）、`chats/reset-home`、`context/refresh`、`ai/memories` v2、`bot-runner` 补齐记忆卡 `extraContext`、`context-sources` Bot 块（可选）、单测 | 自动化规则列表 / 开关 / 立即运行（忽略 `botMode` / `active` / `paused`）；运行完成后首页最近活动与通知联动；记忆注入符合首次全量 / 变化增量 / 24h·50 轮兜底刷新与预算裁剪，`sendUserMessage` 成功才回写指纹；历史 / 撤销 / 归档 / 新建 Home Chat 接口行为正确 |
+| **Phase 2** | 创建 Bot AI 向导（整页，第 4 步前落库 `createdBot`；创建时初始化新版 `MEMORY.md` 固定头行与空 `memory/` 目录）+ 渠道连接页（「去渠道连接」分支）+ **App 端需要改动**：`notify_prefs.go` 4 键（`BotDone/BotFailed/BotAsk/BotApproval`，默认 true）+ `saveLocked` 写回补 4 键、`notify.go` 4 类 kind 映射 / 文案 / `botrun:<runId>` 合成事件过滤与自动化通用 done/failed 抑制、`list.go` 通知分组下 4 开关插入位置（与 E2E 里程碑 M5 一致）；其余页面 WebView 复用 | AI 生成 → 创建 → 一键建自动化 / 去渠道连接 / 预填第一条消息；App 收到 4 类 Bot 通知，4 开关按类型生效 |
+| **Phase 3** | Bot 设置整页（SOUL AI 优化 + 字符计数 `xxx / 4000` + 轻量外发提示 / **长期记忆「记忆 \| 历史」页签**：统计行、条目卡日期 + `from:` 来源、前插与去重、删除写历史、AI 整理外发确认弹层、记忆主题只读查看、历史与撤销 / 工作方式 / 默认 / 删除级联含 `keepFiles` 文案）+ 会话 `⋯`「新建 Home Chat…」与「刷新上下文」（可选）+ 记忆卡行文案更新 + 语音绑定 Bot（`/api/execution/voice/call/start` 带 `botId` 并 ensure home、受 `botMode` 门控）+ hooks 管理 API + 多 Bot | 语音在 Bot 会话发起后 `send_task` 落到该 Bot Home Chat；暂停 / 删除 / 级联行为与降级矩阵一致；记忆 / 历史页签、外发确认、撤销、新建 Home Chat 与旧桥接 404 降级（隐藏新能力、保留基础列表 / 编辑）可用 |
+| **二期（暂缓）** | 候选记忆（`memoryAutoCapture` 默认关、`memory-candidates.json`、Bot 设置 / 待办确认采纳或忽略）+ tidy-up 记忆整理（定时夜间窗口 + 手动 `POST .../memory/tidy-up`、ops 校验、归档 / 主题移入、结果摘要、整体撤销、失败 10 次自动关闭与通知）+ 记忆主题新建 / 编辑 + 只读记忆工具通道 spike（`bot_memory_search` / `bot_memory_read`） | 不阻塞一期；候选与整理均不自动写入 MEMORY（采纳才写）；`memoryTidy` 默认关；工具通道 spike 结论回写设计文档 |
+
+> 说明：本轮记忆与上下文细化在**引擎侧仅更新 `docs/BOT-MODE.md`**（reminder 由桥接裁剪，协议不变；M0 `break_messages.rs:76` 修复项不变），**App 无改动**；Phase 2 的 App 改动仅指 Bot 通知（`NotifyPrefs` 4 键），与本轮无关。
 
 **兼容性验收清单**（每期必须通过）：
 1. 旧桥接 / 无 Bot / 总开关关闭：首页、侧栏、功能菜单、设置弹窗与现版本对照无差异；
@@ -371,7 +443,14 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 - **整页浮层栈**：Bot 整页需接入现有 overlay 栈与系统返回手势，防止与现有历史会话/工作区返回逻辑冲突。
 - **设置键数量**：新增顶层键控制在 2 个（`botMode` + `botNotify`）；其余并入既有结构（`homeSections.showBots`、`topMenu` 增 `bot` / `automation`），避免设置同步体积与迁移成本膨胀。
 - **原型与实现的边界**：静态原型仅做交互与配置演示——Bot 通知 4 开关只保存偏好、不做真实推送；自动化开关 / 立即运行 / 调度为本地模拟，不触发真实调度；真实接口、限流、hooks 验签与删除级联以 §7 与端到端详细设计为准。
-- **hooks 密钥与删除级联**：`hooks.json` 只存 source secret / enabled 且不回传前端；删除 Bot 的级联（automations / pending needs / `bots/<id>/`）不可逆，前端删除确认弹层需明确提示保留会话与运行历史。
+- **hooks 密钥与删除级联**：`hooks.json` 只存 source secret / enabled 且不回传前端；删除 Bot 的级联（automations / pending needs / `bots/<id>/` 含 `memory/`、记忆历史、`context-state`）不可逆，前端删除确认弹层需明确提示保留会话与运行历史。
+- **REMINDER 预算与主题降级**：A 档总长 ≤16000、B 档（小窗口模型或 A 档裁剪后仍超限）≤8000；`memory/` 主题一期只在预算内注入摘要（单文件 ≤1200、总 ≤3000），预算不足降为索引（B 档 ≤500）甚至不注入——模型读不到主题全文时可能缺失细节，界面说明需引导把关键事实放 MEMORY / SOUL；SOUL 不截，B 档仍超限时截到 2000 并注明。
+- **外发确认不取消导致误发**：AI 整理与 SOUL 优化都会读取 Bot 内容发往模型；`ai/memories` 必须 `confirmed:true` 才调用（未确认 409 `confirm_required`），前端在确认弹层点「取消」时**不得发起请求**；`rewrite-soul` 轻量外发提示不可省略；`ai/generate` 只发用户输入无需确认。
+- **并发 409 冲突**：多端 / 手动编辑与 AI 采纳并发时，`PUT .../memory` 带 `expectedHash`，不一致返回 409 `memory_conflict`（一期不做自动合并），前端提示刷新后重试；撤销时目标行已变化返回 409 `undo_stale`；条目增删改、归档、采纳统一由服务端顺序写入并记历史。
+- **历史含密钥不可撤销**：疑似密钥行写入时替换为 `[line left out: it looked like it held a secret]` 且该条 `undoable:false`，历史页置灰并说明「含密钥，不可撤销」，密钥明文不落历史。
+- **主题 / 状态文件一期无工具可读**：Bot 会话 cwd 为 workspace 且无工具通道，模型**无法**直接读 `bots/<id>/` 下的 `memory/<topic>.md`、`reference/`、`state/`；一期要点须放 SOUL / 自动化 prompt / MEMORY 或依赖主题摘要注入，真正按需读取等二期只读记忆工具通道 spike。
+- **`runIn=new` 摘要成本**：新建 Chat 首轮带的 Home 最近摘要用转录截断生成（≤2000 字符，B 档 ≤1000），**不调用 AI 总结**；超限直接截断并标注，避免额外模型调用与费用。
+- **旧版桥接降级**：新接口（`/memory/entries`、`/memory/history`、`/memory/topics`、`reset-home`、`context/refresh`）404 时，Bot 设置回退基础形态（长期记忆全文编辑 + AI 建议），隐藏记忆 / 历史页签、主题列表、外发确认后的新能力、新建 Home Chat 与刷新上下文；不报错、不阻塞其他功能。
 
 ## 11. 原型场景对照
 
@@ -382,12 +461,14 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 预览工具条场景 | 原型中的形态 | 对应落地 |
 |---|---|---|
 | Bot 首页 | 现有 `homeView`（hero + 上次/活跃会话）+ **Bot 区块**（待办摘要条 + Bot 卡片；0 Bot 时显示引导卡）；侧栏含活跃会话、**Bot 分组**（头部「待办 N」可点击，`homeSections.showBots=false` 时仍可从侧栏计数进入待办）、项目与会话；顶栏含功能菜单 | 4.1 |
-| Bot 会话 | 现有 `detail` 形态：summary 卡（Bot 名/状态/Chat 切换/⋯；手机端隐藏 Chat 切换按钮，`⋯` 面板提供「切换 Chat」）+ timeline + **底部 askDock / approvalDock** + composer（参数胶囊 + 麦克风；语音按钮默认关闭；`Enter` 发送忽略输入法组合态） | 4.2 |
+| Bot 会话 | 现有 `detail` 形态：summary 卡（Bot 名/状态/Chat 切换/⋯；手机端隐藏 Chat 切换按钮，`⋯` 面板提供「切换 Chat」与「新建 Home Chat…」）+ timeline + **底部 askDock / approvalDock** + composer（参数胶囊 + 麦克风；语音按钮默认关闭；`Enter` 发送忽略输入法组合态） | 4.2 |
 | 待办 | 整页浮层（返回 + 分段筛选 + 卡片；已处理项可「查看会话」） | 4.3 |
 | 自动化 | 整页浮层（只读提示条 + 规则卡 + 最近运行）；「立即运行」忽略暂停 / 模式限制（演示）；关闭再开启 `active` 重算下次运行 | 4.4 |
 | 新建自动化 | 整页 5 步向导（AI 协助；无 `resultTo`）；列表 `⋯ 编辑` 回填向导 | 4.4 |
 | 创建 Bot | 整页 4 步向导（AI 协助 + AI 下一步；第 4 步前已落库 `createdBot`；「去渠道连接」已连接直达渠道页并提示，未连接弹连接弹窗） | 4.5 |
 | 渠道连接 | 整页（服务卡 + Connect 弹层；GitHub 已连接时直达并提示「GitHub 已连接，可继续连接其它渠道」） | 4.6 |
-| Bot 设置 | 整页（身份 / SOUL / 记忆 / 工作方式 / 默认 / 危险区；SOUL AI 优化选方向自动重生成、apply 校验 `genKey`；记忆建议；删除 Bot 级联） | 4.6 |
+| Bot 设置 | 整页（身份 / SOUL（字符计数 `xxx / 4000`、AI 优化选方向自动重生成、apply 校验 `genKey`）/ 长期记忆（「记忆 \| 历史」页签：统计行、条目卡日期 + 文本 + 来源小字、新条目前插、重复添加提示「已在记忆中」、删除写历史、AI 整理**外发确认弹层**、采纳 / 忽略、记忆主题只读查看弹层；历史页来源与撤销）/ 工作方式 / 默认 / 危险区（删除 Bot 级联 + `keepFiles`）） | 4.6 |
 | 语音入口 | 现有语音面板 + 「与 <Bot> 对话中 · 发送到 Home Chat」；顶栏 wave 由 `voiceChat`、输入栏 mic 由 `voiceInput` 控制（默认都关）；`send_task` 结果动态显示当前 Bot 名；收起回到进入前场景 | 4.7 |
-| 功能菜单 ⋯ / 设置弹窗 | 原型内可点：功能菜单（Bot / 自动化 / 设置…）；设置弹窗（首页 · 功能菜单 · Bot 模式组开关——界面类开关实时生效，Bot 通知 4 开关仅保存配置做配置演示；Bot 模式关闭时「显示 Bot 区块 / 功能菜单 Bot / 自动化」置灰禁用；可关闭 Bot 模式验证降级） | 4.1 / 4.8 / 6 |
+| 功能菜单 ⋯ / 设置弹窗 | 原型内可点：功能菜单（Bot / 自动化 / 设置…）；设置弹窗（首页 · 功能菜单 · Bot 模式组开关——界面类开关实时生效，Bot 通知 4 开关仅保存配置做配置演示；Bot 模式关闭时「显示 Bot 区块 / 功能菜单 Bot / 自动化」置灰禁用；可关闭 Bot 模式验证降级；「记忆卡」行描述更新为全局记忆卡说明） | 4.1 / 4.8 / 6 |
+
+**原型演示范围（记忆与上下文细化）**：演示 Bot 设置「记忆 | 历史」页签、条目日期与 `from:` 来源、新条目前插与重复添加提示、AI 整理**外发确认弹层**与建议采纳 / 忽略、记忆主题只读查看弹层、历史来源与撤销、SOUL 字符计数、chatMore「新建 Home Chat…」确认弹层；**不演示**：tidy-up 完整整理与结果摘要（二期）、候选记忆确认（二期）、记忆主题新建 / 编辑（仅只读查看）、手动归档按钮、上下文来源浮层 `bot` 块扩展、`runIn=new` 摘要、刷新上下文（接口可选）、旧桥接 404 降级（按 §6 降级矩阵实现）。

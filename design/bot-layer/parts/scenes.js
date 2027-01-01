@@ -332,11 +332,14 @@
     if (bot.id === 'duty' && chat.id === 'home') {
       var q = BX.findNeed('q75');
       var a = BX.findNeed('a-test');
-      if ((q && !q.answered) || (a && !a.decision)) return ''; // 待办在底部 dock 中呈现
-      if (q && q.answered && (q.answered.key === 'C' || q.answered.key === 'D')) {
+      var qHere = q && (q.chatId || 'home') === chat.id;
+      var aHere = a && (a.chatId || 'home') === chat.id;
+      if (!qHere && !aHere) return ''; // 旧 Home Chat 归档后，待办随旧会话移走；新 Home Chat 不显示旧进度
+      if ((qHere && !q.answered) || (aHere && !a.decision)) return ''; // 待办在底部 dock 中呈现
+      if (qHere && q.answered && (q.answered.key === 'C' || q.answered.key === 'D')) {
         return '<div class="bx-running">' + icon('check', 14) + '已记录你的决定，本轮结束</div>';
       }
-      if (a && a.decision === 'deny') return '<div class="bx-running">' + icon('check', 14) + '已记录：不执行 npm test，本轮结束</div>';
+      if (aHere && a.decision === 'deny') return '<div class="bx-running">' + icon('check', 14) + '已记录：不执行 npm test，本轮结束</div>';
       return '<div class="bx-running"><span class="bx-spin"></span>正在执行修复 · 正在改 stream 导出（2 个工具调用）</div>';
     }
     return '';
@@ -921,28 +924,126 @@
   }
 
   /* ===================== ⑧ Bot 设置 ===================== */
+  function memHistByLabel(h) {
+    var by = h.by || {};
+    if (by.kind === 'tidy-up') return '整理（二期示例）';
+    if (by.kind === 'ai') return 'AI 整理 · ' + (by.action || '采纳');
+    if (by.kind === 'file') return '外部文件修改';
+    if (by.kind === 'undo') return '撤销 · 回退';
+    var a = (h.added || []).length;
+    var r = (h.removed || []).length;
+    if (a && !r) return '你 · 手动添加';
+    if (r && !a) return '你 · 手动删除';
+    return '你 · 手动修改';
+  }
+  function memHistChangesHtml(h) {
+    var out = '';
+    (h.added || []).forEach(function (e) {
+      out += '<div class="bx-hist-line" data-kind="added"><span class="bx-hist-tag">Added:</span><span class="bx-hist-text">' + esc(e.text || '') + '</span></div>';
+    });
+    (h.removed || []).forEach(function (e) {
+      out += '<div class="bx-hist-line" data-kind="removed"><span class="bx-hist-tag">Removed:</span><span class="bx-hist-text">' + esc(e.text || '') + '</span></div>';
+    });
+    return out;
+  }
+  function renderMemoryHistory(bot) {
+    var list = bot.memoryHistory || [];
+    if (!list.length) {
+      return '<div class="bx-field-hint">还没有记忆变更记录。添加、删除或采纳 AI 建议后，会记录在这里并可撤销。</div>';
+    }
+    return '<div class="bx-hist-list">' + list.map(function (h) {
+      var undoBtn = (h.undoable && !h.undone)
+        ? '<button class="bx-btn sm" data-act="undoMemory" data-data-id="' + esc(h.id) + '">撤销</button>'
+        : '';
+      var note = '';
+      if (h.undone) note = '<div class="bx-hist-note" data-kind="undone">已撤销</div>';
+      else if (h.note) note = '<div class="bx-hist-note">' + esc(h.note) + '</div>';
+      else if (!h.undoable) note = '<div class="bx-hist-note">不可撤销</div>';
+      return '<div class="bx-hist-item" data-hist-id="' + esc(h.id) + '">' +
+        '<div class="bx-hist-head">' +
+        '<span class="bx-hist-by">' + esc(memHistByLabel(h)) + '</span>' +
+        '<span class="bx-hist-at">' + esc(h.at || '') + '</span>' +
+        undoBtn +
+        '</div>' +
+        memHistChangesHtml(h) + note +
+        '</div>';
+    }).join('') + '</div>';
+  }
+  function renderMemoryEntries(bot) {
+    var list = bot.memories || [];
+    if (!list.length) {
+      return '<div class="bx-field-hint">还没有记忆。对话里沉淀的结论可以记在这里。</div>';
+    }
+    return '<div class="bx-mem-list">' + list.map(function (m, i) {
+      return '<div class="bx-mem-item">' +
+        '<div class="bx-mem-item-main">' +
+        '<div class="bx-mem-meta"><span class="bx-mem-date">' + esc(m.date || '') + '</span>' +
+        '<span class="bx-mem-src">from: ' + esc(m.source || '手动添加') + '</span></div>' +
+        '<div class="bx-mem-text">' + esc(m.text || '') + '</div>' +
+        '</div>' +
+        '<button class="bx-icon-btn bx-mem-del" data-act="removeMemory" data-index="' + i + '" aria-label="删除记忆" title="删除记忆">' + icon('x', 15) + '</button>' +
+        '</div>';
+    }).join('') + '</div>';
+  }
+  function renderMemoryTopics(bot) {
+    var topics = bot.memoryTopics || [];
+    return '<div class="bx-mem-topics">' +
+      '<div class="bx-mem-topics-head"><span class="bx-mem-topics-title">' + icon('folder', 14) + '记忆主题（memory/）</span>' +
+      '<span class="bx-mem-topics-count">' + topics.length + ' 个文件</span></div>' +
+      (topics.length
+        ? '<div class="bx-mem-topic-list">' + topics.map(function (t) {
+            return '<button class="bx-mem-topic-row" data-act="openOverlay" data-overlay="memoryTopic" data-topic="' + esc(t.name) + '">' +
+              '<span class="bx-mem-topic-ico">' + icon('file', 15) + '</span>' +
+              '<span class="bx-mem-topic-name">' + esc(t.name) + '</span>' +
+              (t.isArchive ? '<span class="bx-chip">归档</span>' : '') +
+              '<span class="bx-mem-topic-meta">' + esc(t.updatedAt || '') + '</span>' +
+              '<span class="bx-mem-topic-arrow">' + icon('chevR', 14) + '</span>' +
+              '</button>';
+          }).join('') + '</div>'
+        : '<div class="bx-field-hint">还没有主题文件。更长的笔记可以放进 memory/&lt;topic&gt;.md。</div>') +
+      '<div class="bx-mem-topics-note">主题文件不直接注入全文，按预算附摘要；archive 不注入。</div>' +
+      '</div>';
+  }
   function renderBotSettings() {
     var bot = BX.activeBot();
     if (!bot) return renderHome();
     var info = statusInfo(bot);
-    var memories = (bot.memories || []).length
-      ? bot.memories.map(function (m, i) {
-          return '<div class="bx-mem-row"><span class="bx-mem-text">' + esc(m) + '</span>' +
-            '<button class="bx-icon-btn" data-act="removeMemory" data-index="' + i + '" aria-label="删除记忆">' + icon('x', 16) + '</button></div>';
-        }).join('')
-      : '<div class="bx-field-hint">还没有记忆。对话里沉淀的结论可以记在这里。</div>';
+    var memTab = state.memoryTab === 'history' ? 'history' : 'memories';
+    var soulLen = String(bot.soul || '').length;
+    var soulOver = soulLen > 4000;
     var aiSuggest = '';
     if (state.aiMemorySuggest && state.aiMemorySuggest.length) {
       aiSuggest = '<div class="bx-ai-suggest">' +
-        '<div class="bx-ai-head">' + icon('spark', 14) + 'AI 建议记忆<small>来自最近对话</small></div>' +
+        '<div class="bx-ai-head">' + icon('spark', 14) + 'AI 建议记忆<small>来自 SOUL · 记忆与最近 Bot 会话</small></div>' +
         state.aiMemorySuggest.map(function (m, i) {
-          return '<div class="bx-ai-suggest-row"><span class="bx-ai-suggest-text">' + esc(m.text) + '<small>' + esc(m.source || '') + '</small></span>' +
+          var meta = [];
+          if (m.date) meta.push(m.date);
+          if (m.source) meta.push(m.source);
+          if (m.reason) meta.push(m.reason);
+          return '<div class="bx-ai-suggest-row"><span class="bx-ai-suggest-text">' + esc(m.text) + '<small>' + esc(meta.join(' · ')) + '</small></span>' +
             '<span class="bx-ai-suggest-actions">' +
             '<button class="bx-btn sm ghost" data-act="dismissMemory" data-index="' + i + '">忽略</button>' +
             '<button class="bx-btn sm" data-act="adoptMemory" data-index="' + i + '">采纳</button>' +
             '</span></div>';
         }).join('') +
         '</div>';
+    }
+    var memBody;
+    if (memTab === 'history') {
+      memBody = renderMemoryHistory(bot);
+    } else {
+      memBody = '<div class="bx-mem-bar">' +
+        '<span class="bx-mem-stats">共 ' + (bot.memories || []).length + ' 条 · ' + BX.memoryChars(bot.memories) + ' 字符 / ' + BX.MEM_INJECT_BUDGET + ' 注入预算</span>' +
+        '<button class="bx-btn sm ghost" data-act="aiMemories">' + icon('spark', 14) + 'AI 整理</button>' +
+        '</div>' +
+        renderMemoryEntries(bot) +
+        aiSuggest +
+        '<div class="bx-mem-add">' +
+        '<input class="bx-input" data-model="memDraft" value="' + esc(state.memDraft || '') + '" placeholder="添加一条记忆…">' +
+        '<button class="bx-btn sm" data-act="addMemory">添加</button>' +
+        '</div>' +
+        '<div class="bx-field-hint">新记忆插在最前；注入时按预算取最新条目，重复文本不会再次添加。删除与采纳可在「历史」里撤销。</div>' +
+        renderMemoryTopics(bot);
     }
 
     return '<div class="bx-screen">' +
@@ -972,20 +1073,22 @@
       '<div class="bx-card bx-set-card">' +
       '<div class="bx-card-head"><h3>SOUL</h3>' +
       '<button class="bx-btn sm ghost" data-act="openOverlay" data-overlay="aiSoul">' + icon('spark', 14) + 'AI 优化</button></div>' +
-      '<textarea class="bx-textarea" data-model="bot.soul" rows="9">' + esc(bot.soul || '') + '</textarea>' +
-      '<div class="bx-field-hint">每轮唤醒时注入：职责、说话方式与禁区；第一段摘要显示在 Bot 列表里。</div>' +
-      '<div class="bx-set-actions"><button class="bx-btn sm primary" data-act="saveSoul">保存 SOUL</button></div>' +
+      '<textarea class="bx-textarea' + (soulOver ? ' is-over' : '') + '" data-model="bot.soul" rows="9">' + esc(bot.soul || '') + '</textarea>' +
+      '<div class="bx-soul-foot">' +
+      '<span class="bx-field-hint">每轮唤醒时注入：职责、说话方式与禁区；第一段摘要显示在 Bot 列表里。</span>' +
+      '<span class="bx-char-count' + (soulOver ? ' is-over' : '') + '" data-soul-count>' + soulLen + ' / 4000</span>' +
+      '</div>' +
+      '<div class="bx-field-hint bx-char-warn" data-soul-warn' + (soulOver ? '' : ' hidden') + '>SOUL 超过 4000 字符，请精简后再保存。</div>' +
+      '<div class="bx-set-actions"><button class="bx-btn sm primary" data-act="saveSoul"' + (soulOver ? ' disabled' : '') + '>保存 SOUL</button></div>' +
       '</div>' +
 
       '<div class="bx-card bx-set-card">' +
       '<div class="bx-card-head"><h3>长期记忆</h3>' +
-      '<button class="bx-btn sm ghost" data-act="aiMemories">' + icon('spark', 14) + 'AI 整理</button></div>' +
-      memories +
-      aiSuggest +
-      '<div class="bx-mem-add">' +
-      '<input class="bx-input" data-model="memDraft" value="' + esc(state.memDraft || '') + '" placeholder="添加一条记忆…">' +
-      '<button class="bx-btn sm" data-act="addMemory">添加</button>' +
-      '</div>' +
+      '<div class="bx-seg bx-mem-tabs" role="tablist" aria-label="长期记忆页签">' +
+      '<button class="' + (memTab === 'memories' ? 'on' : '') + '" data-act="setMemoryTab" data-tab="memories">记忆</button>' +
+      '<button class="' + (memTab === 'history' ? 'on' : '') + '" data-act="setMemoryTab" data-tab="history">历史</button>' +
+      '</div></div>' +
+      memBody +
       '</div>' +
 
       '<div class="bx-card bx-set-card">' +
@@ -1197,7 +1300,7 @@
         uiToggleRow('voiceInput', '显示语音输入按钮', '输入框左侧 · 语音转文字') +
         uiToggleRow('voiceChat', '显示语音对话按钮', '页面右上角 · 实时语音对话') +
         uiLinkRow('快捷短语', '常用话术模板，输入 / 或点 + 插入；置顶显示在输入框上方') +
-        uiLinkRow('记忆卡', '跨会话长期偏好（如「回答用中文」），发送消息时自动注入上下文') +
+        uiLinkRow('记忆卡', '全局记忆卡（跨会话共享；Bot 专属长期记忆在 Bot 设置里），发送消息时自动注入上下文') +
         uiLinkRow('命令与技能', '管理 .cursor/commands 斜杠命令与技能列表') +
         '</div></div>' +
         '<div class="bx-settings-group"><div class="bx-settings-group-title">消息与提醒</div><div class="bx-settings-card">' +
@@ -1240,7 +1343,7 @@
         return '<button class="bx-chat-row' + (on ? ' on' : '') + '" data-act="switchChat" data-chat="' + c.id + '">' +
           '<span class="bx-chat-row-ico">' + icon('chat', 16) + '</span>' +
           '<span class="bx-chat-row-main">' +
-          '<span class="bx-chat-row-title">' + esc(c.title) + (c.home ? ' <span class="bx-chip">Home</span>' : '') + '</span>' +
+          '<span class="bx-chat-row-title">' + esc(c.title) + (c.home ? ' <span class="bx-chip">Home</span>' : '') + (c.isOldHome ? ' <span class="bx-chip">归档</span>' : '') + '</span>' +
           '<span class="bx-chat-row-sub">' + esc(c.last || '') + '</span>' +
           '</span>' + (on ? icon('check', 16) : '') + '</button>';
       }).join('');
@@ -1252,11 +1355,59 @@
     }
 
     if (state.overlay === 'chatMore' && bot) {
+      var resetRow = BX.botsOn()
+        ? '<button class="bx-panel-row" data-act="openOverlay" data-overlay="resetHome">' + icon('refresh', 17) +
+          '<span class="bx-panel-row-label">新建 Home Chat…</span>' +
+          '<span class="bx-panel-row-sub">忘掉当前对话，保留 SOUL 与记忆</span></button>'
+        : '';
       return panelWrap('<div class="bx-panel">' + panelHead(bot.name) +
         '<button class="bx-panel-row" data-act="openOverlay" data-overlay="chatSwitch">' + icon('chat', 17) + '切换 Chat<span class="bx-panel-row-sub">' + esc(chatOf(bot.id, state.activeChatId).title) + '</span></button>' +
+        resetRow +
         '<button class="bx-panel-row" data-act="openBotSettings">' + icon('sliders', 17) + 'Bot 设置</button>' +
         '<button class="bx-panel-row" data-act="openConnectors">' + icon('link', 17) + '渠道连接</button>' +
         '<button class="bx-panel-row" data-act="toggleBotPausedFromMenu">' + icon(bot.paused ? 'play' : 'pause', 17) + (bot.paused ? '恢复 Bot' : '暂停 Bot') + '</button>' +
+        '</div>');
+    }
+
+    if (state.overlay === 'resetHome' && bot && BX.botsOn()) {
+      return panelWrap('<div class="bx-panel">' + panelHead('新建 Home Chat？') +
+        '<div class="bx-panel-lead">当前 Home Chat 会保留在历史里：标题改为「旧 Home Chat · 归档」，原消息仍可随时在切换 Chat 里查看。SOUL 与长期记忆（含记忆历史与记忆主题）全部保留。</div>' +
+        '<div class="bx-sheet-note">新的 Home Chat 从空白开始，Bot 不再记得当前对话内容；旧会话的上下文不会带入新 Home Chat。</div>' +
+        '<div class="bx-panel-actions">' +
+        '<button class="bx-btn" data-act="closeOverlay">取消</button>' +
+        '<button class="bx-btn primary" data-act="confirmResetHome">新建 Home Chat</button>' +
+        '</div></div>');
+    }
+
+    if (state.overlay === 'aiMemoriesConfirm' && bot) {
+      return panelWrap('<div class="bx-panel">' + panelHead('AI 整理记忆 · 外发确认') +
+        '<div class="bx-panel-lead">会读取 SOUL、长期记忆与最近 Bot 会话摘要并发送给模型，用于生成可采纳的记忆建议。</div>' +
+        '<div class="bx-outbound-box">' +
+        '<div class="bx-outbound-row"><span>SOUL.md</span><span>' + String(bot.soul || '').length + ' 字符</span></div>' +
+        '<div class="bx-outbound-row"><span>MEMORY.md</span><span>共 ' + (bot.memories || []).length + ' 条 · ' + BX.memoryChars(bot.memories) + ' 字符</span></div>' +
+        '<div class="bx-outbound-row"><span>最近 Bot 会话</span><span>最近 5 个 Chat 的转录摘录（现算）</span></div>' +
+        '<div class="bx-outbound-row"><span>memory/ 主题文件</span><span>不发送</span></div>' +
+        '</div>' +
+        '<div class="bx-sheet-note">建议只读生成，不会自动写入记忆；需要你逐条「采纳」才会加入。取消则什么都不发送。</div>' +
+        '<div class="bx-panel-actions">' +
+        '<button class="bx-btn" data-act="closeOverlay">取消</button>' +
+        '<button class="bx-btn primary" data-act="confirmAiMemories">' + icon('spark', 14) + '继续并生成建议</button>' +
+        '</div></div>');
+    }
+
+    if (state.overlay === 'memoryTopic' && bot) {
+      var topicList = bot.memoryTopics || [];
+      var tp = null;
+      for (var ti = 0; ti < topicList.length; ti++) {
+        if (topicList[ti].name === state.memoryTopic) { tp = topicList[ti]; break; }
+      }
+      if (!tp && topicList.length) tp = topicList[0];
+      if (!tp) return '';
+      return panelWrap('<div class="bx-panel bx-topic-panel">' + panelHead('memory/' + tp.name) +
+        '<div class="bx-topic-meta"><span class="bx-chip">只读查看 · 原型演示</span><span>' + (tp.isArchive ? '归档不注入' : '更新于 ' + esc(tp.updatedAt || '—')) + '</span></div>' +
+        '<pre class="bx-topic-pre">' + esc(tp.content || '') + '</pre>' +
+        '<div class="bx-sheet-note">主题文件不直接注入全文，按预算附摘要；archive 不注入。原型演示：主题的新建 / 编辑为二期能力，这里只读查看。</div>' +
+        '<div class="bx-panel-actions"><button class="bx-btn primary" data-act="closeOverlay">关闭</button></div>' +
         '</div>');
     }
 
@@ -1296,6 +1447,7 @@
       }).join('');
       return panelWrap('<div class="bx-panel">' + panelHead('AI 优化 SOUL · ' + bot.name) +
         '<div class="bx-panel-lead">告诉 AI 想怎么改，它会先生成预览，你确认后再应用。</div>' +
+        '<div class="bx-sheet-note bx-outbound-note">外发说明：会把当前 SOUL 与你的要求发送给模型用于生成改写预览；确认前不会改动 SOUL。</div>' +
         '<div class="bx-chip-row">' + chips + '</div>' +
         '<div class="bx-field" style="margin-top:10px"><span class="bx-field-label">或补充要求</span>' +
         '<textarea class="bx-textarea" data-model="aiSoul.custom" rows="2" placeholder="例如：把巡检频率写进 SOUL；回复里不要出现工具名">' + esc(s.custom || '') + '</textarea></div>' +
@@ -1312,10 +1464,10 @@
 
     if (state.overlay === 'deleteBot' && bot) {
       return panelWrap('<div class="bx-panel">' + panelHead('删除「' + bot.name + '」？') +
-        '<div class="bx-panel-lead">删除后不再响应唤醒；会同时删除该 Bot 的自动化并取消未处理待办；已有聊天记录与运行历史保留。</div>' +
+        '<div class="bx-panel-lead">删除后不再响应唤醒；会同时删除该 Bot 的自动化、待办与记忆历史（memory-history.json）；已有聊天记录与运行历史保留。</div>' +
         '<button class="bx-check-row" data-act="toggleKeepFiles" role="checkbox" aria-checked="' + (state.keepFilesOnDelete ? 'true' : 'false') + '">' +
         '<span class="bx-check-box' + (state.keepFilesOnDelete ? ' on' : '') + '">' + icon('check', 12) + '</span>' +
-        '<span class="bx-check-copy"><strong>保留 SOUL / MEMORY 文件</strong><span>keepFiles：仅移除 Bot 与映射，文件留在 bots/&lt;id&gt;/ 目录</span></span>' +
+        '<span class="bx-check-copy"><strong>保留 SOUL / MEMORY 文件</strong><span>keepFiles：保留 SOUL.md / MEMORY.md / memory/，仅移除 Bot 与映射</span></span>' +
         '</button>' +
         '<div class="bx-panel-actions">' +
         '<button class="bx-btn" data-act="closeOverlay">取消</button>' +
