@@ -41,7 +41,7 @@
     /* 输入与智能 */
     followUps: true,
     voiceInput: false,
-    voiceChat: true,
+    voiceChat: false,
     /* 消息与提醒 */
     keywordEnabled: true,
     keywordText: 'error, 失败, 报错',
@@ -87,7 +87,11 @@
     /* 现有外壳的 ui 设置（现有页面全部配置项 + Bot 模式；Bot 模式默认关闭） */
     ui: clone(UI_DEFAULTS),
     sidebarOpen: false,
-    sidebarHidden: false
+    sidebarHidden: false,
+    botsAvailable: true,
+    createdBot: null,
+    voiceFrom: null,
+    keepFilesOnDelete: false
   };
 
   /* ---------- 图标（线性 SVG，currentColor） ---------- */
@@ -181,6 +185,9 @@
       return n.botId === botId && ((n.kind === 'question' && !n.answered) || (n.kind === 'approval' && !n.decision));
     }).length;
   }
+  function botsOn() {
+    return state.botsAvailable !== false && state.ui.botsEnabled === true;
+  }
   function isMobile() {
     var app = document.getElementById('appViewport');
     return !!app && app.getAttribute('data-device') === 'mobile';
@@ -201,11 +208,12 @@
       prompt: '',
       botId: state.activeBotId || 'duty',
       runIn: 'home',
-      resultTo: 'thread',
+      allowWrite: false,
       editingId: null,
       brief: '',
       aiBusy: false,
-      ai: null
+      ai: null,
+      aiPrev: null
     };
     if (!editing) return base;
     var a = editing;
@@ -225,6 +233,8 @@
     base.name = a.name || '新自动化';
     base.prompt = a.prompt || '';
     base.botId = a.botId || 'duty';
+    base.runIn = a.runIn || 'home';
+    base.allowWrite = !!a.allowWrite;
     base.editingId = a.id;
     base.step = 2;
     return base;
@@ -244,10 +254,12 @@
       brief: '',
       aiBusy: false,
       ai: null,
+      aiPrev: null,
       showTemplates: false,
       suggestedAuto: null,
       firstMessage: '',
       aiSoulAlt: false,
+      aiAdopted: false,
       channels: []
     };
   }
@@ -342,6 +354,7 @@
     pendingCount: pendingCount,
     botPendingCount: botPendingCount,
     isMobile: isMobile,
+    botsOn: botsOn,
     freshWizard: freshWizard,
     freshNewBot: freshNewBot,
     freshVoice: freshVoice,

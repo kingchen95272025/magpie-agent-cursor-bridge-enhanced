@@ -6,6 +6,9 @@
   var state = BX.state;
   var esc = BX.esc;
 
+  /* 仅在 Bot 模式开启时可进入的场景（'bots' 是首页别名、'chat' 在关闭时转为普通会话视图，不拦截） */
+  var BOT_ONLY_SCENES = ['needs', 'automations', 'autoWizard', 'createBot', 'botSettings', 'connectors'];
+
   var toastTimer = null;
   function commit() {
     window.BX_SCENES.renderApp();
@@ -38,6 +41,12 @@
 
   /* ===================== 场景切换 ===================== */
   function openScene(scene, opts) {
+    var blockedToast = '';
+    if (BOT_ONLY_SCENES.indexOf(scene) >= 0 && !BX.botsOn()) {
+      blockedToast = 'Bot 模式已关闭，可在设置中开启';
+      scene = 'home';
+    }
+    if (scene === 'home') scene = 'bots';
     state.overlay = null;
     state.autoMenu = null;
     state.aiSoul = null;
@@ -46,10 +55,14 @@
     if (scene === 'autoWizard') {
       if ((opts && opts.resetWizard) || !state.wizard) state.wizard = BX.freshWizard();
     }
-    if (scene === 'createBot') state.newBot = BX.freshNewBot();
-    if (scene === 'voice') state.voice = BX.freshVoice();
+    if (scene === 'createBot') { state.newBot = BX.freshNewBot(); state.createdBot = null; }
+    if (scene === 'voice') {
+      if (state.scene !== 'voice') state.voiceFrom = state.scene || 'bots';
+      state.voice = BX.freshVoice();
+    }
     if (scene === 'chat' || scene === 'botSettings' || scene === 'voice') ensureActiveBot();
     state.scene = scene;
+    if (blockedToast) { showToast(blockedToast); return; }
     commit();
   }
 
@@ -57,6 +70,7 @@
     if (!BX.findBot(id)) return;
     state.activeBotId = id;
     state.activeChatId = 'home';
+    state.chatDraft = '';
     state.scene = 'chat';
     state.overlay = null;
     state.autoMenu = null;
@@ -76,12 +90,8 @@
     if (!chat) return;
     var key = bot.id + ':' + chat.id;
     pushMessage(key, { kind: 'user', time: '刚刚', text: text });
-    if (bot.paused) {
-      pushMessage(key, { kind: 'bot', time: '刚刚', html: '<p>我当前处于暂停状态；恢复后才会继续响应。可在「Bot 设置」里恢复。</p>' });
-    } else {
-      pushMessage(key, { kind: 'bot', time: '刚刚', html: '<p>收到，我先看一下。需要改文件或运行命令时，我会先来问你。</p>' });
-      bot.activity = '刚刚 · 收到你的消息';
-    }
+    pushMessage(key, { kind: 'bot', time: '刚刚', html: '<p>收到，我先看一下。需要改文件或运行命令时，我会先来问你。</p>' });
+    bot.activity = '刚刚 · 收到你的消息';
     chat.last = '刚刚 · 你发了消息';
     state.chatDraft = '';
     commit();
@@ -95,12 +105,14 @@
     var id = 'c' + Date.now().toString(36);
     list.unshift({ id: id, title: '新 Chat', last: '刚刚 · 新建' });
     state.activeChatId = id;
+    state.chatDraft = '';
     state.overlay = null;
     commit();
   }
 
   function switchChat(id) {
     state.activeChatId = id;
+    state.chatDraft = '';
     state.overlay = null;
     commit();
   }
@@ -124,13 +136,23 @@
       C: '收到，我先补充复现步骤与相关日志，再请你确认。',
       D: '收到，这个 issue 暂不处理。'
     }[need.answered.key] || ('收到，按方案 ' + need.answered.key + ' 执行。');
-    pushMessage(need.botId + ':' + (need.chatId || 'home'), { kind: 'bot', time: '刚刚', html: '<p>' + esc(txt) + '</p>' });
+    var chatKey = need.botId + ':' + (need.chatId || 'home');
+    pushMessage(chatKey, { kind: 'bot', time: '刚刚', html: '<p>' + esc(txt) + '</p>' });
     var bot = BX.findBot(need.botId);
     if (bot && (need.answered.key === 'A' || need.answered.key === 'B')) {
       bot.running = true;
       bot.activity = '刚刚 · 正在执行修复';
       var list = state.chats[bot.id] || [];
       if (list[0]) list[0].last = '刚刚 · 正在执行修复';
+      setTimeout(function () {
+        if (BX.findBot(bot.id) !== bot) return;
+        bot.running = false;
+        bot.activity = '刚刚 · 修复完成';
+        var home = chatOf(bot.id, 'home');
+        if (home) home.last = '刚刚 · 修复完成';
+        pushMessage(chatKey, { kind: 'bot', time: '刚刚', html: '<p>' + esc('修复完成：按方案 ' + need.answered.key + ' 改完并补了回归测试；运行摘要已记录。') + '</p>' });
+        commit();
+      }, 2600);
     }
     commit();
   }
@@ -142,9 +164,29 @@
     var txt = decision === 'allow'
       ? '已允许执行 npm test，我正在跑测试。'
       : '已拒绝，不执行 npm test。需要我换一种方式验证吗？';
-    pushMessage(need.botId + ':' + (need.chatId || 'home'), { kind: 'bot', time: '刚刚', html: '<p>' + esc(txt) + '</p>' });
+    var chatKey = need.botId + ':' + (need.chatId || 'home');
+    pushMessage(chatKey, { kind: 'bot', time: '刚刚', html: '<p>' + esc(txt) + '</p>' });
     var bot = BX.findBot(need.botId);
-    if (bot && decision === 'allow') bot.activity = '刚刚 · 正在跑测试';
+    if (bot && decision === 'allow') {
+      bot.running = true;
+      bot.activity = '刚刚 · 正在执行修复（跑测试）';
+      var homeA = chatOf(bot.id, 'home');
+      if (homeA) homeA.last = '刚刚 · 正在执行修复（跑测试）';
+      setTimeout(function () {
+        if (BX.findBot(bot.id) !== bot) return;
+        bot.running = false;
+        bot.activity = '刚刚 · 修复完成，测试通过';
+        var homeB = chatOf(bot.id, 'home');
+        if (homeB) homeB.last = '刚刚 · 修复完成，测试通过';
+        pushMessage(chatKey, { kind: 'bot', time: '刚刚', html: '<p>' + esc('npm test 通过（12/12），修复完成。') + '</p>' });
+        commit();
+      }, 2800);
+    } else if (bot && decision === 'deny') {
+      bot.running = false;
+      bot.activity = '刚刚 · 已拒绝 npm test';
+      var homeD = chatOf(bot.id, 'home');
+      if (homeD) homeD.last = '刚刚 · 已拒绝 npm test';
+    }
     commit();
   }
 
@@ -180,6 +222,29 @@
     return (src ? src.label : w.source) + ' · ' + w.event + (w.filter ? ' · ' + w.filter : '');
   }
 
+  var WIZ_AUTO_KEYS = ['trigger', 'name', 'prompt', 'schedulePreset', 'cron', 'onceText', 'source', 'event', 'filter', 'botId', 'runIn', 'allowWrite'];
+  function snapshotWizard(w) {
+    var snap = {};
+    for (var i = 0; i < WIZ_AUTO_KEYS.length; i++) {
+      var k = WIZ_AUTO_KEYS[i];
+      snap[k] = w[k];
+    }
+    snap.ai = w.ai;
+    return snap;
+  }
+  function restoreWizardPrev(w) {
+    if (!w || !w.aiPrev) return false;
+    var p = w.aiPrev;
+    for (var j = 0; j < WIZ_AUTO_KEYS.length; j++) {
+      var k2 = WIZ_AUTO_KEYS[j];
+      w[k2] = p[k2];
+    }
+    w.ai = p.ai;
+    w.aiPrev = null;
+    w.aiBusy = false;
+    return true;
+  }
+
   function wizardFinish() {
     var w = state.wizard;
     if (!w) return;
@@ -199,6 +264,9 @@
         auto.source = w.source;
         auto.event = w.event;
         auto.filter = w.filter;
+        auto.runIn = w.runIn || 'home';
+        auto.allowWrite = !!w.allowWrite;
+        auto.next = nextForWizard(w);
       }
       state.wizard = null;
       state.scene = 'automations';
@@ -219,6 +287,8 @@
       filter: w.filter,
       active: true,
       next: nextForWizard(w),
+      runIn: w.runIn || 'home',
+      allowWrite: !!w.allowWrite,
       last: { state: 'muted', text: '尚未运行' },
       prompt: w.prompt || ''
     });
@@ -278,7 +348,56 @@
     return base;
   }
 
+  function runSoulGenerate(sg, sb) {
+    if (!sg || !sb) return;
+    if (sg.busy) return;
+    var intentG = sg.intent || '';
+    var customG = String(sg.custom || '').trim();
+    if (!intentG && !customG) { showToast('选一个方向或写一句想怎么改'); return; }
+    sg.busy = true;
+    sg.preview = '';
+    sg.genKey = '';
+    commit();
+    setTimeout(function () {
+      if (state.aiSoul !== sg) return;
+      sg.busy = false;
+      sg.preview = buildSoulRewrite(sb.soul || '', intentG, customG);
+      sg.genKey = intentG + '|' + customG;
+      commit();
+    }, 700);
+  }
+
   /* ===================== 创建 Bot ===================== */
+  var NEWBOT_AI_KEYS = ['template', 'name', 'tone', 'model', 'codeWork', 'questions', 'channels', 'firstMessage', 'suggestedAuto'];
+  function snapshotNewBot(nb) {
+    var snap = {};
+    for (var i = 0; i < NEWBOT_AI_KEYS.length; i++) {
+      var k = NEWBOT_AI_KEYS[i];
+      snap[k] = Array.isArray(nb[k]) ? nb[k].slice() : nb[k];
+    }
+    snap.ai = nb.ai;
+    return snap;
+  }
+  function restoreNewBotPrev(nb) {
+    if (!nb || !nb.aiPrev) return false;
+    var p = nb.aiPrev;
+    for (var j = 0; j < NEWBOT_AI_KEYS.length; j++) {
+      var k2 = NEWBOT_AI_KEYS[j];
+      nb[k2] = Array.isArray(p[k2]) ? p[k2].slice() : p[k2];
+    }
+    nb.ai = p.ai;
+    nb.aiPrev = null;
+    nb.aiBusy = false;
+    nb.aiAdopted = false;
+    return true;
+  }
+
+  function botGlyphFor(name) {
+    var n = String(name || '').trim();
+    if (!n) return 'B';
+    return (n.match(/[\u4e00-\u9fff]/) || [n.slice(0, 1)])[0].toUpperCase();
+  }
+
   function createBotModel() {
     var nb = state.newBot;
     if (!nb) return null;
@@ -287,7 +406,7 @@
     state.bots.push({
       id: id,
       name: name,
-      glyph: ((name.match(/[\u4e00-\u9fff]/) || [name.slice(0, 1) || 'B'])[0]).toUpperCase(),
+      glyph: botGlyphFor(name),
       tone: nb.tone || 'a',
       side: '新创建的 Bot',
       desc: '按 SOUL 设定工作；等待第一条消息。',
@@ -304,17 +423,63 @@
     });
     state.chats[id] = [{ id: 'home', title: 'Home Chat', home: true, last: '刚刚 · 已创建' }];
     state.messages[id + ':home'] = [];
-    var created = { id: id, name: name, auto: nb.suggestedAuto || null, firstMessage: nb.firstMessage || '' };
-    state.newBot = null;
+    var created = {
+      id: id,
+      name: name,
+      ai: nb.ai || null,
+      template: nb.template,
+      tone: nb.tone || 'a',
+      model: nb.model,
+      codeWork: nb.codeWork,
+      questions: nb.questions,
+      channels: Array.isArray(nb.channels) ? nb.channels.slice() : [],
+      suggestedAuto: nb.suggestedAuto || null,
+      firstMessage: nb.firstMessage || ''
+    };
+    state.createdBot = created;
     state.activeBotId = id;
     state.activeChatId = 'home';
     state.overlay = null;
     return created;
   }
 
+  /* 第 3 步 → 第 4 步提前落库：已创建则把向导最新修改同步回 Bot 与 state.createdBot */
+  function ensureBotCreated() {
+    if (!state.newBot) return state.createdBot || null;
+    if (!state.createdBot) return createBotModel();
+    var nb = state.newBot;
+    var name = String(nb.name || '').trim() || '新 Bot';
+    var channels = Array.isArray(nb.channels) ? nb.channels.slice() : [];
+    var bot = BX.findBot(state.createdBot.id);
+    if (bot) {
+      bot.name = name;
+      bot.glyph = botGlyphFor(name);
+      bot.tone = nb.tone || bot.tone;
+      bot.model = nb.model;
+      bot.codeWork = nb.codeWork;
+      bot.questions = nb.questions;
+      bot.soul = nb.soul || '';
+      bot.channels = channels.slice();
+    }
+    var cb = state.createdBot;
+    cb.name = name;
+    cb.ai = nb.ai || null;
+    cb.template = nb.template;
+    cb.tone = nb.tone || cb.tone;
+    cb.model = nb.model;
+    cb.codeWork = nb.codeWork;
+    cb.questions = nb.questions;
+    cb.channels = channels.slice();
+    cb.suggestedAuto = nb.suggestedAuto || null;
+    cb.firstMessage = nb.firstMessage || '';
+    return cb;
+  }
+
   function finishCreateBot(next) {
-    var created = createBotModel();
+    var created = state.createdBot || createBotModel();
     if (!created) return;
+    state.createdBot = null;
+    state.newBot = null;
     if (next === 'bots') {
       state.scene = 'bots';
       showToast('已创建 Bot「' + created.name + '」');
@@ -326,9 +491,11 @@
   }
 
   function finishCreateBotAuto() {
-    var created = createBotModel();
+    var created = state.createdBot || createBotModel();
     if (!created) return;
-    var auto = created.auto;
+    state.createdBot = null;
+    state.newBot = null;
+    var auto = created.suggestedAuto || (created.ai && created.ai.auto) || null;
     if (!auto) {
       state.scene = 'automations';
       showToast('已创建 Bot「' + created.name + '」');
@@ -352,6 +519,8 @@
       filter: auto.filter,
       active: true,
       next: nextText,
+      runIn: auto.runIn || 'home',
+      allowWrite: false,
       last: { state: 'muted', text: '尚未运行' },
       prompt: auto.prompt || ''
     });
@@ -360,8 +529,10 @@
   }
 
   function finishCreateBotConnect() {
-    var created = createBotModel();
+    var created = state.createdBot || createBotModel();
     if (!created) return;
+    state.createdBot = null;
+    state.newBot = null;
     state.scene = 'connectors';
     var gh = BX.findConnector('github');
     if (gh && !gh.connected) {
@@ -370,7 +541,7 @@
       commit();
       return;
     }
-    showToast('已创建 Bot「' + created.name + '」');
+    showToast('GitHub 已连接，可继续连接其它渠道');
   }
 
   /* ===================== 动作分发 ===================== */
@@ -387,7 +558,7 @@
         return;
       case 'openOverlay':
         state.overlay = d.overlay;
-        if (d.overlay === 'aiSoul') state.aiSoul = { intent: '', custom: '', busy: false, preview: '' };
+        if (d.overlay === 'aiSoul') state.aiSoul = { intent: '', custom: '', busy: false, preview: '', genKey: '' };
         commit();
         return;
       case 'closeOverlay':
@@ -405,6 +576,12 @@
       case 'uiToggle': {
         if (!d.key) return;
         state.ui[d.key] = !state.ui[d.key];
+        if (d.key === 'botsEnabled' && !state.ui[d.key] && BOT_ONLY_SCENES.indexOf(state.scene) >= 0) {
+          state.overlay = null;
+          state.scene = 'bots';
+          showToast('Bot 模式已关闭；数据保留，可在历史/搜索找回 Bot 会话');
+          return;
+        }
         commit();
         return;
       }
@@ -419,12 +596,13 @@
         commit();
         return;
       }
-      case 'settingsReset':
+      case 'settingsReset': {
+        var keepBots = state.ui.botsEnabled === true;
         state.ui = BX.defaultUi();
-        state.theme = 'light';
-        BX.applyTheme();
-        showToast('已恢复默认设置');
+        state.ui.botsEnabled = keepBots;
+        showToast('已恢复默认设置（保留主题与 Bot 模式）');
         return;
+      }
 
       /* --- 会话 --- */
       case 'sendChat':
@@ -458,7 +636,10 @@
       /* --- 自动化 --- */
       case 'toggleAutomation': {
         var a = BX.findAutomation(d.id);
-        if (a) a.active = !a.active;
+        if (a) {
+          a.active = !a.active;
+          if (a.active) a.next = nextForWizard({ trigger: a.kind, schedulePreset: a.schedulePreset, onceText: a.onceText });
+        }
         state.autoMenu = null;
         commit();
         return;
@@ -485,7 +666,14 @@
             stateText: '成功',
             time: '刚刚'
           });
+          if (rb) {
+            rb.activity = '刚刚 · 自动化运行完成';
+            var home = chatOf(rb.id, 'home');
+            if (home) home.last = '刚刚 · 自动化运行完成';
+            pushMessage(rb.id + ':home', { kind: 'bot', time: '刚刚', html: '<p>' + esc('【自动化】' + ra.name + ' 已完成，结果已写入本会话。') + '</p>' });
+          }
           showToast('已运行「' + ra.name + '」');
+          commit();
         }, 1100);
         return;
       }
@@ -509,7 +697,12 @@
 
       /* --- 自动化向导 --- */
       case 'wizardPickBrief':
-        if (state.wizard) { state.wizard.brief = d.text || ''; state.wizard.ai = null; commit(); }
+        if (state.wizard) {
+          restoreWizardPrev(state.wizard);
+          state.wizard.brief = d.text || '';
+          state.wizard.ai = null;
+          commit();
+        }
         return;
       case 'wizardAiGenerate': {
         var wA = state.wizard;
@@ -519,11 +712,13 @@
         if (wA.aiBusy) return;
         wA.aiBusy = true;
         wA.ai = null;
+        var snapW = snapshotWizard(wA);
         commit();
         setTimeout(function () {
           if (state.wizard !== wA) return;
           wA.aiBusy = false;
           var aiW = buildAutoAi(briefW);
+          wA.aiPrev = snapW;
           wA.trigger = aiW.trigger;
           wA.name = aiW.name || '新自动化';
           wA.prompt = aiW.prompt || '';
@@ -535,7 +730,7 @@
           if (aiW.filter != null) wA.filter = aiW.filter;
           if (aiW.botId) wA.botId = aiW.botId;
           if (aiW.runIn) wA.runIn = aiW.runIn;
-          if (aiW.resultTo) wA.resultTo = aiW.resultTo;
+          wA.allowWrite = false;
           wA.ai = { notes: aiW.notes || [], brief: briefW };
           commit();
         }, 950);
@@ -589,8 +784,8 @@
       case 'wizardSetRunIn':
         if (state.wizard) { state.wizard.runIn = d.value; commit(); }
         return;
-      case 'wizardSetResultTo':
-        if (state.wizard) { state.wizard.resultTo = d.value; commit(); }
+      case 'wizardSetAllowWrite':
+        if (state.wizard) { state.wizard.allowWrite = d.value === 'write'; commit(); }
         return;
       case 'wizardPrev':
         if (state.wizard) { state.wizard.step = Math.max(1, state.wizard.step - 1); commit(); }
@@ -620,6 +815,7 @@
         nb0.name = tpl.nameDefault;
         nb0.soul = tpl.soul;
         nb0.ai = null;
+        nb0.aiPrev = null;
         nb0.suggestedAuto = null;
         nb0.firstMessage = '';
         nb0.aiSoulAlt = false;
@@ -634,7 +830,13 @@
         if (state.newBot && d.field) { state.newBot[d.field] = d.value; commit(); }
         return;
       case 'newBotPickBrief':
-        if (state.newBot) { state.newBot.brief = d.text || ''; state.newBot.ai = null; commit(); }
+        if (state.newBot) {
+          restoreNewBotPrev(state.newBot);
+          state.newBot.brief = d.text || '';
+          state.newBot.ai = null;
+          state.newBot.aiAdopted = false;
+          commit();
+        }
         return;
       case 'newBotToggleTemplates':
         if (state.newBot) { state.newBot.showTemplates = !state.newBot.showTemplates; commit(); }
@@ -647,11 +849,14 @@
         if (nbA.aiBusy) return;
         nbA.aiBusy = true;
         nbA.ai = null;
+        var snapB = snapshotNewBot(nbA);
         commit();
         setTimeout(function () {
           if (state.newBot !== nbA) return;
           nbA.aiBusy = false;
+          nbA.aiPrev = snapB;
           nbA.ai = buildBotAi(briefA);
+          nbA.aiAdopted = false;
           commit();
         }, 950);
         return;
@@ -676,7 +881,7 @@
       case 'newBotNext': {
         var nbN = state.newBot;
         if (!nbN) return;
-        if (nbN.step === 1 && nbN.ai && nbN.ai.brief === String(nbN.brief || '').trim()) {
+        if (nbN.step === 1 && !nbN.aiAdopted && nbN.ai && nbN.ai.brief === String(nbN.brief || '').trim()) {
           var aiN = nbN.ai;
           nbN.template = aiN.template;
           nbN.name = aiN.name;
@@ -689,7 +894,9 @@
           nbN.firstMessage = aiN.firstMessage || '';
           nbN.channels = aiN.channels || [];
           nbN.aiSoulAlt = false;
+          nbN.aiAdopted = true;
         }
+        if (nbN.step === 3) ensureBotCreated();
         nbN.step = Math.min(4, nbN.step + 1);
         commit();
         return;
@@ -800,32 +1007,28 @@
         if (!so) return;
         so.intent = d.intent || '';
         so.preview = '';
+        so.genKey = '';
         commit();
+        var sbPick = BX.activeBot();
+        if (sbPick && !so.busy && (so.intent || String(so.custom || '').trim())) runSoulGenerate(so, sbPick);
         return;
       }
       case 'aiSoulGenerate': {
         var sg = state.aiSoul;
         var sb = BX.activeBot();
         if (!sg || !sb) return;
-        if (sg.busy) return;
-        var intentG = sg.intent || '';
-        var customG = String(sg.custom || '').trim();
-        if (!intentG && !customG) { showToast('选一个方向或写一句想怎么改'); return; }
-        sg.busy = true;
-        sg.preview = '';
-        commit();
-        setTimeout(function () {
-          if (state.aiSoul !== sg) return;
-          sg.busy = false;
-          sg.preview = buildSoulRewrite(sb.soul || '', intentG, customG);
-          commit();
-        }, 700);
+        runSoulGenerate(sg, sb);
         return;
       }
       case 'aiSoulApply': {
         var sa = state.aiSoul;
         var sbA = BX.activeBot();
-        if (!sa || !sbA || !sa.preview) return;
+        if (!sa || !sbA) return;
+        if (sa.genKey !== (sa.intent || '') + '|' + String(sa.custom || '').trim()) {
+          showToast('设置已变化，请重新生成');
+          return;
+        }
+        if (!sa.preview) return;
         sbA.soul = sa.preview;
         state.aiSoul = null;
         state.overlay = null;
@@ -840,21 +1043,33 @@
         return;
       }
       case 'askDeleteBot':
+        state.keepFilesOnDelete = false;
         state.overlay = 'deleteBot';
+        commit();
+        return;
+      case 'toggleKeepFiles':
+        state.keepFilesOnDelete = !state.keepFilesOnDelete;
         commit();
         return;
       case 'confirmDeleteBot': {
         var db = BX.activeBot();
         if (!db) return;
         state.bots = state.bots.filter(function (b) { return b.id !== db.id; });
+        state.automations = state.automations.filter(function (a) { return a.botId !== db.id; });
+        state.needs = state.needs.filter(function (n) { return n.botId !== db.id; });
+        state.aiMemorySuggest = null;
+        state.memDraft = '';
+        state.chatDraft = '';
         state.overlay = null;
         state.scene = 'bots';
         state.activeBotId = state.bots[0] ? state.bots[0].id : '';
         state.activeChatId = 'home';
-        showToast('已删除 Bot「' + db.name + '」');
+        showToast('已删除 Bot「' + db.name + '」' + (state.keepFilesOnDelete ? '（已保留 SOUL / MEMORY 文件）' : ''));
+        state.keepFilesOnDelete = false;
         return;
       }
       case 'openBotSettings':
+        if (!BX.botsOn()) { showToast('Bot 模式已关闭，可在设置中开启'); return; }
         state.overlay = null;
         state.scene = 'botSettings';
         ensureActiveBot();
@@ -878,7 +1093,7 @@
         commit();
         return;
       case 'voiceMinimize':
-        openScene('chat');
+        openScene(state.voiceFrom || 'chat');
         return;
       case 'voiceRecords':
         showToast('语音记录：3 条（演示）');
@@ -922,8 +1137,18 @@
       case 'wizard.onceText': if (state.wizard) state.wizard.onceText = value; break;
       case 'newBot.name': if (state.newBot) state.newBot.name = value; break;
       case 'newBot.soul': if (state.newBot) state.newBot.soul = value; break;
-      case 'newBot.brief': if (state.newBot) state.newBot.brief = value; break;
-      case 'wizard.brief': if (state.wizard) state.wizard.brief = value; break;
+      case 'newBot.brief':
+        if (state.newBot) {
+          state.newBot.brief = value;
+          restoreNewBotPrev(state.newBot);
+        }
+        break;
+      case 'wizard.brief':
+        if (state.wizard) {
+          state.wizard.brief = value;
+          restoreWizardPrev(state.wizard);
+        }
+        break;
       case 'aiSoul.custom': if (state.aiSoul) state.aiSoul.custom = value; break;
       case 'bot.name': { var b = BX.activeBot(); if (b) b.name = value; break; }
       case 'bot.soul': { var b2 = BX.activeBot(); if (b2) b2.soul = value; break; }
@@ -968,9 +1193,13 @@
     state.bare = !!qp.bare;
     var sceneList = ['bots', 'chat', 'needs', 'automations', 'autoWizard', 'createBot', 'connectors', 'botSettings', 'voice'];
     if (sceneList.indexOf(qp.scene) >= 0) {
+      state.ui.botsEnabled = true;
       if (qp.scene === 'autoWizard') state.wizard = BX.freshWizard();
       if (qp.scene === 'createBot') state.newBot = BX.freshNewBot();
-      if (qp.scene === 'voice') state.voice = BX.freshVoice();
+      if (qp.scene === 'voice') {
+        state.voice = BX.freshVoice();
+        state.voiceFrom = 'bots';
+      }
       state.scene = qp.scene;
     }
 
@@ -992,6 +1221,7 @@
     document.getElementById('pvSceneSeg').addEventListener('click', function (e) {
       var b = e.target.closest('[data-pv-scene]');
       if (!b) return;
+      if (b.dataset.pvScene !== 'bots' && b.dataset.pvScene !== 'home') state.ui.botsEnabled = true;
       openScene(b.dataset.pvScene, { resetWizard: b.dataset.pvScene === 'autoWizard' });
     });
 
@@ -1023,9 +1253,14 @@
       commit();
     });
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Enter' && !e.shiftKey && e.target && e.target.id === 'bxChatInput') {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target && e.target.id === 'bxChatInput') {
         e.preventDefault();
         sendChat();
+        return;
+      }
+      if (e.key === 'Escape' && state.overlay) {
+        state.overlay = null;
+        commit();
       }
     });
 

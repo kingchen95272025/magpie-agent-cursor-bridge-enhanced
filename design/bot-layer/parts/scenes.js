@@ -106,6 +106,7 @@
       '<div class="bx-topbar-context">' + title + '</div>' +
       '<div class="bx-topbar-right">' +
       (state.scene !== 'bots' ? '<span class="bx-live"><i class="bx-dot" data-state="running"></i><span class="bx-live-text">在线</span></span>' : '') +
+      (state.ui.voiceChat ? '<button class="bx-icon-btn" data-act="goScene" data-scene="voice" aria-label="语音对话" title="语音对话">' + icon('wave', 18) + '</button>' : '') +
       '<button class="bx-icon-btn" data-act="protoToast" data-text="原型：全局搜索（现有功能）" aria-label="全局搜索" title="全局搜索">' + icon('search', 18) + '</button>' +
       '<button class="bx-icon-btn" data-act="openOverlay" data-overlay="topMenu" aria-label="功能菜单" title="功能菜单">' + icon('dots', 18) + '</button>' +
       '</div>' +
@@ -118,7 +119,7 @@
     var ui = state.ui;
     var hm = D.homeMock;
     var botSection = '';
-    if (ui.botsEnabled) {
+    if (BX.botsOn()) {
       var bots = state.bots.map(function (b) {
         var bp = BX.botPendingCount(state, b.id);
         var on = (state.scene === 'chat' || state.scene === 'botSettings' || state.scene === 'voice') && state.activeBotId === b.id;
@@ -132,7 +133,7 @@
           '</button>';
       }).join('');
       botSection = '<section class="bx-side-sec bx-side-bots-sec" aria-label="Bot">' +
-        '<div class="bx-side-sec-head"><span class="bx-side-sec-title">Bot</span>' + (pc ? '<span class="bx-side-sec-count">待办 ' + pc + '</span>' : '') + '</div>' +
+        '<div class="bx-side-sec-head"><span class="bx-side-sec-title">Bot</span>' + (pc ? '<button class="bx-side-sec-count" data-act="goScene" data-scene="needs" title="查看待办">待办 ' + pc + '</button>' : '') + '</div>' +
         '<div class="bx-side-bots">' + bots + '</div>' +
         '<button class="bx-side-bot-add" data-act="goScene" data-scene="createBot">' + icon('plus', 14) + '新建 Bot</button>' +
         '</section>';
@@ -186,7 +187,7 @@
     var hm = D.homeMock;
     var pc = BX.pendingCount(state);
     var blocks = '';
-    if (ui.botsEnabled && ui.homeBots) {
+    if (BX.botsOn() && ui.homeBots) {
       var botCards = state.bots.map(function (b) {
         var bp = BX.botPendingCount(state, b.id);
         var info = statusInfo(b);
@@ -197,6 +198,9 @@
           '<span class="bx-home-card-chevron">' + icon('chevR', 13) + '</span>' +
           '</button>';
       }).join('');
+      if (!state.bots.length) {
+        botCards = '<button class="bx-home-card" data-kind="last" data-act="goScene" data-scene="createBot"><span class="bx-home-card-top"><i class="bx-dot" data-state="paused"></i><span class="bx-home-card-title">用一句话描述，AI 帮你创建一个 Bot</span></span><span class="bx-home-card-meta">描述需求 → AI 生成配置 → 采用即可开始使用</span><span class="bx-home-card-chevron">' + icon('chevR', 13) + '</span></button>';
+      }
       var pendingCard = pc
         ? '<button class="bx-home-card" data-kind="last" data-act="goScene" data-scene="needs">' +
           '<span class="bx-home-card-top"><i class="bx-dot" data-state="paused"></i><span class="bx-home-card-title">' + pc + ' 项待你处理</span></span>' +
@@ -258,7 +262,8 @@
           '</button>';
       }).join('');
       var foot = answered
-        ? '<div class="bx-need-result">' + icon('check', 16) + '已提交：方案 ' + answered.key + ' · Bot 继续执行</div>'
+        ? '<div class="bx-need-result">' + icon('check', 16) + '已提交：方案 ' + answered.key + (answered.key === 'C' || answered.key === 'D' ? ' · 已记录你的决定' : ' · Bot 继续执行') + '</div>' +
+          '<div class="bx-need-foot"><button class="bx-btn sm" data-act="openNeedSource" data-bot="' + need.botId + '" data-chat="' + (need.chatId || 'home') + '">查看会话</button></div>'
         : '<div class="bx-need-foot"><span class="bx-need-hint">单选 · 提交后 Bot 继续</span>' +
           '<button class="bx-btn primary sm" data-act="submitAnswer" data-id="' + need.id + '"' + (need.selected ? '' : ' disabled') + '>提交回答</button></div>';
       return '<div class="bx-card bx-need-card">' +
@@ -274,7 +279,7 @@
       var result = '';
       if (decided === 'allow') result = '<div class="bx-need-result">' + icon('check', 16) + '已允许执行</div>';
       if (decided === 'deny') result = '<div class="bx-need-result" data-kind="bad">' + icon('x', 16) + '已拒绝</div>';
-      var actions = decided ? result :
+      var actions = decided ? result + '<div class="bx-need-foot"><button class="bx-btn sm" data-act="openNeedSource" data-bot="' + need.botId + '" data-chat="' + (need.chatId || 'home') + '">查看会话</button></div>' :
         '<div class="bx-auth-actions">' +
         '<button class="bx-btn" data-act="decideApproval" data-id="' + need.id + '" data-decision="deny">拒绝</button>' +
         '<button class="bx-btn primary" data-act="decideApproval" data-id="' + need.id + '" data-decision="allow">允许</button>' +
@@ -363,7 +368,7 @@
       '<textarea class="bx-composer-input" ' + (home ? 'id="bxHomeInput"' : 'id="bxChatInput"') + ' rows="1" placeholder="' + esc(placeholder) + '"' + (home ? '' : ' data-model="chatDraft"') + '>' + (home ? '' : esc(opts.draft || '')) + '</textarea>' +
       '<button class="bx-mini-ic bx-input-expand" data-act="protoToast" data-text="原型：全屏输入（现有功能）" aria-label="全屏输入" title="全屏输入">' + icon('expand', 15) + '</button>' +
       '</div>' +
-      ((state.ui.voiceInput || state.ui.voiceChat) ? '<button class="bx-mini-ic bx-mic-btn" data-act="goScene" data-scene="voice" aria-label="语音输入" title="语音输入 / 语音对话">' + icon('mic', 18) + '</button>' : '') +
+      (state.ui.voiceInput ? '<button class="bx-mini-ic bx-mic-btn" data-act="goScene" data-scene="voice" aria-label="语音输入" title="语音输入">' + icon('mic', 18) + '</button>' : '') +
       (home
         ? '<button class="bx-send" data-act="protoToast" data-text="原型：在首页新建会话（现有功能）" aria-label="发送">' + icon('send', 18) + '</button>'
         : '<button class="bx-send" data-act="sendChat" aria-label="发送">' + icon('send', 18) + '</button>') +
@@ -431,27 +436,31 @@
         '<p>它会按 SOUL 的设定回应你；你也可以在设置里调整 SOUL 与工作方式。</p></div>';
     }
     var draft = state.chatDraft || '';
+    var botUI = BX.botsOn();
+    var summaryCard = botUI
+      ? '<div class="bx-summary-card">' +
+        '<div class="bx-chat-row1">' +
+        '<span class="bx-avatar sm' + (bot.paused ? ' is-paused' : '') + '" data-tone="' + bot.tone + '">' + esc(bot.glyph) + '</span>' +
+        '<div class="bx-chat-id">' +
+        '<div class="bx-chat-name">' + esc(bot.name) + ' ' + dot(bot) + '</div>' +
+        '<div class="bx-chat-sub">' + esc(info.sub) + '</div>' +
+        '</div>' +
+        '<button class="bx-chat-switch" data-act="openOverlay" data-overlay="chatSwitch">' + icon('chat', 15) + '<span>' + esc(chat.title) + '</span>' + icon('chevD', 14) + '</button>' +
+        '<button class="bx-icon-btn" data-act="openOverlay" data-overlay="chatMore" aria-label="更多">' + icon('dots', 18) + '</button>' +
+        '</div>' +
+        '<div class="bx-chat-meta"><span>工作区：magpie-agent-cursor-bridge-enhanced</span><span>模型：' + esc(bot.model || '—') + '</span><span>' + chats.length + ' 个 Chat</span></div>' +
+        '</div>'
+      : '';
     return '<div class="bx-screen bx-detail">' +
       '<div class="bx-scroll bx-timeline" data-scroll="chat" id="bxTimeline">' +
       '<div class="bx-timeline-inner">' +
-      '<div class="bx-summary-card">' +
-      '<div class="bx-chat-row1">' +
-      '<span class="bx-avatar sm' + (bot.paused ? ' is-paused' : '') + '" data-tone="' + bot.tone + '">' + esc(bot.glyph) + '</span>' +
-      '<div class="bx-chat-id">' +
-      '<div class="bx-chat-name">' + esc(bot.name) + ' ' + dot(bot) + '</div>' +
-      '<div class="bx-chat-sub">' + esc(info.sub) + '</div>' +
-      '</div>' +
-      '<button class="bx-chat-switch" data-act="openOverlay" data-overlay="chatSwitch">' + icon('chat', 15) + '<span>' + esc(chat.title) + '</span>' + icon('chevD', 14) + '</button>' +
-      '<button class="bx-icon-btn" data-act="openOverlay" data-overlay="chatMore" aria-label="更多">' + icon('dots', 18) + '</button>' +
-      '</div>' +
-      '<div class="bx-chat-meta"><span>工作区：magpie-agent-cursor-bridge-enhanced</span><span>模型：' + esc(bot.model || '—') + '</span><span>' + chats.length + ' 个 Chat</span></div>' +
-      '</div>' +
-      timeline + chatTail(bot, chat) +
+      summaryCard +
+      timeline + (botUI ? chatTail(bot, chat) : '') +
       '</div>' +
       '</div>' +
       '<div class="bx-composer">' +
-      chatDockHtml(bot, chat) +
-      composerBoxHtml({ home: false, model: bot.model || 'Opus · routing group', placeholder: '给 ' + bot.name + ' 发消息…', draft: draft }) +
+      (botUI ? chatDockHtml(bot, chat) : '') +
+      composerBoxHtml({ home: false, model: bot.model || 'Opus · routing group', placeholder: (botUI ? '给 ' + bot.name + ' 发消息…' : '发消息…'), draft: draft }) +
       '</div>' +
       '</div>';
   }
@@ -569,11 +578,6 @@
     return (src ? src.label : w.source) + ' · ' + w.event + (w.filter ? ' · ' + w.filter : '');
   }
   function wizardRunInText(v) { return v === 'new' ? '新建 Chat' : '该 Bot 的 Home Chat'; }
-  function wizardResultText(v) {
-    if (v === 'notify') return '通知（待办与提醒）';
-    if (v === 'log') return '仅记录运行历史';
-    return '回事件 thread（默认）';
-  }
 
   function wizardStepBody(w) {
     var aiHint = w.ai
@@ -585,7 +589,7 @@
         return '<button class="bx-pick sm" data-act="wizardPickBrief" data-text="' + esc(t) + '">' + esc(t) + '</button>';
       }).join('');
       var aiBox = '<div class="bx-ai-box">' +
-        '<div class="bx-ai-box-head">' + aiBadge('AI 协助') + '<span class="bx-ai-box-sub">用一句话描述，AI 解析成触发、提示词与结果去向</span></div>' +
+        '<div class="bx-ai-box-head">' + aiBadge('AI 协助') + '<span class="bx-ai-box-sub">用一句话描述，AI 解析成触发、提示词与运行设置</span></div>' +
         '<textarea class="bx-textarea" data-model="wizard.brief" rows="2" placeholder="例如：每天早上 9:30 巡检 open issue，有新回复才提醒我">' + esc(w.brief || '') + '</textarea>' +
         '<div class="bx-chip-row">' + exps + '</div>' +
         '<div class="bx-ai-actions"><button class="bx-btn primary" data-act="wizardAiGenerate"' + (w.aiBusy ? ' disabled' : '') + '>' + (w.aiBusy ? '<span class="bx-spin"></span>AI 正在解析…' : icon('spark', 15) + 'AI 生成自动化') + '</button></div>' +
@@ -600,7 +604,8 @@
           '<div class="bx-ai-row"><span class="bx-ai-row-label">触发</span><span class="bx-ai-row-value">' + esc(wizardTriggerText(w)) + '</span></div>' +
           (notes ? '<div class="bx-ai-notes">' + notes + '</div>' : '') +
           '<div class="bx-ai-row"><span class="bx-ai-row-label">提示词</span><span class="bx-ai-row-value pre">' + esc(w.prompt || '') + '</span></div>' +
-          '<div class="bx-ai-row"><span class="bx-ai-row-label">运行</span><span class="bx-ai-row-value">' + esc(botName(w.botId)) + ' · ' + esc(wizardRunInText(w.runIn)) + ' · ' + esc(wizardResultText(w.resultTo)) + '</span></div>' +
+          '<div class="bx-ai-row"><span class="bx-ai-row-label">运行</span><span class="bx-ai-row-value">' + esc(botName(w.botId)) + ' · ' + esc(wizardRunInText(w.runIn)) + '</span></div>' +
+          '<div class="bx-ai-row"><span class="bx-ai-row-label">写权限</span><span class="bx-ai-row-value">只读（默认 · plan）</span></div>' +
           '<div class="bx-ai-result-actions">' +
           '<button class="bx-btn primary sm" data-act="wizardAiAdopt">采用并进入确认</button>' +
           '<button class="bx-btn sm" data-act="wizardNext">逐步检查</button>' +
@@ -676,12 +681,11 @@
         '<button class="' + (w.runIn === 'home' ? 'on' : '') + '" data-act="wizardSetRunIn" data-value="home">Home Chat</button>' +
         '<button class="' + (w.runIn === 'new' ? 'on' : '') + '" data-act="wizardSetRunIn" data-value="new">新 Chat</button>' +
         '</div></div>' +
-        '<div class="bx-field"><span class="bx-field-label">结果去向</span><div class="bx-seg">' +
-        '<button class="' + (w.resultTo === 'thread' ? 'on' : '') + '" data-act="wizardSetResultTo" data-value="thread">回事件 thread</button>' +
-        '<button class="' + (w.resultTo === 'notify' ? 'on' : '') + '" data-act="wizardSetResultTo" data-value="notify">通知</button>' +
-        '<button class="' + (w.resultTo === 'log' ? 'on' : '') + '" data-act="wizardSetResultTo" data-value="log">仅记录</button>' +
+        '<div class="bx-field"><span class="bx-field-label">写权限</span><div class="bx-seg">' +
+        '<button class="' + (!w.allowWrite ? 'on' : '') + '" data-act="wizardSetAllowWrite" data-value="read">只读（默认）</button>' +
+        '<button class="' + (w.allowWrite ? 'on' : '') + '" data-act="wizardSetAllowWrite" data-value="write">允许写操作</button>' +
         '</div></div>' +
-        '<div class="bx-field-hint">事件触发的运行默认回到事件所在 thread 回复；写操作仍需你批准。</div>';
+        '<div class="bx-field-hint">默认以只读模式（plan）运行：只出分析、不改文件；允许写操作后，改代码与运行命令仍需你批准。自动化结果会写入所选会话，并按 Bot 通知设置提醒你。</div>';
     }
 
     // step 5 确认
@@ -691,9 +695,9 @@
       '<div class="bx-sum-row"><span class="bx-sum-label">Bot</span><span class="bx-sum-value">' + esc(botName(w.botId)) + '</span></div>' +
       '<div class="bx-sum-row"><span class="bx-sum-label">提示词</span><span class="bx-sum-value">' + esc(w.prompt || '（未填写）') + '</span></div>' +
       '<div class="bx-sum-row"><span class="bx-sum-label">运行位置</span><span class="bx-sum-value">' + esc(wizardRunInText(w.runIn)) + '</span></div>' +
-      '<div class="bx-sum-row"><span class="bx-sum-label">结果去向</span><span class="bx-sum-value">' + esc(wizardResultText(w.resultTo)) + '</span></div>' +
+      '<div class="bx-sum-row"><span class="bx-sum-label">写权限</span><span class="bx-sum-value">' + (w.allowWrite ? '允许写操作（仍需批准）' : '只读（默认 · plan）') + '</span></div>' +
       '</div>' +
-      '<div class="bx-sum-note">创建后可在自动化列表里暂停、编辑或删除；写操作仍需你批准。</div>';
+      '<div class="bx-sum-note">创建后可在自动化列表里暂停、编辑或删除；默认只读运行，写操作仍需你批准。</div>';
   }
 
   function renderAutoWizard() {
@@ -833,20 +837,24 @@
         '</div>' + questionsHint + '</div>';
       foot = '<div class="bx-wizard-foot"><button class="bx-btn" data-act="newBotPrev">上一步</button><button class="bx-btn primary" data-act="newBotNext">下一步</button></div>';
     } else {
-      var tpl = D.templates.filter(function (t) { return t.id === nb.template; })[0];
-      var firstMsgHint = (aiOn && nb.firstMessage)
-        ? '<div class="bx-ai-hintbox">' + icon('spark', 13) + '<span>AI 示例消息：「' + esc(nb.firstMessage) + '」——点下面按钮会填入输入框，可改后发送。</span></div>'
+      var c = state.createdBot || nb;
+      var aiOn4 = !!(c.ai);
+      var cChannels = Array.isArray(c.channels) ? c.channels : (c.ai && c.ai.channels ? c.ai.channels : []);
+      var tpl = D.templates.filter(function (t) { return t.id === c.template; })[0];
+      var firstMsgHint = (aiOn4 && c.firstMessage)
+        ? '<div class="bx-ai-hintbox">' + icon('spark', 13) + '<span>AI 示例消息：「' + esc(c.firstMessage) + '」——点下面按钮会填入输入框，可改后发送。</span></div>'
         : '';
       var aiNext = '';
-      if (aiOn) {
+      if (aiOn4) {
         var nextRows = '';
-        if (nb.suggestedAuto) {
-          nextRows += '<div class="bx-ai-next-row"><div class="bx-ai-next-main"><b>添加自动化：' + esc(nb.suggestedAuto.name) + '</b><span>' + esc(nb.suggestedAuto.triggerText || '') + ' · 写入提示词并启用</span></div>' +
+        var autoSug = c.suggestedAuto || (c.auto || null);
+        if (autoSug) {
+          nextRows += '<div class="bx-ai-next-row"><div class="bx-ai-next-main"><b>添加自动化：' + esc(autoSug.name) + '</b><span>' + esc(autoSug.triggerText || '') + ' · 写入提示词并启用</span></div>' +
             '<button class="bx-btn sm" data-act="finishCreateBotAuto">创建</button></div>';
         }
-        if (nb.channels && nb.channels.length) {
-          nextRows += '<div class="bx-ai-next-row"><div class="bx-ai-next-main"><b>连接渠道：' + esc(nb.channels.join('、')) + '</b><span>事件（issue / PR / CI）会唤醒它</span></div>' +
-            '<button class="bx-btn sm" data-act="finishCreateBotConnect">去连接</button></div>';
+        if (cChannels.length) {
+          nextRows += '<div class="bx-ai-next-row"><div class="bx-ai-next-main"><b>连接渠道：' + esc(cChannels.join('、')) + '</b><span>事件（issue / PR / CI）会唤醒它</span></div>' +
+            '<button class="bx-btn sm" data-act="finishCreateBotConnect">去渠道连接</button></div>';
         }
         if (nextRows) {
           aiNext = '<div class="bx-ai-result" style="width:100%;text-align:left">' +
@@ -857,16 +865,16 @@
       }
       body = '<div class="bx-done">' +
         '<span class="bx-done-ico">' + icon('check', 26) + '</span>' +
-        '<h2>' + esc(nb.name || '新 Bot') + ' 已创建</h2>' +
+        '<h2>' + esc(c.name || '新 Bot') + ' 已创建</h2>' +
         '<p>它在等你的第一条消息。之后可以给它加自动化、连接渠道，或调整 SOUL 与记忆。</p>' +
         '<div class="bx-summary" style="width:100%;text-align:left">' +
         '<div class="bx-sum-row"><span class="bx-sum-label">模板</span><span class="bx-sum-value">' + esc(tpl ? tpl.name : '空白 Bot') + '</span></div>' +
-        '<div class="bx-sum-row"><span class="bx-sum-label">模型</span><span class="bx-sum-value">' + esc(nb.model) + '</span></div>' +
-        '<div class="bx-sum-row"><span class="bx-sum-label">工作方式</span><span class="bx-sum-value">代码工作：' + (nb.codeWork === 'workers' ? '派子代理' : '自己写') + ' · 提问：' + (nb.questions === 'needs-you' ? '同时进待办' : '仅 Chat') + '</span></div>' +
+        '<div class="bx-sum-row"><span class="bx-sum-label">模型</span><span class="bx-sum-value">' + esc(c.model) + '</span></div>' +
+        '<div class="bx-sum-row"><span class="bx-sum-label">工作方式</span><span class="bx-sum-value">代码工作：' + (c.codeWork === 'workers' ? '派子代理' : '自己写') + ' · 提问：' + (c.questions === 'needs-you' ? '同时进待办' : '仅 Chat') + '</span></div>' +
         '</div>' +
         firstMsgHint + aiNext +
         '<div class="bx-done-actions">' +
-        '<button class="bx-btn primary" data-act="finishCreateBot" data-next="chat">给 ' + esc(nb.name || 'Bot') + ' 发第一条消息</button>' +
+        '<button class="bx-btn primary" data-act="finishCreateBot" data-next="chat">给 ' + esc(c.name || 'Bot') + ' 发第一条消息</button>' +
         '<button class="bx-btn" data-act="finishCreateBot" data-next="bots">返回 Bot 列表</button>' +
         '</div>' +
         '</div>';
@@ -1039,7 +1047,8 @@
     var bubbles = D.voiceTranscript.map(function (t) {
       var tool = '';
       if (t.tool) {
-        tool = '<div><span class="bx-toolchip"><code>' + esc(t.tool.name) + '</code><span>' + esc(t.tool.result) + '</span>' +
+        var toolResult = t.tool.name === 'send_task' ? ('已发送到 ' + bot.name + ' · Home Chat') : t.tool.result;
+        tool = '<div><span class="bx-toolchip"><code>' + esc(t.tool.name) + '</code><span>' + esc(toolResult) + '</span>' +
           (t.tool.running ? '<span class="bx-dot" data-state="running"></span>' : '') + '</span></div>';
       }
       return '<div class="bx-vbub ' + t.who + '">' + esc(t.text) + tool + '</div>';
@@ -1082,11 +1091,11 @@
   }
 
   /* ---------- 设置弹层行组件（仿现有 cx-settings-group / cx-toggle-row / cx-seg / cx-range / cx-select / cx-settings-row）---------- */
-  function uiToggleRow(key, title, desc) {
+  function uiToggleRow(key, title, desc, disabled) {
     var on = state.ui[key] === true;
-    return '<div class="bx-settings-row">' +
+    return '<div class="bx-settings-row' + (disabled ? ' is-disabled' : '') + '">' +
       '<div class="bx-settings-copy"><strong>' + esc(title) + '</strong><span>' + esc(desc) + '</span></div>' +
-      '<button class="bx-switch" role="switch" aria-checked="' + (on ? 'true' : 'false') + '" data-act="uiToggle" data-key="' + key + '" aria-label="' + esc(title) + '"></button>' +
+      '<button class="bx-switch" role="switch" aria-checked="' + (on ? 'true' : 'false') + '" data-act="uiToggle" data-key="' + key + '" aria-label="' + esc(title) + '"' + (disabled ? ' disabled' : '') + '></button>' +
       '</div>';
   }
   function uiSegField(key, title, options) {
@@ -1166,7 +1175,7 @@
         uiToggleRow('homeLast', '显示上次会话', '最近更新的会话 · 点击直接进入') +
         uiToggleRow('homeActive', '显示活跃会话', '运行中与 24 小时内更新的会话') +
         uiSelectRow('homeActiveCount', '活跃会话显示数量') +
-        uiToggleRow('homeBots', '显示 Bot 区块', '首页显示 Bot 列表与待办摘要（需开启 Bot 模式）') +
+        uiToggleRow('homeBots', '显示 Bot 区块', '首页显示 Bot 列表与待办摘要（需开启 Bot 模式）', !state.ui.botsEnabled) +
         '</div></div>' +
         '<div class="bx-settings-group"><div class="bx-settings-group-title">功能菜单</div><div class="bx-settings-card">' +
         uiToggleRow('menuSearch', '全局搜索', '跨项目搜索会话标题与消息正文') +
@@ -1180,8 +1189,8 @@
         uiToggleRow('menuExportMarkdown', '导出会话 Markdown', '保存会话 Markdown 到电脑') +
         uiToggleRow('menuCopyMarkdown', '复制会话 Markdown', '复制整场会话 Markdown 到剪贴板') +
         uiToggleRow('menuVoice', '语音对话', '顶部菜单里的实时语音对话入口（需先开启语音对话按钮）') +
-        uiToggleRow('menuBot', 'Bot', '功能菜单里打开 Bot 入口（需开启 Bot 模式）') +
-        uiToggleRow('menuAutomation', '自动化', '功能菜单里打开自动化页（需开启 Bot 模式）') +
+        uiToggleRow('menuBot', 'Bot', '功能菜单里打开 Bot 入口（需开启 Bot 模式）', !state.ui.botsEnabled) +
+        uiToggleRow('menuAutomation', '自动化', '功能菜单里打开自动化页（需开启 Bot 模式）', !state.ui.botsEnabled) +
         '</div><div class="bx-settings-hint">控制右上角「⋯」功能菜单里显示的选项；「设置」「工作区」「历史会话」始终显示。</div></div>' +
         '<div class="bx-settings-group"><div class="bx-settings-group-title">输入与智能</div><div class="bx-settings-card">' +
         uiToggleRow('followUps', '回合结束后给出建议回复', '输入框上方显示 2–4 条「下一句可能想说」，点一下填入输入框') +
@@ -1202,9 +1211,10 @@
         uiLinkRow('语音记录', '最近 30 条语音对话记录') +
         '</div></div>' +
         '<div class="bx-settings-group"><div class="bx-settings-group-title">Bot 模式</div><div class="bx-settings-card">' +
-        uiToggleRow('botsEnabled', 'Bot 模式', '开启后出现 Bot 入口：首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化与 Bot 会话；关闭时页面与现有版本完全一致') +
+        uiToggleRow('botsEnabled', 'Bot 模式', '开启后出现 Bot 入口（对所有设备生效）；关闭后自动化暂停、Bot 会话移出侧栏但数据保留，可在历史/搜索找回') +
         '<div class="bx-settings-row"><div class="bx-settings-copy"><strong>默认模型</strong></div><span class="bx-code-val">Opus · routing group</span></div>' +
         '<div class="bx-settings-row"><div class="bx-settings-copy"><strong>默认工作区</strong></div><span class="bx-code-val">/demo/workspace/nebula-shop</span></div>' +
+        '<button class="bx-settings-linkrow" data-act="openBotSettings"><span class="bx-settings-copy"><strong>Bot 设置</strong><span>编辑 SOUL、长期记忆、工作方式与默认模型</span></span><span class="bx-settings-arrow" aria-hidden="true">›</span></button>' +
         '<div class="bx-settings-subhead">Bot 通知</div>' +
         uiToggleRow('botNotifyAutoDone', 'Bot 自动任务完成', '定时 / 一次性 / 事件唤醒的 Bot 运行结束并给出结果') +
         uiToggleRow('botNotifyAutoFailed', 'Bot 自动任务失败', '自动运行失败、超时或连续失败被自动暂停') +
@@ -1243,6 +1253,7 @@
 
     if (state.overlay === 'chatMore' && bot) {
       return panelWrap('<div class="bx-panel">' + panelHead(bot.name) +
+        '<button class="bx-panel-row" data-act="openOverlay" data-overlay="chatSwitch">' + icon('chat', 17) + '切换 Chat<span class="bx-panel-row-sub">' + esc(chatOf(bot.id, state.activeChatId).title) + '</span></button>' +
         '<button class="bx-panel-row" data-act="openBotSettings">' + icon('sliders', 17) + 'Bot 设置</button>' +
         '<button class="bx-panel-row" data-act="openConnectors">' + icon('link', 17) + '渠道连接</button>' +
         '<button class="bx-panel-row" data-act="toggleBotPausedFromMenu">' + icon(bot.paused ? 'play' : 'pause', 17) + (bot.paused ? '恢复 Bot' : '暂停 Bot') + '</button>' +
@@ -1274,7 +1285,7 @@
     }
 
     if (state.overlay === 'aiSoul' && bot) {
-      var s = state.aiSoul || (state.aiSoul = { intent: '', custom: '', busy: false, preview: '' });
+      var s = state.aiSoul || (state.aiSoul = { intent: '', custom: '', busy: false, preview: '', genKey: '' });
       var intents = [
         { id: 'shorter', label: '更简洁' },
         { id: 'guards', label: '补充禁区' },
@@ -1301,7 +1312,11 @@
 
     if (state.overlay === 'deleteBot' && bot) {
       return panelWrap('<div class="bx-panel">' + panelHead('删除「' + bot.name + '」？') +
-        '<div class="bx-panel-lead">删除后不再响应唤醒；已有聊天记录与运行历史保留。</div>' +
+        '<div class="bx-panel-lead">删除后不再响应唤醒；会同时删除该 Bot 的自动化并取消未处理待办；已有聊天记录与运行历史保留。</div>' +
+        '<button class="bx-check-row" data-act="toggleKeepFiles" role="checkbox" aria-checked="' + (state.keepFilesOnDelete ? 'true' : 'false') + '">' +
+        '<span class="bx-check-box' + (state.keepFilesOnDelete ? ' on' : '') + '">' + icon('check', 12) + '</span>' +
+        '<span class="bx-check-copy"><strong>保留 SOUL / MEMORY 文件</strong><span>keepFiles：仅移除 Bot 与映射，文件留在 bots/&lt;id&gt;/ 目录</span></span>' +
+        '</button>' +
         '<div class="bx-panel-actions">' +
         '<button class="bx-btn" data-act="closeOverlay">取消</button>' +
         '<button class="bx-btn danger solid" data-act="confirmDeleteBot">删除</button>' +
