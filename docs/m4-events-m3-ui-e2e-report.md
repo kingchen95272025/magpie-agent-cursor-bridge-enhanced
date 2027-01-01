@@ -107,5 +107,5 @@
 
 ## 9. 提交
 
-- 桥接仓 `feat/bot-mode`：B2_SHA `feat(bot-mode): 实施 M4 事件与渠道及 M3 剩余界面并完成双环境真机验收`。
+- 桥接仓 `feat/bot-mode`：`a5a0473` `feat(bot-mode): 实施 M4 事件与渠道及 M3 剩余界面并完成双环境真机验收`。
 - App 仓无改动；`master` 未动；未构建发布。
