@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {magpieConfigDirFor} from '../lib/platform.js';
 import * as defaultBotMemory from './bot-memory.js';
 import * as defaultBotContext from './bot-context.js';
+import {nextRun as cronNextRun, normalizeCronExpression} from './bot-cron.js';
 
 // Bot 存储模块：Bot 注册表（bots.json）、会话映射（bot-sessions.json）、
 // 每个 Bot 的私有目录（bots/<id>/：SOUL.md、MEMORY.md、memory/ 等）与
@@ -34,6 +35,23 @@ export const REFERENCE_DIR_NAME = 'reference';
 export const HISTORY_FILE_NAME = 'memory-history.json';
 export const CONTEXT_STATE_FILE_NAME = 'context-state.json';
 export const UI_SETTINGS_FILE_NAME = 'execution-ui-settings.json';
+export const AUTOMATIONS_FILE_NAME = 'automations.json';
+export const RUNS_FILE_NAME = 'runs.jsonl';
+export const EVENTS_FILE_NAME = 'events.jsonl';
+
+// 自动化规则（§3.5）与 runs.jsonl / events.jsonl（§3.6、§3.1）
+export const AUTOMATION_ID_PATTERN = /^[a-z0-9-]+$/;
+export const AUTOMATION_NAME_MAX = 60;
+export const AUTOMATION_PROMPT_MAX = 2000;
+export const AUTOMATION_KINDS = Object.freeze(['schedule', 'once', 'event']);
+export const AUTOMATION_RUN_IN_VALUES = Object.freeze(['home', 'new']);
+export const RUN_SUMMARY_MAX = 200;
+export const RUN_STATUSES = Object.freeze(['running', 'completed', 'failed', 'timeout', 'interrupted', 'skipped']);
+export const RUN_TERMINAL_STATUSES = Object.freeze(['completed', 'failed', 'timeout', 'interrupted', 'skipped']);
+export const RUN_TRIGGERS = Object.freeze(['manual', 'schedule', 'once', 'event', 'voice']);
+export const JSONL_MAX_BYTES = 5 * 1024 * 1024;
+export const JSONL_KEEP_ROLLED = 3;
+const AUTO_TRIGGER_FIELDS = new Set(['schedule', 'once', 'event']);
 
 export const HOME_CHAT_TITLE = 'Home Chat';
 export const DEFAULT_CHAT_TITLE = '新 Chat';
@@ -398,6 +416,189 @@ function sessionIdOf(session) {
 }
 
 // ---------------------------------------------------------------------------
+// 自动化规则（automations.json）与 runs.jsonl / events.jsonl
+// ---------------------------------------------------------------------------
+
+function normalizeAutomationId(id) {
+  const text = typeof id === 'string' ? id.trim() : '';
+  if (!text || !AUTOMATION_ID_PATTERN.test(text)) throw invalid('自动化规则 ID 无效');
+  return text;
+}
+
+function normalizeAutomationName(value) {
+  if (typeof value !== 'string') throw invalid('自动化名称必须是字符串');
+  const name = value.trim();
+  if (!name) throw invalid('自动化名称不能为空');
+  if (name.length > AUTOMATION_NAME_MAX) throw invalid(`自动化名称不能超过 ${AUTOMATION_NAME_MAX} 字符`);
+  return name;
+}
+
+function normalizeAutomationPrompt(value) {
+  if (typeof value !== 'string') throw invalid('执行提示词必须是字符串');
+  const prompt = value.trim();
+  if (!prompt) throw invalid('执行提示词不能为空');
+  if (prompt.length > AUTOMATION_PROMPT_MAX) throw invalid(`执行提示词不能超过 ${AUTOMATION_PROMPT_MAX} 字符`);
+  return prompt;
+}
+
+function normalizeBooleanField(value, fallback, field) {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'boolean') throw invalid(`${field} 必须是布尔值`);
+  return value;
+}
+
+function normalizeEventFilter(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!isPlainObject(raw)) throw invalid('event.trigger.filter 必须是对象');
+  const filter = {};
+  for (const key of ['repo', 'contains']) {
+    if (raw[key] === undefined || raw[key] === null) continue;
+    if (typeof raw[key] !== 'string') throw invalid(`event.trigger.filter.${key} 必须是字符串`);
+    const text = raw[key].trim();
+    if (!text) continue;
+    if (text.length > 200) throw invalid(`event.trigger.filter.${key} 不能超过 200 字符`);
+    filter[key] = text;
+  }
+  return Object.keys(filter).length ? filter : null;
+}
+
+function normalizeAutomationTrigger(kind, raw) {
+  if (!isPlainObject(raw)) throw invalid('trigger 必须是对象');
+  const triggerKindRaw = raw.kind === undefined || raw.kind === null ? '' : String(raw.kind).trim();
+  if (triggerKindRaw && triggerKindRaw !== kind) throw invalid('trigger.kind 与 kind 不一致');
+  if (kind === 'schedule') {
+    const cronRaw = typeof raw.cron === 'string' ? raw.cron : '';
+    let cron;
+    try {
+      cron = normalizeCronExpression(cronRaw);
+    } catch (error) {
+      throw invalid(`cron 表达式无效：${error?.message || error}`);
+    }
+    const tzRaw = raw.timezone === undefined || raw.timezone === null ? 'local' : String(raw.timezone).trim();
+    if (tzRaw && tzRaw.toLowerCase() !== 'local') throw invalid('仅支持本机时区（local）');
+    return {cron, timezone: 'local'};
+  }
+  if (kind === 'once') {
+    const atRaw = raw.at;
+    const at = typeof atRaw === 'number' ? atRaw : Number(atRaw);
+    if (!Number.isFinite(at) || !Number.isInteger(at) || at <= 0) {
+      throw invalid('once.trigger.at 必须是毫秒时间戳');
+    }
+    return {at};
+  }
+  const source = typeof raw.source === 'string' ? raw.source.trim() : '';
+  if (!source) throw invalid('event.trigger.source 不能为空');
+  if (source.length > 40) throw invalid('event.trigger.source 不能超过 40 字符');
+  const eventName = typeof raw.event === 'string' ? raw.event.trim() : '';
+  if (!eventName) throw invalid('event.trigger.event 不能为空');
+  if (eventName.length > 64) throw invalid('event.trigger.event 不能超过 64 字符');
+  const trigger = {source, event: eventName};
+  const filter = normalizeEventFilter(raw.filter);
+  if (filter) trigger.filter = filter;
+  return trigger;
+}
+
+function computeNextRunAt(kind, trigger, fromMs) {
+  if (kind === 'once') return trigger.at;
+  if (kind === 'schedule') {
+    try {
+      return cronNextRun(trigger.cron, fromMs, trigger.timezone || 'local');
+    } catch (error) {
+      throw invalid(`cron 表达式无效：${error?.message || error}`);
+    }
+  }
+  return null;
+}
+
+function normalizeAutomationRecord(raw) {
+  if (!isPlainObject(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const botId = typeof raw.botId === 'string' ? raw.botId.trim() : '';
+  if (!id || !AUTOMATION_ID_PATTERN.test(id) || !botId || !BOT_ID_PATTERN.test(botId)) return null;
+  const kind = raw.kind;
+  if (!AUTOMATION_KINDS.includes(kind)) return null;
+  let name;
+  let prompt;
+  let trigger;
+  try {
+    name = normalizeAutomationName(raw.name);
+    prompt = normalizeAutomationPrompt(raw.prompt);
+    trigger = normalizeAutomationTrigger(kind, raw.trigger);
+  } catch {
+    return null;
+  }
+  const runIn = AUTOMATION_RUN_IN_VALUES.includes(raw.runIn) ? raw.runIn : 'home';
+  const active = raw.active !== false;
+  const allowWrite = raw.allowWrite === true;
+  const nextRunAtRaw = raw.nextRunAt;
+  const nextRunAt = typeof nextRunAtRaw === 'number' && Number.isFinite(nextRunAtRaw) ? nextRunAtRaw : null;
+  const lastRunAtRaw = raw.lastRunAt;
+  const lastRunAt = typeof lastRunAtRaw === 'number' && Number.isFinite(lastRunAtRaw) ? lastRunAtRaw : null;
+  const lastRunId = typeof raw.lastRunId === 'string' && raw.lastRunId.trim() ? raw.lastRunId.trim() : null;
+  const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : 0;
+  const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt;
+  return {
+    id,
+    botId,
+    name,
+    active,
+    kind,
+    trigger,
+    prompt,
+    runIn,
+    allowWrite,
+    nextRunAt,
+    lastRunAt,
+    lastRunId,
+    createdAt,
+    updatedAt
+  };
+}
+
+// 折叠 runs.jsonl：同一 runId 后写事件覆盖前写字段（started 给基础字段，finished 补终态）；
+// 只有 started 的 run 状态为 running；只有 finished 的 run（如 skipped）也可折叠。
+export function foldRuns(events) {
+  const map = new Map();
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!isPlainObject(event)) continue;
+    const runId = typeof event.runId === 'string' ? event.runId.trim() : '';
+    if (!runId) continue;
+    const current = map.get(runId) || {runId, status: 'running'};
+    const next = {...current};
+    for (const [key, value] of Object.entries(event)) {
+      if (key === 'event' || value === undefined) continue;
+      next[key] = value;
+    }
+    if (event.event === 'finished') {
+      next.status = typeof event.status === 'string' && event.status ? event.status : next.status;
+    }
+    map.set(runId, next);
+  }
+  return [...map.values()];
+}
+
+// summary 最长 200 字：压缩空白后截断（不带省略号，保证 ≤ 上限）。
+export function clipRunSummary(value, max = RUN_SUMMARY_MAX) {
+  const limit = Math.max(0, Math.floor(Number(max) || 0));
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  if (!text || limit <= 0) return '';
+  return text.length > limit ? text.slice(0, limit) : text;
+}
+
+function runSortAt(run) {
+  const finished = Number(run?.finishedAt);
+  if (Number.isFinite(finished) && finished > 0) return finished;
+  const started = Number(run?.startedAt);
+  return Number.isFinite(started) ? started : 0;
+}
+
+function compareRunsNewestFirst(a, b) {
+  const diff = runSortAt(b) - runSortAt(a);
+  if (diff !== 0) return diff;
+  return String(b.runId).localeCompare(String(a.runId));
+}
+
+// ---------------------------------------------------------------------------
 // createBotStore
 // ---------------------------------------------------------------------------
 
@@ -407,7 +608,9 @@ export function createBotStore({
   now = () => Date.now(),
   isBotModeEnabled,
   botMemory = defaultBotMemory,
-  botContext = defaultBotContext
+  botContext = defaultBotContext,
+  jsonlMaxBytes,
+  jsonlKeepRolled
 } = {}) {
   const rootDir = typeof configDir === 'string' && configDir.trim()
     ? path.resolve(configDir.trim())
@@ -415,9 +618,18 @@ export function createBotStore({
   const botsRootDir = path.join(rootDir, BOTS_DIR_NAME);
   const botsFile = path.join(rootDir, BOTS_FILE_NAME);
   const sessionsFile = path.join(rootDir, BOT_SESSIONS_FILE_NAME);
+  const automationsFile = path.join(rootDir, AUTOMATIONS_FILE_NAME);
+  const runsFile = path.join(rootDir, RUNS_FILE_NAME);
+  const eventsFile = path.join(rootDir, EVENTS_FILE_NAME);
   const uiSettingsFile = path.join(rootDir, UI_SETTINGS_FILE_NAME);
   const memoryModule = botMemory || defaultBotMemory;
   const contextModule = botContext || defaultBotContext;
+  const jsonlLimitBytes = Number.isFinite(Number(jsonlMaxBytes)) && Number(jsonlMaxBytes) > 0
+    ? Math.trunc(Number(jsonlMaxBytes))
+    : JSONL_MAX_BYTES;
+  const jsonlRolledKeep = Number.isFinite(Number(jsonlKeepRolled)) && Number(jsonlKeepRolled) >= 0
+    ? Math.trunc(Number(jsonlKeepRolled))
+    : JSONL_KEEP_ROLLED;
 
   const botLocks = new Map();
 
@@ -504,6 +716,479 @@ export function createBotStore({
       sessions: normalized.sessions,
       home: normalized.home
     });
+  }
+
+  // ---- automations.json（§3.5）----
+
+  function writeAutomationsFile(automations) {
+    atomicWriteJson(automationsFile, {version: 1, automations});
+  }
+
+  function readAutomationsFile() {
+    const loaded = readJsonIfExists(automationsFile);
+    const raw = loaded.value;
+    let repaired = false;
+    if (isPlainObject(raw)) {
+      const version = Number(raw.version);
+      if (!(Number.isFinite(version) && version > 0)) repaired = loaded.exists;
+    }
+    const automations = isPlainObject(raw) && Array.isArray(raw.automations)
+      ? raw.automations.map(normalizeAutomationRecord).filter(Boolean)
+      : [];
+    const data = {version: 1, automations};
+    if (repaired) {
+      try {
+        writeAutomationsFile(automations);
+      } catch {
+        // 回写失败不影响读取（下次写入会补齐）
+      }
+    }
+    return data;
+  }
+
+  function listAutomations(filter = {}) {
+    const opts = isPlainObject(filter) ? filter : {};
+    const botId = typeof opts.botId === 'string' && opts.botId.trim() ? normalizeBotId(opts.botId) : '';
+    const automationId = typeof opts.automationId === 'string' && opts.automationId.trim()
+      ? normalizeAutomationId(opts.automationId)
+      : '';
+    return readAutomationsFile().automations.filter((item) => {
+      if (botId && item.botId !== botId) return false;
+      if (automationId && item.id !== automationId) return false;
+      if (opts.kind && item.kind !== opts.kind) return false;
+      return true;
+    });
+  }
+
+  function getAutomation(ruleId) {
+    const id = normalizeAutomationId(ruleId);
+    const found = readAutomationsFile().automations.find((item) => item.id === id);
+    if (!found) throw new BotStoreError(404, 'automation_not_found', '自动化规则不存在');
+    return found;
+  }
+
+  function createAutomation(botId, input) {
+    const bot = getBot(botId);
+    if (!isPlainObject(input)) throw invalid('请求体必须是对象');
+    const name = normalizeAutomationName(input.name);
+    const kindRaw = input.kind !== undefined
+      ? input.kind
+      : (isPlainObject(input.trigger) ? input.trigger.kind : undefined);
+    const kind = typeof kindRaw === 'string' ? kindRaw.trim() : '';
+    if (!AUTOMATION_KINDS.includes(kind)) throw invalid('kind 必须是 schedule / once / event');
+    const trigger = normalizeAutomationTrigger(kind, input.trigger);
+    const prompt = normalizeAutomationPrompt(input.prompt);
+    const runInRaw = input.runIn === undefined || input.runIn === null || input.runIn === ''
+      ? 'home'
+      : String(input.runIn).trim();
+    if (!AUTOMATION_RUN_IN_VALUES.includes(runInRaw)) throw invalid('runIn 必须是 home / new');
+    const allowWrite = normalizeBooleanField(input.allowWrite, false, 'allowWrite');
+    const active = normalizeBooleanField(input.active, true, 'active');
+    const stamp = clock();
+    if (kind === 'once' && trigger.at <= stamp) throw invalid('一次性触发时间必须在未来');
+    const nextRunAt = computeNextRunAt(kind, trigger, stamp);
+    const data = readAutomationsFile();
+    let id = `a-${randomUUID()}`;
+    while (data.automations.some((item) => item.id === id)) id = `a-${randomUUID()}`;
+    const automation = {
+      id,
+      botId: bot.id,
+      name,
+      active,
+      kind,
+      trigger,
+      prompt,
+      runIn: runInRaw,
+      allowWrite,
+      nextRunAt,
+      lastRunAt: null,
+      lastRunId: null,
+      createdAt: stamp,
+      updatedAt: stamp
+    };
+    data.automations.push(automation);
+    writeAutomationsFile(data.automations);
+    return automation;
+  }
+
+  function updateAutomation(ruleId, patch) {
+    const id = normalizeAutomationId(ruleId);
+    if (!isPlainObject(patch)) throw invalid('请求体必须是对象');
+    const data = readAutomationsFile();
+    const index = data.automations.findIndex((item) => item.id === id);
+    if (index < 0) throw new BotStoreError(404, 'automation_not_found', '自动化规则不存在');
+    const current = data.automations[index];
+    const next = {...current};
+    const stamp = clock();
+    let triggerChanged = false;
+    let activeToggleOn = false;
+
+    if (Object.hasOwn(patch, 'name')) next.name = normalizeAutomationName(patch.name);
+    if (Object.hasOwn(patch, 'prompt')) next.prompt = normalizeAutomationPrompt(patch.prompt);
+    if (Object.hasOwn(patch, 'runIn')) {
+      const runIn = patch.runIn === null || patch.runIn === undefined ? '' : String(patch.runIn).trim();
+      if (!AUTOMATION_RUN_IN_VALUES.includes(runIn)) throw invalid('runIn 必须是 home / new');
+      next.runIn = runIn;
+    }
+    if (Object.hasOwn(patch, 'allowWrite')) next.allowWrite = normalizeBooleanField(patch.allowWrite, false, 'allowWrite');
+    if (Object.hasOwn(patch, 'active')) {
+      const active = normalizeBooleanField(patch.active, current.active, 'active');
+      if (active === true && current.active === false) activeToggleOn = true;
+      next.active = active;
+    }
+    if (Object.hasOwn(patch, 'kind') || Object.hasOwn(patch, 'trigger')) {
+      const kindRaw = Object.hasOwn(patch, 'kind') ? patch.kind : current.kind;
+      const nextKind = typeof kindRaw === 'string' ? kindRaw.trim() : '';
+      if (!AUTOMATION_KINDS.includes(nextKind)) throw invalid('kind 必须是 schedule / once / event');
+      if (!Object.hasOwn(patch, 'trigger')) {
+        if (nextKind !== current.kind) throw invalid('修改 kind 时必须同时提供 trigger');
+      } else {
+        const trigger = normalizeAutomationTrigger(nextKind, patch.trigger);
+        if (nextKind === 'once') {
+          const previousAt = current.kind === 'once' ? current.trigger.at : null;
+          if (trigger.at !== previousAt && trigger.at <= stamp) throw invalid('一次性触发时间必须在未来');
+        }
+        next.kind = nextKind;
+        next.trigger = trigger;
+        triggerChanged = true;
+      }
+    }
+    // 改 trigger，或 active 由 false→true：从当前时间重算 nextRunAt（不补跑）
+    if (triggerChanged || activeToggleOn) {
+      if (next.kind === 'once') next.nextRunAt = next.trigger.at;
+      else if (next.kind === 'schedule') next.nextRunAt = computeNextRunAt('schedule', next.trigger, stamp);
+      else next.nextRunAt = null;
+    }
+    next.updatedAt = stamp;
+    data.automations[index] = next;
+    writeAutomationsFile(data.automations);
+    return next;
+  }
+
+  // 调度器 / runner 内部状态写回（nextRunAt / active / lastRunAt / lastRunId），
+  // 不做 trigger 校验与 nextRunAt 重算；规则已被删除时返回 null。
+  function setAutomationState(ruleId, patch) {
+    const id = normalizeAutomationId(ruleId);
+    if (!isPlainObject(patch)) throw invalid('patch 必须是对象');
+    const data = readAutomationsFile();
+    const index = data.automations.findIndex((item) => item.id === id);
+    if (index < 0) return null;
+    const next = {...data.automations[index]};
+    if (Object.hasOwn(patch, 'nextRunAt')) {
+      if (patch.nextRunAt === null || patch.nextRunAt === undefined) next.nextRunAt = null;
+      else if (Number.isFinite(Number(patch.nextRunAt))) next.nextRunAt = Number(patch.nextRunAt);
+      else throw invalid('nextRunAt 必须是毫秒时间戳或 null');
+    }
+    if (Object.hasOwn(patch, 'active')) {
+      if (typeof patch.active !== 'boolean') throw invalid('active 必须是布尔值');
+      next.active = patch.active;
+    }
+    if (Object.hasOwn(patch, 'lastRunAt')) {
+      if (patch.lastRunAt === null || patch.lastRunAt === undefined) next.lastRunAt = null;
+      else if (Number.isFinite(Number(patch.lastRunAt))) next.lastRunAt = Number(patch.lastRunAt);
+      else throw invalid('lastRunAt 必须是毫秒时间戳或 null');
+    }
+    if (Object.hasOwn(patch, 'lastRunId')) {
+      next.lastRunId = typeof patch.lastRunId === 'string' && patch.lastRunId.trim() ? patch.lastRunId.trim() : null;
+    }
+    data.automations[index] = next;
+    writeAutomationsFile(data.automations);
+    return next;
+  }
+
+  function deleteAutomation(ruleId) {
+    const id = normalizeAutomationId(ruleId);
+    const data = readAutomationsFile();
+    const index = data.automations.findIndex((item) => item.id === id);
+    if (index < 0) throw new BotStoreError(404, 'automation_not_found', '自动化规则不存在');
+    const [removed] = data.automations.splice(index, 1);
+    writeAutomationsFile(data.automations);
+    return removed;
+  }
+
+  function deleteAutomationsForBot(botId) {
+    const id = normalizeBotId(botId);
+    const data = readAutomationsFile();
+    const remaining = data.automations.filter((item) => item.botId !== id);
+    const removed = data.automations.length - remaining.length;
+    if (removed > 0) writeAutomationsFile(remaining);
+    return removed;
+  }
+
+  function automationsCount(botId) {
+    const id = normalizeBotId(botId);
+    return readAutomationsFile().automations.filter((item) => item.botId === id).length;
+  }
+
+  // ---- runs.jsonl / events.jsonl（append-only，单文件 5MB 滚动保留 3 个）----
+
+  function jsonlPathsOldestFirst(filePath) {
+    const parsed = path.parse(filePath);
+    const names = [];
+    for (let i = jsonlRolledKeep; i >= 1; i -= 1) {
+      names.push(path.join(parsed.dir, `${parsed.name}.${i}${parsed.ext}`));
+    }
+    names.push(filePath);
+    return names;
+  }
+
+  function rotateJsonl(filePath) {
+    const parsed = path.parse(filePath);
+    const rolledPath = (i) => path.join(parsed.dir, `${parsed.name}.${i}${parsed.ext}`);
+    const keep = jsonlRolledKeep;
+    if (keep <= 0) {
+      try {
+        fs.rmSync(filePath, {force: true});
+      } catch {
+        // 忽略
+      }
+      return;
+    }
+    try {
+      fs.rmSync(rolledPath(keep), {force: true});
+    } catch {
+      // 忽略
+    }
+    for (let i = keep - 1; i >= 1; i -= 1) {
+      try {
+        fs.renameSync(rolledPath(i), rolledPath(i + 1));
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+    }
+    try {
+      fs.renameSync(filePath, rolledPath(1));
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+  }
+
+  function appendJsonl(filePath, record) {
+    ensureDirPrivate(path.dirname(filePath));
+    const line = `${JSON.stringify(record)}\n`;
+    const bytes = Buffer.byteLength(line, 'utf8');
+    let size = 0;
+    try {
+      size = fs.statSync(filePath).size;
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
+    }
+    if (size > 0 && size + bytes > jsonlLimitBytes) rotateJsonl(filePath);
+    const fd = fs.openSync(filePath, 'a', 0o600);
+    try {
+      fs.writeFileSync(fd, line, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // Windows 上可忽略
+    }
+  }
+
+  function readJsonlLines(filePath) {
+    let raw;
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) return [];
+      raw = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return [];
+      throw error;
+    }
+    const out = [];
+    for (const line of raw.split('\n')) {
+      const text = line.trim();
+      if (!text) continue;
+      try {
+        const parsed = JSON.parse(text);
+        if (isPlainObject(parsed)) out.push(parsed);
+      } catch {
+        // 损坏行跳过
+      }
+    }
+    return out;
+  }
+
+  function readAllJsonl(filePath) {
+    const out = [];
+    for (const file of jsonlPathsOldestFirst(filePath)) out.push(...readJsonlLines(file));
+    return out;
+  }
+
+  function appendRunEvent(event) {
+    if (!isPlainObject(event)) throw invalid('run 事件必须是对象');
+    const record = {...event};
+    const kind = record.event === 'started' || record.event === 'finished' ? record.event : '';
+    if (!kind) throw invalid('run 事件 event 必须为 started 或 finished');
+    record.event = kind;
+    const runId = typeof record.runId === 'string' ? record.runId.trim() : '';
+    if (!runId) throw invalid('run 事件缺少 runId');
+    record.runId = runId;
+    if (kind === 'finished') {
+      record.summary = clipRunSummary(record.summary);
+      if (!Number.isFinite(Number(record.finishedAt))) record.finishedAt = clock();
+      else record.finishedAt = Number(record.finishedAt);
+      if (record.error !== undefined) record.error = String(record.error ?? '').slice(0, 500);
+    } else if (!Number.isFinite(Number(record.startedAt))) {
+      record.startedAt = clock();
+    } else {
+      record.startedAt = Number(record.startedAt);
+    }
+    appendJsonl(runsFile, record);
+    return record;
+  }
+
+  function appendWakeEvent(event) {
+    if (!isPlainObject(event)) throw invalid('唤醒事件必须是对象');
+    const record = {...event};
+    record.eventId = typeof record.eventId === 'string' && record.eventId.trim()
+      ? record.eventId.trim()
+      : `e-${randomUUID()}`;
+    record.kind = typeof record.kind === 'string' && record.kind.trim() ? record.kind.trim() : 'wake';
+    record.at = Number.isFinite(Number(record.at)) ? Number(record.at) : clock();
+    const sessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : '';
+    const botId = typeof record.botId === 'string' ? record.botId.trim() : '';
+    if (!sessionId && !botId) throw invalid('唤醒事件缺少 sessionId / botId');
+    if (sessionId) record.sessionId = sessionId;
+    if (botId) record.botId = botId;
+    record.trigger = typeof record.trigger === 'string' ? record.trigger.trim() : '';
+    record.label = typeof record.label === 'string' ? record.label.trim() : '';
+    appendJsonl(eventsFile, record);
+    return record;
+  }
+
+  // 折叠读取 runs.jsonl（新→旧）；支持 botId / automationId / runId / since（终态 finishedAt）/
+  // before（分页：sortAt < before）/ limit。
+  function readRuns(options = {}) {
+    const opts = isPlainObject(options) ? options : {};
+    const botId = typeof opts.botId === 'string' && opts.botId.trim() ? opts.botId.trim() : '';
+    const automationId = typeof opts.automationId === 'string' && opts.automationId.trim() ? opts.automationId.trim() : '';
+    const runIdFilter = typeof opts.runId === 'string' && opts.runId.trim() ? opts.runId.trim() : '';
+    const since = opts.since !== undefined && opts.since !== null && opts.since !== '' && Number.isFinite(Number(opts.since))
+      ? Number(opts.since)
+      : null;
+    const before = opts.before !== undefined && opts.before !== null && opts.before !== '' && Number.isFinite(Number(opts.before))
+      ? Number(opts.before)
+      : null;
+    const limitRaw = Number(opts.limit);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(200, Math.trunc(limitRaw)) : 20;
+    let runs = foldRuns(readAllJsonl(runsFile));
+    runs = runs.filter((run) => {
+      if (botId && run.botId !== botId) return false;
+      if (automationId && run.automationId !== automationId) return false;
+      if (runIdFilter && run.runId !== runIdFilter) return false;
+      if (since !== null) {
+        const finishedAt = Number(run.finishedAt);
+        if (!run.status || run.status === 'running' || !Number.isFinite(finishedAt) || finishedAt <= since) return false;
+      }
+      if (before !== null && !(runSortAt(run) < before)) return false;
+      return true;
+    });
+    runs.sort(compareRunsNewestFirst);
+    return runs.slice(0, limit);
+  }
+
+  function findRun(runId) {
+    const id = typeof runId === 'string' ? runId.trim() : '';
+    if (!id) return null;
+    return readRuns({runId: id, limit: 1})[0] || null;
+  }
+
+  // 尾部扫描 events.jsonl（新→旧凑够 limit 后反转为旧→新）；支持 sessionId / botId / since（at > since）。
+  function readEvents(options = {}) {
+    const opts = isPlainObject(options) ? options : {};
+    const sessionId = typeof opts.sessionId === 'string' && opts.sessionId.trim() ? opts.sessionId.trim() : '';
+    const botId = typeof opts.botId === 'string' && opts.botId.trim() ? opts.botId.trim() : '';
+    const since = opts.since !== undefined && opts.since !== null && opts.since !== '' && Number.isFinite(Number(opts.since))
+      ? Number(opts.since)
+      : null;
+    const limitRaw = Number(opts.limit);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(2000, Math.trunc(limitRaw)) : 500;
+    const filesNewestFirst = [...jsonlPathsOldestFirst(eventsFile)].reverse();
+    const collected = [];
+    for (const file of filesNewestFirst) {
+      if (collected.length >= limit) break;
+      const lines = readJsonlLines(file);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        const event = lines[i];
+        if (sessionId && event.sessionId !== sessionId) continue;
+        if (botId && event.botId !== botId) continue;
+        if (since !== null) {
+          const at = Number(event.at);
+          if (!Number.isFinite(at) || at <= since) continue;
+        }
+        collected.push(event);
+        if (collected.length >= limit) break;
+      }
+    }
+    collected.reverse();
+    return collected;
+  }
+
+  // 启动恢复：把只有 started 没有 finished 的遗留 running run 补写 finished:interrupted(startup)。
+  function recoverInterruptedRuns(options = {}) {
+    const opts = isPlainObject(options) ? options : {};
+    const stamp = Number.isFinite(Number(opts.now)) ? Number(opts.now) : clock();
+    const skip = new Set();
+    if (opts.skipRunIds && typeof opts.skipRunIds[Symbol.iterator] === 'function') {
+      for (const id of opts.skipRunIds) {
+        if (typeof id === 'string' && id.trim()) skip.add(id.trim());
+      }
+    }
+    const runs = foldRuns(readAllJsonl(runsFile));
+    const runIds = [];
+    for (const run of runs) {
+      if (run.status !== 'running') continue;
+      if (skip.has(run.runId)) continue;
+      appendRunEvent({
+        event: 'finished',
+        runId: run.runId,
+        status: 'interrupted',
+        reason: 'startup',
+        finishedAt: stamp,
+        summary: '',
+        error: ''
+      });
+      runIds.push(run.runId);
+    }
+    return {recovered: runIds.length, runIds};
+  }
+
+  // 每日限额口径（§7.2）：只计 executed 的自动 run（trigger ∈ schedule/once/event 且非 skipped）。
+  function countExecutedAutoRunsSince(botId, sinceMs) {
+    const id = normalizeBotId(botId);
+    const since = Number(sinceMs);
+    if (!Number.isFinite(since)) return 0;
+    let count = 0;
+    for (const run of foldRuns(readAllJsonl(runsFile))) {
+      if (run.botId !== id) continue;
+      if (!AUTO_TRIGGER_FIELDS.has(run.trigger)) continue;
+      if (run.status === 'skipped') continue;
+      const startedAt = Number(run.startedAt);
+      const at = Number.isFinite(startedAt) && startedAt > 0 ? startedAt : (Number(run.finishedAt) || 0);
+      if (at >= since) count += 1;
+    }
+    return count;
+  }
+
+  // 事件规则限频计数（10 分钟内非 skipped 的自动 run 数）；派发入口在 M4，
+  // runner 用其做 rule-limit 门控（手动「立即运行」不计）。
+  function countRuleRunsSince(automationId, sinceMs) {
+    const id = typeof automationId === 'string' ? automationId.trim() : '';
+    const since = Number(sinceMs);
+    if (!id || !Number.isFinite(since)) return 0;
+    let count = 0;
+    for (const run of foldRuns(readAllJsonl(runsFile))) {
+      if (run.automationId !== id) continue;
+      if (!AUTO_TRIGGER_FIELDS.has(run.trigger)) continue;
+      if (run.status === 'skipped') continue;
+      const startedAt = Number(run.startedAt);
+      const at = Number.isFinite(startedAt) && startedAt > 0 ? startedAt : (Number(run.finishedAt) || 0);
+      if (at >= since) count += 1;
+    }
+    return count;
   }
 
   // ---- 会话注册表（可选 control.listSessions） ----
@@ -739,6 +1424,8 @@ export function createBotStore({
     const stamp = clock();
     const remaining = data.bots.filter((bot) => bot.id !== botId);
     writeBotsFile(remaining, stamp);
+    // 级联删除该 Bot 的自动化规则（runs / events 历史保留）
+    const removedAutomations = deleteAutomationsForBot(botId);
 
     const sessionsData = readSessionsFile();
     let sessionsChanged = false;
@@ -787,7 +1474,7 @@ export function createBotStore({
 
     return {
       ok: true,
-      removedAutomations: 0,
+      removedAutomations,
       cancelledPending: 0,
       removedFiles
     };
@@ -1010,6 +1697,30 @@ export function createBotStore({
     return ids;
   }
 
+  // 当前 home 映射（不 ensure-home、不建会话）；无映射或失效返回空串。
+  function homeSessionId(id) {
+    const botId = normalizeBotId(id);
+    const file = readSessionsFile();
+    const sid = typeof file.home[botId] === 'string' ? file.home[botId] : '';
+    if (!sid) return '';
+    const entry = file.sessions[sid];
+    if (!entry || entry.botId !== botId || entry.isOldHome === true) return '';
+    return sid;
+  }
+
+  // 自动化唤醒成功后记录会话最近唤醒时间（listChats 的 lastActivityAt 使用）。
+  function markSessionWake(sessionId, at = clock()) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!sid) return false;
+    const stamp = Number.isFinite(Number(at)) ? Number(at) : clock();
+    const file = readSessionsFile();
+    const entry = file.sessions[sid];
+    if (!entry) return false;
+    file.sessions[sid] = {...entry, lastWakeAt: stamp};
+    writeSessionsFile(file);
+    return true;
+  }
+
   function forgetSession(sessionId) {
     const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
     if (!sid) return {removed: false, botId: null};
@@ -1137,6 +1848,8 @@ export function createBotStore({
     }
     // 透传上下文模块支持的其余可选字段（runIn=new 首轮 Home 摘要与 B 档预算等）
     if (options.automation !== undefined) reminderOpts.automation = options.automation;
+    if (options.automationName !== undefined) reminderOpts.automationName = options.automationName;
+    if (options.triggerKind !== undefined) reminderOpts.triggerKind = options.triggerKind;
     if (options.firstTurnNewChat !== undefined) reminderOpts.firstTurnNewChat = options.firstTurnNewChat;
     if (options.firstTurn !== undefined) reminderOpts.firstTurn = options.firstTurn;
     if (options.runIn !== undefined) reminderOpts.runIn = options.runIn;
@@ -1228,12 +1941,32 @@ export function createBotStore({
     resetHome,
     findBotBySession,
     sessionIdsForBot,
+    homeSessionId,
+    markSessionWake,
     forgetSession,
     contextForSession,
     commitContextState,
     annotateSession,
     annotateSessions,
-    botModeEnabled
+    botModeEnabled,
+    // automations.json（§3.5）
+    listAutomations,
+    getAutomation,
+    createAutomation,
+    updateAutomation,
+    setAutomationState,
+    deleteAutomation,
+    deleteAutomationsForBot,
+    automationsCount,
+    // runs.jsonl / events.jsonl（§3.6）
+    appendRunEvent,
+    appendWakeEvent,
+    readRuns,
+    findRun,
+    readEvents,
+    recoverInterruptedRuns,
+    countExecutedAutoRunsSince,
+    countRuleRunsSince
   };
 }
 

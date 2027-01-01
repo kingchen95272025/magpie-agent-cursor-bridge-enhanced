@@ -3968,7 +3968,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode', 'botNotify'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -4425,7 +4425,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode', 'botNotify'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -6873,7 +6873,7 @@ test('bot mode F1 wiring: settings toggle, home/sidebar entries, create and hub 
   assert.match(html, /class="cx-settings-group-title">Bot 模式</);
   assert.match(html, /id="displayBotMode"/);
   assert.match(html, /id="displayBotModeHint"/);
-  assert.match(script, /'topMenu', 'botMode'\]/);
+  assert.match(script, /'topMenu', 'botMode', 'botNotify'\]/);
   assert.match(script, /queueSettingSync\('botMode'/);
   assert.match(script, /function normalizeBotMode/);
   assert.match(script, /botMode: \{enabled: false\}/);
@@ -7028,4 +7028,213 @@ test('bot mode F2 wiring: management/settings page, memory/history, AI review an
   const demoCss = fs.readFileSync(path.join(repoRoot, 'demo/execution.css'), 'utf8');
   assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
   assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
+});
+
+test('bot mode M2 wiring: botNotify switches, automation page and 5-step wizard', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // 设置弹窗 Bot 模式分组：Bot 通知 4 开关（默认全开；Bot 模式关闭时置灰）
+  for (const id of [
+    'displayBotNotifyHint', 'displayBotNotifyAutoDone', 'displayBotNotifyAutoFailed',
+    'displayBotNotifyAsk', 'displayBotNotifyApproval'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  assert.ok(html.indexOf('id="displayBotNotifyAutoDone"') > html.indexOf('data-group="bot"'), 'Bot 通知开关应位于 Bot 模式分组');
+  assert.match(html, /id="displayBotNotifyAutoDone"[^>]*checked/);
+  assert.match(html, /id="displayBotNotifyAutoFailed"[^>]*checked/);
+  assert.match(html, /id="displayBotNotifyAsk"[^>]*checked/);
+  assert.match(html, /id="displayBotNotifyApproval"[^>]*checked/);
+  assert.match(script, /botNotify: \{autoDone: true, autoFailed: true, ask: true, approval: true\}/);
+  assert.match(script, /'botMode', 'botNotify'\]/);
+  assert.match(script, /function normalizeBotNotify\(raw\)/);
+  assert.match(script, /function setBotNotify\(next, \{sync = false\} = \{\}\)/);
+  assert.match(script, /function setBotNotifyPref\(key, value, \{sync = false\} = \{\}\)/);
+  assert.match(script, /function botNotifyTypeEnabled\(kind\)/);
+  assert.match(script, /if \(key === 'botNotify'\)/);
+  assert.match(script, /queueSettingSync\('botNotify', normalized\)/);
+  assert.match(script, /queueSettingSync\('botNotify', defaultBotNotify\)/);
+  assert.match(script, /input\.disabled = !botModeOn/);
+  assert.match(script, /setBotNotifyPref\(key, event\.target\?\.checked === true, \{sync: true\}\)/);
+  // 自动化整页（入口：功能菜单「自动化」）
+  assert.match(script, /\{icon: 'clock', label: '自动化', action: \(\) => \{ void openAutomationsPage\(\); \}\}/);
+  for (const id of [
+    'automationPage', 'automationBack', 'automationSubtitle', 'automationRefresh', 'automationNew',
+    'automationBody', 'automationReadonlyNotice', 'automationNoticeIcon', 'automationList',
+    'automationRunsSection', 'automationRunsCount', 'automationRunsList', 'automationStatus'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  // 5 步向导静态结构（① 触发方式 → ② 配置 → ③ 提示词润色 → ④ 执行确认 → ⑤ 确认创建）
+  for (const id of [
+    'automationWizardModal', 'automationWizardBackdrop', 'automationWizardTitle', 'automationWizardClose',
+    'automationWizardSteps', 'automationStep1', 'automationStep2', 'automationStep3', 'automationStep4', 'automationStep5',
+    'automationBriefInput', 'automationAiParse', 'automationAiNotes', 'automationKindSeg',
+    'automationScheduleFields', 'automationCronInput', 'automationOnceFields', 'automationOnceAtInput',
+    'automationEventFields', 'automationEventSourceInput', 'automationEventNameInput',
+    'automationEventRepoInput', 'automationEventContainsInput', 'automationStep1Error',
+    'automationNameInput', 'automationNameCount', 'automationPromptInput', 'automationPromptCount',
+    'automationBotSelect', 'automationRunInSeg', 'automationAllowWrite', 'automationAllowWriteHint', 'automationStep2Error',
+    'automationPolishInput', 'automationPolishCount', 'automationPolishBtn', 'automationPolishPreview',
+    'automationPolishResult', 'automationPolishApply', 'automationPolishDiscard', 'automationStep3Error',
+    'automationExecBot', 'automationExecRunIn', 'automationExecAllowWrite', 'automationExecWarn', 'automationExecEdit',
+    'automationConfirmSummary', 'automationConfirmNote', 'automationWizardError',
+    'automationWizardCancel', 'automationWizardPrev', 'automationWizardNext'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  assert.ok(html.indexOf('id="automationStep1"') < html.indexOf('id="automationStep2"'), '步骤 1 应在步骤 2 之前');
+  assert.ok(html.indexOf('id="automationStep2"') < html.indexOf('id="automationStep3"'), '步骤 2 应在步骤 3 之前');
+  assert.ok(html.indexOf('id="automationStep3"') < html.indexOf('id="automationStep4"'), '步骤 3 应在步骤 4 之前');
+  assert.ok(html.indexOf('id="automationStep4"') < html.indexOf('id="automationStep5"'), '步骤 4 应在步骤 5 之前');
+  assert.match(html, /data-kind="schedule"/);
+  assert.match(html, /data-kind="once"/);
+  assert.match(html, /data-kind="event"/);
+  assert.match(html, /data-run-in="home"/);
+  assert.match(html, /data-run-in="new"/);
+  assert.match(html, /id="automationAllowWrite" class="cx-switch" type="checkbox" aria-label="允许写操作">/);
+  assert.doesNotMatch(html, /resultTo/);
+  assert.doesNotMatch(script, /resultTo/);
+  // 前端向导与自动化页函数
+  for (const fn of [
+    'openAutomationsPage', 'closeAutomationsPage', 'loadAutomationsPageData', 'renderAutomationsPage',
+    'automationRuleCard', 'automationTriggerText', 'automationNextRunText', 'automationLastRunText',
+    'openAutomationRuleMenu', 'runAutomationRuleNow', 'toggleAutomationActive', 'confirmDeleteAutomation',
+    'openAutomationWizard', 'closeAutomationWizard', 'renderAutomationWizard', 'applyAutomationDraft',
+    'aiParseAutomationDraft', 'aiPolishAutomationPrompt', 'applyAutomationPolish', 'discardAutomationPolish',
+    'nextAutomationWizardStep', 'prevAutomationWizardStep', 'submitAutomationWizard', 'automationWizardStepError',
+    'buildAutomationTrigger', 'automationWizardBody', 'automationTriggerSignature', 'loadAutomationRunEvents', 'automationErrorText',
+    'isAutomationUnavailableError', 'freshAutomationWizard', 'renderAutomationBotSelect'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  // 编辑时触发未变不发送 kind/trigger（避免服务端重算 nextRunAt）；cron 轻量预校验；400 按错误归属回步骤
+  assert.match(script, /originalTriggerSig: editing \? automationTriggerSignature\(kind, trigger\) : ''/);
+  assert.match(script, /const includeTrigger = w\.mode !== 'edit' \|\| automationTriggerSignature\(w\.kind, trigger\) !== w\.originalTriggerSig;/);
+  assert.match(script, /if \(includeTrigger\) \{\s*\n\s*body\.kind = w\.kind;\s*\n\s*body\.trigger = trigger;/);
+  assert.match(script, /Cron 表达式包含不支持的字符/);
+  assert.match(script, /let targetStep = 5;/);
+  assert.match(script, /targetStep = 1;/);
+  assert.match(script, /targetStep = 2;/);
+  // 接口对接：AI 解析 / 润色 / 规则 CRUD / 立即运行 / 最近运行 / 唤醒事件
+  assert.match(script, /api\/execution\/bots\/ai\/automation/);
+  assert.match(script, /api\/execution\/bots\/ai\/polish-prompt/);
+  assert.match(script, /api\/execution\/bots\/\$\{encodeURIComponent\(bot\.id\)\}\/automations/);
+  assert.match(script, /automations\/\$\{encodeURIComponent\(ruleId\)\}\/run/);
+  assert.match(script, /automations\/\$\{encodeURIComponent\(ruleId\)\}`/);
+  assert.match(script, /api\/execution\/bots\/runs\?limit=\$\{AUTOMATION_RUNS_LIMIT\}/);
+  assert.match(script, /api\/execution\/bots\/events\?conversationId=/);
+  assert.match(script, /method: 'PATCH',\s*body: \{active: next === true\}/);
+  assert.match(script, /method: 'DELETE'/);
+  assert.match(script, /code === 'bot_busy'/);
+  assert.match(script, /'automation_not_found'/);
+  assert.match(script, /'bot_not_found'/);
+  assert.match(script, /'not_found'/);
+  assert.match(script, /编辑时不可更换所属 Bot/);
+  assert.match(script, /automationExecEdit/);
+  // 样式：新类均有规则、无左侧强调条、暗黑变量、移动端适配
+  for (const cls of [
+    '.cx-bot-notify-head', '.cx-bot-notify-title', '.cx-bot-notify-hint',
+    '.cx-ws.cx-automation-page', '.cx-automation-new', '.cx-automation-notice', '.cx-automation-notice-icon',
+    '.cx-automation-status', '.cx-automation-list', '.cx-automation-card', '.cx-automation-card-head',
+    '.cx-automation-kind-icon', '.cx-automation-titlewrap', '.cx-automation-title-line', '.cx-automation-name',
+    '.cx-automation-pill', '.cx-automation-pill-write', '.cx-automation-trigger', '.cx-automation-card-actions',
+    '.cx-automation-toggle', '.cx-automation-more', '.cx-automation-meta', '.cx-automation-meta-row',
+    '.cx-automation-meta-label', '.cx-automation-meta-value', '.cx-automation-empty', '.cx-automation-empty-title',
+    '.cx-automation-empty-desc', '.cx-automation-empty-btn', '.cx-automation-runs', '.cx-automation-runs-head',
+    '.cx-automation-runs-title', '.cx-automation-runs-count', '.cx-automation-runs-list', '.cx-automation-runs-empty',
+    '.cx-automation-run-item', '.cx-automation-run-row', '.cx-automation-run-status', '.cx-automation-run-main',
+    '.cx-automation-run-title', '.cx-automation-run-name', '.cx-automation-run-trigger', '.cx-automation-run-meta',
+    '.cx-automation-run-note', '.cx-automation-run-detail', '.cx-automation-run-event',
+    '.cx-automation-wizard-modal', '.cx-automation-wizard-card', '.cx-automation-wizard-steps',
+    '.cx-automation-step', '.cx-automation-step-num', '.cx-automation-step-label', '.cx-automation-step-panel',
+    '.cx-automation-ai-box', '.cx-automation-ai-notes', '.cx-automation-polish-row', '.cx-automation-polish-preview',
+    '.cx-automation-confirm-card', '.cx-automation-link', '.cx-automation-wizard-foot', '.cx-automation-wizard-spacer'
+  ]) {
+    assert.ok(css.includes(cls), `execution.css 缺少 ${cls} 规则`);
+  }
+  assert.doesNotMatch(css, /\.cx-automation-[^{]*\{[^}]*border-left:/, '自动化样式不得使用左侧强调条');
+  assert.doesNotMatch(css, /\.cx-bot-notify-[^{]*\{[^}]*border-left:/, 'Bot 通知样式不得使用左侧强调条');
+  assert.match(css, /@media \(max-width: 860px\) \{[\s\S]*\.cx-automation-wizard-card \{ width: 100%;/);
+  const demoScript = fs.readFileSync(path.join(repoRoot, 'demo/execution-ui.js'), 'utf8');
+  const demoCss = fs.readFileSync(path.join(repoRoot, 'demo/execution.css'), 'utf8');
+  assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
+  assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
+});
+
+test('bot mode M2 wiring: bot page-notice routing and runs since polling', () => {
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // Bot 通知 4 类系统通知文案（原有 3 类文案保持不变）
+  assert.match(script, /'Grok Bridge · 任务完成'/);
+  assert.match(script, /'Grok Bridge · 等待授权'/);
+  assert.match(script, /'Grok Bridge · 等待回答'/);
+  assert.match(script, /'Grok Bridge · Bot 自动任务完成'/);
+  assert.match(script, /'Grok Bridge · Bot 自动任务失败'/);
+  assert.match(script, /'Grok Bridge · Bot 等待回答'/);
+  assert.match(script, /'Grok Bridge · Bot 等待授权'/);
+  assert.match(script, /async function showSystemNotice\(kind, conversationId = '', meta = \{\}\)/);
+  assert.match(script, /function firePageNotice\(kind, conversationId, meta = \{\}\)/);
+  assert.match(script, /function botNameForNotice\(kind, conversationId, meta\)/);
+  // 页内提醒分流：Bot 会话 ask_question / exec_approval → bot_ask / bot_approval（受 botNotify 闸控，不重复通用类型）
+  assert.match(script, /const kind = hasApproval \? 'bot_approval' : 'bot_ask';/);
+  assert.match(script, /if \(botNotifyTypeEnabled\(kind\)\) \{/);
+  assert.match(script, /firePageNotice\(hasApproval \? 'approval' : 'ask', id\);/);
+  assert.match(script, /function botConversationInfoFor\(conversationId\)/);
+  assert.match(script, /function botSessionInfoFor\(conversationId\)/);
+  assert.match(script, /if \(trigger === 'done'\) \{[\s\S]{0,240}botLiveDoneNotice\(id, botInfo\);/);
+  // 自动完成/失败轮询：约 30s（后台 60s）、since 初值 now、runId 去重、终态映射、botNotify 闸控
+  assert.match(script, /const BOT_RUNS_VISIBLE_MS = 30000;/);
+  assert.match(script, /const BOT_RUNS_HIDDEN_MS = 60000;/);
+  assert.match(script, /botRuns: \{timer: null, loading: false, queued: false, failures: 0, since: 0, seen: new Set\(\)\}/);
+  assert.match(script, /'overview', 'live', 'trace', 'pending', 'botRuns'/);
+  assert.match(script, /scheduleBotRunsPolling\(\);\s*\n\s*const id = state\.conversation/);
+  assert.match(script, /function botRunsPollingEnabled\(\)/);
+  assert.match(script, /function startBotRunsPolling\(\{resetSince = false\} = \{\}\)/);
+  assert.match(script, /function stopBotRunsPolling\(\{reset = false\} = \{\}\)/);
+  assert.match(script, /function scheduleBotRunsPolling\(\)/);
+  assert.match(script, /function loadBotRunsNotice\(\)/);
+  assert.match(script, /function handleBotRunNotices\(runs\)/);
+  assert.match(script, /function botNotifyKindForRun\(run\)/);
+  assert.match(script, /function botLiveDoneNotice\(conversationId, botInfo\)/);
+  assert.match(script, /function findRecentBotRunForSession\(botId, sessionId, sinceMs, minFinishedAt = 0, maxFinishedAt = 0, seen = null\)/);
+  // 探测重试覆盖 runs.jsonl 写盘滞后（4 次 / 1.2s 间隔）；不再使用 liveDoneAt 时间抑制（避免漏发/误发）
+  assert.match(script, /const BOT_LIVE_DONE_PROBES = 4;/);
+  assert.match(script, /const BOT_LIVE_DONE_PROBE_INTERVAL_MS = 1200;/);
+  assert.match(script, /const BOT_LIVE_DONE_MATCH_MS = 5000;/);
+  assert.match(script, /for \(let attempt = 0; attempt < BOT_LIVE_DONE_PROBES; attempt \+= 1\) \{/);
+  assert.match(script, /if \(attempt > 0\) await new Promise\(\(resolve\) => setTimeout\(resolve, BOT_LIVE_DONE_PROBE_INTERVAL_MS\)\);/);
+  // 收紧时间窗（起始前 5s ~ 起始后 5s）并排除已处理（seen）的旧自动化 run，避免吞掉手动回合完成提醒
+  assert.match(script, /const minFinishedAt = Math\.max\(0, startedAt - BOT_LIVE_DONE_MATCH_MS\);/);
+  assert.match(script, /const maxFinishedAt = startedAt \+ BOT_LIVE_DONE_MATCH_MS;/);
+  assert.match(script, /if \(seen && runId && seen\.has\(runId\)\) continue;/);
+  assert.match(script, /if \(maxFinishedAt > 0 && finishedAt > maxFinishedAt\) continue;/);
+  assert.match(script, /if \(minFinishedAt > 0 && finishedAt < minFinishedAt\) continue;/);
+  assert.match(script, /run = await findRecentBotRunForSession\(\s*botId, id, windowSince, minFinishedAt, maxFinishedAt, polling\.botRuns\?\.seen \|\| null\s*\);/);
+  // 命中后：并发处理过的 run 不重复不回落；未处理 run 记 seen 并按 botNotify 闸控发 bot 类型；耗尽回落通用 done
+  assert.match(script, /if \(loop && runId && loop\.seen\.has\(runId\)\) return;/);
+  assert.match(script, /if \(loop && runId\) loop\.seen\.add\(runId\);/);
+  assert.doesNotMatch(script, /!loop\.seen\.has\(runId\)/);
+  assert.match(script, /reason: String\(run\.error \|\| ''\)\s*\n\s*\}\);\s*\n\s*\}\s*\n\s*return;\s*\n\s*\}\s*\n\s*firePageNotice\('done', id\);/);
+  assert.match(script, /if \(state\.botMode\?\.enabled !== true\) \{\s*\n\s*firePageNotice\('done', id\);\s*\n\s*return;/);
+  assert.match(script, /if \(typeof document === 'undefined' \|\| !document\.body \|\| state\.awaitingAccess\) return;/);
+  assert.match(script, /if \(kind && botNotifyTypeEnabled\(kind\)\) \{/);
+  assert.match(script, /const conversationId = String\(run\.sessionId \|\| ''\)\.trim\(\);\s*\n\s*firePageNotice\(kind, conversationId, \{/);
+  assert.doesNotMatch(script, /botLiveDoneAt/);
+  assert.doesNotMatch(script, /botLiveDoneAtMap/);
+  assert.doesNotMatch(script, /liveDoneAt/);
+  assert.match(script, /api\/execution\/bots\/runs\?since=\$\{encodeURIComponent\(since\)\}&limit=100/);
+  assert.match(script, /loop\.since = Date\.now\(\);/);
+  assert.match(script, /if \(!loop\.since\) loop\.since = Date\.now\(\);/);
+  assert.match(script, /if \(!runId \|\| loop\.seen\.has\(runId\)\) continue;/);
+  assert.match(script, /status === 'completed'\) return 'bot_done'/);
+  assert.match(script, /includes\(status\)\) return 'bot_failed'/);
+  assert.match(script, /const kind = botNotifyKindForRun\(run\);\s*\n\s*if \(!kind\) continue;/);
+  assert.match(script, /if \(!botNotifyTypeEnabled\(kind\)\) continue;/);
+  assert.match(script, /document\.hidden \? BOT_RUNS_HIDDEN_MS : BOT_RUNS_VISIBLE_MS/);
+  assert.match(script, /if \(botRunsPollingEnabled\(\)\) scheduleBotRunsPolling\(\);/);
+  assert.match(script, /kind === 'done' \|\| kind === 'bot_done'/);
+  assert.match(script, /if \(enabled\) \{\s*\n\s*automationUi\.unavailable = false;\s*\n\s*startBotRunsPolling\(\{resetSince: true\}\);/);
+  assert.match(script, /stopBotRunsPolling\(\{reset: true\}\);/);
+  assert.match(script, /if \(state\.botMode\?\.enabled !== true\) return false;/);
 });

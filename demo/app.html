@@ -561,6 +561,151 @@
     </footer>
   </section>
 </div>
+<div class="cx-modal cx-automation-wizard-modal" id="automationWizardModal" hidden>
+  <div class="cx-modal-backdrop" id="automationWizardBackdrop"></div>
+  <section class="cx-modal-card cx-automation-wizard-card" role="dialog" aria-modal="true" aria-labelledby="automationWizardTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="automationWizardTitle">新建自动化</span>
+      <button id="automationWizardClose" class="cx-icon-btn" type="button" aria-label="关闭自动化向导"></button>
+    </header>
+    <div class="cx-automation-wizard-steps" id="automationWizardSteps" role="list" aria-label="自动化向导步骤"></div>
+    <div class="cx-modal-body cx-automation-wizard-body">
+      <section class="cx-automation-step-panel" id="automationStep1" data-step="1">
+        <div class="cx-field cx-bot-ai-box cx-automation-ai-box">
+          <label class="cx-field-label" for="automationBriefInput">一句话描述（可选，AI 解析触发方式、名称与提示词）</label>
+          <textarea id="automationBriefInput" class="cx-template-textarea cx-bot-brief" rows="2" maxlength="2000" placeholder="例如：每天早上 9 点检查 open issue，有新回复就整理成分析卡，未经批准不改代码"></textarea>
+          <div class="cx-bot-ai-row">
+            <span class="cx-field-hint">只发送这句话给 AI，解析后仍可手动修改</span>
+            <button id="automationAiParse" class="cx-btn cx-bot-ai-btn" type="button">✦ AI 解析自动化</button>
+          </div>
+          <div class="cx-automation-ai-notes" id="automationAiNotes" hidden></div>
+        </div>
+        <div class="cx-field">
+          <span class="cx-field-label">触发方式</span>
+          <div class="cx-seg cx-automation-kind-seg" id="automationKindSeg" role="group" aria-label="触发方式">
+            <button class="cx-seg-btn" type="button" data-kind="schedule" aria-pressed="true">定时</button>
+            <button class="cx-seg-btn" type="button" data-kind="once" aria-pressed="false">一次性</button>
+            <button class="cx-seg-btn" type="button" data-kind="event" aria-pressed="false">事件</button>
+          </div>
+        </div>
+        <div class="cx-field" id="automationScheduleFields">
+          <label class="cx-field-label" for="automationCronInput">Cron 表达式（5 段：分 时 日 月 周，本机时区）</label>
+          <input id="automationCronInput" class="cx-select" placeholder="例如：0 9 * * *（每天 09:00）" autocomplete="off" spellcheck="false">
+          <p class="cx-field-hint">示例：0 9 * * * 每天 09:00 · */30 * * * * 每 30 分钟 · 0 9 * * 1-5 工作日 09:00</p>
+        </div>
+        <div class="cx-field" id="automationOnceFields" hidden>
+          <label class="cx-field-label" for="automationOnceAtInput">触发时间（本机时区，必须在未来）</label>
+          <input id="automationOnceAtInput" class="cx-select" type="datetime-local">
+        </div>
+        <div class="cx-field" id="automationEventFields" hidden>
+          <div class="cx-field-grid">
+            <div class="cx-field">
+              <label class="cx-field-label" for="automationEventSourceInput">事件源</label>
+              <input id="automationEventSourceInput" class="cx-select" list="automationEventSourceList" maxlength="40" placeholder="github" autocomplete="off" spellcheck="false">
+              <datalist id="automationEventSourceList">
+                <option value="github"></option>
+                <option value="custom"></option>
+              </datalist>
+            </div>
+            <div class="cx-field">
+              <label class="cx-field-label" for="automationEventNameInput">事件名</label>
+              <input id="automationEventNameInput" class="cx-select" maxlength="64" placeholder="例如：issue_opened / comment_created / pr_opened" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
+          <div class="cx-field-grid">
+            <div class="cx-field">
+              <label class="cx-field-label" for="automationEventRepoInput">仓库过滤（可选）</label>
+              <input id="automationEventRepoInput" class="cx-select" maxlength="200" placeholder="owner/name" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="cx-field">
+              <label class="cx-field-label" for="automationEventContainsInput">关键词过滤（可选）</label>
+              <input id="automationEventContainsInput" class="cx-select" maxlength="200" placeholder="仅匹配包含该关键词的事件" autocomplete="off" spellcheck="false">
+            </div>
+          </div>
+          <p class="cx-field-hint">GitHub 为内置事件源；自定义 source 需先在 hooks 中配置并启用。</p>
+        </div>
+        <p class="cx-field-error" id="automationStep1Error" hidden></p>
+      </section>
+      <section class="cx-automation-step-panel" id="automationStep2" data-step="2" hidden>
+        <div class="cx-field">
+          <div class="cx-bot-soul-head">
+            <label class="cx-field-label" for="automationNameInput">名称 *</label>
+            <span class="cx-bot-soul-count" id="automationNameCount">0 / 60</span>
+          </div>
+          <input id="automationNameInput" class="cx-select" maxlength="60" placeholder="例如：每日 Issue 巡检" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="cx-field">
+          <div class="cx-bot-soul-head">
+            <label class="cx-field-label" for="automationPromptInput">执行提示词 *</label>
+            <span class="cx-bot-soul-count" id="automationPromptCount">0 / 2000</span>
+          </div>
+          <textarea id="automationPromptInput" class="cx-template-textarea" rows="5" maxlength="2000" placeholder="告诉 Bot 每次被唤醒时要做什么；默认只读运行。"></textarea>
+        </div>
+        <div class="cx-field-grid">
+          <div class="cx-field">
+            <label class="cx-field-label" for="automationBotSelect">执行 Bot *</label>
+            <select id="automationBotSelect" class="cx-select" aria-label="执行 Bot"></select>
+          </div>
+          <div class="cx-field">
+            <span class="cx-field-label">运行位置</span>
+            <div class="cx-seg cx-seg-2" id="automationRunInSeg" role="group" aria-label="运行位置">
+              <button class="cx-seg-btn" type="button" data-run-in="home" aria-pressed="true">Home Chat</button>
+              <button class="cx-seg-btn" type="button" data-run-in="new" aria-pressed="false">新建 Chat</button>
+            </div>
+          </div>
+        </div>
+        <label class="cx-toggle-row cx-automation-allow-row" for="automationAllowWrite">
+          <span class="cx-toggle-copy"><strong>允许写操作（allowWrite）</strong><span>默认只读（Plan 模式）；开启后以 Agent 模式运行，修改代码 / 发版 / 评论仍需你批准</span></span>
+          <input id="automationAllowWrite" class="cx-switch" type="checkbox" aria-label="允许写操作">
+        </label>
+        <p class="cx-bot-outbound-note cx-automation-warn" id="automationAllowWriteHint" hidden>已开启写操作：Bot 会尝试修改工作区文件；修改代码 / 运行命令 / 发版 / 评论仍需授权批准。</p>
+        <p class="cx-field-error" id="automationStep2Error" hidden></p>
+      </section>
+      <section class="cx-automation-step-panel" id="automationStep3" data-step="3" hidden>
+        <div class="cx-field">
+          <div class="cx-bot-soul-head">
+            <label class="cx-field-label" for="automationPolishInput">执行提示词（可用 AI 润色，补充边界与输出格式）</label>
+            <span class="cx-bot-soul-count" id="automationPolishCount">0 / 2000</span>
+          </div>
+          <textarea id="automationPolishInput" class="cx-template-textarea" rows="5" maxlength="2000"></textarea>
+          <div class="cx-automation-polish-row">
+            <span class="cx-field-hint">只发送当前提示词给 AI；应用前不会覆盖原稿</span>
+            <button id="automationPolishBtn" class="cx-btn cx-bot-ai-btn" type="button">✦ AI 润色提示词</button>
+          </div>
+        </div>
+        <div class="cx-automation-polish-preview" id="automationPolishPreview" hidden>
+          <div class="cx-automation-polish-head"><span class="cx-bot-ai-title">AI 润色结果</span><span class="cx-bot-ai-sub">确认后才会应用</span></div>
+          <div class="cx-bot-ai-preview" id="automationPolishResult"></div>
+          <div class="cx-bot-set-actions">
+            <button id="automationPolishDiscard" class="cx-btn cx-bot-set-sm" type="button">放弃</button>
+            <button id="automationPolishApply" class="cx-btn cx-btn-primary cx-bot-set-sm" type="button">应用润色结果</button>
+          </div>
+        </div>
+        <p class="cx-field-error" id="automationStep3Error" hidden></p>
+      </section>
+      <section class="cx-automation-step-panel" id="automationStep4" data-step="4" hidden>
+        <div class="cx-automation-confirm-card">
+          <div class="cx-bot-set-row"><span class="cx-bot-set-row-label">执行 Bot</span><span class="cx-bot-set-row-val" id="automationExecBot">—</span></div>
+          <div class="cx-bot-set-row"><span class="cx-bot-set-row-label">运行位置</span><span class="cx-bot-set-row-val" id="automationExecRunIn">—</span></div>
+          <div class="cx-bot-set-row"><span class="cx-bot-set-row-label">写权限</span><span class="cx-bot-set-row-val" id="automationExecAllowWrite">—</span></div>
+        </div>
+        <p class="cx-bot-outbound-note cx-automation-warn" id="automationExecWarn" hidden>已允许写操作：Bot 以 Agent 模式运行，修改代码 / 运行命令 / 发版 / 评论仍需逐一批准。</p>
+        <p class="cx-field-hint cx-bot-set-hint">结果会写入所选 Bot 会话（Home Chat 或新建 Chat）；是否提醒由「Bot 通知」开关控制。<button id="automationExecEdit" class="cx-automation-link" type="button">返回第 2 步修改</button></p>
+      </section>
+      <section class="cx-automation-step-panel" id="automationStep5" data-step="5" hidden>
+        <div class="cx-automation-confirm-card" id="automationConfirmSummary"></div>
+        <p class="cx-field-hint cx-bot-set-hint" id="automationConfirmNote">创建后可随时在自动化页修改、暂停或立即运行。</p>
+        <p class="cx-field-error" id="automationWizardError" hidden></p>
+      </section>
+    </div>
+    <footer class="cx-modal-foot cx-automation-wizard-foot">
+      <button id="automationWizardCancel" class="cx-btn" type="button">取消</button>
+      <span class="cx-automation-wizard-spacer"></span>
+      <button id="automationWizardPrev" class="cx-btn" type="button" hidden>上一步</button>
+      <button id="automationWizardNext" class="cx-btn cx-btn-primary" type="button">下一步</button>
+    </footer>
+  </section>
+</div>
 <div class="cx-modal cx-bot-nested-modal" id="botAiSoulModal" hidden>
   <div class="cx-modal-backdrop" id="botAiSoulBackdrop"></div>
   <section class="cx-modal-card cx-bot-dialog-card" role="dialog" aria-modal="true" aria-labelledby="botAiSoulTitle">
@@ -669,6 +814,34 @@
       <button id="botDeleteConfirm" class="cx-btn cx-btn-danger" type="button">删除 Bot</button>
     </footer>
   </section>
+</div>
+<div class="cx-ws cx-automation-page" id="automationPage" hidden>
+  <header class="cx-ws-head">
+    <button id="automationBack" class="cx-icon-btn cx-ws-back" type="button" aria-label="关闭自动化" title="返回"></button>
+    <div class="cx-ws-titlewrap">
+      <strong class="cx-ws-title">自动化</strong>
+      <span class="cx-ws-subtitle" id="automationSubtitle"></span>
+    </div>
+    <button id="automationRefresh" class="cx-icon-btn cx-ws-refresh" type="button" aria-label="刷新" title="刷新"></button>
+    <button id="automationNew" class="cx-btn cx-btn-primary cx-automation-new" type="button">＋ 新建</button>
+  </header>
+  <div class="cx-ws-body" id="automationBody">
+    <div class="cx-ws-stack">
+      <div class="cx-automation-notice" id="automationReadonlyNotice">
+        <span class="cx-automation-notice-icon" id="automationNoticeIcon" aria-hidden="true"></span>
+        <span>自动化默认只读；需要修改代码、发版或评论时，Bot 会先等你批准。</span>
+      </div>
+      <div class="cx-automation-list" id="automationList" aria-live="polite"></div>
+      <section class="cx-automation-runs" id="automationRunsSection">
+        <div class="cx-automation-runs-head">
+          <span class="cx-automation-runs-title">最近运行</span>
+          <span class="cx-automation-runs-count" id="automationRunsCount"></span>
+        </div>
+        <div class="cx-automation-runs-list" id="automationRunsList"></div>
+      </section>
+    </div>
+    <div class="cx-automation-status" id="automationStatus" hidden></div>
+  </div>
 </div>
 <div class="cx-modal" id="exportSaveModal" hidden>
   <div class="cx-modal-backdrop" id="exportSaveBackdrop"></div>
@@ -1012,6 +1185,28 @@
             <input id="displayBotMode" class="cx-switch" type="checkbox" aria-label="Bot 模式">
           </label>
           <p class="cx-field-hint cx-bot-mode-hint" id="displayBotModeHint" hidden>当前桥接版本不支持 Bot 模式</p>
+        </div>
+        <div class="cx-settings-group-card cx-bot-notify-card">
+          <div class="cx-bot-notify-head">
+            <strong class="cx-bot-notify-title">Bot 通知</strong>
+            <span class="cx-field-hint cx-bot-notify-hint" id="displayBotNotifyHint">仅 Bot 模式开启时生效；与 App 端各自独立配置</span>
+          </div>
+          <label class="cx-toggle-row" for="displayBotNotifyAutoDone">
+            <span class="cx-toggle-copy"><strong>Bot 自动任务完成</strong><span>自动化运行完成时提醒（声音 / 震动 / 浏览器通知）</span></span>
+            <input id="displayBotNotifyAutoDone" class="cx-switch" type="checkbox" aria-label="Bot 自动任务完成通知" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayBotNotifyAutoFailed">
+            <span class="cx-toggle-copy"><strong>Bot 自动任务失败</strong><span>自动化运行失败、超时或被中断时提醒</span></span>
+            <input id="displayBotNotifyAutoFailed" class="cx-switch" type="checkbox" aria-label="Bot 自动任务失败通知" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayBotNotifyAsk">
+            <span class="cx-toggle-copy"><strong>Bot 等待回答</strong><span>Bot 会话里的提问需要你回答时提醒</span></span>
+            <input id="displayBotNotifyAsk" class="cx-switch" type="checkbox" aria-label="Bot 等待回答通知" checked>
+          </label>
+          <label class="cx-toggle-row" for="displayBotNotifyApproval">
+            <span class="cx-toggle-copy"><strong>Bot 等待授权</strong><span>Bot 会话里的工具授权需要你批准时提醒</span></span>
+            <input id="displayBotNotifyApproval" class="cx-switch" type="checkbox" aria-label="Bot 等待授权通知" checked>
+          </label>
         </div>
       </section>
       <section class="cx-settings-group" data-group="connection">

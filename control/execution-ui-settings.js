@@ -15,7 +15,7 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode', 'botNotify'
 ]);
 // 快捷短语 / 提示词模板：{id, name, text, pinned}，最多 50 条；置顶最多 5 条
 // （置顶的在输入框上方显示为快捷按钮）。单条正文最多 2000 字符。
@@ -486,6 +486,18 @@ export function normalizeExecutionUiBotMode(value) {
   return {enabled: source.enabled === true || source.botsEnabled === true};
 }
 
+// Bot 通知开关（E2E §5.11）：{autoDone, autoFailed, ask, approval}，默认全 true。
+// 只有显式 false 才关闭；非对象（含 null / 数组 / 字符串）整体回默认，未知字段丢弃。
+export function normalizeExecutionUiBotNotify(value) {
+  const source = isPlainObject(value) ? value : {};
+  return {
+    autoDone: source.autoDone !== false,
+    autoFailed: source.autoFailed !== false,
+    ask: source.ask !== false,
+    approval: source.approval !== false
+  };
+}
+
 // Validate + normalize one setting value. Throws an Error with statusCode 400
 // for unknown keys or malformed payloads; callers (migrate) may skip invalid
 // entries instead.
@@ -555,6 +567,8 @@ export function sanitizeExecutionUiSetting(key, value) {
       return normalizeExecutionUiTopMenu(value);
     case 'botMode':
       return normalizeExecutionUiBotMode(value);
+    case 'botNotify':
+      return normalizeExecutionUiBotNotify(value);
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }

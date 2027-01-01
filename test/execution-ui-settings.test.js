@@ -8,6 +8,7 @@ import {
   EXECUTION_UI_SETTINGS_FILE,
   createExecutionUiSettingsStore,
   normalizeExecutionUiBotMode,
+  normalizeExecutionUiBotNotify,
   sanitizeExecutionUiSetting
 } from '../control/execution-ui-settings.js';
 
@@ -60,4 +61,64 @@ test('reading a settings file keeps botMode; migrate accepts a cached botMode', 
   const migrated = fresh.migrate({botMode: {enabled: true}});
   assert.equal(migrated.changed, true);
   assert.deepEqual(fresh.snapshot().settings.botMode, {enabled: true});
+});
+
+test('botNotify is a first-class ui setting key normalized to four switches defaulting on', () => {
+  assert.ok(EXECUTION_UI_SETTING_KEYS.includes('botNotify'));
+  const defaults = {autoDone: true, autoFailed: true, ask: true, approval: true};
+  assert.deepEqual(normalizeExecutionUiBotNotify(undefined), defaults);
+  assert.deepEqual(normalizeExecutionUiBotNotify(null), defaults);
+  assert.deepEqual(normalizeExecutionUiBotNotify({}), defaults);
+  assert.deepEqual(normalizeExecutionUiBotNotify('bad'), defaults);
+  assert.deepEqual(normalizeExecutionUiBotNotify([]), defaults);
+  assert.deepEqual(normalizeExecutionUiBotNotify(false), defaults);
+  // 显式 false 保留，其他缺省为 true，未知字段丢弃
+  assert.deepEqual(normalizeExecutionUiBotNotify({autoDone: false}), {
+    autoDone: false, autoFailed: true, ask: true, approval: true
+  });
+  assert.deepEqual(normalizeExecutionUiBotNotify({
+    autoDone: 'no', autoFailed: false, ask: 0, approval: null, extra: false
+  }), {
+    autoDone: true, autoFailed: false, ask: true, approval: true
+  });
+  assert.deepEqual(sanitizeExecutionUiSetting('botNotify', {ask: false, approval: false}), {
+    autoDone: true, autoFailed: true, ask: false, approval: false
+  });
+  assert.deepEqual(sanitizeExecutionUiSetting('botNotify', undefined), defaults);
+  assert.deepEqual(sanitizeExecutionUiSetting('botNotify', {autoFailed: false}), {
+    autoDone: true, autoFailed: false, ask: true, approval: true
+  });
+});
+
+test('saving botNotify persists partial switches and normalizes malformed values', () => {
+  const root = tmpRoot('ui-botnotify-');
+  const file = path.join(root, EXECUTION_UI_SETTINGS_FILE);
+  const store = createExecutionUiSettingsStore({root, now: () => 2000});
+  const saved = store.set('botNotify', {autoDone: false});
+  assert.equal(saved.changed, true);
+  assert.deepEqual(saved.settings.botNotify, {autoDone: false, autoFailed: true, ask: true, approval: true});
+  // 保存其它设置不会丢掉 botNotify（键已纳入白名单）
+  store.set('theme', 'dark');
+  const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(disk.settings.botNotify, {autoDone: false, autoFailed: true, ask: true, approval: true});
+  assert.equal(disk.settings.theme, 'dark');
+  assert.deepEqual(createExecutionUiSettingsStore({root}).snapshot().settings.botNotify, {
+    autoDone: false, autoFailed: true, ask: true, approval: true
+  });
+  // 非对象值归一化为默认全开；无变化时 changed=false
+  const malformed = store.set('botNotify', 'bad');
+  assert.equal(malformed.changed, true);
+  assert.deepEqual(malformed.settings.botNotify, {autoDone: true, autoFailed: true, ask: true, approval: true});
+  assert.equal(store.set('botNotify', {ask: 'yes'}).changed, false);
+  // 读取损坏文件值不回退为崩溃，按默认丢弃/归一化
+  fs.writeFileSync(file, JSON.stringify({version: 2, updatedAt: 3, settings: {botNotify: {approval: false}, theme: 'light'}}));
+  const reloaded = createExecutionUiSettingsStore({root}).snapshot();
+  assert.deepEqual(reloaded.settings.botNotify, {autoDone: true, autoFailed: true, ask: true, approval: false});
+  // migrate 接受本地缓存的 botNotify
+  const freshRoot = tmpRoot('ui-botnotify-migrate-');
+  const fresh = createExecutionUiSettingsStore({root: freshRoot});
+  const migrated = fresh.migrate({botNotify: {ask: false}});
+  assert.equal(migrated.changed, true);
+  assert.ok(migrated.adopted.includes('botNotify'));
+  assert.deepEqual(fresh.snapshot().settings.botNotify, {autoDone: true, autoFailed: true, ask: false, approval: true});
 });

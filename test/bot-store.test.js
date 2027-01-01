@@ -4,20 +4,26 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  AUTOMATIONS_FILE_NAME,
   BOT_DIR_ENTRIES_ORDER,
   BotStoreError,
   CODE_WORK_VALUES,
   DEFAULT_CHAT_TITLE,
+  EVENTS_FILE_NAME,
   HOME_CHAT_TITLE,
   KEEP_FILES_ON_DELETE,
   QUESTIONS_VALUES,
+  RUNS_FILE_NAME,
   SOUL_MAX,
   TONE_VALUES,
   buildBotReminder,
+  clipRunSummary,
   createBotStore,
   deriveGlyph,
+  foldRuns,
   summarizeSoul
 } from '../control/bot-store.js';
+import {nextRun as cronNextRun} from '../control/bot-cron.js';
 import {
   MEMORY_HEADER,
   addEntry,
@@ -1240,4 +1246,416 @@ test('botDir validates ids and buildBotReminder re-export forwards to bot-contex
   assert.ok(reminder.text.includes('<system_reminder>'));
   assert.ok(reminder.text.includes('本次唤醒：手动'));
   assert.equal(reminder.nextCtx.turns, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 自动化规则（automations.json）、runs.jsonl、events.jsonl（M2）
+// ---------------------------------------------------------------------------
+
+const BASE_NOW = 1_700_000_000_000;
+
+test('createAutomation validates input, computes nextRunAt and persists automations.json', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const auto = ctx.store.createAutomation(bot.id, {
+    name: 'Issue 巡检',
+    kind: 'schedule',
+    trigger: {cron: '30 9 * * *', timezone: 'local'},
+    prompt: '按值班手册巡检 open issue，去重后给出分析卡。',
+    runIn: 'home',
+    resultTo: 'should-be-dropped'
+  });
+  assert.match(auto.id, /^a-[a-z0-9-]+$/);
+  assert.equal(auto.botId, bot.id);
+  assert.equal(auto.name, 'Issue 巡检');
+  assert.equal(auto.active, true);
+  assert.equal(auto.kind, 'schedule');
+  assert.deepEqual(auto.trigger, {cron: '30 9 * * *', timezone: 'local'});
+  assert.equal(auto.prompt, '按值班手册巡检 open issue，去重后给出分析卡。');
+  assert.equal(auto.runIn, 'home');
+  assert.equal(auto.allowWrite, false);
+  assert.equal(auto.nextRunAt, cronNextRun('30 9 * * *', BASE_NOW, 'local'));
+  assert.equal(auto.lastRunAt, null);
+  assert.equal(auto.lastRunId, null);
+  assert.equal(Object.hasOwn(auto, 'resultTo'), false);
+  assert.equal(auto.createdAt, BASE_NOW);
+  assert.equal(auto.updatedAt, BASE_NOW);
+
+  const file = path.join(ctx.configDir, AUTOMATIONS_FILE_NAME);
+  assertMode(file, 0o600);
+  const persisted = readJson(file);
+  assert.equal(persisted.version, 1);
+  assert.equal(persisted.automations.length, 1);
+  assert.deepEqual(persisted.automations[0], auto);
+  assert.equal(noTempFiles(ctx.configDir), true);
+
+  // once / event 与紧凑空白 cron
+  ctx.advance(1000);
+  const once = ctx.store.createAutomation(bot.id, {
+    name: '一次性',
+    kind: 'once',
+    trigger: {at: BASE_NOW + 60_000},
+    prompt: '跑一次',
+    runIn: 'new',
+    allowWrite: true
+  });
+  assert.deepEqual(once.trigger, {at: BASE_NOW + 60_000});
+  assert.equal(once.nextRunAt, BASE_NOW + 60_000);
+  assert.equal(once.runIn, 'new');
+  assert.equal(once.allowWrite, true);
+  const event = ctx.store.createAutomation(bot.id, {
+    name: '事件巡检',
+    kind: 'event',
+    trigger: {source: 'github', event: 'issue_opened', filter: {repo: 'owner/name', contains: ''}},
+    prompt: '处理新 issue'
+  });
+  assert.deepEqual(event.trigger, {source: 'github', event: 'issue_opened', filter: {repo: 'owner/name'}});
+  assert.equal(event.nextRunAt, null);
+  const cronSpaced = ctx.store.createAutomation(bot.id, {
+    name: '间隔',
+    kind: 'schedule',
+    trigger: {cron: '  */15   *  * * * '},
+    prompt: '每 15 分钟'
+  });
+  assert.deepEqual(cronSpaced.trigger, {cron: '*/15 * * * *', timezone: 'local'});
+
+  assert.equal(ctx.store.automationsCount(bot.id), 4);
+  assert.equal(ctx.store.listAutomations({botId: bot.id}).length, 4);
+  assert.equal(ctx.store.listAutomations({botId: bot.id, kind: 'event'}).length, 1);
+  assert.deepEqual(ctx.store.getAutomation(once.id), once);
+});
+
+test('createAutomation rejects invalid fields, cron, once time and unknown bot', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const base = {name: '规则', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '执行'};
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, name: ''}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, name: 'x'.repeat(61)}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, prompt: ''}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, prompt: 'x'.repeat(2001)}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, kind: 'weekly'}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, trigger: {cron: '61 * * * *'}}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, trigger: {cron: '* * * * L'}}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, trigger: {cron: '0 9 * * *', timezone: 'Asia/Shanghai'}}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, trigger: {kind: 'once', cron: '0 9 * * *'}}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {name: '过期', kind: 'once', trigger: {at: BASE_NOW - 1}, prompt: '执行'}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {name: '无时间', kind: 'once', trigger: {}, prompt: '执行'}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {name: '事件', kind: 'event', trigger: {source: ''}, prompt: '执行'}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {name: '事件', kind: 'event', trigger: {source: 'github'}, prompt: '执行'}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, runIn: 'elsewhere'}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, allowWrite: 'yes'}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, active: 1}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation(bot.id, {...base, trigger: {cron: '0 0 31 2 *'}}), 400, 'invalid_request');
+  expectError(() => ctx.store.createAutomation('missing-bot', base), 404, 'bot_not_found');
+  assert.equal(ctx.store.automationsCount(bot.id), 0);
+});
+
+test('updateAutomation recomputes nextRunAt on trigger change and active false→true only', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const auto = ctx.store.createAutomation(bot.id, {
+    name: '巡检', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '巡检'
+  });
+  const firstNext = auto.nextRunAt;
+  assert.equal(firstNext, cronNextRun('0 9 * * *', BASE_NOW, 'local'));
+
+  // 只改 name/prompt/allowWrite/runIn：不动 nextRunAt
+  ctx.advance(60_000);
+  const renamed = ctx.store.updateAutomation(auto.id, {name: '新名字', prompt: '新提示词', allowWrite: true, runIn: 'new'});
+  assert.equal(renamed.name, '新名字');
+  assert.equal(renamed.prompt, '新提示词');
+  assert.equal(renamed.allowWrite, true);
+  assert.equal(renamed.runIn, 'new');
+  assert.equal(renamed.nextRunAt, firstNext);
+  assert.equal(renamed.updatedAt, BASE_NOW + 60_000);
+  assert.equal(renamed.createdAt, BASE_NOW);
+
+  // 改 trigger：从当前时间重算
+  ctx.advance(60_000);
+  const retriggered = ctx.store.updateAutomation(auto.id, {trigger: {cron: '15 10 * * *'}});
+  assert.equal(retriggered.trigger.cron, '15 10 * * *');
+  assert.equal(retriggered.nextRunAt, cronNextRun('15 10 * * *', BASE_NOW + 120_000, 'local'));
+
+  // active true→false：保留 nextRunAt
+  const savedNext = retriggered.nextRunAt;
+  ctx.advance(60_000);
+  const paused = ctx.store.updateAutomation(auto.id, {active: false});
+  assert.equal(paused.active, false);
+  assert.equal(paused.nextRunAt, savedNext);
+
+  // active false→true：从当前时间重算（不补跑）
+  ctx.advance(3 * 24 * 60 * 60 * 1000);
+  const resumeAt = ctx.now();
+  const resumed = ctx.store.updateAutomation(auto.id, {active: true});
+  assert.equal(resumed.active, true);
+  assert.equal(resumed.nextRunAt, cronNextRun('15 10 * * *', resumeAt, 'local'));
+  assert.ok(resumed.nextRunAt > savedNext);
+
+  // 改 kind 必须同时提供 trigger；once 修改为过去时间 400
+  expectError(() => ctx.store.updateAutomation(auto.id, {kind: 'once'}), 400, 'invalid_request');
+  expectError(() => ctx.store.updateAutomation(auto.id, {kind: 'once', trigger: {at: BASE_NOW}}), 400, 'invalid_request');
+  const toOnce = ctx.store.updateAutomation(auto.id, {kind: 'once', trigger: {at: BASE_NOW + 10 * 24 * 60 * 60 * 1000}});
+  assert.equal(toOnce.nextRunAt, BASE_NOW + 10 * 24 * 60 * 60 * 1000);
+  ctx.advance(1000);
+  // 不改 at 的 PATCH（例如改 prompt）允许
+  const kept = ctx.store.updateAutomation(auto.id, {prompt: '仍有效'});
+  assert.equal(kept.nextRunAt, toOnce.nextRunAt);
+  expectError(() => ctx.store.updateAutomation('a-missing', {name: 'x'}), 404, 'automation_not_found');
+  expectError(() => ctx.store.updateAutomation('BAD ID', {name: 'x'}), 400, 'invalid_request');
+});
+
+test('setAutomationState, deleteAutomation and deleteBot cascade', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const other = ctx.store.createBot({name: '另一个', soul: 's', workspace: ctx.workspace});
+  const auto = ctx.store.createAutomation(bot.id, {name: '巡检', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '巡检'});
+  const otherAuto = ctx.store.createAutomation(other.id, {name: '另一个规则', kind: 'schedule', trigger: {cron: '0 10 * * *'}, prompt: '巡检'});
+
+  const state = ctx.store.setAutomationState(auto.id, {nextRunAt: 123, active: false, lastRunAt: 456, lastRunId: 'r-1'});
+  assert.equal(state.nextRunAt, 123);
+  assert.equal(state.active, false);
+  assert.equal(state.lastRunAt, 456);
+  assert.equal(state.lastRunId, 'r-1');
+  assert.equal(state.updatedAt, BASE_NOW);
+  assert.equal(ctx.store.setAutomationState('a-missing', {active: false}), null);
+  expectError(() => ctx.store.setAutomationState(auto.id, {nextRunAt: 'nope'}), 400, 'invalid_request');
+  assert.equal(ctx.store.setAutomationState(auto.id, {nextRunAt: null, lastRunAt: null, lastRunId: null}).nextRunAt, null);
+
+  // 删除规则保留其他规则
+  const removed = ctx.store.deleteAutomation(auto.id);
+  assert.equal(removed.id, auto.id);
+  expectError(() => ctx.store.getAutomation(auto.id), 404, 'automation_not_found');
+  expectError(() => ctx.store.deleteAutomation(auto.id), 404, 'automation_not_found');
+  assert.equal(ctx.store.automationsCount(bot.id), 0);
+
+  // deleteBot 级联删除该 Bot 的 automations，并如实返回 removedAutomations
+  const extra = ctx.store.createAutomation(bot.id, {name: '再删', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '巡检'});
+  const again = ctx.store.createAutomation(bot.id, {name: '再删2', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '巡检'});
+  assert.ok(extra.id && again.id);
+  assert.equal(ctx.store.automationsCount(bot.id), 2);
+  const result = ctx.store.deleteBot(bot.id);
+  assert.equal(result.removedAutomations, 2);
+  assert.equal(ctx.store.automationsCount(bot.id), 0);
+  assert.equal(ctx.store.automationsCount(other.id), 1);
+  assert.equal(ctx.store.deleteAutomationsForBot(other.id), 1);
+  assert.equal(ctx.store.deleteAutomationsForBot(other.id), 0);
+  assert.ok(otherAuto.id);
+});
+
+test('contextForSession passes automation and event options through to reminder v2', async (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const home = await ctx.store.ensureHome(bot.id);
+  const auto = ctx.store.createAutomation(bot.id, {
+    name: 'Issue 巡检', kind: 'schedule', trigger: {cron: '30 9 * * *'}, prompt: '按值班手册巡检 open issue', runIn: 'home'
+  });
+  const schedule = ctx.store.contextForSession(home.chat.sessionId, {
+    trigger: {kind: 'schedule'},
+    automation: auto,
+    automationPrompt: auto.prompt,
+    allowWrite: false,
+    runIn: 'home',
+    now: BASE_NOW
+  });
+  assert.equal(schedule.botId, bot.id);
+  assert.ok(schedule.text.includes('本次唤醒：定时·Issue 巡检'), schedule.text);
+  assert.ok(schedule.text.includes('按值班手册巡检 open issue'));
+  assert.ok(schedule.text.includes('默认以 Plan 模式只读运行'));
+  assert.ok(!schedule.text.includes('已允许写操作'));
+
+  const write = ctx.store.contextForSession(home.chat.sessionId, {
+    trigger: {kind: 'runNow'},
+    automation: {...auto, allowWrite: true},
+    automationPrompt: auto.prompt,
+    allowWrite: true,
+    now: BASE_NOW
+  });
+  assert.ok(write.text.includes('本次唤醒：立即运行·Issue 巡检'), write.text);
+  assert.ok(write.text.includes('已允许写操作'));
+
+  const eventAuto = ctx.store.createAutomation(bot.id, {
+    name: '事件', kind: 'event', trigger: {source: 'github', event: 'issue_opened'}, prompt: '分析新 issue', runIn: 'new'
+  });
+  const eventCtx = ctx.store.contextForSession(home.chat.sessionId, {
+    trigger: {kind: 'event'},
+    automation: eventAuto,
+    automationPrompt: eventAuto.prompt,
+    event: {source: 'github', event: 'issue_opened', title: ' Crash on start ', text: 'details'},
+    runIn: 'new',
+    firstTurnNewChat: true,
+    homeSummary: 'Home 最近讨论了启动崩溃问题',
+    now: BASE_NOW
+  });
+  assert.ok(eventCtx.text.includes('本次唤醒：事件·github·issue_opened'), eventCtx.text);
+  assert.ok(eventCtx.text.includes('<untrusted_event>'));
+  assert.ok(eventCtx.text.includes('Home 最近讨论了启动崩溃问题'));
+  assert.ok(eventCtx.text.includes('来自 Home Chat 的最近进展'));
+});
+
+test('runs.jsonl append, fold, readRuns filters and rolling', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const auto = ctx.store.createAutomation(bot.id, {name: '巡检', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '巡检'});
+
+  // 完整 run：started → finished
+  const started = ctx.store.appendRunEvent({
+    event: 'started', runId: 'r-1', botId: bot.id, automationId: auto.id, automationName: auto.name,
+    trigger: 'schedule', label: '定时 · 巡检', sessionId: 'sess-1', turnId: 'turn-1', startedAt: BASE_NOW
+  });
+  assert.equal(started.event, 'started');
+  assert.equal(started.turnId, 'turn-1');
+  // 只有 started → 折叠为 running
+  assert.equal(ctx.store.findRun('r-1').status, 'running');
+  assert.equal(ctx.store.findRun('r-1').turnId, 'turn-1');
+
+  ctx.advance(5000);
+  ctx.store.appendRunEvent({
+    event: 'finished', runId: 'r-1', status: 'completed', finishedAt: BASE_NOW + 5000,
+    summary: `完成 ${'内容'.repeat(150)}`, error: ''
+  });
+  const folded = ctx.store.findRun('r-1');
+  assert.equal(folded.status, 'completed');
+  assert.equal(folded.turnId, 'turn-1');
+  assert.equal(folded.sessionId, 'sess-1');
+  assert.equal(folded.summary.length, 200);
+  assert.equal(folded.summary, clipRunSummary(`完成 ${'内容'.repeat(150)}`));
+  assert.equal(folded.startedAt, BASE_NOW);
+  assert.equal(folded.finishedAt, BASE_NOW + 5000);
+
+  // skipped：单条 finished（无 started）
+  ctx.store.appendRunEvent({
+    event: 'finished', runId: 'r-2', botId: bot.id, automationId: auto.id, trigger: 'schedule',
+    status: 'skipped', reason: 'busy', finishedAt: BASE_NOW + 6000
+  });
+  const skipped = ctx.store.findRun('r-2');
+  assert.equal(skipped.status, 'skipped');
+  assert.equal(skipped.reason, 'busy');
+  assert.equal(skipped.botId, bot.id);
+
+  // 手动 run + 另一规则 + 另一 Bot
+  const otherBot = ctx.store.createBot({name: '另一个', soul: 's', workspace: ctx.workspace});
+  const otherAuto = ctx.store.createAutomation(otherBot.id, {name: '另一个规则', kind: 'event', trigger: {source: 'github', event: 'issue_opened'}, prompt: '巡检'});
+  ctx.store.appendRunEvent({event: 'started', runId: 'r-3', botId: bot.id, automationId: auto.id, trigger: 'manual', sessionId: 'sess-1', turnId: 'turn-3', startedAt: BASE_NOW + 7000});
+  ctx.store.appendRunEvent({event: 'finished', runId: 'r-3', status: 'failed', finishedAt: BASE_NOW + 8000, summary: '', error: '发送失败：boom'});
+  ctx.store.appendRunEvent({event: 'started', runId: 'r-4', botId: otherBot.id, automationId: otherAuto.id, trigger: 'event', sessionId: 'sess-9', turnId: 'turn-4', startedAt: BASE_NOW + 9000});
+  ctx.store.appendRunEvent({event: 'finished', runId: 'r-4', status: 'completed', finishedAt: BASE_NOW + 9500, summary: 'ok', error: ''});
+
+  // 新→旧排序 + limit / botId / automationId
+  assert.deepEqual(ctx.store.readRuns().map((run) => run.runId), ['r-4', 'r-3', 'r-2', 'r-1']);
+  assert.deepEqual(ctx.store.readRuns({botId: bot.id}).map((run) => run.runId), ['r-3', 'r-2', 'r-1']);
+  assert.deepEqual(ctx.store.readRuns({botId: bot.id, limit: 2}).map((run) => run.runId), ['r-3', 'r-2']);
+  assert.deepEqual(ctx.store.readRuns({automationId: otherAuto.id}).map((run) => run.runId), ['r-4']);
+  // since 只返回该时间之后的终态 run（按 finishedAt；running 不含）
+  assert.deepEqual(ctx.store.readRuns({since: BASE_NOW + 6000}).map((run) => run.runId), ['r-4', 'r-3']);
+  // before 分页
+  assert.deepEqual(ctx.store.readRuns({before: BASE_NOW + 8000}).map((run) => run.runId), ['r-2', 'r-1']);
+  // 折叠函数纯调用
+  const merged = foldRuns([
+    {event: 'started', runId: 'x', status: undefined, botId: 'b', startedAt: 1},
+    {event: 'finished', runId: 'x', status: 'timeout', finishedAt: 2, reason: 'slow'}
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].status, 'timeout');
+  assert.equal(merged[0].botId, 'b');
+
+  // 非法事件
+  expectError(() => ctx.store.appendRunEvent({event: 'other', runId: 'r-x'}), 400, 'invalid_request');
+  expectError(() => ctx.store.appendRunEvent({event: 'started'}), 400, 'invalid_request');
+  expectError(() => ctx.store.appendRunEvent(null), 400, 'invalid_request');
+
+  const file = path.join(ctx.configDir, RUNS_FILE_NAME);
+  assertMode(file, 0o600);
+  assert.equal(noTempFiles(ctx.configDir), true);
+});
+
+test('runs.jsonl rotates at max bytes keeping 3 rolled files and folds across files', async (t) => {
+  const configDir = makeConfigDir(t);
+  const workspace = makeWorkspace(t);
+  const fake = makeFakeControl();
+  const store = createBotStore({
+    configDir,
+    control: fake.control,
+    now: () => BASE_NOW,
+    jsonlMaxBytes: 220,
+    jsonlKeepRolled: 3
+  });
+  const bot = store.createBot({name: '滚动', soul: 's', workspace});
+  for (let i = 0; i < 12; i += 1) {
+    store.appendRunEvent({event: 'started', runId: `r-${i}`, botId: bot.id, trigger: 'manual', startedAt: BASE_NOW + i});
+    store.appendRunEvent({event: 'finished', runId: `r-${i}`, status: 'completed', finishedAt: BASE_NOW + i, summary: 'x'.repeat(20), error: ''});
+  }
+  assert.equal(fs.existsSync(path.join(configDir, 'runs.jsonl')), true);
+  assert.equal(fs.existsSync(path.join(configDir, 'runs.1.jsonl')), true);
+  assert.equal(fs.existsSync(path.join(configDir, 'runs.2.jsonl')), true);
+  // 滚动文件最多 3 个（runs.1 .. runs.3），最旧的删除
+  const rolled = fs.readdirSync(configDir).filter((name) => /^runs\.\d+\.jsonl$/.test(name));
+  assert.equal(rolled.length, 3, `rolled=${rolled.join(',')}`);
+  assert.deepEqual(rolled.sort(), ['runs.1.jsonl', 'runs.2.jsonl', 'runs.3.jsonl']);
+  for (const name of rolled) assertMode(path.join(configDir, name), 0o600);
+
+  // 最近的 run 仍可读出（跨滚动文件折叠）
+  const latest = store.findRun('r-11');
+  assert.ok(latest, 'r-11 should exist');
+  assert.equal(latest.status, 'completed');
+  const all = store.readRuns({limit: 200});
+  assert.ok(all.length >= 1);
+  assert.ok(all.some((run) => run.runId === 'r-11'));
+  assert.equal(noTempFiles(configDir), true);
+});
+
+test('recoverInterruptedRuns marks leftover running runs interrupted(startup) idempotently', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const auto = ctx.store.createAutomation(bot.id, {name: '巡检', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '巡检'});
+  ctx.store.appendRunEvent({event: 'started', runId: 'r-running', botId: bot.id, automationId: auto.id, trigger: 'schedule', sessionId: 'sess-1', turnId: 'turn-1', startedAt: BASE_NOW});
+  ctx.store.appendRunEvent({event: 'started', runId: 'r-done', botId: bot.id, automationId: auto.id, trigger: 'schedule', startedAt: BASE_NOW});
+  ctx.store.appendRunEvent({event: 'finished', runId: 'r-done', status: 'completed', finishedAt: BASE_NOW + 100, summary: '', error: ''});
+
+  const first = ctx.store.recoverInterruptedRuns({now: BASE_NOW + 10_000});
+  assert.equal(first.recovered, 1);
+  assert.deepEqual(first.runIds, ['r-running']);
+  const recovered = ctx.store.findRun('r-running');
+  assert.equal(recovered.status, 'interrupted');
+  assert.equal(recovered.reason, 'startup');
+  assert.equal(recovered.finishedAt, BASE_NOW + 10_000);
+  assert.equal(ctx.store.findRun('r-done').status, 'completed');
+
+  // 幂等：再次调用不再补写
+  const second = ctx.store.recoverInterruptedRuns({now: BASE_NOW + 20_000});
+  assert.equal(second.recovered, 0);
+
+  // skipRunIds 跳过在途 run
+  ctx.store.appendRunEvent({event: 'started', runId: 'r-live', botId: bot.id, trigger: 'schedule', startedAt: BASE_NOW + 30_000});
+  const skipped = ctx.store.recoverInterruptedRuns({now: BASE_NOW + 40_000, skipRunIds: ['r-live']});
+  assert.equal(skipped.recovered, 0);
+  assert.equal(ctx.store.findRun('r-live').status, 'running');
+});
+
+test('countExecutedAutoRunsSince and countRuleRunsSince apply the limit口径', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const auto = ctx.store.createAutomation(bot.id, {name: '巡检', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '巡检'});
+  const eventAuto = ctx.store.createAutomation(bot.id, {name: '事件', kind: 'event', trigger: {source: 'github', event: 'issue_opened'}, prompt: '巡检'});
+  const addRun = (runId, {trigger, status = 'completed', startedAt = BASE_NOW, automationId = auto.id, error = ''}) => {
+    ctx.store.appendRunEvent({event: 'started', runId, botId: bot.id, automationId, trigger, startedAt});
+    ctx.store.appendRunEvent({event: 'finished', runId, status, finishedAt: startedAt + 100, summary: '', error});
+  };
+  // 自动 executed：schedule / once / event 各计
+  addRun('r-1', {trigger: 'schedule', startedAt: BASE_NOW});
+  addRun('r-2', {trigger: 'once', startedAt: BASE_NOW + 10});
+  addRun('r-3', {trigger: 'event', startedAt: BASE_NOW + 20, automationId: eventAuto.id});
+  // skipped 不计
+  ctx.store.appendRunEvent({event: 'finished', runId: 'r-skip', botId: bot.id, automationId: auto.id, trigger: 'schedule', status: 'skipped', reason: 'busy', finishedAt: BASE_NOW + 30});
+  // manual（立即运行）不计
+  addRun('r-manual', {trigger: 'manual', startedAt: BASE_NOW + 40});
+  // 昨天的不计
+  addRun('r-old', {trigger: 'schedule', startedAt: BASE_NOW - 2 * 24 * 60 * 60 * 1000});
+  // 失败/超时的 executed 仍计
+  addRun('r-fail', {trigger: 'schedule', status: 'failed', startedAt: BASE_NOW + 50, error: 'x'});
+
+  const dayStart = BASE_NOW - 60_000;
+  assert.equal(ctx.store.countExecutedAutoRunsSince(bot.id, dayStart), 4); // r-1, r-2, r-3, r-fail
+  assert.equal(ctx.store.countExecutedAutoRunsSince(bot.id, BASE_NOW + 15), 2); // r-3(+20), r-fail(+50)
+  assert.equal(ctx.store.countRuleRunsSince(eventAuto.id, BASE_NOW - 1000), 1); // r-3
+  assert.equal(ctx.store.countRuleRunsSince(auto.id, BASE_NOW - 1000), 3); // r-1, r-2, r-fail（r-old 在 2 天前不计，manual 属 auto.id 但靠 trigger 过滤不参与此 helper）
 });

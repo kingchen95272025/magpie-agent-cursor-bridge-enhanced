@@ -244,7 +244,9 @@ test('bots CRUD：创建校验、列表摘要、详情、更新、404 与 keepFi
 
   const empty = await server.get('/api/execution/bots');
   assert.equal(empty.status, 200);
-  assert.deepEqual(server.json(empty), {ok: true, available: true, bots: []});
+  assert.deepEqual(server.json(empty), {
+    ok: true, available: true, bots: [], pending: {question: 0, approval: 0}
+  });
 
   // 校验失败：相对路径 / 空名称
   const badWorkspace = await server.post('/api/execution/bots', {name: '坏工作区', workspace: 'relative/path'});

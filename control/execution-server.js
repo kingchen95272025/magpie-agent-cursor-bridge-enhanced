@@ -67,6 +67,10 @@ import {createAiAssist, promptAdjustInstructions} from '../lib/ai-assist.js';
 import {buildWorkspaceContext, listWorkspaceRuleEntries} from '../lib/ai-context.js';
 import {createBotStore, BotStoreError, BOT_SESSIONS_FILE_NAME, BOTS_FILE_NAME} from './bot-store.js';
 import {createBotAi, toHttpError} from './bot-ai.js';
+import {createBotRunner} from './bot-runner.js';
+import {createBotScheduler} from './bot-scheduler.js';
+import {annotateBotFeed} from './bot-notify.js';
+import {sqlite, quoteText} from './database.js';
 import * as botMemory from './bot-memory.js';
 import * as botContext from './bot-context.js';
 import {version} from '../version.js';
@@ -1055,7 +1059,11 @@ export function createExecutionServer({
   streamBacklogLimitBytes = 256 * 1024,
   streamBacklogMaxMs = 10000,
   voice = null,
-  ai = null
+  ai = null,
+  // Bot 自动化运行时（M2）测试注入点：轮询/超时/定时参数覆盖（向后兼容，缺省走生产值）。
+  botRunnerOptions = null,
+  botSchedulerOptions = null,
+  botSchedulerTickMs = null
 } = {}) {
   const homeDir = home || process.env.CURSOR_BRIDGE_HOME || os.homedir();
   const root = platform.current.paths(homeDir).config;
@@ -1071,6 +1079,41 @@ export function createExecutionServer({
   // configDir 与 settingsStore 同为 root（execution-ui-settings.json 所在目录），
   // 测试通过注入 home 使用临时目录。
   const botStore = createBotStore({configDir: root, control, now});
+  // Bot 自动化运行时（M2，E2E §5.5 / §7.2）：runner 执行单次 run，scheduler 负责
+  // tick / 恢复 / 立即运行。依赖全部由执行服务注入（bot* 适配函数在下方 Bot 区块定义，
+  // 函数声明会被提升）；runner 自己装配 reminder 并回写指纹，因此 send 直接走
+  // control.sendUserMessage（agent-host 原生支持 botContext → subagentSystemReminder），
+  // 不能再包 sendBotAwareUserMessage（会重复装配）。
+  const botRunner = createBotRunner({
+    ...(botRunnerOptions && typeof botRunnerOptions === 'object' ? botRunnerOptions : {}),
+    store: botStore,
+    control,
+    send: (payload) => control.sendUserMessage(payload),
+    ensureHome: (botId) => botStore.ensureHome(botId),
+    createChat: (botId, options) => botStore.createChat(botId, options),
+    isSessionBusy: botSessionBusy,
+    getRunStatus: botRunStatusFor,
+    interrupt: botInterruptTurn,
+    getPendingInteractions: botPendingInteractions,
+    getExtraContext: (bot) => memoryExtraContextFor(bot?.workspace),
+    readHomeSummary: botReadHomeSummary,
+    resolveModel: botResolveModel,
+    resolveContextWindow: botResolveContextWindow,
+    now,
+    log: (line) => log(line)
+  });
+  const schedulerOptionValues = {
+    ...(botSchedulerOptions && typeof botSchedulerOptions === 'object' ? botSchedulerOptions : {})
+  };
+  if (botSchedulerTickMs !== null && botSchedulerTickMs !== undefined) schedulerOptionValues.tickMs = botSchedulerTickMs;
+  const botScheduler = createBotScheduler({
+    store: botStore,
+    runner: botRunner,
+    now,
+    botModeEnabled: () => botStore.botModeEnabled(),
+    log: (line) => log(line),
+    ...schedulerOptionValues
+  });
   // Mirrors sessions created / forked outside the IDE into Cursor's own chat
   // history (composerHeaders + composerData + bubble rows), so the IDE's Chat
   // History lists them and opens the transcript. Best effort: a failure only
@@ -4536,6 +4579,404 @@ export function createExecutionServer({
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Bot 自动化运行时适配（M2，E2E §5.5 / §5.11 / §7.2）：
+  //   runner 依赖（忙判定 / 终态查询 / 中断 / pending / 记忆卡 / Home 摘要 / 模型 /
+  //   上下文窗口）、调度器 retick、事件源校验、通知 feed 注解用的只读查询辅助。
+  // 全部做成函数声明（提升），可在 botStore 旁的 runner 初始化处直接引用。
+  // ---------------------------------------------------------------------------
+
+  const BOT_HOOKS_FILE_NAME = 'hooks.json';
+  const BOT_MSG_TEXT_EXPR = "CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json,'$.content.parts[0].text'), json_extract(payload_json,'$.content.text'), '') ELSE '' END";
+
+  // 只读查询 bridge.db（sqlite3 子进程，不放长连接；任何失败返回空数组，降级不阻断）。
+  async function botQueryDb(sqlText, options = {}) {
+    if (!fs.existsSync(database)) return [];
+    try {
+      const output = await sqlite(database, sqlText, {
+        readonly: true, json: true, timeout: 8000, busyTimeout: 3000, ...options
+      });
+      const text = String(output || '').trim();
+      if (!text) return [];
+      try {
+        const parsed = JSON.parse(text);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    } catch {
+      return [];
+    }
+  }
+
+  // 按 turnId ↔ bridge.db runs.cursor_request_id 查本次运行的 run 行；查不到时回退到
+  // 本次发送时间之后的最近一条（兼容旧库无 cursor_request_id 列）。查询分「带失败/游标列」
+  // 与「核心列」两级，任何 schema 差异都不抛错。
+  async function botFindRunRow({sid, tid = '', sentAt = 0} = {}) {
+    if (!fs.existsSync(database)) return null;
+    const core = 'run_id, status, created_at_ms, updated_at_ms';
+    const extended = `${core}, COALESCE(failure_category,'') AS failure_category,
+      COALESCE(failure_summary,'') AS failure_summary, COALESCE(cursor_request_id,'') AS cursor_request_id`;
+    if (tid) {
+      let rows = await botQueryDb(`SELECT ${extended} FROM runs
+        WHERE conversation_id = ${quoteText(sid)} AND cursor_request_id = ${quoteText(tid)}
+        ORDER BY created_at_ms DESC, run_id DESC LIMIT 1;`);
+      if (!rows.length) {
+        rows = await botQueryDb(`SELECT ${core} FROM runs
+          WHERE conversation_id = ${quoteText(sid)} AND cursor_request_id = ${quoteText(tid)}
+          ORDER BY created_at_ms DESC, run_id DESC LIMIT 1;`);
+      }
+      if (rows[0]) return rows[0];
+    }
+    const since = Number(sentAt) > 0 ? Math.floor(Number(sentAt) - 2000) : 0;
+    const where = `conversation_id = ${quoteText(sid)}${since > 0 ? ` AND (created_at_ms >= ${since} OR updated_at_ms >= ${since})` : ''}`;
+    let rows = await botQueryDb(`SELECT ${extended} FROM runs WHERE ${where}
+      ORDER BY created_at_ms DESC, run_id DESC LIMIT 1;`);
+    if (!rows.length) {
+      rows = await botQueryDb(`SELECT ${core} FROM runs WHERE ${where}
+        ORDER BY created_at_ms DESC, run_id DESC LIMIT 1;`);
+    }
+    const candidate = rows[0] || null;
+    if (!candidate) return null;
+    const candidateTurn = String(candidate.cursor_request_id || '').trim();
+    if (tid && candidateTurn && candidateTurn !== tid) return null;
+    return candidate;
+  }
+
+  // 终态 run 的助手文本摘要（≤1000 字，runner 会裁到 200）：优先 tool_rounds 末轮文本，
+  // 其次 assistant checkpoint 消息；读取失败返回空串（不影响终态判定）。
+  async function botRunSummaryFor(sessionId, row = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || !fs.existsSync(database)) return '';
+    let text = '';
+    try {
+      const runId = String(row.run_id || '').trim();
+      if (runId) {
+        const rounds = await botQueryDb(`SELECT substr(COALESCE(json_extract(assistant_json,'$.text'),''), 1, 1000) AS text
+          FROM tool_rounds WHERE run_id = ${quoteText(runId)} AND json_valid(assistant_json)
+            AND COALESCE(json_extract(assistant_json,'$.text'),'') <> ''
+          ORDER BY created_at_ms DESC, round_id DESC LIMIT 1;`);
+        if (rounds[0]?.text) text = String(rounds[0].text).trim();
+      }
+      if (!text) {
+        const started = Number(row.created_at_ms) || 0;
+        const until = Number(row.updated_at_ms) || 0;
+        const rows = await botQueryDb(`SELECT substr(${BOT_MSG_TEXT_EXPR}, 1, 1000) AS text
+          FROM messages WHERE conversation_id = ${quoteText(sid)} AND role='assistant' AND json_valid(payload_json)
+            ${started > 0 ? `AND created_at_ms >= ${Math.floor(started - 1000)}` : ''}
+            ${until > 0 ? `AND created_at_ms <= ${Math.floor(until + 2000)}` : ''}
+          ORDER BY created_at_ms DESC, message_id DESC LIMIT 1;`);
+        if (rows[0]?.text) text = String(rows[0].text).trim();
+      }
+    } catch { /* 摘要失败不影响终态 */ }
+    return text.replace(/\s+/g, ' ').trim().slice(0, 1000);
+  }
+
+  // bot-runner::getRunStatus：{state, summary?, failure?}。
+  // 「run 行尚未落库」的连续落空计数：强制完成前先等待引擎写入窗口，
+  // 避免 send 刚返回、sessionState 暂时无 runningTurnId 时提前判完成。
+  const botRunLookupMisses = new Map();
+  async function botRunStatusFor({sessionId, turnId = '', sentAt = 0} = {}) {
+    const sid = String(sessionId || '').trim();
+    const tid = String(turnId || '').trim();
+    if (!sid) return {state: 'completed'};
+    const missKey = `${sid}|${tid}`;
+    const dbExists = fs.existsSync(database);
+    const row = await botFindRunRow({sid, tid, sentAt});
+    if (row) {
+      botRunLookupMisses.delete(missKey);
+      const rawState = String(row.status || '').trim().toLowerCase();
+      if (rawState === 'running') return {state: 'running'};
+      if (rawState === 'completed') {
+        return {state: 'completed', summary: await botRunSummaryFor(sid, row), failure: ''};
+      }
+      if (rawState === 'failed' || rawState === 'error') {
+        const failure = [row.failure_category, row.failure_summary]
+          .map((item) => String(item || '').trim()).filter(Boolean).join(': ');
+        return {state: 'failed', summary: '', failure: failure || '运行失败'};
+      }
+      if (rawState === 'cancelled' || rawState === 'canceled' || rawState === 'stopped') return {state: 'cancelled'};
+      if (rawState === 'interrupted') return {state: 'interrupted'};
+      if (rawState === 'timeout') return {state: 'timeout'};
+      return {state: rawState};
+    }
+    // 没有 bridge.db：精简 control / 单测环境，直接视为完成，避免 watch 悬挂到超时。
+    if (!dbExists) return {state: 'completed'};
+    // bridge.db 存在但 run 行尚未落库：回退 Agent Host 会话状态。
+    let sessionStateKnown = false;
+    if (typeof control.sessionState === 'function') {
+      try {
+        const state = await control.sessionState({sessionId: sid});
+        if (state && state.found === false) return {state: 'completed'};
+        const runningTurnId = String(state?.runningTurnId || '').trim();
+        if (runningTurnId) {
+          botRunLookupMisses.delete(missKey);
+          return {state: 'running'};
+        }
+        if (state && typeof state === 'object') sessionStateKnown = true;
+      } catch { /* 忽略 */ }
+    }
+    const misses = (botRunLookupMisses.get(missKey) || 0) + 1;
+    const threshold = sessionStateKnown ? 3 : 5;
+    if (misses >= threshold) {
+      botRunLookupMisses.delete(missKey);
+      return {state: 'completed'};
+    }
+    if (botRunLookupMisses.size > 200) {
+      botRunLookupMisses.delete(botRunLookupMisses.keys().next().value);
+    }
+    botRunLookupMisses.set(missKey, misses);
+    return {state: 'running'};
+  }
+
+  // bot-runner::isSessionBusy：QUEUED turn / 进行中 turn / bridge.db running run 任一命中即忙。
+  async function botSessionBusy(sessionId, botId = '') {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return false;
+    void botId;
+    if (typeof control.listQueuedTurns === 'function') {
+      try {
+        const listed = await control.listQueuedTurns({sessionId: sid});
+        const turns = Array.isArray(listed?.turns) ? listed.turns : [];
+        if (turns.length > 0) return true;
+      } catch { /* 查询失败继续后续判定 */ }
+    }
+    if (typeof control.sessionState === 'function') {
+      try {
+        const state = await control.sessionState({sessionId: sid});
+        if (state && typeof state.runningTurnId === 'string' && state.runningTurnId.trim()) return true;
+      } catch { /* 忽略 */ }
+    }
+    try {
+      const runningTurn = await readRunningTurnId(database, sid);
+      if (runningTurn) return true;
+    } catch { /* 忽略 */ }
+    return false;
+  }
+
+  // bot-runner::interrupt：复用现有控制能力（先按已知 turnId；无则由 bridge.db
+  // running run 的 cursor_request_id 兜底），成功后清理队列/会话缓存。
+  async function botInterruptTurn({sessionId, turnId = '', reason = ''} = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return {interrupted: false};
+    if (typeof control.interruptTurn !== 'function') return {interrupted: false, reason: 'unsupported'};
+    const requested = String(turnId || '').trim();
+    let result = null;
+    try {
+      result = await control.interruptTurn({sessionId: sid, turnId: requested});
+    } catch (error) {
+      log(`[bot] interrupt ${sid} failed: ${error?.message || error}`);
+      result = null;
+    }
+    if (!result?.interrupted && !requested) {
+      const dbTurnId = await readRunningTurnId(database, sid).catch(() => '');
+      if (dbTurnId) {
+        try {
+          result = await control.interruptTurn({sessionId: sid, turnId: dbTurnId});
+        } catch { /* 忽略 */ }
+      }
+    }
+    if (result?.interrupted) {
+      try { invalidateQueueCache(sid); } catch { /* ignore */ }
+      try { noteSessionTouched(sid); } catch { /* ignore */ }
+    }
+    void reason;
+    return result || {interrupted: false};
+  }
+
+  // bot-runner::getPendingInteractions：复用 interactionsWatchFor（含子代理冒泡）。
+  async function botPendingInteractions(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return false;
+    try {
+      const watch = interactionsWatchFor(sid);
+      const list = Array.isArray(watch?.interactions) ? watch.interactions : [];
+      return list.some((item) => item && (item.kind === 'exec_approval' || item.kind === 'ask_question'));
+    } catch {
+      return false;
+    }
+  }
+
+  // bot-runner::readHomeSummary：Home Chat 最近几轮对话摘录（≤ max 字符）。
+  async function botReadHomeSummary(homeSessionId, max = 2000) {
+    const sid = String(homeSessionId || '').trim();
+    if (!sid) return '';
+    const limit = Math.max(200, Math.min(4000, Number(max) || 2000));
+    try {
+      const steps = await sessionStepsFor(sid);
+      const text = recentTranscriptFromSteps(steps, limit);
+      return text.length > limit ? text.slice(0, limit) : text;
+    } catch {
+      return '';
+    }
+  }
+
+  // bot-runner::resolveModel：Bot 指定模型优先；否则取工作区默认模型并解析参数。
+  async function botResolveModel(bot) {
+    let modelId = String(bot?.modelId || '').trim();
+    let parameters = Array.isArray(bot?.parameters) ? bot.parameters : [];
+    if (!modelId) {
+      try {
+        const listed = await control.options({workspace: bot?.workspace || ''});
+        const models = Array.isArray(listed?.models) ? listed.models : [];
+        const model = models.find((item) => item.id === listed?.defaultModelId) || models[0] || null;
+        if (model?.id) {
+          modelId = String(model.id);
+          parameters = resolveModelParameters(model, parameters);
+        }
+      } catch { /* 保持空模型（由 daemon/session 决定） */ }
+    }
+    return {modelId, parameters};
+  }
+
+  // bot-runner::resolveContextWindow：模型上下文窗口 tokens（用于 B 档预算判定）；
+  // 读取 model_configs，查不到回 0（runner 按 A 档处理）。
+  async function botResolveContextWindow(bot) {
+    let modelId = String(bot?.modelId || '').trim();
+    if (!modelId) {
+      try {
+        const resolved = await botResolveModel(bot);
+        modelId = String(resolved?.modelId || '').trim();
+      } catch { modelId = ''; }
+    }
+    if (!modelId) return 0;
+    const rows = await botQueryDb(`SELECT context_window_tokens FROM model_configs
+      WHERE model_id = ${quoteText(modelId)} LIMIT 1;`);
+    const tokens = Number(rows[0]?.context_window_tokens) || 0;
+    return tokens > 0 ? tokens : 0;
+  }
+
+  // 事件源校验（§4.4）：github 为内置源（M4 接入连接探测），其余 source 必须已在
+  // hooks.json 中配置（存在 sources[source] 条目）。
+  function validateEventSourceConfigured(trigger) {
+    const source = trigger && typeof trigger === 'object' ? String(trigger.source || '').trim() : '';
+    if (!source || source === 'github') return;
+    let hooks = null;
+    try {
+      hooks = JSON.parse(fs.readFileSync(path.join(root, BOT_HOOKS_FILE_NAME), 'utf8'));
+    } catch {
+      hooks = null;
+    }
+    const sources = hooks && typeof hooks === 'object' && hooks.sources && typeof hooks.sources === 'object'
+      ? hooks.sources
+      : {};
+    const entry = sources[source];
+    if (!entry || typeof entry !== 'object') {
+      throw new BotStoreError(400, 'invalid_request', `事件源未配置：${source}`);
+    }
+  }
+
+  // 调度器重排（不阻塞 HTTP）：automations / settings 变更后调用。
+  function retickBotScheduler() {
+    try {
+      Promise.resolve(botScheduler.retick()).catch((error) => {
+        log(`[bot] scheduler retick failed: ${error?.message || error}`);
+      });
+    } catch (error) {
+      log(`[bot] scheduler retick failed: ${error?.message || error}`);
+    }
+  }
+
+  // 自动化规则归属校验：Bot 不存在 → 404 bot_not_found；规则不存在或属于其它 Bot
+  // 统一 → 404 automation_not_found（不泄露其它 Bot 的规则）。
+  function loadBotRule(botId, ruleId) {
+    const bot = botStore.getBot(botId);
+    const rule = botStore.getAutomation(ruleId);
+    if (rule.botId !== bot.id) {
+      throw new BotStoreError(404, 'automation_not_found', '自动化规则不存在');
+    }
+    return {bot, rule};
+  }
+
+  // bot-sessions.json 映射原文（供通知 feed 注解与 Bot 列表聚合）；读取失败返回 null。
+  function readBotSessionsJson() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(root, BOT_SESSIONS_FILE_NAME), 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // 通知 feed 用：bridge.db runId → cursor_request_id（turnId），一次批量查询。
+  async function botTurnIdMapForRuns(dbRunIds) {
+    const map = new Map();
+    const ids = [...new Set((Array.isArray(dbRunIds) ? dbRunIds : [])
+      .map((id) => String(id || '').trim()).filter(Boolean))].slice(0, 200);
+    if (!ids.length) return map;
+    const rows = await botQueryDb(`SELECT run_id, COALESCE(cursor_request_id,'') AS turn_id FROM runs
+      WHERE run_id IN (${ids.map((id) => quoteText(id)).join(', ')});`);
+    for (const row of rows) {
+      const runId = String(row.run_id || '').trim();
+      const turnId = String(row.turn_id || '').trim();
+      if (runId && turnId) map.set(runId, turnId);
+    }
+    return map;
+  }
+
+  // GET /bots 的 pending 聚合：复用与 feed / interactions pending 同源的 running 主会话
+  // watch（interactionsWatchFor + pendingInteractionSummary），按 Bot 会话归属累加。
+  async function botPendingCountsByBot() {
+    const byBot = new Map();
+    const runningBotIds = new Set();
+    const total = {question: 0, approval: 0};
+    try {
+      const snapshot = await overviewSnapshot();
+      const active = Array.isArray(snapshot?.data?.active) ? snapshot.data.active : [];
+      const watches = [];
+      for (const item of active) {
+        const id = String(item?.id || '').trim();
+        if (!id || !CONVERSATION_ID.test(id)) continue;
+        const watch = interactionsWatchFor(id);
+        watches.push({id, interactions: Array.isArray(watch?.interactions) ? watch.interactions : []});
+        try {
+          const bot = botStore.findBotBySession(id);
+          if (bot?.id) runningBotIds.add(bot.id);
+        } catch { /* 忽略 */ }
+      }
+      for (const entry of pendingInteractionSummary(watches)) {
+        let bot = null;
+        try { bot = botStore.findBotBySession(entry.conversationId); } catch { bot = null; }
+        if (!bot?.id) continue;
+        const current = byBot.get(bot.id) || {question: 0, approval: 0};
+        current.question += Number(entry.question) || 0;
+        current.approval += Number(entry.approval) || 0;
+        byBot.set(bot.id, current);
+        total.question += Number(entry.question) || 0;
+        total.approval += Number(entry.approval) || 0;
+      }
+    } catch { /* 概览读取失败时 pending 按 0 返回 */ }
+    return {byBot, total, runningBotIds};
+  }
+
+  // GET /bots 的 status / activity（§4.2）：running 由在途自动 run、running 状态 run
+  // 或活动 watch（runningBotIds 来自 overview active 的 Bot 会话）判定；
+  // activity 为最近 run/事件摘要（≤60 字）。
+  function botRuntimeSummaryFor(bot, runsForBot, runningSet = null) {
+    const list = Array.isArray(runsForBot) ? runsForBot : [];
+    let status = 'idle';
+    if (botRunner.isBotActive(bot.id)
+      || list.some((run) => run && run.status === 'running')
+      || (runningSet && typeof runningSet.has === 'function' && runningSet.has(bot.id))) {
+      status = 'running';
+    } else if (bot.paused === true) {
+      status = 'paused';
+    }
+    let activity = '';
+    const latest = list[0] || null;
+    if (latest) {
+      const raw = latest.summary || latest.error || latest.label || latest.automationName || latest.status || '';
+      activity = String(raw).replace(/\s+/g, ' ').trim().slice(0, 60);
+    }
+    if (!activity) {
+      try {
+        const event = botStore.readEvents({botId: bot.id, limit: 1})[0];
+        if (event?.label) activity = String(event.label).replace(/\s+/g, ' ').trim().slice(0, 60);
+      } catch { /* 忽略 */ }
+    }
+    return {status, activity};
+  }
+
   // Bot 路由统一错误映射：BotAiError / BotMemoryError / BotStoreError / ai-assist / AbortError
   // → {ok:false, code, error}（+ 附加字段）；未知错误 500 且不透传内部细节。
   function sendBotRouteError(res, error) {
@@ -4597,17 +5038,99 @@ export function createExecutionServer({
       }
     }
 
+    // ---- 自动化运行历史 / 唤醒事件（静态段必须先于 /bots/:id）----
+    if (segments.length === 1 && segments[0] === 'runs') {
+      if (method !== 'GET') return notFound();
+      if (!allow('read')) return true;
+      try {
+        const options = {};
+        const botIdParam = String(url.searchParams.get('botId') || '').trim();
+        if (botIdParam) options.botId = botIdParam;
+        const automationId = String(url.searchParams.get('automationId') || '').trim();
+        if (automationId) options.automationId = automationId;
+        const rawLimit = url.searchParams.get('limit');
+        if (rawLimit !== null && rawLimit !== '') {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+            return reply(400, {ok: false, code: 'invalid_request', error: 'limit 必须是正整数'});
+          }
+          options.limit = Math.min(200, Math.max(1, Math.trunc(parsedLimit)));
+        }
+        const rawBefore = url.searchParams.get('before');
+        if (rawBefore !== null && rawBefore !== '' && Number.isFinite(Number(rawBefore))) options.before = Number(rawBefore);
+        const rawSince = url.searchParams.get('since');
+        if (rawSince !== null && rawSince !== '' && Number.isFinite(Number(rawSince))) options.since = Number(rawSince);
+        return reply(200, {ok: true, runs: botStore.readRuns(options)});
+      } catch (error) {
+        return replyError(error);
+      }
+    }
+
+    if (segments.length === 1 && segments[0] === 'events') {
+      if (method !== 'GET') return notFound();
+      if (!allow('read')) return true;
+      try {
+        const options = {};
+        const conversationId = String(url.searchParams.get('conversationId') || '').trim();
+        if (conversationId) {
+          if (!CONVERSATION_ID.test(conversationId)) {
+            return reply(400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+          }
+          options.sessionId = conversationId;
+        }
+        const rawSince = url.searchParams.get('since');
+        if (rawSince !== null && rawSince !== '' && Number.isFinite(Number(rawSince))) options.since = Number(rawSince);
+        const rawLimit = url.searchParams.get('limit');
+        if (rawLimit !== null && rawLimit !== '') {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+            return reply(400, {ok: false, code: 'invalid_request', error: 'limit 必须是正整数'});
+          }
+          options.limit = Math.min(1000, Math.max(1, Math.trunc(parsedLimit)));
+        }
+        const events = botStore.readEvents(options).map((event) => {
+          const item = {
+            eventId: String(event.eventId || ''),
+            at: Number(event.at) || 0,
+            label: String(event.label || ''),
+            trigger: String(event.trigger || '')
+          };
+          if (event.botId) item.botId = String(event.botId);
+          return item;
+        });
+        return reply(200, {ok: true, events});
+      } catch (error) {
+        return replyError(error);
+      }
+    }
+
     // ---- 集合：GET /bots 列表 / POST /bots 创建 ----
     if (segments.length === 0) {
       if (method === 'GET') {
         if (!allow('read')) return true;
         try {
+          const pendingCounts = await botPendingCountsByBot();
           const bots = botStore.listBots().map((bot) => {
             let soulSummary = '';
             try { soulSummary = botStore.soulSummary(bot.id); } catch { soulSummary = ''; }
-            return {...bot, soulSummary};
+            let botRuns = [];
+            try { botRuns = botStore.readRuns({botId: bot.id, limit: 20}); } catch { botRuns = []; }
+            const runtime = botRuntimeSummaryFor(bot, botRuns, pendingCounts.runningBotIds);
+            const pending = pendingCounts.byBot.get(bot.id) || {question: 0, approval: 0};
+            return {
+              ...bot,
+              soulSummary,
+              status: runtime.status,
+              activity: runtime.activity,
+              pending: {question: pending.question, approval: pending.approval}
+            };
           });
-          return reply(200, {ok: true, available: true, bots});
+          return reply(200, {
+            ok: true,
+            available: true,
+            bots,
+            pending: {question: pendingCounts.total.question, approval: pendingCounts.total.approval}
+          });
         } catch (error) {
           return replyError(error);
         }
@@ -4636,7 +5159,7 @@ export function createExecutionServer({
           const soul = botStore.readSoul(bot.id);
           const mem = botMemory.readMemory(dir);
           const chats = botStore.listChats(bot.id);
-          return reply(200, {
+          const detail = {
             ok: true,
             bot,
             soul,
@@ -4644,8 +5167,9 @@ export function createExecutionServer({
             memoryHash: mem.memoryHash,
             memorySummary: {lines: mem.stats.lines, chars: mem.stats.chars},
             chats,
-            automationsCount: 0
-          });
+            automationsCount: botStore.automationsCount(bot.id)
+          };
+          return reply(200, detail);
         } catch (error) {
           return replyError(error);
         }
@@ -4669,6 +5193,115 @@ export function createExecutionServer({
         try {
           const result = botStore.deleteBot(botId, {keepFiles});
           return reply(200, {ok: true, ...result});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      return notFound();
+    }
+
+    // ---- 自动化规则：/bots/:id/automations/**（M2，E2E §4.4 / §5.5 / §5.7）----
+    if (segments[1] === 'automations') {
+      // 集合：GET 列表（含 botName / lastRun） / POST 创建
+      if (segments.length === 2 && method === 'GET') {
+        if (!allow('read')) return true;
+        try {
+          const bot = botStore.getBot(botId);
+          const rules = botStore.listAutomations({botId: bot.id});
+          let runs = [];
+          try { runs = botStore.readRuns({botId: bot.id, limit: 200}); } catch { runs = []; }
+          const lastByRule = new Map();
+          for (const run of runs) {
+            const automationId = String(run?.automationId || '').trim();
+            if (automationId && !lastByRule.has(automationId)) lastByRule.set(automationId, run);
+          }
+          const automations = rules.map((rule) => {
+            let run = lastByRule.get(rule.id) || null;
+            if (!run && rule.lastRunId) {
+              try { run = botStore.findRun(rule.lastRunId); } catch { run = null; }
+            }
+            let lastRun = null;
+            if (run) {
+              const finishedAt = Number(run.finishedAt);
+              lastRun = {
+                status: String(run.status || ''),
+                finishedAt: Number.isFinite(finishedAt) && finishedAt > 0 ? finishedAt : null,
+                summary: String(run.summary || '')
+              };
+            }
+            return {...rule, botName: bot.name, lastRun};
+          });
+          return reply(200, {ok: true, automations});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 2 && method === 'POST') {
+        if (!allow('write')) return true;
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        try {
+          const bot = botStore.getBot(botId);
+          const body = parsed.body;
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return reply(400, {ok: false, code: 'invalid_request', error: '请求体必须是对象'});
+          }
+          const rawKind = typeof body.kind === 'string'
+            ? body.kind.trim()
+            : (body.trigger && typeof body.trigger === 'object' ? String(body.trigger.kind || '').trim() : '');
+          if (rawKind === 'event') validateEventSourceConfigured(body.trigger);
+          const automation = botStore.createAutomation(bot.id, body);
+          retickBotScheduler();
+          return reply(200, {ok: true, automation});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      // 单规则：PATCH 更新 / DELETE 删除
+      if (segments.length === 3 && method === 'PATCH') {
+        if (!allow('write')) return true;
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        try {
+          const {rule} = loadBotRule(botId, segments[2]);
+          const body = parsed.body;
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return reply(400, {ok: false, code: 'invalid_request', error: '请求体必须是对象'});
+          }
+          const nextKind = Object.hasOwn(body, 'kind') ? String(body.kind || '').trim() : rule.kind;
+          const hasTrigger = Object.hasOwn(body, 'trigger');
+          if (nextKind === 'event' && (hasTrigger || Object.hasOwn(body, 'kind'))) {
+            validateEventSourceConfigured(hasTrigger ? body.trigger : rule.trigger);
+          }
+          const automation = botStore.updateAutomation(rule.id, body);
+          retickBotScheduler();
+          return reply(200, {ok: true, automation});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 3 && method === 'DELETE') {
+        if (!allow('write')) return true;
+        try {
+          const {rule} = loadBotRule(botId, segments[2]);
+          botStore.deleteAutomation(rule.id);
+          retickBotScheduler();
+          return reply(200, {ok: true});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      // 立即运行：忽略 botMode / active / paused 门控，不计限额；返回 runId 不等待终态
+      if (segments.length === 4 && segments[3] === 'run' && method === 'POST') {
+        if (!allow('write')) return true;
+        try {
+          const {rule} = loadBotRule(botId, segments[2]);
+          const started = await botScheduler.runNow(rule.id);
+          try { started?.done?.catch?.(() => {}); } catch { /* ignore */ }
+          if (!started || started.ok !== true) {
+            throw new BotStoreError(409, 'bot_busy', '无法启动自动化运行', {reason: started?.reason || 'skipped'});
+          }
+          return reply(200, {ok: true, runId: started.runId});
         } catch (error) {
           return replyError(error);
         }
@@ -5301,15 +5934,57 @@ export function createExecutionServer({
             const entry = notificationActiveItem(running[i], liveStates[i]);
             if (entry) activeItems.push(entry);
           }
+          // Bot 通知注解（M2，E2E §5.11）：自动化 run → bot_done/bot_failed（抑制通用
+          // done/failed，缺失注解的终态由 runs.jsonl 合成 botrun:<runId>）；手动 Bot 会话
+          // 保留 done/failed + botId/botName；pending/active 附 Bot 归属；botMode 关闭时
+          // 过滤全部 Bot 项。首次基线（无 since）不合成事件。注解失败降级为原始 feed。
+          let feedPending = pending;
+          let feedEvents = events;
+          let feedActive = activeItems;
+          try {
+            let botRuns = [];
+            if (!initial) {
+              try {
+                botRuns = botStore.readRuns({
+                  since: Math.max(0, since - NOTIFY_OVERLAP_MS - 60 * 1000),
+                  limit: 200
+                });
+              } catch { botRuns = []; }
+            }
+            let turnIdMap = new Map();
+            if (!initial && events.length) {
+              try { turnIdMap = await botTurnIdMapForRuns(events.map((event) => event.runId)); } catch { turnIdMap = new Map(); }
+            }
+            const annotated = annotateBotFeed({
+              feed: {pending, events, active: activeItems},
+              botModeEnabled: () => botStore.botModeEnabled(),
+              bots: botStore.listBots(),
+              botSessions: readBotSessionsJson(),
+              runs: botRuns,
+              automations: botStore.listAutomations(),
+              sessions: sessionMap,
+              resolveTurnId: (dbRunId) => turnIdMap.get(String(dbRunId || '').trim()) || '',
+              window: initial ? null : {since, until: eventUntil, overlapMs: NOTIFY_OVERLAP_MS},
+              synthesizeEvents: !initial,
+              now: () => stamp
+            });
+            if (annotated && typeof annotated === 'object') {
+              if (Array.isArray(annotated.pending)) feedPending = annotated.pending;
+              if (Array.isArray(annotated.events)) feedEvents = annotated.events;
+              if (Array.isArray(annotated.active)) feedActive = annotated.active;
+            }
+          } catch (error) {
+            log(`notifications bot annotate failed: ${error?.message || error}`);
+          }
           return sendJson(res, 200, {
             ok: true,
             now: stamp,
             cursor: String(cursor),
             host,
             settingsVersion,
-            pending,
-            events,
-            active: activeItems
+            pending: feedPending,
+            events: feedEvents,
+            active: feedActive
           });
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取通知事件失败：${error.message}`});
@@ -5628,7 +6303,11 @@ export function createExecutionServer({
         if (!key || !Object.hasOwn(body, 'value')) return sendJson(res, 400, {ok: false, error: '设置项或取值无效'});
         try {
           const result = settingsStore.set(key, body.value);
-          if (result?.changed) broadcastStreamSettings();
+          if (result?.changed) {
+            broadcastStreamSettings();
+            // botMode 开关即时同步调度器门控（开启后 once 补跑 / 到点恢复；关闭后 skip）。
+            if (key === 'botMode') retickBotScheduler();
+          }
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendJson(res, Number(error?.statusCode) || 500, {ok: false, error: String(error?.message || error)});
@@ -5644,7 +6323,10 @@ export function createExecutionServer({
         }
         try {
           const result = settingsStore.migrate(values);
-          if (result?.changed) broadcastStreamSettings();
+          if (result?.changed) {
+            broadcastStreamSettings();
+            if (Array.isArray(result.adopted) && result.adopted.includes('botMode')) retickBotScheduler();
+          }
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendJson(res, Number(error?.statusCode) || 500, {ok: false, error: String(error?.message || error)});
@@ -7494,8 +8176,22 @@ export function createExecutionServer({
     }
   }
 
+  // Bot 运行时清理：停止调度器定时器，并取消在途自动 run（不阻塞关闭）。
+  let botRuntimeStopping = false;
+  function stopBotRuntime() {
+    try { botScheduler.stop(); } catch { /* ignore */ }
+    if (botRuntimeStopping) return;
+    botRuntimeStopping = true;
+    try {
+      for (const runId of botRunner.activeRunIds()) {
+        void Promise.resolve(botRunner.interruptRun(runId)).catch(() => {});
+      }
+    } catch { /* ignore */ }
+  }
+
   const originalClose = server.close.bind(server);
   server.close = (callback) => {
+    try { stopBotRuntime(); } catch { /* ignore */ }
     try { closeAllStreams('shutdown'); } catch { /* ignore */ }
     try { keepalive?.stop(); } catch { /* ignore */ }
     try { if (ideSyncTimer) { clearInterval(ideSyncTimer); ideSyncTimer = null; } } catch { /* ignore */ }
@@ -7504,6 +8200,7 @@ export function createExecutionServer({
   };
 
   server.on('close', () => {
+    try { stopBotRuntime(); } catch { /* ignore */ }
     try { closeAllStreams('server-close'); } catch { /* ignore */ }
     try { clearInterval(uploadCleanupTimer); } catch { /* ignore */ }
     try { keepalive?.stop(); } catch { /* ignore */ }
@@ -7523,10 +8220,19 @@ export function createExecutionServer({
       log(`execution view: ${url}`);
       for (const lanUrl of lanUrls) log(`execution view (LAN): ${lanUrl}`);
       try { keepalive?.start(); } catch { /* keepalive must never block startup */ }
+      // 启动 Bot 调度器：启动恢复（遗留 running→interrupted、关机期间错过的 schedule/once
+      // 补跑一次）+ 立即 tick + 15s 定时器（unref，close 时清理）。
+      try {
+        Promise.resolve(botScheduler.start()).catch((error) => {
+          log(`[bot] scheduler start failed: ${error?.message || error}`);
+        });
+      } catch (error) {
+        log(`[bot] scheduler start failed: ${error?.message || error}`);
+      }
       ideSyncTimer = unrefTimer(setInterval(() => {
         ideSyncTick().catch((error) => log(`cursor ide sweep failed: ${error?.message || error}`));
       }, IDE_SYNC_SWEEP_MS));
-      resolve({server, port: ownPort, token, url, lanUrls, database, voice: voiceApi});
+      resolve({server, port: ownPort, token, url, lanUrls, database, voice: voiceApi, botStore, botRunner, botScheduler});
     });
   });
 }
