@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-cursor-bridge",
-  "version": "0.3.94",
+  "version": "0.3.95",
   "type": "module",
   "description": "Cursor free usage in Cursor (now Grok Build) without a Cursor account or subscription — Cursor custom models from Magpie, a Cursor BYOK alternative, Cursor remote control from your phone and the Cursor app for Android (Cursor Bridge); cross-platform console, subagents and virtual/real account switching.",
   "license": "MIT",

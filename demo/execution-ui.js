@@ -2161,7 +2161,10 @@
       lastSig: '',
       preview: null,
       previewSeq: 0,
-      sideSig: ''
+      sideSig: '',
+      // 远程 HTML 预览配置状态（GET api/execution/html-preview）：未配好隧道时
+      // 长按 HTML 文件保持静默无反应；已配好时长按弹出「html远程预览」菜单。
+      htmlPreview: {configured: false, ready: false, loading: false, loadedAt: 0}
     },
     sessionRename: null,
     sessionRenameSaving: false,
@@ -24839,6 +24842,7 @@ ${projectName}` : ''}`;
 
   function renderWsFiles(container) {
     const ws = wsState();
+    void loadWsHtmlPreviewStatus();
     const bar = el('div', 'cx-ws-search');
     const icon = el('span', 'cx-icon');
     icon.append(svgIcon('search'));
@@ -24908,6 +24912,7 @@ ${projectName}` : ''}`;
       const row = el('div', 'cx-ws-tree-row');
       if (entry.type === 'symlink') row.classList.add('is-static');
       if (entry.ignored) row.classList.add('is-ignored');
+      if (entry.type === 'file') row.dataset.wsFile = entry.path;
       if (ws.preview && ws.preview.kind === 'file' && ws.preview.path === entry.path) row.classList.add('is-selected');
       row.style.paddingLeft = `${10 + depth * 16}px`;
       const chev = el('span', 'cx-ws-tree-chevron');
@@ -24931,7 +24936,10 @@ ${projectName}` : ''}`;
       if (entry.type === 'dir') {
         row.addEventListener('click', () => wsToggleDir(entry.path));
       } else if (entry.type === 'file') {
-        row.addEventListener('click', () => wsOpenPreviewTarget(entry.path));
+        row.addEventListener('click', () => {
+          if (Date.now() < wsHtmlPreviewPress.ignoreClickUntil) return;
+          wsOpenPreviewTarget(entry.path);
+        });
       }
       container.append(row);
       if (entry.type === 'dir' && ws.expanded.has(entry.path)) {
@@ -24943,6 +24951,7 @@ ${projectName}` : ''}`;
   function wsSearchRow(item) {
     const {name, dir} = splitPath(item.path);
     const row = el('div', 'cx-ws-tree-row');
+    if (item.type === 'file') row.dataset.wsFile = item.path;
     const wsPv = wsState().preview;
     if (wsPv && wsPv.kind === 'file' && wsPv.path === item.path) row.classList.add('is-selected');
     const icon = el('span', 'cx-ws-tree-icon');
@@ -24958,9 +24967,230 @@ ${projectName}` : ''}`;
       badge.dataset.status = letter;
       row.append(badge);
     }
-    if (item.type === 'file') row.addEventListener('click', () => wsOpenPreviewTarget(item.path));
-    else row.classList.add('is-static');
+    if (item.type === 'file') {
+      row.addEventListener('click', () => {
+        if (Date.now() < wsHtmlPreviewPress.ignoreClickUntil) return;
+        wsOpenPreviewTarget(item.path);
+      });
+    } else {
+      row.classList.add('is-static');
+    }
     return row;
+  }
+
+  // ----- remote HTML preview: long-press an .html file -----
+  // 长按文件树（或搜索结果）里的 .html / .htm 文件弹出操作菜单「html远程预览」，
+  // 点击菜单项才请求执行服务登记并返回公网预览链接、调用系统浏览器打开（弹窗被拦截
+  // 时退回链接弹层）；普通点击仍是打开页内文件查看器。控制台未配好预览隧道
+  // （htmlPreview.configured=false）时长按保持静默、完全无反应。
+  const wsHtmlPreviewPress = {timer: 0, highlight: 0, pointerId: null, startX: 0, startY: 0, el: null, ignoreClickUntil: 0};
+  const WS_HTML_PREVIEW_LONG_PRESS_MS = 550;
+  let wsHtmlPreviewPending = false;
+  let remotePreviewLink = '';
+
+  function isHtmlPreviewPath(filePath) {
+    return /\.html?$/i.test(String(filePath || ''));
+  }
+
+  // 拉取远程 HTML 预览配置状态（configured / ready）；进入文件视图时调用，5 秒节流。
+  async function loadWsHtmlPreviewStatus({force = false} = {}) {
+    const ws = wsState();
+    const status = ws.htmlPreview || (ws.htmlPreview = {configured: false, ready: false, loading: false, loadedAt: 0});
+    if (status.loading) return status;
+    if (!force && status.loadedAt && Date.now() - status.loadedAt < 5000) return status;
+    status.loading = true;
+    try {
+      const data = await wsFetch('api/execution/html-preview');
+      status.configured = data?.configured === true;
+      status.ready = data?.ready === true;
+      status.loadedAt = Date.now();
+    } catch {
+      // 读取失败按未配置处理（长按保持静默）；稍后再次进入文件视图会重试。
+      status.configured = false;
+      status.ready = false;
+      status.loadedAt = Date.now();
+    } finally {
+      status.loading = false;
+    }
+    return status;
+  }
+
+  function cancelWsHtmlPreviewPress() {
+    clearTimeout(wsHtmlPreviewPress.timer);
+    clearTimeout(wsHtmlPreviewPress.highlight);
+    wsHtmlPreviewPress.timer = 0;
+    wsHtmlPreviewPress.highlight = 0;
+    if (wsHtmlPreviewPress.el) {
+      try { wsHtmlPreviewPress.el.classList.remove('is-pressing'); } catch { /* ignore */ }
+    }
+    wsHtmlPreviewPress.el = null;
+    wsHtmlPreviewPress.pointerId = null;
+  }
+
+  function wsHtmlPreviewRowOf(event) {
+    const target = event.target && typeof event.target.closest === 'function' ? event.target : null;
+    if (!target) return null;
+    const row = target.closest('.cx-ws-tree-row[data-ws-file]');
+    if (!row || !isHtmlPreviewPath(row.dataset.wsFile)) return null;
+    const ws = wsState();
+    if (!ws.open || wsTopView() !== 'files') return null;
+    if (!ws.htmlPreview?.configured) {
+      // 控制台未配好预览隧道：长按不弹菜单、不震动、无任何反应（顺手刷新状态）。
+      void loadWsHtmlPreviewStatus();
+      return null;
+    }
+    return row;
+  }
+
+  function openWsHtmlPreviewMenu(row) {
+    const filePath = row?.dataset?.wsFile || '';
+    if (!filePath) return;
+    openSidebarMenu([
+      {icon: 'globe', label: 'html远程预览', title: filePath, action: () => { void wsRemoteHtmlPreview(filePath); }}
+    ], row);
+  }
+
+  function setupWsHtmlPreviewPress() {
+    const panel = $('workspacePanel');
+    if (!panel) return;
+    panel.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      if (event.isPrimary === false) return;
+      const row = wsHtmlPreviewRowOf(event);
+      if (!row) return;
+      cancelWsHtmlPreviewPress();
+      wsHtmlPreviewPress.pointerId = event.pointerId;
+      wsHtmlPreviewPress.startX = event.clientX;
+      wsHtmlPreviewPress.startY = event.clientY;
+      wsHtmlPreviewPress.el = row;
+      wsHtmlPreviewPress.highlight = setTimeout(() => {
+        wsHtmlPreviewPress.highlight = 0;
+        try { row.classList.add('is-pressing'); } catch { /* ignore */ }
+      }, 220);
+      wsHtmlPreviewPress.timer = setTimeout(() => {
+        wsHtmlPreviewPress.timer = 0;
+        wsHtmlPreviewPress.highlight = 0;
+        wsHtmlPreviewPress.ignoreClickUntil = Date.now() + 900;
+        try { row.classList.remove('is-pressing'); } catch { /* ignore */ }
+        try { navigator.vibrate?.(10); } catch { /* optional */ }
+        openWsHtmlPreviewMenu(row);
+      }, WS_HTML_PREVIEW_LONG_PRESS_MS);
+    });
+    panel.addEventListener('pointermove', (event) => {
+      if (!wsHtmlPreviewPress.timer) return;
+      if (wsHtmlPreviewPress.pointerId !== null && event.pointerId !== wsHtmlPreviewPress.pointerId) return;
+      if (Math.hypot(event.clientX - wsHtmlPreviewPress.startX, event.clientY - wsHtmlPreviewPress.startY) > 10) cancelWsHtmlPreviewPress();
+    });
+    panel.addEventListener('pointerup', cancelWsHtmlPreviewPress);
+    panel.addEventListener('pointercancel', cancelWsHtmlPreviewPress);
+    panel.addEventListener('pointerleave', cancelWsHtmlPreviewPress);
+    panel.addEventListener('contextmenu', (event) => {
+      if (!window.matchMedia?.('(pointer: coarse)')?.matches) return;
+      if (wsHtmlPreviewRowOf(event)) event.preventDefault();
+    });
+  }
+
+  async function wsRemoteHtmlPreview(filePath) {
+    const ws = wsState();
+    const conversation = ws.conversationId;
+    if (!filePath || !conversation || wsHtmlPreviewPending) return;
+    wsHtmlPreviewPending = true;
+    showGlobalBusy('正在生成远程预览链接…');
+    try {
+      const data = await wsFetch('api/execution/html-preview', {method: 'POST', body: {conversation, path: filePath}});
+      const url = String(data?.url || '');
+      if (!url) throw new Error('未返回预览链接');
+      hideGlobalBusy();
+      if (!openRemotePreviewUrl(url)) openRemotePreviewFallback(url);
+    } catch (error) {
+      hideGlobalBusy();
+      showCenterTip(String(error?.message || error), 'error');
+    } finally {
+      wsHtmlPreviewPending = false;
+    }
+  }
+
+  function openRemotePreviewUrl(url) {
+    try {
+      const opened = window.open(url, '_blank');
+      if (!opened) return false;
+      try { opened.opener = null; } catch { /* ignore */ }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function openRemotePreviewFallback(url) {
+    const modal = $('remotePreviewModal');
+    if (!modal) return;
+    remotePreviewLink = String(url || '');
+    const urlNode = $('remotePreviewUrl');
+    if (urlNode) urlNode.textContent = remotePreviewLink;
+    const note = $('remotePreviewNote');
+    if (note) { note.hidden = true; note.textContent = ''; }
+    const copy = $('remotePreviewCopy');
+    if (copy) copy.textContent = '复制链接';
+    modal.hidden = false;
+    trackOverlayOpen('remotePreviewModal', closeRemotePreviewFallback);
+  }
+
+  function closeRemotePreviewFallback() {
+    const modal = $('remotePreviewModal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    remotePreviewLink = '';
+    trackOverlayClosed('remotePreviewModal');
+  }
+
+  function copyRemotePreviewLink() {
+    const href = String(remotePreviewLink || '');
+    if (!href) return;
+    const note = $('remotePreviewNote');
+    const copy = $('remotePreviewCopy');
+    const done = (ok) => {
+      if (note) {
+        note.hidden = false;
+        note.textContent = ok ? '链接已复制，请粘贴到浏览器标签页打开' : '复制失败，请长按上方链接手动复制';
+      }
+      if (copy && ok) {
+        copy.textContent = '已复制';
+        setTimeout(() => { if (copy.isConnected) copy.textContent = '复制链接'; }, 1800);
+      }
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(href).then(() => done(true)).catch(() => {
+        let ok = false;
+        try {
+          const area = document.createElement('textarea');
+          area.value = href;
+          area.setAttribute('readonly', '');
+          area.style.position = 'fixed';
+          area.style.opacity = '0';
+          document.body.append(area);
+          area.select();
+          ok = document.execCommand('copy');
+          area.remove();
+        } catch { ok = false; }
+        done(ok);
+      });
+    } else {
+      done(false);
+    }
+  }
+
+  function openRemotePreviewInBrowser() {
+    const href = String(remotePreviewLink || '');
+    if (!href) return;
+    if (openRemotePreviewUrl(href)) return;
+    const note = $('remotePreviewNote');
+    if (note) {
+      note.hidden = false;
+      note.textContent = '若未自动跳转到浏览器，请点击「复制链接」后粘贴到浏览器标签页打开';
+    }
+    if (/Android/i.test(String(navigator.userAgent || ''))) {
+      try { location.href = pwaBrowserIntentUrl(href); } catch { /* fallback link is shown in the modal */ }
+    }
   }
 
   function wsToggleDir(dir) {
@@ -28311,6 +28541,7 @@ ${projectName}` : ''}`;
     });
     bindSessionSwipe();
     setupSessionLongPress();
+    setupWsHtmlPreviewPress();
     updateSideFilterUi();
     $('projectGroupClose').addEventListener('click', closeProjectGroupModal);
     $('projectGroupCancel').addEventListener('click', closeProjectGroupModal);
@@ -28756,6 +28987,10 @@ ${projectName}` : ''}`;
     $('pwaOpenClose')?.addEventListener('click', closePwaOpenFallback);
     $('pwaOpenBackdrop')?.addEventListener('click', closePwaOpenFallback);
     $('pwaOpenCopy')?.addEventListener('click', copyPwaLink);
+    $('remotePreviewClose')?.addEventListener('click', closeRemotePreviewFallback);
+    $('remotePreviewBackdrop')?.addEventListener('click', closeRemotePreviewFallback);
+    $('remotePreviewCopy')?.addEventListener('click', copyRemotePreviewLink);
+    $('remotePreviewOpen')?.addEventListener('click', openRemotePreviewInBrowser);
     $('pwaOpenBrowser')?.addEventListener('click', () => {
       const href = String(location.href || '');
       if (!href) return;
@@ -28779,6 +29014,12 @@ ${projectName}` : ''}`;
       if (pwaModal && !pwaModal.hidden) {
         event.preventDefault();
         closePwaOpenFallback();
+        return;
+      }
+      const previewModal = $('remotePreviewModal');
+      if (previewModal && !previewModal.hidden) {
+        event.preventDefault();
+        closeRemotePreviewFallback();
         return;
       }
       if (state.imageViewer) {

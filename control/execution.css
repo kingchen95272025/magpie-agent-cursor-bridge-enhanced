@@ -2159,6 +2159,7 @@ body.cx-image-viewer-open { overflow: hidden; }
 .cx-ws-tree-row { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 44px; padding: 6px 12px 6px 10px; border: 0; border-top: 1px solid var(--line); background: transparent; color: var(--cx-fg); font: inherit; text-align: left; cursor: pointer; }
 .cx-ws-tree-list > .cx-ws-tree-row:first-child { border-top: 0; }
 .cx-ws-tree-row:hover { background: var(--card-2); }
+.cx-ws-tree-row.is-pressing { background: var(--cx-accent-wash); }
 .cx-ws-tree-row.is-static { cursor: default; }
 .cx-ws-tree-row.is-static:hover { background: transparent; }
 .cx-ws-tree-chevron { width: 16px; height: 16px; flex-shrink: 0; color: var(--muted-2); display: inline-flex; align-items: center; justify-content: center; transition: transform .12s; }

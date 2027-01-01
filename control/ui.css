@@ -753,7 +753,7 @@ input[type="checkbox"] { accent-color: var(--magpie-accent, var(--accent)); widt
 .execution-copy-btn:hover { border-color: var(--line-strong); color: var(--magpie-fg, var(--fg)); }
 .execution-url-line .execution-copy-btn { flex: 0 0 auto; }
 .execution-url-value { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-.execution-keys-group .settings-group-head, .execution-tunnel-group .settings-group-head, .execution-host-group .settings-group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.execution-keys-group .settings-group-head, .execution-tunnel-group .settings-group-head, .execution-host-group .settings-group-head, .execution-html-preview-group .settings-group-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .execution-keys-group .settings-group-head button, .execution-tunnel-group .settings-group-head button { margin-left: auto; }
 .remote-docs-body { font-size: 13px; line-height: 1.65; }
 .remote-docs-steps { margin: 0 0 8px; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }

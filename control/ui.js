@@ -166,6 +166,12 @@ Rules:
   let executionTunnelBusy = '';
   let executionTunnelInstallTimer = null;
   let executionTunnelPoll = null;
+  let htmlPreviewTunnelData = null;
+  // Same dirty window as the execution tunnel: a field edit saves in place and
+  // the 4s status poll must not overwrite the input mid-save.
+  let htmlPreviewTunnelFormDirtyUntil = 0;
+  let htmlPreviewTunnelBusy = '';
+  let htmlPreviewTunnelInstallTimer = null;
   let executionKeyPanelOpen = false;
   let executionRevealKeys = new Set();
   // Secret-free TOTP binding status per connection key ({keyId: {bound,
@@ -920,7 +926,12 @@ Rules:
     const notifySmtpPort = Number.isInteger(rawNotifyPort) && rawNotifyPort >= 1 && rawNotifyPort <= 65535 ? rawNotifyPort : 465;
     const notifySmtpUser = typeof values?.executionNotifySmtpUser === 'string' ? values.executionNotifySmtpUser : '';
     const notifyEmailTo = typeof values?.executionNotifyEmailTo === 'string' ? values.executionNotifyEmailTo : '';
-    return {port, remote, keys, required, enabled, defaultKey, tunnelOn, provider, hostname, configPath, notifyEmail, notifySmtpHost, notifySmtpPort, notifySmtpUser, notifyEmailTo};
+    const htmlPreviewOn = values?.htmlPreviewTunnel === 'on';
+    const htmlPreviewTunnelName = typeof values?.htmlPreviewTunnelName === 'string' ? values.htmlPreviewTunnelName : '';
+    const htmlPreviewHostname = typeof values?.htmlPreviewHostname === 'string' ? values.htmlPreviewHostname : '';
+    const rawHtmlPreviewPort = Number(values?.htmlPreviewPort);
+    const htmlPreviewPort = Number.isInteger(rawHtmlPreviewPort) && rawHtmlPreviewPort >= 1024 && rawHtmlPreviewPort <= 65535 ? rawHtmlPreviewPort : 3591;
+    return {port, remote, keys, required, enabled, defaultKey, tunnelOn, provider, hostname, configPath, notifyEmail, notifySmtpHost, notifySmtpPort, notifySmtpUser, notifyEmailTo, htmlPreviewOn, htmlPreviewTunnelName, htmlPreviewHostname, htmlPreviewPort};
   }
 
   function executionUrlValidHttps(value) {
@@ -967,6 +978,7 @@ Rules:
       if (!tunnelFormProtected && configInput && (force || document.activeElement !== configInput)) configInput.value = state.configPath;
     }
     applyExecutionTunnelFields(values, {force});
+    applyHtmlPreviewTunnelFields(values, {force});
     renderExecutionKeys(values);
     if (executionServiceData && $('executionCard')?.open) renderExecutionService(executionServiceData);
   }
@@ -2078,6 +2090,192 @@ Rules:
       await api('/api/execution-tunnel/token', {method: 'DELETE'});
       if (hint) { hint.hidden = false; hint.textContent = 'Token 已清除'; }
       loadExecutionTunnel({quiet: true});
+    } catch (error) {
+      if (hint) { hint.hidden = false; hint.textContent = `清除 Token 失败：${error.message}`; }
+    }
+  }
+
+  // ---------- remote HTML preview tunnel (fixed domain + token) ----------
+  function applyHtmlPreviewTunnelFields(values, {force = false} = {}) {
+    const state = executionValues(values);
+    const dirty = !force && Date.now() < htmlPreviewTunnelFormDirtyUntil;
+    const setInput = (id, value) => {
+      const input = $(id);
+      if (!input) return;
+      if (dirty || (!force && document.activeElement === input)) return;
+      if (input.value !== value) input.value = value;
+    };
+    setInput('htmlPreviewTunnelName', state.htmlPreviewTunnelName);
+    setInput('htmlPreviewHostname', state.htmlPreviewHostname);
+    setInput('htmlPreviewPort', String(state.htmlPreviewPort));
+    const info = htmlPreviewTunnelData || {};
+    const origin = $('htmlPreviewOrigin');
+    if (origin) origin.textContent = `http://127.0.0.1:${Number(info.port) || state.htmlPreviewPort}`;
+    const tokenState = $('htmlPreviewTokenState');
+    const tokenClear = $('htmlPreviewTokenClear');
+    const tokenInput = $('htmlPreviewToken');
+    const tokenSet = Boolean(info.tokenSet);
+    if (tokenState) tokenState.textContent = tokenSet ? 'Token 已保存（留空保持不变）' : '尚未保存 Token';
+    if (tokenInput) tokenInput.placeholder = tokenSet ? '已保存（留空保持不变）' : 'cloudflared 命名隧道 Token';
+    if (tokenClear) tokenClear.hidden = !tokenSet;
+  }
+
+  function renderHtmlPreviewTunnel(data) {
+    if (data) htmlPreviewTunnelData = data;
+    const info = data || htmlPreviewTunnelData || {};
+    const stateNode = $('htmlPreviewTunnelState');
+    if (!stateNode) return;
+    const values = lastOverview?.settings?.values || {};
+    const state = executionValues(values);
+    const status = String(info.status || 'stopped');
+    const desiredOn = info.desired === 'on';
+    const busy = htmlPreviewTunnelBusy;
+    const labels = {stopped: '未开启', starting: '启动中…', running: '运行中', error: '启动失败'};
+    stateNode.textContent = desiredOn ? (labels[status] || status) : '未开启';
+    const cloudflared = info.cloudflared || {};
+    const installing = Boolean(info.install?.running);
+    const start = $('htmlPreviewTunnelStart');
+    const stop = $('htmlPreviewTunnelStop');
+    const restart = $('htmlPreviewTunnelRestart');
+    const install = $('htmlPreviewTunnelInstall');
+    if (start) {
+      start.hidden = desiredOn;
+      const reasons = [];
+      if (!state.htmlPreviewTunnelName) reasons.push('请填写隧道名');
+      if (!state.htmlPreviewHostname) reasons.push('请填写固定域名');
+      if (cloudflared.available === false) reasons.push('未检测到 cloudflared');
+      start.disabled = Boolean(busy) || cloudflared.available === false;
+      start.title = reasons.join('；');
+      start.textContent = busy === 'start' ? '开启中…' : '开启预览隧道';
+    }
+    if (stop) {
+      stop.hidden = !desiredOn;
+      stop.disabled = Boolean(busy);
+      stop.textContent = busy === 'stop' ? '停止中…' : '停止隧道';
+    }
+    if (restart) {
+      restart.hidden = !desiredOn;
+      restart.disabled = Boolean(busy);
+      restart.textContent = busy === 'restart' ? '重启中…' : '重启隧道';
+    }
+    if (install) {
+      const missing = cloudflared.available === false;
+      install.hidden = !(missing || installing || info.install?.error);
+      install.disabled = installing || Boolean(busy);
+      install.textContent = installing ? '安装 cloudflared 中…' : '安装 cloudflared';
+    }
+    const hint = $('htmlPreviewTunnelHint');
+    const messages = [];
+    if (info.lastError) messages.push(info.lastError);
+    if (info.install?.error) messages.push(`cloudflared 安装失败：${info.install.error}`);
+    if (!state.htmlPreviewTunnelName && !desiredOn) messages.push('填写隧道名与固定域名并保存 Token 后才能开启');
+    else if (!state.htmlPreviewHostname && !desiredOn) messages.push('填写固定域名并保存 Token 后才能开启');
+    if (cloudflared.available === false && !desiredOn && !info.install?.error) messages.push('未检测到 cloudflared：点「安装 cloudflared」自动下载并校验');
+    if (hint) {
+      const retryAt = Date.parse(info.retryAt || '');
+      if (Number.isFinite(retryAt) && retryAt > Date.now()) messages.push(`约 ${Math.ceil((retryAt - Date.now()) / 1000)} 秒后自动重试`);
+      hint.hidden = messages.length === 0;
+      hint.textContent = messages.join(' · ');
+    }
+    applyHtmlPreviewTunnelFields(values);
+    if (installing && !htmlPreviewTunnelInstallTimer) {
+      htmlPreviewTunnelInstallTimer = setTimeout(() => {
+        htmlPreviewTunnelInstallTimer = null;
+        if ($('executionCard')?.open) loadHtmlPreviewTunnel({quiet: true});
+      }, 2000);
+    }
+  }
+
+  async function loadHtmlPreviewTunnel({quiet = true} = {}) {
+    try {
+      const data = await api('/api/html-preview-tunnel');
+      renderHtmlPreviewTunnel(data);
+      if (!quiet) notice('已刷新远程 HTML 预览隧道状态', 'ok');
+    } catch (error) {
+      const hint = $('htmlPreviewTunnelHint');
+      if (hint) {
+        hint.hidden = false;
+        hint.textContent = `读取远程 HTML 预览隧道状态失败：${error.message}`;
+      }
+    }
+  }
+
+  async function htmlPreviewTunnelAction(kind) {
+    if (htmlPreviewTunnelBusy) return;
+    const hint = $('htmlPreviewTunnelHint');
+    htmlPreviewTunnelBusy = kind;
+    renderHtmlPreviewTunnel(htmlPreviewTunnelData || {});
+    if (hint) {
+      hint.hidden = false;
+      hint.textContent = kind === 'start' ? '正在开启预览隧道…' : kind === 'stop' ? '正在停止预览隧道…' : kind === 'restart' ? '正在重启预览隧道…' : '正在安装 cloudflared…';
+    }
+    try {
+      if (kind === 'install') {
+        await api('/api/execution-tunnel/install', {method: 'POST', body: {}});
+        htmlPreviewTunnelBusy = '';
+        loadHtmlPreviewTunnel({quiet: true});
+        return;
+      }
+      if (kind === 'start') {
+        const values = lastOverview?.settings?.values || {};
+        const port = Number($('htmlPreviewPort')?.value || 3591);
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+          throw new Error('远程 HTML 预览端口需为 1024–65535 的整数');
+        }
+        const name = $('htmlPreviewTunnelName')?.value.trim() || '';
+        const hostname = $('htmlPreviewHostname')?.value.trim().toLowerCase() || '';
+        if (name !== (values.htmlPreviewTunnelName || '') || hostname !== (values.htmlPreviewHostname || '') || port !== Number(values.htmlPreviewPort || 3591)) {
+          const saved = await saveExecutionTunnelField({htmlPreviewTunnelName: name, htmlPreviewHostname: hostname, htmlPreviewPort: port}, hint);
+          if (!saved) {
+            htmlPreviewTunnelBusy = '';
+            renderHtmlPreviewTunnel(htmlPreviewTunnelData || {});
+            return;
+          }
+        }
+      }
+      const data = await api(`/api/html-preview-tunnel/${kind}`, {method: 'POST', body: {}});
+      htmlPreviewTunnelBusy = '';
+      renderHtmlPreviewTunnel(data);
+      if (hint) {
+        hint.hidden = true;
+        hint.textContent = '';
+      }
+      loadHtmlPreviewTunnel({quiet: true});
+      loadExecutionService({quiet: true});
+    } catch (error) {
+      htmlPreviewTunnelBusy = '';
+      if (hint) {
+        hint.hidden = false;
+        hint.textContent = String(error?.message || error);
+      }
+      loadHtmlPreviewTunnel({quiet: true});
+    }
+  }
+
+  async function saveHtmlPreviewToken() {
+    const input = $('htmlPreviewToken');
+    const hint = $('htmlPreviewTunnelHint');
+    const token = input?.value.trim() || '';
+    if (!token) {
+      if (hint) { hint.hidden = false; hint.textContent = '请输入远程 HTML 预览隧道 Token'; }
+      return;
+    }
+    try {
+      await api('/api/html-preview-tunnel/token', {method: 'POST', body: {token}});
+      if (input) input.value = '';
+      if (hint) { hint.hidden = false; hint.textContent = 'Token 已保存'; }
+      loadHtmlPreviewTunnel({quiet: true});
+    } catch (error) {
+      if (hint) { hint.hidden = false; hint.textContent = `保存 Token 失败：${error.message}`; }
+    }
+  }
+
+  async function clearHtmlPreviewToken() {
+    const hint = $('htmlPreviewTunnelHint');
+    try {
+      await api('/api/html-preview-tunnel/token', {method: 'DELETE'});
+      if (hint) { hint.hidden = false; hint.textContent = 'Token 已清除'; }
+      loadHtmlPreviewTunnel({quiet: true});
     } catch (error) {
       if (hint) { hint.hidden = false; hint.textContent = `清除 Token 失败：${error.message}`; }
     }
@@ -5609,10 +5807,12 @@ Rules:
       if ($('executionCard')?.open) {
         loadExecutionService({quiet: true});
         loadExecutionTunnel({quiet: true});
+        loadHtmlPreviewTunnel({quiet: true});
         if (!executionTunnelPoll) {
           executionTunnelPoll = setInterval(() => {
             if ($('executionCard')?.open) {
               loadExecutionTunnel({quiet: true});
+              loadHtmlPreviewTunnel({quiet: true});
             } else {
               clearInterval(executionTunnelPoll);
               executionTunnelPoll = null;
@@ -5627,6 +5827,7 @@ Rules:
     $('executionRefresh')?.addEventListener('click', () => {
       loadExecutionService({quiet: false});
       loadExecutionTunnel({quiet: false});
+      loadHtmlPreviewTunnel({quiet: false});
     });
     $('executionDocs')?.addEventListener('click', (event) => {
       // The button lives inside <summary>; stop the card from toggling.
@@ -5727,6 +5928,30 @@ Rules:
     $('executionTunnelStop')?.addEventListener('click', () => executionTunnelAction('stop'));
     $('executionTunnelRestart')?.addEventListener('click', () => executionTunnelAction('restart'));
     $('executionTunnelInstall')?.addEventListener('click', () => executionTunnelAction('install'));
+    $('htmlPreviewTunnelName')?.addEventListener('change', () => {
+      htmlPreviewTunnelFormDirtyUntil = Date.now() + 5000;
+      return saveExecutionTunnelField({htmlPreviewTunnelName: $('htmlPreviewTunnelName')?.value.trim() || ''}, $('htmlPreviewTunnelHint'));
+    });
+    $('htmlPreviewHostname')?.addEventListener('change', () => {
+      htmlPreviewTunnelFormDirtyUntil = Date.now() + 5000;
+      return saveExecutionTunnelField({htmlPreviewHostname: $('htmlPreviewHostname')?.value.trim().toLowerCase() || ''}, $('htmlPreviewTunnelHint'));
+    });
+    $('htmlPreviewPort')?.addEventListener('change', () => {
+      htmlPreviewTunnelFormDirtyUntil = Date.now() + 5000;
+      const port = Number($('htmlPreviewPort')?.value);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+        const hint = $('htmlPreviewTunnelHint');
+        if (hint) { hint.hidden = false; hint.textContent = '远程 HTML 预览端口需为 1024–65535 的整数'; }
+        return;
+      }
+      return saveExecutionTunnelField({htmlPreviewPort: port}, $('htmlPreviewTunnelHint'));
+    });
+    $('htmlPreviewTokenSave')?.addEventListener('click', saveHtmlPreviewToken);
+    $('htmlPreviewTokenClear')?.addEventListener('click', clearHtmlPreviewToken);
+    $('htmlPreviewTunnelStart')?.addEventListener('click', () => htmlPreviewTunnelAction('start'));
+    $('htmlPreviewTunnelStop')?.addEventListener('click', () => htmlPreviewTunnelAction('stop'));
+    $('htmlPreviewTunnelRestart')?.addEventListener('click', () => htmlPreviewTunnelAction('restart'));
+    $('htmlPreviewTunnelInstall')?.addEventListener('click', () => htmlPreviewTunnelAction('install'));
     document.addEventListener('click', (event) => {
       const button = event.target.closest?.('.execution-copy-btn[data-copy-target]');
       if (!button) return;

@@ -1015,6 +1015,24 @@
     </footer>
   </section>
 </div>
+<div class="cx-modal" id="remotePreviewModal" hidden>
+  <div class="cx-modal-backdrop" id="remotePreviewBackdrop"></div>
+  <section class="cx-modal-card cx-confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="remotePreviewTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="remotePreviewTitle">远程 HTML 预览</span>
+      <button id="remotePreviewClose" class="cx-icon-btn" type="button" aria-label="关闭"></button>
+    </header>
+    <div class="cx-modal-body">
+      <p class="cx-confirm-message">未能自动打开系统浏览器：可点击「在浏览器打开」，或复制下方链接粘贴到浏览器打开。</p>
+      <div class="cx-confirm-detail" id="remotePreviewUrl"></div>
+      <p class="cx-field-error" id="remotePreviewNote" hidden></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="remotePreviewCopy" class="cx-btn" type="button">复制链接</button>
+      <button id="remotePreviewOpen" class="cx-btn cx-btn-primary" type="button">在浏览器打开</button>
+    </footer>
+  </section>
+</div>
 <div class="cx-fullscreen" id="composerFullscreen" hidden>
   <div class="cx-fullscreen-head">
     <span class="cx-fullscreen-title" id="composerFullscreenTitle">全屏输入</span>
