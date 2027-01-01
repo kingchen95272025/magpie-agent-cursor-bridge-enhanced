@@ -3290,9 +3290,24 @@ body:has(.cx-app[data-drawer="shown"]) { overscroll-behavior-y: contain; }
 .cx-fullscreen-optimize-btn.cx-optimize-more svg { width: 12px; height: 12px; transform: rotate(90deg); }
 /* 命令与技能管理弹层的分区标题与作用域标签 */
 .cx-commands-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 10px 2px 2px; font-size: 12.5px; font-weight: 700; color: var(--cx-fg); }
-.cx-commands-section-head small { font-size: 11px; font-weight: 500; color: var(--muted-2); }
-.cx-command-tag { flex-shrink: 0; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--cx-line); background: var(--cx-card); color: var(--muted); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.cx-commands-section-head > span { flex: 0 0 auto; white-space: nowrap; }
+.cx-commands-section-head small { min-width: 0; font-size: 11px; font-weight: 500; color: var(--muted-2); text-align: right; overflow-wrap: anywhere; }
+.cx-command-tag { align-self: center; flex-shrink: 0; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--cx-line); background: var(--cx-card); color: var(--muted); font-size: 11px; font-weight: 600; white-space: nowrap; }
 .cx-command-tag.is-user { border-color: var(--cx-accent-line); color: var(--cx-accent); background: var(--cx-accent-wash); }
+/* 命令与技能预览：点行主体展开（行 + 下方 Markdown 预览合成一张卡片） */
+.cx-template-item { display: flex; flex-direction: column; min-width: 0; }
+.cx-template-toggle { cursor: pointer; }
+.cx-template-head { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
+.cx-template-head .cx-template-name { min-width: 0; }
+.cx-template-caret { flex: 0 0 auto; font-size: 13px; line-height: 1; color: var(--muted-2); transition: transform .15s, color .15s; }
+.cx-template-toggle[aria-expanded="true"] .cx-template-caret { transform: rotate(90deg); color: var(--cx-accent); }
+.cx-template-item.is-open .cx-template-row { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.cx-template-preview { padding: 10px 12px 12px; border: 1px solid var(--line); border-top: 0; border-radius: 0 0 14px 14px; background: var(--cx-card); font-size: 12.5px; line-height: 1.65; color: var(--cx-fg); overflow-wrap: anywhere; max-height: min(46dvh, 380px); overflow-y: auto; scrollbar-width: thin; }
+.cx-template-preview > :first-child { margin-top: 0; }
+.cx-template-preview > :last-child { margin-bottom: 0; }
+.cx-template-preview .cx-md-pre { margin: 8px 0; }
+.cx-template-preview .cx-md-h { font-size: 13.5px; }
+.cx-template-preview-error { color: var(--red-ink); }
 /* 图片标注层（发图前标注，全屏 canvas + 工具栏） */
 .cx-annotate { position: fixed; inset: 0; z-index: 150; display: flex; flex-direction: column; background: #0b0d12; color: #f2f4f8; }
 .cx-annotate[hidden] { display: none !important; }

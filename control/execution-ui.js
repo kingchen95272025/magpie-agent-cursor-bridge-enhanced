@@ -12098,7 +12098,9 @@
   // ---------- 斜杠命令 / 技能管理（⑧-6） ----------
   const commandsUi = {
     open: false, conversation: '', workspace: '', commands: [], skills: [], skillsError: '',
-    loading: false, error: '', editing: '', saving: false, seq: 0
+    loading: false, error: '', editing: '', saving: false, seq: 0,
+    // 预览：当前展开项 `command:<name>` / `skill:<name>`；技能正文按名字缓存
+    preview: '', skillPreviews: new Map()
   };
 
   function commandsModalContext() {
@@ -12110,6 +12112,69 @@
     if (!workspace) workspace = String(state.data?.trace?.conversation?.workspace || '');
     if (!workspace) workspace = workspaceForConversation(conversationId);
     return {conversation: conversationId, workspace};
+  }
+
+  // 预览辅助：行主体是可点的展开按钮（名称 + ▸），展开时在行下方挂 Markdown 预览。
+  function templateMainToggle({name, text, active, title, onToggle}) {
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'cx-template-main cx-template-toggle';
+    main.setAttribute('aria-expanded', active ? 'true' : 'false');
+    main.title = title || (active ? '收起预览' : '预览内容');
+    const head = el('span', 'cx-template-head');
+    head.append(el('strong', 'cx-template-name', name));
+    head.append(el('span', 'cx-template-caret', '›'));
+    main.append(head);
+    main.append(el('span', 'cx-template-text', text));
+    main.addEventListener('click', onToggle);
+    return main;
+  }
+
+  function templatePreviewNode(content, {loading = false, error = ''} = {}) {
+    const box = el('div', 'cx-template-preview');
+    if (loading) {
+      box.append(el('p', 'cx-template-empty', '正在读取内容…'));
+      return box;
+    }
+    if (error) {
+      box.append(el('p', 'cx-template-empty cx-template-preview-error', error));
+      return box;
+    }
+    const text = String(content || '').trim();
+    if (!text) {
+      box.append(el('p', 'cx-template-empty', '（没有可预览的内容）'));
+      return box;
+    }
+    box.append(renderMarkdown(text));
+    return box;
+  }
+
+  function toggleCommandsPreview(key) {
+    commandsUi.preview = commandsUi.preview === key ? '' : key;
+    if (commandsUi.preview.startsWith('skill:')) {
+      const name = commandsUi.preview.slice('skill:'.length);
+      const cached = commandsUi.skillPreviews.get(name);
+      if (!cached || cached.state === 'error') void loadSkillPreview(name);
+    }
+    renderCommandsManager();
+  }
+
+  async function loadSkillPreview(name) {
+    const seq = commandsUi.seq;
+    commandsUi.skillPreviews.set(name, {state: 'loading', content: '', error: ''});
+    const params = new URLSearchParams();
+    params.set('name', name);
+    if (commandsUi.conversation) params.set('conversation', commandsUi.conversation);
+    if (commandsUi.workspace) params.set('workspace', commandsUi.workspace);
+    try {
+      const data = await apiJson(`api/execution/skill-content?${params.toString()}`);
+      if (seq !== commandsUi.seq) { commandsUi.skillPreviews.delete(name); return; }
+      commandsUi.skillPreviews.set(name, {state: 'ready', content: String(data?.content || ''), error: ''});
+    } catch (error) {
+      if (seq !== commandsUi.seq) { commandsUi.skillPreviews.delete(name); return; }
+      commandsUi.skillPreviews.set(name, {state: 'error', content: '', error: String(error?.message || error)});
+    }
+    if (commandsUi.open) renderCommandsManager();
   }
 
   function renderCommandsManager() {
@@ -12129,10 +12194,17 @@
         list.append(el('p', 'cx-template-empty', '还没有自定义命令。点「新建命令」创建 .cursor/commands/<name>.md，之后在输入框输入 / 即可调用。'));
       } else {
         for (const command of ui.commands) {
+          const key = `command:${command.name}`;
+          const active = ui.preview === key;
+          const item = el('div', `cx-template-item${active ? ' is-open' : ''}`);
           const row = el('div', 'cx-template-row');
-          const main = el('div', 'cx-template-main');
-          main.append(el('strong', 'cx-template-name', `/${command.name}`));
-          main.append(el('span', 'cx-template-text', command.description || '（无描述）'));
+          const main = templateMainToggle({
+            name: `/${command.name}`,
+            text: command.description || '（无描述）',
+            active,
+            title: active ? '收起命令预览' : '预览命令内容',
+            onToggle: () => toggleCommandsPreview(key),
+          });
           row.append(main);
           row.append(el('span', `cx-command-tag${command.scope === 'user' ? ' is-user' : ''}`, command.scope === 'user' ? '用户级（只读）' : '工作区'));
           if (command.scope !== 'user') {
@@ -12152,7 +12224,9 @@
             tools.append(edit, del);
             row.append(tools);
           }
-          list.append(row);
+          item.append(row);
+          if (active) item.append(templatePreviewNode(command.content));
+          list.append(item);
         }
       }
     }
@@ -12165,13 +12239,27 @@
         skillsList.append(el('p', 'cx-template-empty', '没有读取到可用技能（技能由 Agent Host 提供，只读）。'));
       } else {
         for (const skill of ui.skills) {
+          const key = `skill:${skill.name}`;
+          const active = ui.preview === key;
+          const item = el('div', `cx-template-item${active ? ' is-open' : ''}`);
           const row = el('div', 'cx-template-row');
-          const main = el('div', 'cx-template-main');
-          main.append(el('strong', 'cx-template-name', `/${skill.name || ''}`));
-          main.append(el('span', 'cx-template-text', skill.description || '技能'));
+          const main = templateMainToggle({
+            name: `/${skill.name || ''}`,
+            text: skill.description || '技能',
+            active,
+            title: active ? '收起技能预览' : '预览技能内容',
+            onToggle: () => toggleCommandsPreview(key),
+          });
           row.append(main);
           if (skill.sourceLabel) row.append(el('span', 'cx-command-tag', skill.sourceLabel));
-          skillsList.append(row);
+          item.append(row);
+          if (active) {
+            const preview = ui.skillPreviews.get(skill.name);
+            if (!preview || preview.state === 'loading') item.append(templatePreviewNode('', {loading: true}));
+            else if (preview.state === 'error') item.append(templatePreviewNode('', {error: preview.error}));
+            else item.append(templatePreviewNode(preview.content));
+          }
+          skillsList.append(item);
         }
       }
     }
@@ -12218,6 +12306,7 @@
     if (!modal) return;
     commandsUi.open = true;
     commandsUi.editing = '';
+    commandsUi.preview = '';
     commandsUi.commands = [];
     commandsUi.skills = [];
     commandsUi.error = '';
@@ -12233,6 +12322,7 @@
   function closeCommandsModal() {
     const modal = $('commandsModal');
     commandsUi.open = false;
+    commandsUi.preview = '';
     commandsUi.seq += 1;
     if (!modal || modal.hidden) { trackOverlayClosed('commandsModal'); return; }
     modal.hidden = true;

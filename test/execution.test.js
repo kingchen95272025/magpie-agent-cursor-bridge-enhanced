@@ -6782,3 +6782,81 @@ test('batch D top menu config and grouped settings wiring', () => {
   assert.match(css, /#displaySettingsModal \.cx-settings-group-card \{ border: 1px solid var\(--line\); border-radius: 16px;/);
   assert.doesNotMatch(css, /cx-settings-logout|cx-settings-link/);
 });
+
+test('commands manager scope tags stay pill-shaped and section heads survive long workspace paths', () => {
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const demoCss = fs.readFileSync(path.join(repoRoot, 'demo/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // 作用域标签是 .cx-template-row（align-items: stretch）的直接子元素，必须 self-center，否则被拉伸成竖椭圆
+  assert.match(css, /\.cx-command-tag \{ align-self: center; flex-shrink: 0; padding: 1px 7px; border-radius: 999px;/);
+  // 分区标题不被长工作区路径挤成两行；路径折行并右对齐
+  assert.match(css, /\.cx-commands-section-head > span \{ flex: 0 0 auto; white-space: nowrap; \}/);
+  assert.match(css, /\.cx-commands-section-head small \{ min-width: 0; [^}]*text-align: right; overflow-wrap: anywhere; \}/);
+  // 列表行确实把标签直接挂在行内（用户级 / 工作区 / 技能来源），与上面的修复对应
+  assert.match(script, /row\.append\(el\('span', `cx-command-tag\$\{command\.scope === 'user' \? ' is-user' : ''\}`/);
+  assert.match(script, /row\.append\(el\('span', 'cx-command-tag', skill\.sourceLabel\)\)/);
+  assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
+});
+
+test('skill content preview endpoint proxies Agent Host skill files and validates input', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const calls = [];
+  const control = {
+    interactionsFor: () => ({interactions: [], version: 0, error: ''}),
+    skillContent: async ({conversation, workspace, name}) => {
+      calls.push({conversation, workspace, name});
+      if (name === 'demo-skill') {
+        return {name, description: '演示技能', fullPath: '/tmp/demo/SKILL.md', content: '# 演示技能\n\n步骤一'};
+      }
+      const error = new Error(`未找到技能：${name}`);
+      error.statusCode = 404;
+      throw error;
+    },
+    close: () => {}
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}, agentHost: control});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token};
+  const getJson = async (pathname, extra = {}) => {
+    const response = await request(port, {path: pathname, headers: {...headers, ...extra}});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+
+  // 无控制口令 403；缺名称 400
+  assert.equal((await request(port, {path: '/api/execution/skill-content?name=demo-skill'})).status, 403);
+  const missing = await getJson('/api/execution/skill-content?workspace=%2Ftmp%2Fws');
+  assert.equal(missing.status, 400);
+  assert.equal(missing.data.code, 'invalid_request');
+
+  const ok = await getJson(`/api/execution/skill-content?name=demo-skill&workspace=${encodeURIComponent('/tmp/ws')}&conversation=conv-1`);
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.equal(ok.data.ok, true);
+  assert.equal(ok.data.name, 'demo-skill');
+  assert.equal(ok.data.description, '演示技能');
+  assert.match(ok.data.content, /# 演示技能/);
+  assert.deepEqual(calls[calls.length - 1], {conversation: 'conv-1', workspace: '/tmp/ws', name: 'demo-skill'});
+
+  const unknown = await getJson('/api/execution/skill-content?name=nope&workspace=%2Ftmp%2Fws');
+  assert.equal(unknown.status, 404);
+  assert.match(unknown.data.error, /未找到技能/);
+});
+
+test('commands and skills preview wiring in execution-ui', () => {
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const demoScript = fs.readFileSync(path.join(repoRoot, 'demo/execution-ui.js'), 'utf8');
+  // 行主体是可点的展开按钮；命令用已返回的 content，技能走 skill-content 接口
+  for (const fn of ['templateMainToggle', 'templatePreviewNode', 'toggleCommandsPreview', 'loadSkillPreview']) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /api\/execution\/skill-content\?/);
+  assert.match(script, /toggleCommandsPreview\(key\)/);
+  assert.match(script, /templatePreviewNode\(command\.content\)/);
+  assert.match(script, /templatePreviewNode\(preview\.content\)/);
+  assert.match(script, /cx-template-item\$\{active \? ' is-open' : ''\}/);
+  assert.match(css, /\.cx-template-item \{ display: flex; flex-direction: column; min-width: 0; \}/);
+  assert.match(css, /\.cx-template-preview \{ padding: 10px 12px 12px; border: 1px solid var\(--line\); border-top: 0; border-radius: 0 0 14px 14px;/);
+  assert.match(css, /\.cx-template-toggle\[aria-expanded="true"\] \.cx-template-caret \{ transform: rotate\(90deg\); color: var\(--cx-accent\); \}/);
+  assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
+});

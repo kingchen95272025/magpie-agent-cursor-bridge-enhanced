@@ -6107,6 +6107,25 @@ export function createExecutionServer({
         }
       }
 
+      // 技能正文预览（命令与技能弹层点行展开）：按名称经 Agent Host ListSkills
+      // 定位 fullPath 后读文件（只读；未知技能 404，没有文件同样 404）。
+      if (req.method === 'GET' && url.pathname === '/api/execution/skill-content') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const name = String(url.searchParams.get('name') || '').trim();
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const workspace = String(url.searchParams.get('workspace') || '').trim();
+        if (!name || name.length > 200) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '缺少技能名称'});
+        }
+        try {
+          const skill = await control.skillContent({conversation, workspace, name});
+          return sendJson(res, 200, {ok: true, name: skill.name, description: skill.description || '', content: skill.content || ''});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 502;
+          return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
+        }
+      }
+
       // .cursor 写入（⑧-6 命令保存 / ⑩-1 Rule 保存）：工作区 .cursor/commands|rules 或
       // 用户全局 ~/.cursor/commands|rules（scope=user），文件名白名单。
       if (req.method === 'POST' && url.pathname === '/api/execution/cursor/save') {

@@ -2087,6 +2087,43 @@ export function createAgentHostControl({
     return base;
   }
 
+  // 技能正文预览：按名称在 Agent Host ListSkills 结果里找到 fullPath 再读文件
+  // （只读，最多 SKILL_CONTENT_LIMIT）。列表用 normalizeSkills 去重后的名字匹配。
+  async function skillContent({conversation = '', workspace = '', name = ''} = {}) {
+    const wanted = textOf(name).trim();
+    if (!wanted) throw new Error('缺少技能名称');
+    const sock = requireSocket();
+    const listed = await rawSkills(sock, {conversation, workspace: textOf(workspace).trim()});
+    const entries = Array.isArray(listed?.skills) ? listed.skills : [];
+    const entry = entries.find((item) => !item?.skill?.disableUserInvocation
+      && (skillNameOf(item) === wanted || textOf(item.qualifiedName) === wanted));
+    if (!entry) {
+      const error = new Error(`未找到技能：${wanted}`);
+      error.statusCode = 404;
+      throw error;
+    }
+    const fullPath = textOf(entry.skill?.fullPath);
+    if (!fullPath) {
+      const error = new Error('该技能没有可预览的文件');
+      error.statusCode = 404;
+      throw error;
+    }
+    let content;
+    try {
+      content = readTextCapped(fullPath, SKILL_CONTENT_LIMIT);
+    } catch (error) {
+      const wrapped = new Error(`读取技能文件失败：${errorMessage(error)}`);
+      wrapped.statusCode = 502;
+      throw wrapped;
+    }
+    return {
+      name: wanted,
+      description: clip(entry.skill?.description, SKILL_DESCRIPTION_LIMIT),
+      fullPath,
+      content
+    };
+  }
+
   async function resolveAttachments({sock, sessionId, workspace, skillNames = [], commandNames = [], images = [], files = [], extraContext = []}) {
     const selected = {};
     const wantedSkills = [...new Set((skillNames || []).map((name) => textOf(name).trim()).filter(Boolean))];
@@ -2961,6 +2998,7 @@ export function createAgentHostControl({
     available: () => Boolean(socket()),
     models,
     options,
+    skillContent,
     createSession,
     sendUserMessage,
     listQueuedTurns,

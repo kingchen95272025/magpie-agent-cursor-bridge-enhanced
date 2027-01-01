@@ -6,6 +6,7 @@ import {randomUUID} from 'node:crypto';
 import platform, {cursorUserDirFor} from '../lib/platform.js';
 import {powershellExecutable} from '../lib/install.js';
 import {detectSystemProxy, normalizeProxyUrl} from '../lib/system-proxy.js';
+import {createNodeWebSocket} from '../lib/node-websocket.js';
 import {sqlite, quoteText} from './database.js';
 import {
   ACCESS_TOKEN_KEY,
@@ -839,17 +840,22 @@ export function createExecutionVoice({
       headers: {Host: VOICE_REALTIME_HOST},
       tls: {serverName: VOICE_REALTIME_HOST},
     };
-    // Bun's WebSocket 支持 proxy 选项：显式走系统代理（Node 原生 WebSocket 会忽略未知字段，
-    // 通过环境代理的控制由调用方在直连失败后兜底）。
     if (proxy) options.proxy = proxy;
     if (typeof voiceSocketFactory === 'function') return voiceSocketFactory(url, options);
+    // Bun's WebSocket honours the `proxy` option. The published runtime is plain
+    // Node, whose global WebSocket (undici) silently ignores it — and
+    // NODE_USE_ENV_PROXY is read only at process start while the OS proxy can be
+    // toggled at any time — so Node uses the bundled RFC 6455 client that tunnels
+    // `wss://api.x.ai` through the proxy detected for this call.
     const Ctor = globalThis.WebSocket;
-    if (typeof Ctor !== 'function') throw voiceError(500, 'websocket_unavailable', '当前运行时缺少 WebSocket');
-    try {
-      return new Ctor(url, options);
-    } catch {
-      return new Ctor(url, [protocol]);
+    if (process.versions?.bun && typeof Ctor === 'function') {
+      try {
+        return new Ctor(url, options);
+      } catch {
+        return new Ctor(url, [protocol]);
+      }
     }
+    return createNodeWebSocket(url, options);
   }
 
   function openSocket(ws, timeoutMs) {

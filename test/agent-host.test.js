@@ -205,6 +205,19 @@ test('agent host options expose five modes, models, skills and workspace/user co
   const afterSession = daemon.calls.filter((call) => call.method === 'ListSkills').at(-1);
   assert.equal(afterSession.body.sessionId, 'sess-1');
   assert.equal(afterSession.body.workspacePaths, undefined);
+
+  // 技能预览：按名称经 ListSkills 定位 fullPath 读取正文；禁用/未知技能与空名称报错
+  const fooPreview = await explicit.skillContent({workspace, name: 'foo'});
+  assert.equal(fooPreview.name, 'foo');
+  assert.equal(fooPreview.description, 'Foo desc');
+  assert.match(fooPreview.content, /FOO BODY/);
+  const barPreview = await explicit.skillContent({conversation: 'sess-1', workspace, name: 'bar'});
+  assert.match(barPreview.content, /BAR BODY/);
+  const previewCalls = daemon.calls.filter((call) => call.method === 'ListSkills');
+  assert.equal(previewCalls.at(-1).body.sessionId, 'sess-1');
+  await assert.rejects(() => explicit.skillContent({workspace, name: 'disabled'}), /未找到技能/);
+  await assert.rejects(() => explicit.skillContent({workspace, name: 'nope'}), /未找到技能/);
+  await assert.rejects(() => explicit.skillContent({workspace, name: ''}), /缺少技能名称/);
 });
 
 test('agent host control creates sessions, sends modes/attachments, interrupts and answers questions', {skip: SKIP}, async (t) => {
