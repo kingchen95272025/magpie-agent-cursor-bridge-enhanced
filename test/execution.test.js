@@ -1766,31 +1766,32 @@ test('execution page ships conversation density controls and fold hooks', () => 
 });
 
 test('execution UI settings normalize home sections', (t) => {
-  assert.deepEqual(normalizeExecutionUiHomeSections(undefined), {showLast: true, showActive: true, activeCount: 3});
-  assert.deepEqual(normalizeExecutionUiHomeSections({showLast: false}), {showLast: false, showActive: true, activeCount: 3});
-  assert.deepEqual(normalizeExecutionUiHomeSections({showActive: false, activeCount: 99}), {showLast: true, showActive: false, activeCount: 10});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 0}), {showLast: true, showActive: true, activeCount: 1});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: '7'}), {showLast: true, showActive: true, activeCount: 7});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 4.8, showLast: 'yes'}), {showLast: true, showActive: true, activeCount: 4});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 'abc'}), {showLast: true, showActive: true, activeCount: 3});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: true}), {showLast: true, showActive: true, activeCount: 3});
-  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showLast: false, activeCount: 5}), {showLast: false, showActive: true, activeCount: 5});
+  assert.deepEqual(normalizeExecutionUiHomeSections(undefined), {showLast: true, showActive: true, activeCount: 3, showBots: true});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showLast: false}), {showLast: false, showActive: true, activeCount: 3, showBots: true});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showActive: false, activeCount: 99}), {showLast: true, showActive: false, activeCount: 10, showBots: true});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showBots: false}), {showLast: true, showActive: true, activeCount: 3, showBots: false});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 0}), {showLast: true, showActive: true, activeCount: 1, showBots: true});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: '7'}), {showLast: true, showActive: true, activeCount: 7, showBots: true});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 4.8, showLast: 'yes'}), {showLast: true, showActive: true, activeCount: 4, showBots: true});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 'abc'}), {showLast: true, showActive: true, activeCount: 3, showBots: true});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: true}), {showLast: true, showActive: true, activeCount: 3, showBots: true});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showLast: false, activeCount: 5}), {showLast: false, showActive: true, activeCount: 5, showBots: true});
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-home-sections-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));
   const store = createExecutionUiSettingsStore({root, now: () => 1});
   const saved = store.set('homeSections', {showLast: false, showActive: true, activeCount: 5});
   assert.equal(saved.changed, true);
-  assert.deepEqual(saved.settings.homeSections, {showLast: false, showActive: true, activeCount: 5});
+  assert.deepEqual(saved.settings.homeSections, {showLast: false, showActive: true, activeCount: 5, showBots: true});
   assert.equal(store.set('homeSections', {showLast: false, showActive: true, activeCount: 5}).changed, false);
   const reloaded = createExecutionUiSettingsStore({root});
-  assert.deepEqual(reloaded.snapshot().settings.homeSections, {showLast: false, showActive: true, activeCount: 5});
+  assert.deepEqual(reloaded.snapshot().settings.homeSections, {showLast: false, showActive: true, activeCount: 5, showBots: true});
   const migrateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-home-sections-migrate-'));
   t.after(() => fs.rmSync(migrateRoot, {recursive: true, force: true}));
   const fresh = createExecutionUiSettingsStore({root: migrateRoot});
   const adopted = fresh.migrate({homeSections: {showLast: true, showActive: false, activeCount: 2}});
   assert.deepEqual(adopted.adopted, ['homeSections']);
-  assert.deepEqual(adopted.settings.homeSections, {showLast: true, showActive: false, activeCount: 2});
+  assert.deepEqual(adopted.settings.homeSections, {showLast: true, showActive: false, activeCount: 2, showBots: true});
 });
 
 test('execution UI settings normalize prompt templates and favorites', (t) => {
@@ -2051,7 +2052,7 @@ test('execution page ships home quick sections (last + active sessions)', () => 
   assert.match(html, /id="displayHomeActiveLimit"/);
   assert.match(html, /<option value="10">10 个<\/option>/);
   assert.match(script, /const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';/);
-  assert.match(script, /const HOME_SECTIONS_DEFAULT = Object\.freeze\(\{showLast: true, showActive: true, activeCount: 3\}\);/);
+  assert.match(script, /const HOME_SECTIONS_DEFAULT = Object\.freeze\(\{showLast: true, showActive: true, showBots: true, activeCount: 3\}\);/);
   assert.match(script, /const HOME_ACTIVE_WINDOW_MS = 24 \* 60 \* 60 \* 1000;/);
   assert.match(script, /function normalizeHomeSections/);
   assert.match(script, /function homeSessionCandidates/);
@@ -7237,4 +7238,255 @@ test('bot mode M2 wiring: bot page-notice routing and runs since polling', () =>
   assert.match(script, /if \(enabled\) \{\s*\n\s*automationUi\.unavailable = false;\s*\n\s*startBotRunsPolling\(\{resetSince: true\}\);/);
   assert.match(script, /stopBotRunsPolling\(\{reset: true\}\);/);
   assert.match(script, /if \(state\.botMode\?\.enabled !== true\) return false;/);
+});
+
+test('bot mode M3 remaining wiring: needs page, showBots/topMenu config, session header, wake pills, 4-step wizard, bot context, connectors/hooks', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const settings = fs.readFileSync(path.join(repoRoot, 'control/execution-ui-settings.js'), 'utf8');
+  // ---- 1) 显示设置：homeSections.showBots 与功能菜单 bot / automation ----
+  assert.match(html, /id="displayHomeBots"[^>]*checked/);
+  assert.match(html, /id="displayMenuBot"[^>]*data-top-menu="bot"/);
+  assert.match(html, /id="displayMenuAutomation"[^>]*data-top-menu="automation"/);
+  assert.match(script, /const HOME_SECTIONS_DEFAULT = Object\.freeze\(\{showLast: true, showActive: true, showBots: true, activeCount: 3\}\);/);
+  assert.match(script, /showBots: source\.showBots !== false/);
+  assert.match(script, /if \(kind !== 'showLast' && kind !== 'showActive' && kind !== 'showBots'\) return;/);
+  assert.match(script, /renderHomeBotBlock\(botsOn, settings\.showBots !== false\)/);
+  assert.match(script, /const botsVisible = botsOn && settings\.showBots !== false;/);
+  assert.match(script, /displayHomeBots\.disabled = !botModeOn;/);
+  assert.match(script, /const TOP_MENU_ITEM_IDS = \[[^\]]*'bot', 'automation'\];/);
+  assert.match(script, /if \(topMenuVisible\('bot'\)\) items\.push\(\{icon: 'sparkle', label: 'Bot', action: \(\) => openBotHub\(\)\}\);/);
+  assert.match(script, /if \(topMenuVisible\('automation'\) && automationUi\.unavailable !== true\)/);
+  assert.match(script, /input\.disabled = !botModeOn;\s*\n\s*input\.closest\('\.cx-toggle-row'\)\?\.classList\.toggle\('is-disabled', !botModeOn\);/);
+  assert.match(script, /queueSettingSync\('homeSections', state\.homeSections\)/);
+  // 服务端白名单（并行后端）：homeSections showBots 与 topMenu bot/automation
+  assert.match(settings, /showBots: source\.showBots !== false/);
+  assert.match(settings, /'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice', 'bot', 'automation'/);
+  // 设置弹层 Bot 模式组入口行（Bot 设置 / 渠道连接 / Hooks 管理）
+  for (const id of ['displayBotHubEntry', 'displayBotConnectorsEntry', 'displayBotHooksEntry']) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+
+  // ---- 2) 待办聚合页（入口：首页待办摘要条 + 侧栏「待办 N」；数据：notifications.pending + runs/events） ----
+  for (const id of [
+    'sidebarBotNeeds', 'botNeedsPage', 'botNeedsBack', 'botNeedsSubtitle', 'botNeedsRefresh',
+    'botNeedsBody', 'botNeedsFilters', 'botNeedsList', 'botNeedsStatus'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  for (const fn of [
+    'botPendingFor', 'botPendingCounts', 'resetBotCounts', 'applyBotNeedsSurface', 'maybeLoadBotCounts',
+    'loadBotCounts', 'botNeedsPageOpen', 'botNeedsCollectDone', 'loadBotNeedsData', 'scheduleBotNeedsPolling',
+    'openBotNeedsPage', 'closeBotNeedsPage', 'openBotNeedConversation', 'decideBotNeedApproval', 'botNeedCard',
+    'botNeedsFilteredItems', 'renderBotNeedsPage', 'botNeedsSummaryCard'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /api\/execution\/notifications\?since=\$\{encodeURIComponent\(since\)\}/);
+  assert.match(script, /api\/execution\/bots\/runs\?limit=\$\{BOT_NEEDS_DONE_LIMIT\}/);
+  assert.match(script, /const BOT_NEEDS_EVENTS_WINDOW_MS = 12 \* 60 \* 60 \* 1000;/);
+  assert.match(script, /\$?\('sidebarBotNeeds'\)\?\.addEventListener\('click', \(\) => \{ void openBotNeedsPage\(\); \}\);/);
+  assert.match(script, /button\.addEventListener\('click', \(\) => \{ void openBotNeedsPage\(\); \}\);/);
+  assert.match(script, /cx-home-card cx-bot-needs-summary/);
+  assert.match(script, /botNeedsUi\.pending = pending;/);
+  assert.match(script, /botCountsUi\.pending = pending;/);
+  assert.match(script, /item\.kind === 'ask_question'/);
+  assert.match(script, /item\.kind === 'exec_approval'/);
+  assert.match(script, /body: \{\s*\n\s*conversation,\s*\n\s*interactionId: item\.interactionId,\s*\n\s*kind: 'exec_approval',\s*\n\s*approved: Boolean\(approved\)/);
+  assert.match(script, /'等待回答'/);
+  assert.match(script, /'待授权'/);
+  assert.match(script, /'已完成'/);
+  assert.match(script, /去回答/);
+  assert.match(script, /查看会话/);
+  assert.match(script, /function isBotFeatureUnavailableError/);
+  assert.match(script, /if \(sidebarDrawerOpen\(\)\) closeSidebarDrawer\(\);/);
+
+  // ---- 3) Bot 会话 UI：summary 首行 / Chat 切换 / chatMore / 唤醒来源胶囊 / placeholder ----
+  for (const fn of [
+    'resetBotSessionChats', 'loadBotSessionChats', 'botSessionChatsFor', 'ensureBotSessionChats',
+    'refreshBotSummarySurface', 'openBotChatSession', 'createBotNewChat', 'openBotChatSwitchMenu',
+    'setBotPausedFromSession', 'openBotChatMoreMenu', 'resetBotWakeEvents', 'botWakeEventsFor',
+    'botWakeEventsSignature', 'ensureBotWakeEvents', 'loadBotWakeEvents', 'applyBotWakeTimeline',
+    'renderBotWakeStep', 'syncComposerPlaceholder'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /switchBtn\.id = 'botChatSwitch';/);
+  assert.match(script, /moreBtn\.id = 'botChatMore';/);
+  assert.match(script, /nameLine\.append\(botAvatarNode\(botObj, 'is-md'\), el\('span', 'cx-bot-summary-name'/);
+  assert.match(script, /const stateLabel = info\.state === 'running' \? '运行中' : \(info\.state === 'paused' \? '已暂停' : '空闲'\);/);
+  assert.match(script, /openBotChatSwitchMenu\(switchBtn, convBotInfo\)/);
+  assert.match(script, /openBotChatMoreMenu\(moreBtn, convBotInfo\)/);
+  assert.match(script, /\{icon: 'layers', label: '切换 Chat', action: \(\) => openBotChatSwitchMenu\(anchor, info\)\}/);
+  assert.match(script, /\{icon: 'plus', label: '新建 Home Chat…', action: \(\) => confirmResetBotHome\(botId\)\}/);
+  assert.match(script, /\{icon: 'refresh', label: '刷新上下文', action: \(\) => \{ void refreshBotContext\(botId, info\?\.chatId \|\| 'home'\); \}\}/);
+  assert.match(script, /\{icon: 'gear', label: 'Bot 设置', action: \(\) => openBotHub\(\{botId\}\)\}/);
+  assert.match(script, /\{icon: 'globe', label: '渠道连接', action: \(\) => \{ void openConnectorsPage\(\); \}\}/);
+  assert.match(script, /label: paused \? '恢复 Bot' : '暂停 Bot'/);
+  // 唤醒来源胶囊：events?conversationId=&since=、eventId 去重、按时间合并进 timeline、wake 伪步骤
+  assert.match(script, /api\/execution\/bots\/events\?conversationId=\$\{encodeURIComponent\(id\)\}&since=\$\{encodeURIComponent\(lastAt\)\}/);
+  assert.match(script, /if \(!eventId \|\| botWakeUi\.seen\.has\(eventId\)\) continue;/);
+  assert.match(script, /if \(step\.kind === 'wake'\) return `w:\$\{step\.id\}`;/);
+  assert.match(script, /const wakeEvents = botWakeEventsFor\(stepConversationId\);/);
+  assert.match(script, /const node = step\.kind === 'wake'\s*\n\s*\? renderBotWakeStep\(step\)/);
+  assert.match(script, /const wakeSig = botWakeEventsSignature\(viewId\);/);
+  assert.match(script, /|| wakeSig !== state\._renderedWakeSig;/);
+  assert.match(script, /if \(changed\) applyBotWakeTimeline\(\);/);
+  assert.match(script, /cx-bot-wake-chip/);
+  // composer placeholder「给 <Bot> 发消息…」
+  assert.match(script, /input\.placeholder = `给 \$\{botName\} 发消息…`;/);
+  assert.match(script, /syncComposerPlaceholder\(\);/);
+  assert.match(css, /\.cx-bot-chat-switch \{ display: none; \}/);
+  assert.match(css, /@media \(max-width: 860px\) \{[\s\S]*\.cx-bot-chat-switch \{ display: none; \}/);
+  // overview 项目窗口兜底识别（W16）：overview 每项目仅前 5 条，旧 chat 按已加载 chats 缓存匹配归属 Bot
+  assert.match(script, /按已加载的 GET \/bots\/:id\/chats 缓存列表/);
+  assert.match(script, /const cachedBotId = String\(botSessionChatsUi\.botId \|\| ''\)\.trim\(\);/);
+  assert.match(script, /const chat = botSessionChatsUi\.chats\.find\(\(item\) => String\(item\?\.sessionId \|\| ''\) === id\);/);
+  assert.match(script, /const bot = state\.bots\.find\(\(item\) => item\.id === cachedBotId\) \|\| null;\s*\n\s*return \{\s*\n\s*sessionId: id,\s*\n\s*botId: cachedBotId,\s*\n\s*chatId: String\(chat\.chatId \|\| ''\),\s*\n\s*botName: String\(bot\?\.name \|\| ''\)/);
+  // 已知 chat 直接 selectConversation（不走 overviewHasSession 重试 / 空 Home Chat 待发视图）
+  assert.match(script, /const knownChat = !created && \(known \|\| Boolean\(botId && botSessionChatsFor\(botId\)\.some\(\(chat\) => String\(chat\?\.sessionId \|\| ''\) === sessionId\)\)\);/);
+  assert.match(script, /if \(knownChat\) \{[\s\S]{0,260}selectConversation\(sessionId, \{source: 'bot'\}\);\s*\n\s*return true;\s*\n\s*\}/);
+  assert.match(script, /await openBotSession\(bot, sid, \{title: chat\?\.title \|\| 'Chat', known: true\}\);/);
+  assert.match(script, /await openBotSession\(bot, sid, \{title: chat\.title \|\| 'Chat', created: true\}\);/);
+  assert.match(script, /if \(!created\) await loadBotSessionChats\(id, \{force: true\}\);/);
+  const openBotSessionAt = script.indexOf('async function openBotSession(');
+  const knownChatAt = script.indexOf('if (knownChat) {', openBotSessionAt);
+  const overviewWaitAt = script.indexOf('const attempts = created ? 1 : 4;', openBotSessionAt);
+  assert.ok(openBotSessionAt > 0 && knownChatAt > openBotSessionAt && overviewWaitAt > knownChatAt, '已知 chat 直接打开应在 overview 等待逻辑之前');
+
+  // ---- 4) 创建 Bot 4 步整页向导（第 4 步前落库 createdBot；手动模板；AI 下一步） ----
+  for (const id of [
+    'createBotSubtitle', 'createBotStepCounter', 'createBotProgress', 'createBotBody',
+    'createBotStep1', 'createBotStep2', 'createBotStep3', 'createBotStep4',
+    'botBriefExamples', 'botCreateAiResult', 'botTemplateToggle', 'botTemplateList',
+    'botCreateSoulAi', 'botCreateSoulAiHint', 'botCreateSoulPreview', 'botCreateCodeWorkHint', 'botCreateQuestionsHint',
+    'botCreateDone', 'botCreateDoneIcon', 'botCreateDoneTitle', 'botCreateDoneSummary', 'botCreateAiNext',
+    'botCreateAutoRow', 'botCreateAutoText', 'botCreateAutoBtn', 'botCreateConnectRow', 'botCreateConnectText',
+    'botCreateConnectBtn', 'botCreateFirstMsgHint', 'createBotDoneList', 'createBotPrev', 'createBotNext'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  assert.match(html, /<div class="cx-ws cx-bot-create-page" id="createBotModal" hidden>/);
+  assert.ok(html.indexOf('id="createBotStep1"') < html.indexOf('id="createBotStep2"'), '创建向导步骤 1 应在 2 之前');
+  assert.ok(html.indexOf('id="createBotStep2"') < html.indexOf('id="createBotStep3"'), '创建向导步骤 2 应在 3 之前');
+  assert.ok(html.indexOf('id="createBotStep3"') < html.indexOf('id="createBotStep4"'), '创建向导步骤 3 应在 4 之前');
+  for (const fn of [
+    'createBotWizardOpen', 'freshCreateBotUi', 'renderBotCreateBriefExamples', 'renderBotCreateTemplates',
+    'renderBotCreateAiResult', 'renderBotCreateSoulPreview', 'renderBotCreateAiHints', 'renderBotCreateDone',
+    'renderCreateBotWizard', 'aiRewriteCreateBotSoul', 'validateCreateBotStep', 'ensureCreateBotCreated',
+    'createBotNextStep', 'createBotPrevStep', 'finishCreateBotAction', 'createBotSuggestedAutomation',
+    'finishCreateBotConnect'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /createBotUi\.createdBot = \{\.\.\.bot, _savedSoul: form\.soul\};/);
+  assert.match(script, /method: 'PATCH', body: patch/);
+  assert.match(script, /api\/execution\/bots\/ai\/rewrite-soul/);
+  assert.match(script, /AI 已生成配置/);
+  assert.match(script, /createBotUi\.step = 2;/);
+  assert.match(script, /createBotUi\.step = 3;/);
+  assert.match(script, /createBotUi\.step = 4;/);
+  assert.match(script, /const body = \{\s*\n\s*name,\s*\n\s*kind,\s*\n\s*trigger,\s*\n\s*prompt,\s*\n\s*runIn:/);
+  assert.match(script, /allowWrite: false/);
+  assert.match(script, /已创建 Bot「\$\{name\}」\$\{firstMessage \? ' · 已填入示例消息' : ''\}/);
+  assert.match(script, /AI 示例消息：/);
+  assert.match(script, /选模板|不用 AI？手动选择模板/);
+  assert.match(script, /showBotCreateError/);
+
+  // ---- 5) 上下文来源浮层「Bot 上下文」组（context-sources.bot 块，无块不渲染） ----
+  assert.match(script, /function appendBotContextSourceGroup\(box, bot\)/);
+  assert.match(script, /const botBlock = data && data\.bot && typeof data\.bot === 'object' \? data\.bot : null;/);
+  assert.match(script, /if \(botBlock\) appendBotContextSourceGroup\(box, botBlock\);/);
+  assert.match(script, /'Bot 上下文'/);
+  assert.match(script, /SOUL · \$\{Number\(soul\.chars\) \|\| 0\} 字符/);
+  assert.match(script, /MEMORY · \$\{Number\(memory\.lines\) \|\| 0\} 条/);
+  assert.match(script, /主题 · \$\{topics\.length\} 个/);
+  assert.match(script, /最近刷新 · /);
+  assert.match(script, /刷新 Bot 上下文/);
+
+  // ---- 6) 渠道连接页 + Hooks 管理页（入口：Bot 管理面板 / 设置弹层 / 会话菜单） ----
+  for (const id of [
+    'connectorsPage', 'connectorsBack', 'connectorsSubtitle', 'connectorsRefresh', 'connectorsBody',
+    'connectorsList', 'connectorsStatus',
+    'connectorConnectModal', 'connectorConnectBackdrop', 'connectorConnectTitle', 'connectorConnectClose',
+    'connectorConnectSteps', 'connectorConnectStatus', 'connectorConnectError', 'connectorConnectCancel', 'connectorConnectCheck',
+    'hooksPage', 'hooksBack', 'hooksSubtitle', 'hooksRefresh', 'hooksBody',
+    'hookSourceInput', 'hookSourceAdd', 'hooksList', 'hooksStatus',
+    'hookSecretModal', 'hookSecretBackdrop', 'hookSecretTitle', 'hookSecretClose', 'hookSecretSource',
+    'hookSecretValue', 'hookSecretCopy', 'hookSecretDone',
+    'botHubConnectors', 'botHubHooks'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  for (const fn of [
+    'connectorsPageOpen', 'hooksPageOpen', 'connectorGithubState', 'connectorConnectModalOpen', 'connectorCard',
+    'renderConnectorsPage', 'loadConnectors', 'openConnectorsPage', 'closeConnectorsPage',
+    'openConnectorConnectModal', 'closeConnectorConnectModal', 'checkGithubConnect',
+    'hookSecretModalOpen', 'renderHooksPage', 'loadHooks', 'openHooksPage', 'closeHooksPage',
+    'toggleHookSource', 'openHookSecretModal', 'closeHookSecretModal', 'generateHookSecret', 'wireBotM3Surface'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /wireBotM3Surface\(\);/);
+  assert.match(script, /apiJson\('api\/execution\/bots\/connectors'\)/);
+  assert.match(script, /api\/execution\/bots\/connectors\/github\/connect/);
+  assert.match(script, /apiJson\('api\/execution\/bots\/hooks'\)/);
+  assert.match(script, /api\/execution\/bots\/hooks\/\$\{encodeURIComponent\(source\)\}/);
+  assert.match(script, /hooks\/\$\{encodeURIComponent\(source\)\}\/secret/);
+  assert.match(script, /method: 'PATCH', body: \{enabled: Boolean\(enabled\)\}/);
+  assert.match(script, /gh auth login/);
+  assert.match(script, /敬请期待/);
+  assert.match(html, /明文只显示这一次/);
+  assert.match(css, /user-select: all;/);
+  assert.match(script, /if \(value\) value\.textContent = '';/);
+  assert.match(script, /connectorsUi\.unavailable = true/);
+  assert.match(script, /hooksUi\.unavailable = true/);
+  assert.match(script, /'displayBotHubEntry', false/);
+  assert.match(script, /isBotFeatureUnavailableError\(error\)/);
+
+  // ---- 7) 语音绑定 Bot：Bot 会话内发起语音带 botId（voice/call/start），标题显示与 Bot 对话 ----
+  assert.match(html, /id="voiceCallTitle"/);
+  assert.match(script, /const botInfo = sessionId \? botConversationInfoFor\(sessionId\) : null;/);
+  assert.match(script, /\.\.\.\(context\.botId \? \{botId: context\.botId\} : \{\}\)/);
+  assert.match(script, /callTitle\.textContent = context\.botId \? `与 \$\{context\.botName \|\| 'Bot'\} 对话中` : '语音对话';/);
+  assert.match(script, /语音任务会发送到 \$\{context\.botName \|\| 'Bot'\} · Home Chat/);
+
+  // ---- 8) 样式：新类都有规则、仅用 --cx-* / 既有变量、无左侧强调条、移动端适配 ----
+  for (const cls of [
+    '.cx-side-bots-needs', '.cx-bot-home-flag', '.cx-side-bot-flag', '.cx-bot-needs-summary',
+    '.cx-bot-manage-links', '.cx-bot-manage-link', '.cx-bot-entry-card',
+    '.cx-bot-needs-seg', '.cx-bot-needs-filter', '.cx-bot-needs-list', '.cx-bot-needs-empty',
+    '.cx-bot-need-card', '.cx-bot-need-head', '.cx-bot-need-chip', '.cx-bot-need-context', '.cx-bot-need-time',
+    '.cx-bot-need-title', '.cx-bot-need-desc', '.cx-bot-need-cmd', '.cx-bot-need-foot', '.cx-bot-need-actions',
+    '.cx-bot-summary-head', '.cx-bot-summary-id', '.cx-bot-summary-name-line', '.cx-bot-summary-name',
+    '.cx-bot-summary-actions', '.cx-bot-chat-switch', '.cx-bot-chat-switch-label', '.cx-bot-chat-more',
+    '.cx-bot-summary-meta', '.cx-bot-wake', '.cx-bot-wake-chip', '.cx-bot-wake-time',
+    '.cx-context-source-action', '.cx-bot-ctx-group',
+    '.cx-ws.cx-bot-create-page', '.cx-bot-wizard-step', '.cx-bot-wizard-progress', '.cx-bot-progress-dot',
+    '.cx-bot-wizard-scroll', '.cx-bot-wizard-body', '.cx-bot-wizard-panel', '.cx-bot-wizard-foot', '.cx-bot-wizard-spacer',
+    '.cx-bot-ai-box-head', '.cx-bot-ai-badge', '.cx-bot-brief-picks', '.cx-bot-brief-pick',
+    '.cx-bot-create-ai-result', '.cx-bot-ai-kv', '.cx-bot-ai-result-actions', '.cx-bot-ai-preview-text',
+    '.cx-bot-template-box', '.cx-bot-template-toggle', '.cx-bot-template-list', '.cx-bot-template-item',
+    '.cx-bot-template-glyph', '.cx-bot-template-main', '.cx-bot-template-name', '.cx-bot-template-desc',
+    '.cx-bot-soul-tools', '.cx-bot-ai-hint', '.cx-bot-ai-hintbox', '.cx-bot-create-done', '.cx-bot-done-ico',
+    '.cx-bot-done-title', '.cx-bot-done-desc', '.cx-bot-create-summary', '.cx-bot-create-next', '.cx-bot-next-row',
+    '.cx-bot-next-main', '.cx-bot-create-actions',
+    '.cx-ws.cx-bot-connectors-page', '.cx-bot-conn-list', '.cx-bot-conn-card', '.cx-bot-conn-mark',
+    '.cx-bot-conn-main', '.cx-bot-conn-name', '.cx-bot-conn-title', '.cx-bot-conn-chip', '.cx-bot-conn-desc',
+    '.cx-bot-conn-ident', '.cx-bot-conn-steps',
+    '.cx-ws.cx-bot-hooks-page', '.cx-bot-hooks-note', '.cx-bot-hook-add', '.cx-bot-hook-add-row',
+    '.cx-bot-hooks-list', '.cx-bot-hooks-empty', '.cx-bot-hook-card', '.cx-bot-hook-head', '.cx-bot-hook-title-line',
+    '.cx-bot-hook-name', '.cx-bot-hook-chip', '.cx-bot-hook-meta', '.cx-bot-hook-meta-row',
+    '.cx-bot-hook-meta-label', '.cx-bot-hook-meta-value', '.cx-bot-hook-actions', '.cx-bot-secret-box'
+  ]) {
+    assert.ok(css.includes(cls), `execution.css 缺少 ${cls} 规则`);
+  }
+  assert.doesNotMatch(css, /\.cx-bot-[^{]*\{[^}]*border-left:/, 'Bot 样式不得使用左侧强调条');
+  assert.match(css, /@media \(max-width: 860px\) \{[\s\S]*\.cx-bot-wizard-foot \{ padding: 10px 12px/);
+  // demo 与 control 保持同步
+  const demoScript = fs.readFileSync(path.join(repoRoot, 'demo/execution-ui.js'), 'utf8');
+  const demoCss = fs.readFileSync(path.join(repoRoot, 'demo/execution.css'), 'utf8');
+  assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
+  assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
 });

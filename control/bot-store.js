@@ -258,7 +258,7 @@ export function summarizeSoul(soul, max = SOUL_SUMMARY_MAX) {
 // 文件系统（原子写 / 权限 / 损坏容错）
 // ---------------------------------------------------------------------------
 
-function ensureDirPrivate(dir) {
+export function ensureDirPrivate(dir) {
   fs.mkdirSync(dir, {recursive: true, mode: 0o700});
   try {
     fs.chmodSync(dir, 0o700);
@@ -267,7 +267,7 @@ function ensureDirPrivate(dir) {
   }
 }
 
-function atomicWriteFile(filePath, text) {
+export function atomicWriteFile(filePath, text) {
   const dir = path.dirname(filePath);
   ensureDirPrivate(dir);
   const temp = `${filePath}.tmp.${process.pid}`;
@@ -294,7 +294,7 @@ function atomicWriteFile(filePath, text) {
   }
 }
 
-function atomicWriteJson(filePath, value) {
+export function atomicWriteJson(filePath, value) {
   atomicWriteFile(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 

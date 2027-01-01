@@ -304,7 +304,8 @@ export function normalizeExecutionUiHomeSections(raw) {
   return {
     showLast: source.showLast !== false,
     showActive: source.showActive !== false,
-    activeCount
+    activeCount,
+    showBots: source.showBots !== false
   };
 }
 
@@ -460,9 +461,10 @@ export function normalizeExecutionUiEphemeralSessions(raw) {
 
 // 顶栏功能菜单显示配置（批次 D 追加）：{hidden: [id]}，默认全部显示。
 // 可配置项见 EXECUTION_UI_TOP_MENU_ITEMS；「设置」「工作区」「历史会话」为必选项始终显示。
+// Bot 模式（M3 剩余）：追加 bot / automation 两项（前端在 Bot 模式关闭时置灰禁用且不出现）。
 export const EXECUTION_UI_TOP_MENU_ITEMS = Object.freeze([
   'search', 'projectGuide', 'outline', 'replay', 'summary', 'retro', 'distill',
-  'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice'
+  'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice', 'bot', 'automation'
 ]);
 
 export function normalizeExecutionUiTopMenu(value) {

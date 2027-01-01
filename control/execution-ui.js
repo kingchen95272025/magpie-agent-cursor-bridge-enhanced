@@ -62,7 +62,7 @@
   // 首页快捷区块（上次会话 / 活跃会话）显示开关与活跃会话数量；默认显示两个区块、
   // 活跃会话展示 3 个，可配置 1–10 个，超出部分点「更多」展开。
   const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';
-  const HOME_SECTIONS_DEFAULT = Object.freeze({showLast: true, showActive: true, activeCount: 3});
+  const HOME_SECTIONS_DEFAULT = Object.freeze({showLast: true, showActive: true, showBots: true, activeCount: 3});
   const HOME_SECTIONS_COUNT_MIN = 1;
   const HOME_SECTIONS_COUNT_MAX = 10;
   // 活跃会话口径：正在运行，或最近 24 小时内更新过。
@@ -93,7 +93,7 @@
   const FOLLOW_UPS_STORAGE = 'bridge-execution-follow-ups';
   // 顶栏功能菜单显示配置（批次 D 追加）：{hidden: [id]}，默认全部显示；跨端同步。
   const TOP_MENU_STORAGE = 'cx-top-menu-v1';
-  const TOP_MENU_ITEM_IDS = ['search', 'projectGuide', 'outline', 'replay', 'summary', 'retro', 'distill', 'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice'];
+  const TOP_MENU_ITEM_IDS = ['search', 'projectGuide', 'outline', 'replay', 'summary', 'retro', 'distill', 'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice', 'bot', 'automation'];
   // 页内提醒（第三批 / ⑦-8）：设备级偏好（不同步服务端），{sound, vibrate, system} 默认全开。
   const PAGE_NOTICE_STORAGE = 'cx-page-notice-v1';
   const PAGE_NOTICE_DEFAULT = Object.freeze({sound: true, vibrate: true, system: true});
@@ -752,6 +752,33 @@
     if (displayBotModeHint) displayBotModeHint.hidden = !(state.botsLoaded && state.botsAvailable === false);
     const botNotify = normalizeBotNotify(state.botNotify);
     const botModeOn = state.botMode?.enabled === true;
+    const displayHomeBots = $('displayHomeBots');
+    if (displayHomeBots) {
+      displayHomeBots.checked = state.homeSections.showBots !== false;
+      displayHomeBots.disabled = !botModeOn;
+      displayHomeBots.closest('.cx-toggle-row')?.classList.toggle('is-disabled', !botModeOn);
+    }
+    for (const id of ['displayMenuBot', 'displayMenuAutomation']) {
+      const input = $(id);
+      if (!input) continue;
+      input.disabled = !botModeOn;
+      input.closest('.cx-toggle-row')?.classList.toggle('is-disabled', !botModeOn);
+    }
+    for (const [id, unavailable] of [
+      ['displayBotHubEntry', false],
+      ['displayBotConnectorsEntry', connectorsUi.unavailable === true],
+      ['displayBotHooksEntry', hooksUi.unavailable === true]
+    ]) {
+      const button = $(id);
+      if (!button) continue;
+      button.hidden = unavailable;
+      button.disabled = !botModeOn;
+      button.classList.toggle('is-disabled', !botModeOn);
+    }
+    for (const [id, unavailable] of [['botHubConnectors', connectorsUi.unavailable === true], ['botHubHooks', hooksUi.unavailable === true]]) {
+      const button = $(id);
+      if (button) button.hidden = unavailable;
+    }
     for (const [id, key] of [
       ['displayBotNotifyAutoDone', 'autoDone'],
       ['displayBotNotifyAutoFailed', 'autoFailed'],
@@ -5080,7 +5107,7 @@
       if (node && !node.firstChild) node.append(svgIcon('close'));
     }
     const createBotClose = $('createBotClose');
-    if (createBotClose && !createBotClose.firstChild) createBotClose.append(svgIcon('close'));
+    if (createBotClose && !createBotClose.firstChild) createBotClose.append(svgIcon('back'));
     const automationBack = $('automationBack');
     if (automationBack && !automationBack.firstChild) automationBack.append(svgIcon('back'));
     const automationRefresh = $('automationRefresh');
@@ -6901,6 +6928,8 @@
       refs.map((item) => `@${item}`),
       '输入框里没有 @ 文件引用'
     );
+    const botBlock = data && data.bot && typeof data.bot === 'object' ? data.bot : null;
+    if (botBlock) appendBotContextSourceGroup(box, botBlock);
   }
 
   function closeUsagePop() {
@@ -8706,7 +8735,13 @@
     if (!trace && state.data?.trace) trace = state.data.trace;
     const title = String(trace?.conversation?.title || trace?.title || '').trim();
     const workspace = String(trace?.conversation?.workspace || trace?.workspace || trace?.project?.workspace || '').trim();
-    return {sessionId, title, workspace};
+    // 语音绑定 Bot（E2E §5.8）：Bot 会话内发起的语音自动带 botId（服务端 ensure-home 并受 botMode 门控）
+    const botInfo = sessionId ? botConversationInfoFor(sessionId) : null;
+    const botId = botInfo?.botId || '';
+    const botName = botId
+      ? String(state.bots.find((item) => item.id === botId)?.name || botInfo?.botName || '').trim()
+      : '';
+    return {sessionId, title, workspace, botId, botName};
   }
 
   function updateVoiceCallModeButton() {
@@ -8769,6 +8804,8 @@
     const panel = $('voiceCallPanel');
     setVoiceCallMode('half');
     if (panel) panel.hidden = true;
+    const callTitle = $('voiceCallTitle');
+    if (callTitle) callTitle.textContent = '语音对话';
     setVoiceCallActivity('');
     closeVoiceConfigMenu();
   }
@@ -9238,7 +9275,8 @@
           voiceId: prefs.voiceId || 'ara',
           audioFormat: format,
           title: context.title,
-          workspace: context.workspace
+          workspace: context.workspace,
+          ...(context.botId ? {botId: context.botId} : {})
         }
       });
       state.voice.callId = String(data.callId || '');
@@ -9257,6 +9295,9 @@
       state.voice.speakingUntil = 0;
       state.voice.responseComplete = false;
       updateVoiceCallState('聆听中');
+      const callTitle = $('voiceCallTitle');
+      if (callTitle) callTitle.textContent = context.botId ? `与 ${context.botName || 'Bot'} 对话中` : '语音对话';
+      if (context.botId) appendVoiceCallLine('note', `语音任务会发送到 ${context.botName || 'Bot'} · Home Chat`);
       appendVoiceCallLine('note', '已连接，可以直接说话');
       startVoiceCallTimer();
       startVoiceWaveLoop();
@@ -9873,17 +9914,34 @@
     updateComposer();
   }
 
-  function syncComposerHeight() {
+  function syncComposerPlaceholder() {
     const input = $('composerInput');
     if (!input) return;
     const pendingBot = activePendingBotHome();
     if (pendingBot) {
       input.placeholder = `给 ${pendingBot.botName || 'Bot'} 发消息…`;
-    } else if (state.newSessionDraft) {
+      return;
+    }
+    const context = state.pendingConversation ? null : composerContext();
+    const botInfo = context && !context.draft && !context.subagent
+      ? botConversationInfoFor(context.conversationId)
+      : null;
+    if (botInfo?.botId) {
+      const botName = state.bots.find((item) => item.id === botInfo.botId)?.name || botInfo.botName || 'Bot';
+      input.placeholder = `给 ${botName} 发消息…`;
+      return;
+    }
+    if (state.newSessionDraft) {
       input.placeholder = isMobileView() ? '输入消息…' : '输入首条消息开始新会话；/ 选择命令或技能，@ 引用文件';
     } else {
       input.placeholder = isMobileView() ? '输入消息…' : '输入消息；/ 选择命令或技能，@ 引用文件或文件夹';
     }
+  }
+
+  function syncComposerHeight() {
+    const input = $('composerInput');
+    if (!input) return;
+    syncComposerPlaceholder();
     input.style.height = 'auto';
     const max = isMobileView() ? 120 : 132;
     input.style.height = `${Math.min(Math.max(input.scrollHeight, 24), max)}px`;
@@ -10075,6 +10133,7 @@
       note.dataset.kind = state.composerNoteKind || '';
     }
     updateComposerUsage(context.trace);
+    syncComposerPlaceholder();
     // 同步测量 --cx-composer-h：进入会话时紧随其后的 rAF scrollToLatest 依赖它撑起的
     // 底部留白；只靠 ResizeObserver 异步回调会晚一帧，滚到的“底”比最终内容矮一截。
     syncComposerOffset();
@@ -10743,6 +10802,7 @@
     return {
       showLast: source.showLast !== false,
       showActive: source.showActive !== false,
+      showBots: source.showBots !== false,
       activeCount
     };
   }
@@ -10763,6 +10823,7 @@
     const next = normalizeHomeSections(value);
     const changed = next.showLast !== state.homeSections.showLast
       || next.showActive !== state.homeSections.showActive
+      || next.showBots !== state.homeSections.showBots
       || next.activeCount !== state.homeSections.activeCount;
     state.homeSections = next;
     if (changed) {
@@ -10774,9 +10835,11 @@
   }
 
   function setHomeSectionSetting(kind, enabled, {sync = false} = {}) {
-    if (kind !== 'showLast' && kind !== 'showActive') return;
+    if (kind !== 'showLast' && kind !== 'showActive' && kind !== 'showBots') return;
     const next = {...state.homeSections, [kind]: enabled === true};
-    if (next.showLast === state.homeSections.showLast && next.showActive === state.homeSections.showActive) return;
+    if (next.showLast === state.homeSections.showLast
+      && next.showActive === state.homeSections.showActive
+      && next.showBots === state.homeSections.showBots) return;
     state.homeSections = next;
     state.homeActiveExpanded = false;
     saveHomeSectionsLocal();
@@ -14356,8 +14419,9 @@
         more.append(el('span', '', state.homeActiveExpanded ? '收起' : `展开更多（其余 ${remaining} 个）`), svgIcon('chevronDown'));
       }
     }
-    renderHomeBotBlock(botsOn);
-    quick.hidden = !last && !active.length && !botsOn;
+    renderHomeBotBlock(botsOn, settings.showBots !== false);
+    const botsVisible = botsOn && settings.showBots !== false;
+    quick.hidden = !last && !active.length && !botsVisible;
     scheduleHomeQuickRefresh();
   }
 
@@ -14373,6 +14437,78 @@
   let botsLoadSeq = 0;
   let botOpenChatBusy = '';
   const createBotUi = {aiBusy: false, saving: false, tone: 'a', modelsSeq: 0};
+  // ---------- M3 剩余界面状态：待办聚合 / 唤醒来源 / Chat 切换 / 渠道连接 / Hooks 管理 ----------
+  const BOT_NEEDS_EVENTS_WINDOW_MS = 12 * 60 * 60 * 1000;
+  const BOT_NEEDS_POLL_MS = 10000;
+  const BOT_NEEDS_DONE_LIMIT = 20;
+  const BOT_WAKE_REFRESH_MS = 8000;
+  const botNeedsUi = {
+    open: false,
+    filter: 'all',
+    loading: false,
+    queued: false,
+    seq: 0,
+    error: '',
+    unavailable: false,
+    timer: 0,
+    pending: [],
+    events: [],
+    runs: [],
+    loaded: false
+  };
+  const botCountsUi = {pending: [], loaded: false, loading: false, seq: 0, fetchedAt: 0, unavailable: false};
+  const botWakeUi = {conversationId: '', events: [], seen: new Set(), loading: false, fetchedAt: 0, seq: 0, disabled: false};
+  const botSessionChatsUi = {botId: '', chats: [], home: '', loading: false, fetchedAt: 0, seq: 0};
+  const connectorsUi = {open: false, loading: false, loaded: false, seq: 0, error: '', unavailable: false, github: {connected: false, account: ''}, modalOpen: false, busy: false};
+  const hooksUi = {open: false, loading: false, loaded: false, seq: 0, error: '', unavailable: false, hooks: [], toggling: {}, rotating: ''};
+  const CONNECTOR_CATALOG = Object.freeze([
+    {id: 'github', name: 'GitHub', mark: 'GH', tone: 'ink', desc: '仓库事件与 Issue / PR 回评', ident: '以你的身份（gh）'},
+    {id: 'lark', name: '飞书 / Lark', mark: '飞', tone: 'blue', desc: '群消息唤醒、回帖与私聊提醒', ident: '以 Bot 身份'},
+    {id: 'telegram', name: 'Telegram', mark: 'TG', tone: 'sub', desc: '群 / 私聊唤醒与回复', ident: '以 Bot 身份'},
+    {id: 'slack', name: 'Slack', mark: 'S', tone: 'warn', desc: '频道消息与 thread 回复', ident: '以 Bot 身份'},
+    {id: 'linear', name: 'Linear', mark: 'L', tone: 'ok', desc: 'issue 指派与评论唤醒', ident: '以你的身份'},
+    {id: 'webhook', name: 'Webhook', mark: '{}', tone: '', desc: '通用事件入口（经公网隧道）', ident: '自定义签名密钥'},
+    {id: 'google', name: 'Google', mark: 'G', tone: 'blue', desc: 'Gmail 新邮件与 Calendar 提醒', ident: '以你的身份'}
+  ]);
+  const BOT_BRIEF_EXAMPLES = Object.freeze([
+    '每天 9:30 巡检 open issue，有新回复就整理成分析卡，未经批准不改代码',
+    '审查等待我 review 的 PR，列出风险与缺失测试；未经允许不评论 GitHub',
+    '收到 CI 失败事件时定位原因并给出修复方案，默认只读'
+  ]);
+  const BOT_CREATE_TEMPLATES = Object.freeze([
+    {
+      id: 'blank',
+      name: '空白 Bot',
+      glyph: '＋',
+      line: '从零开始，自己写 SOUL。',
+      nameDefault: '新 Bot',
+      soul: '# 新 Bot\n\n描述它的职责、说话方式与禁区。'
+    },
+    {
+      id: 'pr-review',
+      name: 'PR 审查',
+      glyph: 'PR',
+      line: '审查等待你 review 的 PR，列出风险与缺失测试（file:line）；未经允许不评论 GitHub。',
+      nameDefault: 'PR 审查助手',
+      soul: '# PR 审查助手\n\n只负责仓库的 PR 审查：列出风险、缺失测试与回归风险，给到 file:line。\n\n- 没有我的明确批准，不在 GitHub 上评论或提交审查。\n- 只在被请求 review 时醒来。\n\n所有输出用简体中文。'
+    },
+    {
+      id: 'bug-investigation',
+      name: 'Bug 调查',
+      glyph: 'BG',
+      line: '在新工作区复现 bug、找根因、提修复方案；你同意才修。',
+      nameDefault: 'Bug 调查助手',
+      soul: '# Bug 调查助手\n\n收到 bug 报告时：先写出稳定复现步骤，再定位根因并给修复方案。\n\n- 你同意之前不改代码。\n- 根因必须落到 file:line；说不清就写「需要更多信息」。\n\n所有输出用简体中文。'
+    },
+    {
+      id: 'dependency-updates',
+      name: '依赖更新',
+      glyph: 'DP',
+      line: '检查过期与有漏洞的依赖，按组提 PR。',
+      nameDefault: '依赖更新助手',
+      soul: '# 依赖更新助手\n\n定期检查仓库的过期依赖与安全公告，按升级组整理成 PR 草案。\n\n- 提 PR 前等我批准。\n\n所有输出用简体中文。'
+    }
+  ]);
 
   function normalizeBotMode(raw) {
     if (typeof raw === 'boolean') return {enabled: raw};
@@ -14502,6 +14638,7 @@
 
   function maybeRefreshBotsOnOverview() {
     if (state.botMode?.enabled !== true) return;
+    maybeLoadBotCounts();
     if (state.botsLoading) return;
     if (state.botsLoaded && Date.now() - botsRefreshAt < BOT_REFRESH_MIN_MS) return;
     void loadBots();
@@ -14513,6 +14650,7 @@
     renderSidebarBots();
     if (state.pane === 'home' && state.data) renderHomeSections(state.data);
     if (botHubOpen()) renderBotHubList();
+    refreshBotSummarySurface();
   }
 
   function setBotMode(enabled, {sync = false} = {}) {
@@ -14538,6 +14676,13 @@
       if (botHubOpen()) closeBotHub();
       if (automationWizardOpen()) closeAutomationWizard();
       if (automationsPageOpen()) closeAutomationsPage();
+      if (createBotWizardOpen()) closeCreateBotModal({force: true});
+      if (botNeedsPageOpen()) closeBotNeedsPage();
+      if (connectorsPageOpen()) closeConnectorsPage();
+      if (hooksPageOpen()) closeHooksPage();
+      resetBotCounts();
+      resetBotWakeEvents();
+      resetBotSessionChats();
       stopBotRunsPolling({reset: true});
       if (state.botPendingHome) {
         const wasPending = Boolean(activePendingBotHome());
@@ -14559,7 +14704,10 @@
     if (enabled) {
       automationUi.unavailable = false;
       startBotRunsPolling({resetSince: true});
+      void loadBotCounts({force: true});
     }
+    refreshBotSummarySurface();
+    syncComposerPlaceholder();
   }
 
   // ---------- 首页 / 侧栏 Bot 入口渲染 ----------
@@ -14570,10 +14718,12 @@
     button.dataset.botId = bot.id;
     const title = String(bot.name || '未命名 Bot');
     const info = botStatusInfo(bot);
+    const pending = botPendingFor(bot.id);
     const top = el('span', 'cx-home-card-top');
     const dot = el('span', 'cx-dot');
     dot.dataset.state = info.state;
     top.append(botAvatarNode(bot, 'is-sm'), dot, el('span', 'cx-home-card-title', title));
+    if (pending.total > 0) top.append(el('span', 'cx-bot-home-flag', `${pending.total} 项待办`));
     const meta = el('span', 'cx-home-card-meta', info.meta);
     const chevron = el('span', 'cx-home-card-chevron');
     chevron.append(svgIcon('chevron'));
@@ -14583,16 +14733,42 @@
     return button;
   }
 
-  function renderHomeBotBlock(botsOn) {
+  function botNeedsSummaryCard() {
+    const pending = botPendingCounts();
+    const total = pending.total;
+    if (!total) return null;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'cx-home-card cx-bot-needs-summary';
+    button.dataset.kind = 'last';
+    button.setAttribute('aria-label', `查看待办：${total} 项待你处理`);
+    const top = el('span', 'cx-home-card-top');
+    const dot = el('span', 'cx-dot');
+    dot.dataset.state = 'paused';
+    top.append(dot, el('span', 'cx-home-card-title', `${total} 项待你处理`));
+    const metaParts = [];
+    if (pending.question) metaParts.push(`${pending.question} 个等待回答`);
+    if (pending.approval) metaParts.push(`${pending.approval} 个待授权`);
+    const meta = el('span', 'cx-home-card-meta', `Bot 待办 · ${metaParts.join(' · ') || '点击查看'}`);
+    const chevron = el('span', 'cx-home-card-chevron');
+    chevron.append(svgIcon('chevron'));
+    button.append(top, meta, chevron);
+    button.title = '打开待办聚合页';
+    button.addEventListener('click', () => { void openBotNeedsPage(); });
+    return button;
+  }
+
+  function renderHomeBotBlock(botsOn, showBots = true) {
     const block = $('homeBotBlock');
     if (!block) return;
-    block.hidden = !botsOn;
+    const visible = botsOn && showBots !== false;
+    block.hidden = !visible;
     const list = $('homeBotList');
     const count = $('homeBotCount');
-    if (count) count.textContent = botsOn && state.bots.length ? String(state.bots.length) : '';
+    if (count) count.textContent = visible && state.bots.length ? String(state.bots.length) : '';
     if (!list) return;
     list.textContent = '';
-    if (!botsOn) return;
+    if (!visible) return;
     if (!state.botsLoaded) {
       list.append(el('div', 'cx-home-card cx-bot-placeholder', '正在读取 Bot…'));
       return;
@@ -14615,6 +14791,8 @@
       list.append(guide);
       return;
     }
+    const summary = botNeedsSummaryCard();
+    if (summary) list.append(summary);
     for (const bot of state.bots) list.append(homeBotCard(bot));
   }
 
@@ -14624,11 +14802,13 @@
     button.className = 'cx-side-bot';
     button.dataset.botId = bot.id;
     const info = botStatusInfo(bot);
+    const pending = botPendingFor(bot.id);
     const main = el('span', 'cx-side-bot-main');
     const head = el('span', 'cx-side-bot-head');
     const dot = el('span', 'cx-dot');
     dot.dataset.state = info.state;
     head.append(el('span', 'cx-side-bot-name', String(bot.name || '未命名 Bot')), dot);
+    if (pending.total > 0) head.append(el('span', 'cx-side-bot-flag', `${pending.total} 项待办`));
     main.append(head, el('span', 'cx-side-bot-desc', info.meta));
     button.append(botAvatarNode(bot, 'is-sm'), main);
     button.title = `${bot.name || 'Bot'}${bot.workspace ? `\n${bot.workspace}` : ''}`;
@@ -14640,11 +14820,16 @@
     const section = $('sidebarBots');
     if (!section) return;
     const on = state.botMode?.enabled === true && state.botsAvailable !== false;
+    const pending = botPendingCounts();
     const sig = JSON.stringify({
       on,
       loaded: state.botsLoaded,
+      pending: on ? [pending.total, pending.question, pending.approval] : [0, 0, 0],
       bots: on
-        ? state.bots.map((bot) => [bot.id, bot.name, bot.glyph, bot.tone, Boolean(bot.paused), String(bot.soulSummary || ''), botStatusInfo(bot).state])
+        ? state.bots.map((bot) => [
+          bot.id, bot.name, bot.glyph, bot.tone, Boolean(bot.paused), String(bot.soulSummary || ''),
+          botStatusInfo(bot).state, botPendingFor(bot.id).total
+        ])
         : []
     });
     if (sig === state.sidebarBotsKey) return;
@@ -14652,6 +14837,14 @@
     section.hidden = !on;
     const count = $('sidebarBotCount');
     if (count) count.textContent = on && state.bots.length ? String(state.bots.length) : '';
+    const needs = $('sidebarBotNeeds');
+    if (needs) {
+      const total = on ? pending.total : 0;
+      needs.hidden = total <= 0;
+      needs.textContent = total > 0 ? `待办 ${total}` : '';
+      needs.setAttribute('aria-label', total > 0 ? `查看待办：${total} 项待你处理` : '查看 Bot 待办');
+      needs.title = total > 0 ? `待办 ${total}：${pending.question} 个等待回答 · ${pending.approval} 个待授权` : '查看 Bot 待办';
+    }
     const list = $('sidebarBotsList');
     if (!list) return;
     list.textContent = '';
@@ -16068,7 +16261,13 @@
     }
   }
 
-  // ---------- 新建 Bot 弹窗 ----------
+  // ---------- 新建 Bot 向导（4 步整页：描述·AI 生成 → 基本资料 → 工作方式 → 完成） ----------
+  // 第 4 步前落库 createdBot（POST /bots）；从第 4 步返回修改后再前进会 PATCH 同步，避免重复创建。
+  function createBotWizardOpen() {
+    const modal = $('createBotModal');
+    return Boolean(modal && !modal.hidden);
+  }
+
   function showBotCreateError(message) {
     const box = $('botCreateError');
     if (!box) return;
@@ -16086,17 +16285,37 @@
 
   function setBotCreateBusy(busy) {
     createBotUi.saving = busy === true;
+    const saving = createBotUi.saving;
+    for (const id of ['createBotPrev', 'createBotNext', 'createBotCancel', 'createBotClose', 'createBotSubmit', 'createBotDoneList']) {
+      const node = $(id);
+      if (node) node.disabled = saving;
+    }
     const submit = $('createBotSubmit');
     if (submit) {
-      submit.disabled = createBotUi.saving;
-      submit.textContent = createBotUi.saving ? '创建中…' : '创建并打开对话';
+      const name = String(createBotUi.createdBot?.name || $('botNameInput')?.value || 'Bot').trim() || 'Bot';
+      submit.textContent = saving ? '创建中…' : `给 ${name} 发第一条消息`;
     }
     const ai = $('botAiGenerate');
-    if (ai) ai.disabled = createBotUi.saving || createBotUi.aiBusy;
-    const cancel = $('createBotCancel');
-    if (cancel) cancel.disabled = createBotUi.saving;
-    const close = $('createBotClose');
-    if (close) close.disabled = createBotUi.saving;
+    if (ai) ai.disabled = saving || createBotUi.aiBusy;
+    const soulAi = $('botCreateSoulAi');
+    if (soulAi) soulAi.disabled = saving || createBotUi.soulAiBusy === true;
+  }
+
+  function freshCreateBotUi() {
+    createBotUi.aiBusy = false;
+    createBotUi.saving = false;
+    createBotUi.tone = 'a';
+    createBotUi.modelsSeq += 1;
+    createBotUi.step = 1;
+    createBotUi.brief = '';
+    createBotUi.ai = null;
+    createBotUi.template = '';
+    createBotUi.showTemplates = false;
+    createBotUi.soulAi = null;
+    createBotUi.soulAiBusy = false;
+    createBotUi.createdBot = null;
+    createBotUi.autoBusy = false;
+    createBotUi.connectBusy = false;
   }
 
   function renderBotTonePicks() {
@@ -16184,15 +16403,292 @@
     fillBotModelSelect(options, preferModelId);
   }
 
+  function createBotStepSubtitle(step) {
+    const aiOn = Boolean(createBotUi.ai);
+    if (step === 1) return '描述需求 · AI 帮你生成';
+    if (step === 2) return aiOn ? 'AI 已预填 · 可修改' : '基本资料';
+    if (step === 3) return aiOn ? 'AI 建议的工作方式' : '工作区与工作方式';
+    return '完成';
+  }
+
+  function createBotFormValues() {
+    const name = String($('botNameInput')?.value || '').trim();
+    const soul = String($('botSoulInput')?.value || '');
+    const workspace = String($('botWorkspaceInput')?.value || '').trim();
+    const tone = BOT_TONES.includes(createBotUi.tone) ? createBotUi.tone : 'a';
+    const codeWork = String($('botCodeWorkSelect')?.value || 'self') === 'workers' ? 'workers' : 'self';
+    const questions = String($('botQuestionsSelect')?.value || 'needs-you') === 'chat' ? 'chat' : 'needs-you';
+    const modelId = String($('botModelSelect')?.value || '').trim();
+    const glyph = String(createBotUi.ai?.draft?.glyph || '').trim();
+    const channels = Array.isArray(createBotUi.ai?.draft?.channels)
+      ? createBotUi.ai.draft.channels.map((item) => String(item || '').trim()).filter(Boolean)
+      : [];
+    return {name, soul, workspace, tone, codeWork, questions, modelId, glyph, channels};
+  }
+
+  function renderBotCreateBriefExamples() {
+    const box = $('botBriefExamples');
+    if (!box) return;
+    box.textContent = '';
+    for (const text of BOT_BRIEF_EXAMPLES) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'cx-bot-brief-pick';
+      button.textContent = text;
+      button.title = text;
+      button.addEventListener('click', () => {
+        const input = $('botBriefInput');
+        if (input) input.value = text;
+        createBotUi.brief = text;
+        showBotCreateError('');
+      });
+      box.append(button);
+    }
+  }
+
+  function renderBotCreateTemplates() {
+    const toggle = $('botTemplateToggle');
+    const list = $('botTemplateList');
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', createBotUi.showTemplates ? 'true' : 'false');
+      toggle.textContent = createBotUi.showTemplates ? '收起模板' : '不用 AI？手动选择模板';
+    }
+    if (!list) return;
+    list.hidden = !createBotUi.showTemplates;
+    list.textContent = '';
+    if (!createBotUi.showTemplates) return;
+    for (const template of BOT_CREATE_TEMPLATES) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `cx-bot-template-item${createBotUi.template === template.id && !createBotUi.ai ? ' is-on' : ''}`;
+      const glyph = el('span', 'cx-bot-template-glyph', template.glyph);
+      const main = el('span', 'cx-bot-template-main');
+      main.append(el('span', 'cx-bot-template-name', template.name), el('span', 'cx-bot-template-desc', template.line));
+      button.append(glyph, main);
+      button.addEventListener('click', () => {
+        const name = $('botNameInput');
+        if (name) name.value = template.nameDefault;
+        const soul = $('botSoulInput');
+        if (soul) soul.value = template.soul;
+        createBotUi.template = template.id;
+        createBotUi.ai = null;
+        createBotUi.soulAi = null;
+        showBotCreateError('');
+        renderCreateBotWizard();
+      });
+      list.append(button);
+    }
+  }
+
+  function renderBotCreateAiResult() {
+    const box = $('botCreateAiResult');
+    if (!box) return;
+    box.textContent = '';
+    const ai = createBotUi.ai;
+    const draft = ai?.draft;
+    if (!draft || createBotUi.aiBusy) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const head = el('div', 'cx-bot-ai-head');
+    head.append(el('span', 'cx-bot-ai-title', '✦ AI 已生成配置'), el('span', 'cx-bot-ai-sub', '基于你的描述 · 可修改'));
+    box.append(head);
+    const addRow = (label, value, extraClass = '') => {
+      const row = el('div', 'cx-bot-ai-kv');
+      row.append(el('span', 'cx-bot-ai-kv-label', label), el('span', `cx-bot-ai-kv-value${extraClass ? ` ${extraClass}` : ''}`, value));
+      box.append(row);
+    };
+    addRow('名称', String(draft.name || '新 Bot'));
+    const soulLines = String(draft.soul || '').split('\n').filter((line) => line.trim()).slice(0, 3).join('\n');
+    if (soulLines) addRow('SOUL', `${soulLines}\n…`, 'is-pre');
+    const codeWorkValue = draft.codeWork && typeof draft.codeWork === 'object' ? draft.codeWork.value : draft.codeWork;
+    const questionsValue = draft.questions && typeof draft.questions === 'object' ? draft.questions.value : draft.questions;
+    addRow('工作方式', `代码工作：${codeWorkValue === 'workers' ? '派子代理' : '自己写'}；提问：${questionsValue === 'chat' ? '仅 Chat' : '同时进待办'}`);
+    if (draft.modelId) addRow('模型', String(draft.modelId));
+    const channels = Array.isArray(draft.channels) ? draft.channels.filter(Boolean) : [];
+    if (channels.length) addRow('建议渠道', channels.join('、'));
+    const auto = draft.auto && typeof draft.auto === 'object' ? draft.auto : null;
+    if (auto?.name) addRow('建议自动化', `${auto.name} · ${auto.kind === 'event' ? '事件' : (auto.kind === 'once' ? '一次性' : '定时')}`);
+    const actions = el('div', 'cx-bot-ai-result-actions');
+    const adopt = document.createElement('button');
+    adopt.type = 'button';
+    adopt.className = 'cx-btn cx-btn-primary cx-bot-set-sm';
+    adopt.textContent = '采用并继续';
+    adopt.addEventListener('click', () => {
+      if (createBotUi.ai?.draft) applyBotDraft(createBotUi.ai.draft);
+      createBotUi.step = 2;
+      showBotCreateError('');
+      renderCreateBotWizard();
+    });
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'cx-btn cx-bot-set-sm';
+    retry.textContent = '重新生成';
+    retry.addEventListener('click', () => { void aiGenerateBotConfig(); });
+    actions.append(adopt, retry);
+    box.append(actions);
+  }
+
+  function renderBotCreateSoulPreview() {
+    const box = $('botCreateSoulPreview');
+    if (!box) return;
+    box.textContent = '';
+    const preview = createBotUi.soulAi;
+    if (!preview || typeof preview.soul !== 'string' || !preview.soul.trim()) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const head = el('div', 'cx-bot-ai-head');
+    head.append(el('span', 'cx-bot-ai-title', '✦ AI 重写预览'), el('span', 'cx-bot-ai-sub', '确认后才会应用到编辑框'));
+    const text = el('div', 'cx-bot-ai-preview-text', preview.soul);
+    const actions = el('div', 'cx-bot-ai-result-actions');
+    const apply = document.createElement('button');
+    apply.type = 'button';
+    apply.className = 'cx-btn cx-btn-primary cx-bot-set-sm';
+    apply.textContent = '应用到 SOUL';
+    apply.addEventListener('click', () => {
+      const input = $('botSoulInput');
+      if (input) input.value = String(createBotUi.soulAi?.soul || '').slice(0, BOT_SOUL_MAX);
+      createBotUi.soulAi = null;
+      updateBotSoulCount();
+      renderBotCreateSoulPreview();
+      showCenterTip('已应用 AI 重写的 SOUL（可继续修改）', 'info');
+    });
+    const discard = document.createElement('button');
+    discard.type = 'button';
+    discard.className = 'cx-btn cx-bot-set-sm';
+    discard.textContent = '放弃';
+    discard.addEventListener('click', () => {
+      createBotUi.soulAi = null;
+      renderBotCreateSoulPreview();
+    });
+    actions.append(apply, discard);
+    box.append(head, text, actions);
+  }
+
+  function renderBotCreateAiHints() {
+    const draft = createBotUi.ai?.draft || null;
+    const codeHint = $('botCreateCodeWorkHint');
+    const questionsHint = $('botCreateQuestionsHint');
+    const codeWork = draft?.codeWork && typeof draft.codeWork === 'object' ? draft.codeWork : null;
+    const questions = draft?.questions && typeof draft.questions === 'object' ? draft.questions : null;
+    if (codeHint) {
+      const why = String(codeWork?.why || '').trim();
+      codeHint.hidden = !why;
+      codeHint.textContent = why ? `✦ AI 建议：${draft.codeWork?.value === 'workers' ? '派子代理' : '自己写'} · ${why}` : '';
+    }
+    if (questionsHint) {
+      const why = String(questions?.why || '').trim();
+      questionsHint.hidden = !why;
+      questionsHint.textContent = why ? `✦ AI 建议：${draft.questions?.value === 'chat' ? '仅 Chat' : '同时进待办'} · ${why}` : '';
+    }
+  }
+
+  function renderBotCreateDone() {
+    const created = createBotUi.createdBot;
+    const title = $('botCreateDoneTitle');
+    if (title) title.textContent = created ? `${created.name || '新 Bot'} 已创建` : '正在创建 Bot…';
+    const icon = $('botCreateDoneIcon');
+    if (icon && !icon.firstChild) icon.append(svgIcon('checkCircle'));
+    const summary = $('botCreateDoneSummary');
+    if (summary) {
+      summary.textContent = '';
+      if (created) {
+        const addRow = (label, value) => {
+          const row = el('div', 'cx-bot-set-row');
+          row.append(el('span', 'cx-bot-set-row-label', label), el('span', 'cx-bot-set-row-val', value));
+          summary.append(row);
+        };
+        addRow('模型', String(created.modelId || '默认'));
+        addRow('工作方式', `代码工作：${created.codeWork === 'workers' ? '派子代理' : '自己写'} · 提问：${created.questions === 'chat' ? '仅 Chat' : '同时进待办'}`);
+        if (created.workspace) addRow('工作区', String(created.workspace));
+      }
+    }
+    const draft = createBotUi.ai?.draft || null;
+    const auto = draft?.auto && typeof draft.auto === 'object' ? draft.auto : null;
+    const channels = Array.isArray(draft?.channels) ? draft.channels.filter(Boolean) : [];
+    const aiNext = $('botCreateAiNext');
+    const autoRow = $('botCreateAutoRow');
+    const connectRow = $('botCreateConnectRow');
+    if (autoRow) {
+      autoRow.hidden = !auto?.name;
+      const text = $('botCreateAutoText');
+      if (text) {
+        const kindText = auto?.kind === 'event' ? '事件' : (auto?.kind === 'once' ? '一次性' : '定时');
+        text.textContent = `添加自动化：${auto?.name || ''}（${kindText}）`;
+      }
+    }
+    if (connectRow) {
+      connectRow.hidden = !channels.length;
+      const text = $('botCreateConnectText');
+      if (text) text.textContent = `连接渠道：${channels.join('、')}`;
+    }
+    if (aiNext) aiNext.hidden = autoRow?.hidden !== false && connectRow?.hidden !== false;
+    const firstHint = $('botCreateFirstMsgHint');
+    const firstMessage = String(draft?.firstMessage || '').trim();
+    if (firstHint) {
+      firstHint.hidden = !firstMessage;
+      firstHint.textContent = firstMessage ? `✦ AI 示例消息：「${firstMessage}」——点下面按钮会填入输入框，可改后发送。` : '';
+    }
+    const submit = $('createBotSubmit');
+    if (submit) submit.textContent = `给 ${created?.name || 'Bot'} 发第一条消息`;
+  }
+
+  function renderCreateBotWizard() {
+    const modal = $('createBotModal');
+    if (!modal || modal.hidden) return;
+    const step = Math.max(1, Math.min(4, Number(createBotUi.step) || 1));
+    createBotUi.step = step;
+    for (let index = 1; index <= 4; index += 1) {
+      const panel = $(`createBotStep${index}`);
+      if (panel) panel.hidden = index !== step;
+    }
+    const subtitle = $('createBotSubtitle');
+    if (subtitle) subtitle.textContent = createBotStepSubtitle(step);
+    const counter = $('createBotStepCounter');
+    if (counter) counter.textContent = `${step} / 4`;
+    const progress = $('createBotProgress');
+    if (progress) {
+      progress.textContent = '';
+      for (let index = 1; index <= 4; index += 1) {
+        const dot = document.createElement('i');
+        dot.className = `cx-bot-progress-dot${index <= step ? ' is-on' : ''}${index === step ? ' is-current' : ''}`;
+        progress.append(dot);
+      }
+    }
+    const prev = $('createBotPrev');
+    if (prev) prev.hidden = step <= 1;
+    const next = $('createBotNext');
+    if (next) {
+      next.hidden = step >= 4;
+      next.textContent = step === 3 ? '创建并继续' : (step === 1 && createBotUi.ai?.draft ? '采用 AI 配置并继续' : '下一步');
+      next.disabled = createBotUi.saving;
+    }
+    if (step === 1) {
+      renderBotCreateBriefExamples();
+      renderBotCreateTemplates();
+      renderBotCreateAiResult();
+    } else if (step === 2) {
+      renderBotTonePicks();
+      updateBotSoulCount();
+      renderBotCreateSoulPreview();
+    } else if (step === 3) {
+      renderBotCreateAiHints();
+    } else if (step === 4) {
+      renderBotCreateDone();
+    }
+    const scroll = modal.querySelector('.cx-bot-wizard-scroll');
+    try { scroll?.scrollTo?.(0, 0); } catch { /* ignore */ }
+  }
+
   function openCreateBotModal() {
     if (state.botMode?.enabled !== true) return;
     const modal = $('createBotModal');
     if (!modal) return;
     if (botHubOpen()) closeBotHub();
-    createBotUi.aiBusy = false;
-    createBotUi.saving = false;
-    createBotUi.tone = 'a';
-    createBotUi.modelsSeq += 1;
+    freshCreateBotUi();
     const brief = $('botBriefInput');
     if (brief) brief.value = '';
     const name = $('botNameInput');
@@ -16211,10 +16707,9 @@
     showBotCreateError('');
     setBotCreateBusy(false);
     setBotAiBusy(false);
-    renderBotTonePicks();
-    updateBotSoulCount();
     modal.hidden = false;
     trackOverlayOpen('createBotModal', closeCreateBotModal);
+    renderCreateBotWizard();
     void loadBotCreateModels(workspace);
     setTimeout(() => { try { $('botBriefInput')?.focus(); } catch { /* ignore */ } }, 30);
   }
@@ -16225,6 +16720,10 @@
     if (!modal || modal.hidden) return;
     createBotUi.modelsSeq += 1;
     modal.hidden = true;
+    createBotUi.createdBot = null;
+    createBotUi.ai = null;
+    createBotUi.soulAi = null;
+    createBotUi.saving = false;
     trackOverlayClosed('createBotModal');
   }
 
@@ -16244,6 +16743,7 @@
     const wsInput = $('botWorkspaceInput');
     const draftWorkspace = typeof draft.workspace === 'string' ? draft.workspace.trim() : '';
     if (wsInput && draftWorkspace) wsInput.value = draftWorkspace;
+    createBotUi.template = '';
     renderBotTonePicks();
     updateBotSoulCount();
     const modelId = typeof draft.modelId === 'string' ? draft.modelId.trim() : '';
@@ -16259,12 +16759,20 @@
       try { briefInput?.focus(); } catch { /* ignore */ }
       return;
     }
+    if (brief.length > 2000) {
+      showBotCreateError('描述不能超过 2000 字符');
+      return;
+    }
+    createBotUi.brief = brief;
     showBotCreateError('');
     setBotAiBusy(true);
+    renderBotCreateAiResult();
     try {
       const data = await apiJson('api/execution/bots/ai/generate', {method: 'POST', body: {brief}});
       const draft = data?.draft;
       if (!draft || typeof draft !== 'object') throw new Error('AI 返回的配置为空，请重试或手动填写');
+      createBotUi.ai = {brief, draft};
+      createBotUi.soulAi = null;
       applyBotDraft(draft);
       showCenterTip('AI 已生成配置，可继续修改后创建', 'info');
     } catch (error) {
@@ -16272,50 +16780,239 @@
       showBotCreateError(`AI 生成失败：${message}（可手动填写）`);
     } finally {
       setBotAiBusy(false);
+      renderBotCreateAiResult();
+      renderCreateBotWizard();
     }
+  }
+
+  async function aiRewriteCreateBotSoul() {
+    if (createBotUi.soulAiBusy || createBotUi.saving) return;
+    const soul = String($('botSoulInput')?.value || '').trim();
+    if (!soul) {
+      showBotCreateError('请先填写 SOUL，再让 AI 重写');
+      return;
+    }
+    if (soul.length > BOT_SOUL_MAX) {
+      showBotCreateError(`SOUL 不能超过 ${BOT_SOUL_MAX} 字符`);
+      return;
+    }
+    createBotUi.soulAiBusy = true;
+    const button = $('botCreateSoulAi');
+    if (button) { button.disabled = true; button.textContent = 'AI 正在重写…'; }
+    showBotCreateError('');
+    try {
+      const data = await apiJson('api/execution/bots/ai/rewrite-soul', {
+        method: 'POST',
+        body: {soul: soul.slice(0, BOT_SOUL_MAX), brief: String(createBotUi.brief || $('botBriefInput')?.value || '').trim()}
+      });
+      const next = String(data?.soul || '').trim();
+      if (!next) throw new Error('AI 返回的 SOUL 为空');
+      createBotUi.soulAi = {soul: next};
+      renderBotCreateSoulPreview();
+    } catch (error) {
+      showBotCreateError(`AI 重写失败：${String(error?.payload?.error || error?.message || error)}（可继续手动编辑）`);
+    } finally {
+      createBotUi.soulAiBusy = false;
+      if (button) { button.disabled = false; button.textContent = '✦ AI 重写'; }
+    }
+  }
+
+  function validateCreateBotStep(step) {
+    const form = createBotFormValues();
+    if (step === 2) {
+      if (!form.name) return '请输入 Bot 名称';
+      if (form.name.length > BOT_NAME_MAX) return `名称不能超过 ${BOT_NAME_MAX} 字符`;
+      if (form.soul.length > BOT_SOUL_MAX) return `SOUL 不能超过 ${BOT_SOUL_MAX} 字符`;
+    }
+    if (step === 3) {
+      if (!form.workspace) return '请填写工作区绝对路径';
+      if (!/^([\\/]|[A-Za-z]:[\\/])/.test(form.workspace)) return '工作区必须是绝对路径';
+    }
+    return '';
+  }
+
+  async function ensureCreateBotCreated() {
+    const form = createBotFormValues();
+    const existing = createBotUi.createdBot;
+    createBotUi.saving = true;
+    setBotCreateBusy(true);
+    showBotCreateError('');
+    try {
+      if (!existing) {
+        const body = {
+          name: form.name,
+          soul: form.soul,
+          workspace: form.workspace,
+          tone: form.tone,
+          codeWork: form.codeWork,
+          questions: form.questions
+        };
+        if (form.modelId) body.modelId = form.modelId;
+        if (form.glyph) body.glyph = form.glyph;
+        if (form.channels.length) body.channels = form.channels;
+        const data = await apiJson('api/execution/bots', {method: 'POST', body});
+        const bot = data?.bot;
+        if (!bot || !bot.id) throw new Error('创建 Bot 失败：未返回 Bot');
+        createBotUi.createdBot = {...bot, _savedSoul: form.soul};
+        await loadBots();
+        return true;
+      }
+      const patch = {};
+      if (form.name !== String(existing.name || '')) patch.name = form.name;
+      if (form.tone !== String(existing.tone || 'a')) patch.tone = form.tone;
+      if (form.codeWork !== String(existing.codeWork || 'self')) patch.codeWork = form.codeWork;
+      if (form.questions !== String(existing.questions || 'needs-you')) patch.questions = form.questions;
+      if (form.workspace !== String(existing.workspace || '')) patch.workspace = form.workspace;
+      if (form.modelId && form.modelId !== String(existing.modelId || '')) patch.modelId = form.modelId;
+      if (form.soul !== String(existing._savedSoul ?? '')) patch.soul = form.soul;
+      if (!Object.keys(patch).length) return true;
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(existing.id)}`, {method: 'PATCH', body: patch});
+      const bot = data?.bot || null;
+      createBotUi.createdBot = {...existing, ...(bot || {}), ...patch, _savedSoul: form.soul};
+      await loadBots();
+      return true;
+    } catch (error) {
+      showBotCreateError(String(error?.payload?.error || error?.message || error));
+      return false;
+    } finally {
+      createBotUi.saving = false;
+      setBotCreateBusy(false);
+    }
+  }
+
+  function createBotNextStep() {
+    if (createBotUi.saving) return;
+    const step = Number(createBotUi.step) || 1;
+    showBotCreateError('');
+    const error = validateCreateBotStep(step);
+    if (error) {
+      showBotCreateError(error);
+      return;
+    }
+    if (step === 1) {
+      createBotUi.step = 2;
+      renderCreateBotWizard();
+      setTimeout(() => { try { $('botNameInput')?.focus(); } catch { /* ignore */ } }, 30);
+      return;
+    }
+    if (step === 2) {
+      createBotUi.step = 3;
+      renderCreateBotWizard();
+      return;
+    }
+    if (step === 3) {
+      void ensureCreateBotCreated().then((ok) => {
+        if (!ok) return;
+        createBotUi.step = 4;
+        renderCreateBotWizard();
+      });
+    }
+  }
+
+  function createBotPrevStep() {
+    if (createBotUi.saving) return;
+    const step = Number(createBotUi.step) || 1;
+    if (step <= 1) return;
+    createBotUi.step = step - 1;
+    showBotCreateError('');
+    renderCreateBotWizard();
   }
 
   async function submitCreateBot() {
     if (createBotUi.saving) return;
-    const name = String($('botNameInput')?.value || '').trim();
-    const soul = String($('botSoulInput')?.value || '');
-    const workspace = String($('botWorkspaceInput')?.value || '').trim();
-    const tone = BOT_TONES.includes(createBotUi.tone) ? createBotUi.tone : 'a';
-    const codeWorkValue = String($('botCodeWorkSelect')?.value || 'self');
-    const questionsValue = String($('botQuestionsSelect')?.value || 'needs-you');
-    const modelId = String($('botModelSelect')?.value || '').trim();
-    if (!name) return showBotCreateError('请输入 Bot 名称');
-    if (name.length > BOT_NAME_MAX) return showBotCreateError(`名称不能超过 ${BOT_NAME_MAX} 字符`);
-    if (!workspace) return showBotCreateError('请填写工作区绝对路径');
-    if (!/^([\\/]|[A-Za-z]:[\\/])/.test(workspace)) return showBotCreateError('工作区必须是绝对路径');
-    if (soul.length > BOT_SOUL_MAX) return showBotCreateError(`SOUL 不能超过 ${BOT_SOUL_MAX} 字符`);
-    const body = {
-      name,
-      soul,
-      workspace,
-      tone,
-      codeWork: codeWorkValue === 'workers' ? 'workers' : 'self',
-      questions: questionsValue === 'chat' ? 'chat' : 'needs-you'
-    };
-    if (modelId) body.modelId = modelId;
+    if (Number(createBotUi.step) !== 4) {
+      if (Number(createBotUi.step) === 3) createBotNextStep();
+      return;
+    }
+    if (!createBotUi.createdBot) {
+      showBotCreateError('Bot 尚未创建，请返回上一步重试');
+      return;
+    }
+    await finishCreateBotAction('chat');
+  }
+
+  async function finishCreateBotAction(next) {
+    const created = createBotUi.createdBot;
+    if (!created) return;
+    const draft = createBotUi.ai?.draft || null;
+    const firstMessage = String(draft?.firstMessage || '').trim();
+    const name = String(created.name || 'Bot');
+    if (next === 'chat') {
+      closeCreateBotModal({force: true});
+      showCenterTip(`已创建 Bot「${name}」${firstMessage ? ' · 已填入示例消息' : ''}`, 'info');
+      const opened = await openBotChat(created);
+      if (firstMessage && opened) {
+        const input = $('composerInput');
+        if (input && !input.value.trim()) {
+          input.value = firstMessage;
+          try { input.dispatchEvent(new Event('input', {bubbles: true})); } catch { /* ignore */ }
+          syncComposerHeight();
+        }
+      }
+      return;
+    }
+    if (next === 'bots') {
+      closeCreateBotModal({force: true});
+      showCenterTip(`已创建 Bot「${name}」`, 'info');
+      openBotHub();
+      return;
+    }
+  }
+
+  async function createBotSuggestedAutomation() {
+    const created = createBotUi.createdBot;
+    const auto = createBotUi.ai?.draft?.auto && typeof createBotUi.ai.draft.auto === 'object' ? createBotUi.ai.draft.auto : null;
+    if (!created?.id || !auto || createBotUi.autoBusy) return;
+    const trigger = auto.trigger && typeof auto.trigger === 'object' ? {...auto.trigger} : {};
+    const kind = ['schedule', 'once', 'event'].includes(String(trigger.kind || auto.kind || ''))
+      ? String(trigger.kind || auto.kind)
+      : 'schedule';
+    trigger.kind = kind;
+    const name = String(auto.name || '自动化').trim().slice(0, 60) || '自动化';
+    const prompt = String(auto.prompt || '').trim().slice(0, 2000);
+    if (!prompt) {
+      showBotCreateError('AI 建议的自动化缺少提示词，可到自动化页手动创建');
+      return;
+    }
+    createBotUi.autoBusy = true;
+    const button = $('botCreateAutoBtn');
+    if (button) { button.disabled = true; button.textContent = '创建中…'; }
     showBotCreateError('');
-    setBotCreateBusy(true);
     try {
-      const data = await apiJson('api/execution/bots', {method: 'POST', body});
-      const bot = data?.bot || null;
-      createBotUi.saving = false;
+      const body = {
+        name,
+        kind,
+        trigger,
+        prompt,
+        runIn: auto.runIn === 'new' ? 'new' : 'home',
+        allowWrite: false
+      };
+      await apiJson(`api/execution/bots/${encodeURIComponent(created.id)}/automations`, {method: 'POST', body});
+      createBotUi.autoBusy = false;
       closeCreateBotModal({force: true});
       await loadBots();
-      if (bot?.id) {
-        showCenterTip(`已创建 Bot「${bot.name || name}」`, 'info');
-        void openBotChat(bot);
-      } else {
-        showCenterTip('Bot 已创建', 'info');
-      }
+      showCenterTip(`已创建 Bot「${String(created.name || 'Bot')}」与自动化「${name}」`, 'info');
+      void openAutomationsPage();
     } catch (error) {
-      createBotUi.saving = false;
-      setBotCreateBusy(false);
+      createBotUi.autoBusy = false;
+      if (button) { button.disabled = false; button.textContent = '创建'; }
       showBotCreateError(String(error?.payload?.error || error?.message || error));
+    }
+  }
+
+  async function finishCreateBotConnect() {
+    if (!createBotUi.createdBot || createBotUi.connectBusy) return;
+    const name = String(createBotUi.createdBot.name || 'Bot');
+    createBotUi.connectBusy = true;
+    closeCreateBotModal({force: true});
+    createBotUi.connectBusy = false;
+    showCenterTip(`已创建 Bot「${name}」`, 'info');
+    await openConnectorsPage();
+    if (connectorsUi.unavailable) return;
+    if (connectorsUi.github.connected) {
+      showCenterTip('GitHub 已连接，可继续连接其它渠道', 'info');
+    } else {
+      openConnectorConnectModal();
     }
   }
 
@@ -16515,7 +17212,7 @@
     return false;
   }
 
-  async function openBotSession(botOrId, rawSessionId, {title = 'Home Chat', created = false} = {}) {
+  async function openBotSession(botOrId, rawSessionId, {title = 'Home Chat', created = false, known = false} = {}) {
     const sessionId = String(rawSessionId || '').trim();
     if (!sessionId) {
       showCenterTip('打开 Bot 失败：未返回会话', 'error');
@@ -16531,6 +17228,17 @@
       } catch { /* 使用占位信息进入待发首条消息视图 */ }
     }
     const botInfo = bot || {id: botId, name: 'Bot', glyph: '', tone: 'a', workspace: '', modelId: ''};
+    // 已知 chat（来自 GET /bots/:id/chats 缓存，含不在 overview 项目窗口内的旧 chat）：
+    // 直接打开真实会话，不再依赖 overviewHasSession 重试，也不落入空 Home Chat 待发视图。
+    const knownChat = !created && (known || Boolean(botId && botSessionChatsFor(botId).some((chat) => String(chat?.sessionId || '') === sessionId)));
+    if (knownChat) {
+      if (state.botPendingHome?.sessionId === sessionId) {
+        state.botPendingHome = null;
+        syncComposerHeight();
+      }
+      selectConversation(sessionId, {source: 'bot'});
+      return true;
+    }
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const attempts = created ? 1 : 4;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -16567,9 +17275,12 @@
         showCenterTip('打开 Bot 失败：未返回会话', 'error');
         return false;
       }
+      const created = data?.created === true;
+      // 已存在的 Home Chat 先刷新 chats 缓存：即使它不在 overview 项目窗口内，也能按已知 chat 直接打开
+      if (!created) await loadBotSessionChats(id, {force: true});
       return await openBotSession(bot || id, sessionId, {
         title: data?.chat?.title || 'Home Chat',
-        created: data?.created === true
+        created
       });
     } finally {
       botOpenChatBusy = '';
@@ -18044,6 +18755,21 @@
       const hit = visit(session);
       if (hit) return hit;
     }
+    // 兜底：overview 每项目仅返回最近 5 个会话，旧 chat（如切换菜单里的归档/早期 Chat）不在窗口内，
+    // 按已加载的 GET /bots/:id/chats 缓存列表（sessionId → chatId/title）匹配归属 Bot。
+    const cachedBotId = String(botSessionChatsUi.botId || '').trim();
+    if (cachedBotId && Array.isArray(botSessionChatsUi.chats)) {
+      const chat = botSessionChatsUi.chats.find((item) => String(item?.sessionId || '') === id);
+      if (chat) {
+        const bot = state.bots.find((item) => item.id === cachedBotId) || null;
+        return {
+          sessionId: id,
+          botId: cachedBotId,
+          chatId: String(chat.chatId || ''),
+          botName: String(bot?.name || '')
+        };
+      }
+    }
     return null;
   }
 
@@ -18194,6 +18920,1318 @@
       return;
     }
     firePageNotice('done', id);
+  }
+
+  // =========================================================================
+  // Bot 模式 M3 剩余界面（待办聚合 / 会话内 Chat 切换 / 唤醒来源 / 渠道连接 / Hooks / 上下文来源）
+  // =========================================================================
+
+  function isBotFeatureUnavailableError(error) {
+    const status = Number(error?.status);
+    if (status !== 404 && status !== 405 && status !== 501) return false;
+    const code = String(error?.code || error?.payload?.code || '');
+    return !code || code === 'not_found' || code === 'bot_not_found' || code === 'invalid_request';
+  }
+
+  // ---------- Bot 待办（Needs you）聚合：notifications.pending + runs/events 已完成 ----------
+  function botPendingFor(botId) {
+    const id = String(botId || '');
+    let question = 0;
+    let approval = 0;
+    for (const item of botCountsUi.pending || []) {
+      if (!item || !item.botId || String(item.botId) !== id) continue;
+      if (item.kind === 'ask_question') question += 1;
+      else if (item.kind === 'exec_approval') approval += 1;
+    }
+    return {question, approval, total: question + approval};
+  }
+
+  function botPendingCounts() {
+    let question = 0;
+    let approval = 0;
+    for (const item of botCountsUi.pending || []) {
+      if (!item || !item.botId) continue;
+      if (item.kind === 'ask_question') question += 1;
+      else if (item.kind === 'exec_approval') approval += 1;
+    }
+    return {question, approval, total: question + approval};
+  }
+
+  function resetBotCounts() {
+    botCountsUi.seq += 1;
+    botCountsUi.pending = [];
+    botCountsUi.loaded = false;
+    botCountsUi.loading = false;
+    botCountsUi.fetchedAt = 0;
+    botCountsUi.unavailable = false;
+    botNeedsUi.seq += 1;
+    botNeedsUi.pending = [];
+    botNeedsUi.events = [];
+    botNeedsUi.runs = [];
+    botNeedsUi.done = [];
+    botNeedsUi.loaded = false;
+    botNeedsUi.loading = false;
+    botNeedsUi.queued = false;
+    botNeedsUi.error = '';
+    botNeedsUi.unavailable = false;
+  }
+
+  function applyBotNeedsSurface() {
+    state.homeQuickKey = '';
+    state.sidebarBotsKey = '';
+    renderSidebarBots();
+    if (state.pane === 'home' && state.data) renderHomeSections(state.data);
+    if (botNeedsPageOpen()) renderBotNeedsPage();
+  }
+
+  function maybeLoadBotCounts() {
+    if (state.botMode?.enabled !== true || state.botsAvailable === false) return;
+    if (botCountsUi.loading) return;
+    if (botCountsUi.loaded && Date.now() - botCountsUi.fetchedAt < BOT_REFRESH_MIN_MS) return;
+    void loadBotCounts();
+  }
+
+  async function loadBotCounts({force = false} = {}) {
+    if (state.botMode?.enabled !== true || state.botsAvailable === false) return;
+    if (botCountsUi.loading) return;
+    if (!force && botCountsUi.loaded && Date.now() - botCountsUi.fetchedAt < BOT_REFRESH_MIN_MS) return;
+    const seq = ++botCountsUi.seq;
+    botCountsUi.loading = true;
+    try {
+      const data = await apiJson('api/execution/notifications');
+      if (seq !== botCountsUi.seq || state.botMode?.enabled !== true) return;
+      const pending = Array.isArray(data?.pending) ? data.pending : [];
+      botCountsUi.pending = pending.filter((item) => item && item.botId && (item.kind === 'ask_question' || item.kind === 'exec_approval'));
+      botCountsUi.loaded = true;
+      botCountsUi.fetchedAt = Date.now();
+      botCountsUi.unavailable = false;
+    } catch {
+      if (seq !== botCountsUi.seq) return;
+      botCountsUi.loaded = true;
+      botCountsUi.fetchedAt = Date.now();
+    } finally {
+      if (seq === botCountsUi.seq) botCountsUi.loading = false;
+    }
+    if (seq !== botCountsUi.seq) return;
+    applyBotNeedsSurface();
+  }
+
+  function botNeedsPageOpen() {
+    const page = $('botNeedsPage');
+    return Boolean(page && !page.hidden);
+  }
+
+  function botNeedDoneStatusLabel(status) {
+    const value = String(status || '').trim().toLowerCase();
+    if (value === 'completed' || value === 'done' || value === 'bot_done') return {label: '已完成', bad: false};
+    if (value === 'failed' || value === 'error' || value === 'bot_failed') return {label: '失败', bad: true};
+    if (value === 'timeout') return {label: '超时', bad: true};
+    if (value === 'cancelled' || value === 'canceled') return {label: '已取消', bad: true};
+    if (value === 'interrupted') return {label: '已中断', bad: true};
+    return {label: value || '已完成', bad: false};
+  }
+
+  function botNeedsCollectDone(events, runs) {
+    const map = new Map();
+    const terminal = new Set(['completed', 'failed', 'error', 'timeout', 'cancelled', 'canceled', 'interrupted']);
+    for (const run of Array.isArray(runs) ? runs : []) {
+      if (!run || !run.runId) continue;
+      const status = String(run.status || '').trim().toLowerCase();
+      if (!terminal.has(status)) continue;
+      const key = String(run.runId);
+      map.set(key, {
+        id: `run:${key}`,
+        runId: key,
+        kind: 'done',
+        source: 'run',
+        status,
+        botId: String(run.botId || ''),
+        botName: botNameForBotId(run.botId, run.botName),
+        automationName: String(run.automationName || ''),
+        conversationId: String(run.sessionId || ''),
+        title: String(run.automationName || '自动化运行'),
+        detail: String(run.summary || run.error || (run.reason ? automationSkipReasonLabel(run.reason) : '') || '').replace(/\s+/g, ' ').trim(),
+        at: Number(run.finishedAt) || 0
+      });
+    }
+    for (const event of Array.isArray(events) ? events : []) {
+      if (!event || !event.botId) continue;
+      const type = String(event.type || '');
+      if (!['bot_done', 'bot_failed', 'done', 'failed'].includes(type)) continue;
+      const runId = String(event.runId || '').trim()
+        || (String(event.id || '').startsWith('botrun:') ? String(event.id).slice(7) : '');
+      const key = runId || String(event.id || `ev:${event.at || 0}`);
+      const existing = map.get(key);
+      const status = type === 'bot_failed' || type === 'failed' ? 'failed' : 'completed';
+      map.set(key, {
+        id: String(event.id || `run:${key}`),
+        runId,
+        kind: 'done',
+        source: 'event',
+        status,
+        botId: String(event.botId || ''),
+        botName: botNameForBotId(event.botId, event.botName),
+        automationName: String(event.automationName || ''),
+        conversationId: String(event.conversationId || (existing?.conversationId || '')),
+        title: String(event.title || existing?.title || '自动化运行'),
+        detail: String(event.failure || existing?.detail || '').replace(/\s+/g, ' ').trim(),
+        at: Number(event.at) || existing?.at || 0
+      });
+    }
+    return [...map.values()].sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0)).slice(0, 30);
+  }
+
+  async function loadBotNeedsData() {
+    if (state.botMode?.enabled !== true || state.botsAvailable === false) return;
+    if (botNeedsUi.loading) { botNeedsUi.queued = true; return; }
+    const seq = ++botNeedsUi.seq;
+    botNeedsUi.loading = true;
+    botNeedsUi.error = '';
+    renderBotNeedsPage();
+    const since = Date.now() - BOT_NEEDS_EVENTS_WINDOW_MS;
+    const [notifRes, runsRes] = await Promise.all([
+      apiJson(`api/execution/notifications?since=${encodeURIComponent(since)}`).then((data) => ({data}), (error) => ({error})),
+      apiJson(`api/execution/bots/runs?limit=${BOT_NEEDS_DONE_LIMIT}`).then((data) => ({data}), (error) => ({error}))
+    ]);
+    if (seq !== botNeedsUi.seq) return;
+    if (state.botMode?.enabled !== true) { botNeedsUi.loading = false; return; }
+    try {
+      if (runsRes.error && isBotFeatureUnavailableError(runsRes.error)) {
+        botNeedsUi.unavailable = true;
+        botNeedsUi.loading = false;
+        botNeedsUi.loaded = true;
+        renderBotNeedsPage();
+        return;
+      }
+      if (notifRes.error) throw notifRes.error;
+      if (runsRes.error) throw runsRes.error;
+      const notif = notifRes.data || {};
+      const pending = (Array.isArray(notif.pending) ? notif.pending : []).filter((item) => item && item.botId && (item.kind === 'ask_question' || item.kind === 'exec_approval'));
+      const events = (Array.isArray(notif.events) ? notif.events : []).filter((item) => item && item.botId);
+      const runs = Array.isArray(runsRes.data?.runs) ? runsRes.data.runs.filter((run) => run && run.runId) : [];
+      botNeedsUi.pending = pending;
+      botNeedsUi.events = events;
+      botNeedsUi.runs = runs;
+      botNeedsUi.done = botNeedsCollectDone(events, runs);
+      botNeedsUi.unavailable = false;
+      botNeedsUi.loaded = true;
+      botNeedsUi.error = '';
+      botCountsUi.pending = pending;
+      botCountsUi.loaded = true;
+      botCountsUi.fetchedAt = Date.now();
+    } catch (error) {
+      botNeedsUi.error = String(error?.payload?.error || error?.message || error);
+    } finally {
+      botNeedsUi.loading = false;
+    }
+    if (seq !== botNeedsUi.seq) return;
+    applyBotNeedsSurface();
+    if (botNeedsUi.queued) {
+      botNeedsUi.queued = false;
+      if (botNeedsPageOpen()) void loadBotNeedsData();
+    }
+  }
+
+  function botNeedsAllDoneCount() {
+    return Array.isArray(botNeedsUi.done) ? botNeedsUi.done.length : 0;
+  }
+
+  function scheduleBotNeedsPolling() {
+    clearTimeout(botNeedsUi.timer);
+    botNeedsUi.timer = 0;
+    if (!botNeedsPageOpen()) return;
+    botNeedsUi.timer = setTimeout(() => {
+      botNeedsUi.timer = 0;
+      if (!botNeedsPageOpen()) return;
+      if (document.hidden) { scheduleBotNeedsPolling(); return; }
+      void loadBotNeedsData();
+    }, BOT_NEEDS_POLL_MS);
+  }
+
+  async function openBotNeedsPage() {
+    if (state.botMode?.enabled !== true || state.botsAvailable === false) return;
+    const page = $('botNeedsPage');
+    if (!page) return;
+    closeSelectPicker();
+    if (sidebarDrawerOpen()) closeSidebarDrawer();
+    if (botHubOpen()) closeBotHub();
+    if (botNeedsPageOpen()) { await loadBotNeedsData(); return; }
+    botNeedsUi.open = true;
+    botNeedsUi.error = '';
+    page.hidden = false;
+    void page.offsetWidth;
+    trackOverlayOpen('botNeedsPage', closeBotNeedsPage);
+    renderBotNeedsPage();
+    await loadBotNeedsData();
+    scheduleBotNeedsPolling();
+  }
+
+  function closeBotNeedsPage() {
+    clearTimeout(botNeedsUi.timer);
+    botNeedsUi.timer = 0;
+    const page = $('botNeedsPage');
+    if (!page || page.hidden) return;
+    botNeedsUi.open = false;
+    botNeedsUi.seq += 1;
+    botNeedsUi.loading = false;
+    page.hidden = true;
+    trackOverlayClosed('botNeedsPage');
+  }
+
+  function openBotNeedConversation(conversationId) {
+    const id = String(conversationId || '').trim();
+    if (!id) return;
+    if (botNeedsPageOpen()) closeBotNeedsPage();
+    navigateTo(id);
+  }
+
+  function botNeedContextText(item) {
+    const botName = botNameForBotId(item?.botId, item?.botName) || 'Bot';
+    const title = String(item?.conversationTitle || item?.title || '').trim();
+    return title ? `${botName} · ${title}` : botName;
+  }
+
+  async function decideBotNeedApproval(item, approved, card) {
+    if (!item?.interactionId || botNeedsUi.busy) return;
+    const conversation = String(item.conversationId || '').trim();
+    if (!conversation) return;
+    botNeedsUi.busy = true;
+    for (const button of card?.querySelectorAll('button') || []) button.disabled = true;
+    try {
+      await apiJson('api/execution/interactions/respond', {
+        method: 'POST',
+        body: {
+          conversation,
+          interactionId: item.interactionId,
+          kind: 'exec_approval',
+          approved: Boolean(approved),
+          ...(approved ? {} : {reason: 'User chose to skip'})
+        }
+      });
+      botCountsUi.pending = (botCountsUi.pending || []).filter((entry) => entry.interactionId !== item.interactionId);
+      botNeedsUi.pending = (botNeedsUi.pending || []).filter((entry) => entry.interactionId !== item.interactionId);
+      showCenterTip(approved ? '已允许执行' : '已拒绝执行', 'info');
+      loadPendingInteractions();
+    } catch (error) {
+      showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+    } finally {
+      botNeedsUi.busy = false;
+      await loadBotNeedsData();
+    }
+  }
+
+  function botNeedCard(item) {
+    const card = el('article', 'cx-bot-need-card');
+    const head = el('div', 'cx-bot-need-head');
+    if (item.kind === 'ask_question') {
+      card.dataset.needKind = 'question';
+      head.append(el('span', 'cx-bot-need-chip is-accent', '等待回答'));
+      head.append(el('span', 'cx-bot-need-context', botNeedContextText(item)));
+      head.append(el('span', 'cx-bot-need-time', botFormatTime(item.at) || ''));
+      card.append(head);
+      card.append(el('div', 'cx-bot-need-title', String(item.title || '等待你的回答')));
+      if (item.question) card.append(el('div', 'cx-bot-need-desc', String(item.question)));
+      if (Number(item.questionCount) > 1) card.append(el('div', 'cx-bot-need-hint', `共 ${Number(item.questionCount)} 个问题`));
+      const foot = el('div', 'cx-bot-need-foot');
+      foot.append(el('span', 'cx-bot-need-hint', '打开会话后用底部「等待回答」面板作答，提交后自动回收'));
+      const go = document.createElement('button');
+      go.type = 'button';
+      go.className = 'cx-btn cx-btn-primary cx-bot-set-sm';
+      go.textContent = '去回答';
+      go.addEventListener('click', () => openBotNeedConversation(item.conversationId));
+      foot.append(go);
+      card.append(foot);
+      return card;
+    }
+    if (item.kind === 'exec_approval') {
+      card.dataset.needKind = 'approval';
+      head.append(el('span', 'cx-bot-need-chip is-warn', '工具授权'));
+      head.append(el('span', 'cx-bot-need-context', botNeedContextText(item)));
+      head.append(el('span', 'cx-bot-need-time', botFormatTime(item.at) || ''));
+      card.append(head);
+      card.append(el('div', 'cx-bot-need-title', String(item.toolTitle || item.operation || '需要授权')));
+      if (item.reason) card.append(el('div', 'cx-bot-need-desc', String(item.reason)));
+      const command = String(item.command || item.path || item.operation || '').trim();
+      if (command) {
+        const pre = el('pre', 'cx-bot-need-cmd', command);
+        pre.title = command;
+        card.append(pre);
+      }
+      const actions = el('div', 'cx-bot-need-actions');
+      const deny = document.createElement('button');
+      deny.type = 'button';
+      deny.className = 'cx-btn cx-bot-set-sm';
+      deny.textContent = '拒绝';
+      deny.addEventListener('click', () => { void decideBotNeedApproval(item, false, card); });
+      const allow = document.createElement('button');
+      allow.type = 'button';
+      allow.className = 'cx-btn cx-btn-primary cx-bot-set-sm';
+      allow.textContent = '允许';
+      allow.addEventListener('click', () => { void decideBotNeedApproval(item, true, card); });
+      actions.append(deny, allow);
+      const view = document.createElement('button');
+      view.type = 'button';
+      view.className = 'cx-bot-need-link';
+      view.textContent = '查看会话';
+      view.addEventListener('click', () => openBotNeedConversation(item.conversationId));
+      actions.append(view);
+      card.append(actions);
+      return card;
+    }
+    card.dataset.needKind = 'done';
+    card.classList.add('is-resolved');
+    const info = botNeedDoneStatusLabel(item.status);
+    head.append(el('span', `cx-bot-need-chip${info.bad ? ' is-bad' : ' is-ok'}`, info.label));
+    head.append(el('span', 'cx-bot-need-context', botNeedContextText(item)));
+    head.append(el('span', 'cx-bot-need-time', botFormatTime(item.at) || ''));
+    card.append(head);
+    const title = [item.botName ? botNameForBotId(item.botId, item.botName) : '', item.automationName || item.title || '运行'].filter(Boolean).join(' · ');
+    card.append(el('div', 'cx-bot-need-title', title));
+    if (item.detail) card.append(el('div', 'cx-bot-need-desc', String(item.detail).slice(0, 200)));
+    const foot = el('div', 'cx-bot-need-foot');
+    const view = document.createElement('button');
+    view.type = 'button';
+    view.className = 'cx-btn cx-bot-set-sm';
+    view.textContent = '查看会话';
+    view.disabled = !item.conversationId;
+    view.addEventListener('click', () => openBotNeedConversation(item.conversationId));
+    foot.append(view);
+    card.append(foot);
+    return card;
+  }
+
+  function botNeedsFilteredItems(filter) {
+    const pending = Array.isArray(botNeedsUi.pending) ? botNeedsUi.pending : [];
+    const questions = pending.filter((item) => item.kind === 'ask_question');
+    const approvals = pending.filter((item) => item.kind === 'exec_approval');
+    const done = Array.isArray(botNeedsUi.done) ? botNeedsUi.done : [];
+    if (filter === 'question') return questions;
+    if (filter === 'approval') return approvals;
+    if (filter === 'done') return done;
+    return [...questions, ...approvals, ...done];
+  }
+
+  function renderBotNeedsPage() {
+    if (!botNeedsPageOpen()) return;
+    const page = $('botNeedsPage');
+    const pending = Array.isArray(botNeedsUi.pending) ? botNeedsUi.pending : [];
+    const questions = pending.filter((item) => item.kind === 'ask_question');
+    const approvals = pending.filter((item) => item.kind === 'exec_approval');
+    const done = Array.isArray(botNeedsUi.done) ? botNeedsUi.done : [];
+    const filters = [
+      {id: 'all', label: '全部', count: questions.length + approvals.length + done.length},
+      {id: 'question', label: '等待回答', count: questions.length},
+      {id: 'approval', label: '待授权', count: approvals.length},
+      {id: 'done', label: '已完成', count: done.length}
+    ];
+    if (!filters.some((item) => item.id === botNeedsUi.filter)) botNeedsUi.filter = 'all';
+    const seg = $('botNeedsFilters');
+    if (seg) {
+      seg.textContent = '';
+      for (const item of filters) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = `cx-bot-needs-filter${botNeedsUi.filter === item.id ? ' is-on' : ''}`;
+        button.dataset.filter = item.id;
+        button.setAttribute('aria-pressed', botNeedsUi.filter === item.id ? 'true' : 'false');
+        button.append(el('span', 'cx-bot-needs-filter-label', item.label));
+        if (item.count) button.append(el('span', 'cx-bot-needs-filter-count', String(item.count)));
+        button.addEventListener('click', () => {
+          botNeedsUi.filter = item.id;
+          renderBotNeedsPage();
+        });
+        seg.append(button);
+      }
+    }
+    const subtitle = $('botNeedsSubtitle');
+    if (subtitle) {
+      subtitle.textContent = botNeedsUi.unavailable
+        ? '当前桥接版本不支持待办聚合'
+        : `等待回答 ${questions.length} · 待授权 ${approvals.length} · 已完成 ${done.length}`;
+    }
+    const status = $('botNeedsStatus');
+    const list = $('botNeedsList');
+    let statusText = '';
+    let statusKind = 'info';
+    if (botNeedsUi.unavailable) {
+      statusText = '当前桥接版本不支持待办聚合（接口不存在），不影响现有功能。';
+    } else if (botNeedsUi.loading && !botNeedsUi.loaded) {
+      statusText = '正在读取待办…';
+    } else if (botNeedsUi.error) {
+      statusText = `读取待办失败：${botNeedsUi.error}`;
+      statusKind = 'error';
+    }
+    if (status) {
+      status.hidden = !statusText;
+      status.textContent = statusText;
+      status.dataset.kind = statusKind;
+    }
+    if (!list) return;
+    list.textContent = '';
+    if (botNeedsUi.unavailable || (botNeedsUi.loading && !botNeedsUi.loaded) || botNeedsUi.error) return;
+    const items = botNeedsFilteredItems(botNeedsUi.filter);
+    if (!items.length) {
+      const empty = el('div', 'cx-bot-needs-empty');
+      const title = botNeedsUi.filter === 'done' ? '还没有已完成的待办' : (botNeedsUi.filter === 'question' ? '没有等待你回答的问题' : (botNeedsUi.filter === 'approval' ? '没有等待你授权的操作' : '所有待办都处理完了'));
+      empty.append(el('div', 'cx-bot-needs-empty-title', title));
+      empty.append(el('div', 'cx-bot-needs-empty-desc', botNeedsUi.filter === 'done' ? '自动化运行完成后会出现在这里。' : 'Bot 等你处理的回答与授权会汇总在这里。'));
+      list.append(empty);
+      return;
+    }
+    for (const item of items) list.append(botNeedCard(item));
+    void page;
+  }
+
+  // ---------- Bot 会话头部：Chat 切换 / chatMore / 暂停恢复 ----------
+  function resetBotSessionChats() {
+    botSessionChatsUi.seq += 1;
+    botSessionChatsUi.botId = '';
+    botSessionChatsUi.chats = [];
+    botSessionChatsUi.home = '';
+    botSessionChatsUi.loading = false;
+    botSessionChatsUi.fetchedAt = 0;
+  }
+
+  async function loadBotSessionChats(botId, {force = false} = {}) {
+    const id = String(botId || '').trim();
+    if (!id || state.botMode?.enabled !== true) return null;
+    const ui = botSessionChatsUi;
+    if (!force && ui.botId === id && ui.fetchedAt && Date.now() - ui.fetchedAt < BOT_WAKE_REFRESH_MS) return ui;
+    if (ui.loading && ui.botId === id) return ui;
+    const seq = ++ui.seq;
+    ui.botId = id;
+    ui.loading = true;
+    try {
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(id)}/chats`);
+      if (seq !== ui.seq) return null;
+      const chats = Array.isArray(data?.chats) ? data.chats.filter((chat) => chat && chat.sessionId) : [];
+      ui.chats = chats;
+      ui.home = String(data?.home || 'home');
+      ui.fetchedAt = Date.now();
+      ui.loading = false;
+      refreshBotSummarySurface();
+      return ui;
+    } catch (error) {
+      if (seq === ui.seq) { ui.loading = false; ui.fetchedAt = Date.now(); }
+      void error;
+      return null;
+    }
+  }
+
+  function botSessionChatsFor(botId) {
+    const id = String(botId || '').trim();
+    return botSessionChatsUi.botId === id && Array.isArray(botSessionChatsUi.chats) ? botSessionChatsUi.chats : [];
+  }
+
+  function ensureBotSessionChats(botId) {
+    const id = String(botId || '').trim();
+    if (!id) return;
+    const ui = botSessionChatsUi;
+    if (ui.botId !== id) {
+      ui.botId = id;
+      ui.chats = [];
+      ui.home = '';
+      ui.fetchedAt = 0;
+      ui.loading = false;
+    }
+    if (ui.loading) return;
+    if (ui.fetchedAt && Date.now() - ui.fetchedAt < BOT_WAKE_REFRESH_MS) return;
+    void loadBotSessionChats(id, {force: true});
+  }
+
+  function refreshBotSummarySurface() {
+    if (state.pane !== 'detail' || !state.data?.trace) return;
+    const convId = String(state.data.trace?.conversation?.id || state.conversation || '');
+    if (!convId) return;
+    const info = state.botMode?.enabled === true && state.botsAvailable !== false ? botSessionInfoFor(convId) : null;
+    if (!info && !/"bot":\{/.test(String(uiSigs.summary || ''))) return;
+    uiSigs.summary = '';
+    renderSummary(state.data.trace);
+  }
+
+  async function openBotChatSession(chat, info) {
+    const sid = String(chat?.sessionId || '').trim();
+    if (!sid) return;
+    const botId = String(info?.botId || '');
+    const bot = state.bots.find((item) => item.id === botId) || {id: botId, name: info?.botName || 'Bot', workspace: '', modelId: ''};
+    if (sid === String(state.conversation || '')) return;
+    // 切换菜单里列出的 chat 视为已知 chat（chats 缓存已命中）：直接打开真实会话
+    await openBotSession(bot, sid, {title: chat?.title || 'Chat', known: true});
+    if (botId) void loadBotSessionChats(botId, {force: true});
+  }
+
+  async function createBotNewChat(info) {
+    const botId = String(info?.botId || '').trim();
+    if (!botId) return;
+    try {
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}/chats`, {method: 'POST', body: {}});
+      const chat = data?.chat || {};
+      const sid = String(chat.sessionId || '').trim();
+      if (!sid) throw new Error('未返回新 Chat 会话');
+      await loadBotSessionChats(botId, {force: true});
+      const bot = state.bots.find((item) => item.id === botId) || {id: botId, name: info?.botName || 'Bot', workspace: '', modelId: ''};
+      // 新建的 Chat 可能尚未进 overview / bridge.db：走现有等待同步 + 空会话待发视图兜底
+      await openBotSession(bot, sid, {title: chat.title || 'Chat', created: true});
+      void loadBotSessionChats(botId, {force: true});
+    } catch (error) {
+      showCenterTip(`新建 Chat 失败：${String(error?.payload?.error || error?.message || error)}`, 'error');
+    }
+  }
+
+  function openBotChatSwitchMenu(anchor, info) {
+    const botId = String(info?.botId || '');
+    const chats = botSessionChatsFor(botId);
+    const currentId = String(state.conversation || state.data?.trace?.conversation?.id || '');
+    const items = [];
+    if (chats.length) {
+      for (const chat of chats) {
+        const sid = String(chat.sessionId || '');
+        const isCurrent = sid === currentId || (info?.chatId && String(chat.chatId || '') === String(info.chatId) && sid === currentId);
+        const label = String(chat.title || (chat.chatId === 'home' ? 'Home Chat' : 'Chat'));
+        const hint = chat.isOldHome ? '归档' : (chat.chatId === 'home' ? 'Home' : '');
+        items.push({
+          icon: chat.isOldHome ? 'history' : 'layers',
+          label,
+          hint,
+          checked: isCurrent,
+          action: () => { if (!isCurrent) void openBotChatSession(chat, info); }
+        });
+      }
+      items.push({separator: true});
+    } else {
+      items.push({heading: chats.length ? 'Chat' : '正在读取 Chat 列表…'});
+    }
+    items.push({icon: 'plus', label: '新建 Chat', action: () => { void createBotNewChat(info); }});
+    items.push({icon: 'plus', label: '新建 Home Chat…', action: () => confirmResetBotHome(botId)});
+    openSidebarMenu(items, anchor);
+  }
+
+  async function setBotPausedFromSession(botId, paused) {
+    const id = String(botId || '').trim();
+    if (!id) return;
+    try {
+      await apiJson(`api/execution/bots/${encodeURIComponent(id)}`, {method: 'PATCH', body: {paused: Boolean(paused)}});
+      await loadBots();
+      if (botHubOpen()) renderBotHubList();
+      showCenterTip(paused ? '已暂停 Bot：仅停自动唤醒，手动消息与「立即运行」仍可用' : '已恢复 Bot 自动唤醒', 'info');
+      refreshBotSummarySurface();
+    } catch (error) {
+      showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+    }
+  }
+
+  function openBotChatMoreMenu(anchor, info) {
+    const botId = String(info?.botId || '');
+    const bot = state.bots.find((item) => item.id === botId) || {id: botId, name: info?.botName || 'Bot', paused: false};
+    const paused = bot.paused === true;
+    const items = [
+      {icon: 'layers', label: '切换 Chat', action: () => openBotChatSwitchMenu(anchor, info)},
+      {icon: 'plus', label: '新建 Home Chat…', action: () => confirmResetBotHome(botId)},
+      {icon: 'refresh', label: '刷新上下文', action: () => { void refreshBotContext(botId, info?.chatId || 'home'); }},
+      {icon: 'gear', label: 'Bot 设置', action: () => openBotHub({botId})}
+    ];
+    if (!connectorsUi.unavailable) {
+      items.push({icon: 'globe', label: '渠道连接', action: () => { void openConnectorsPage(); }});
+    }
+    items.push({icon: paused ? 'star' : 'stop', label: paused ? '恢复 Bot' : '暂停 Bot', action: () => { void setBotPausedFromSession(botId, !paused); }});
+    openSidebarMenu(items, anchor);
+  }
+
+  // ---------- 唤醒来源胶囊（GET /bots/events?conversationId=&since=，按 eventId 去重） ----------
+  function resetBotWakeEvents() {
+    botWakeUi.seq += 1;
+    botWakeUi.conversationId = '';
+    botWakeUi.events = [];
+    botWakeUi.seen = new Set();
+    botWakeUi.loading = false;
+    botWakeUi.fetchedAt = 0;
+  }
+
+  function botWakeEventsFor(conversationId) {
+    const id = String(conversationId || '');
+    if (!id || botWakeUi.conversationId !== id) return [];
+    return botWakeUi.events;
+  }
+
+  function botWakeEventsSignature(conversationId) {
+    const events = botWakeEventsFor(conversationId);
+    return events.length ? events.map((event) => event.eventId).join(',') : '';
+  }
+
+  function ensureBotWakeEvents(conversationId) {
+    const id = String(conversationId || '').trim();
+    if (!id || state.botMode?.enabled !== true || state.botsAvailable === false) return;
+    if (botWakeUi.disabled) return;
+    if (!botSessionInfoFor(id)) return;
+    if (botWakeUi.conversationId !== id) {
+      botWakeUi.seq += 1;
+      botWakeUi.conversationId = id;
+      botWakeUi.events = [];
+      botWakeUi.seen = new Set();
+      botWakeUi.fetchedAt = 0;
+      botWakeUi.loading = false;
+    }
+    if (botWakeUi.loading) return;
+    if (botWakeUi.fetchedAt && Date.now() - botWakeUi.fetchedAt < BOT_WAKE_REFRESH_MS) return;
+    void loadBotWakeEvents(id);
+  }
+
+  async function loadBotWakeEvents(conversationId) {
+    const id = String(conversationId || '');
+    if (!id) return;
+    const seq = ++botWakeUi.seq;
+    botWakeUi.loading = true;
+    try {
+      const lastAt = botWakeUi.events.reduce((max, event) => Math.max(max, Number(event.at) || 0), 0);
+      const query = lastAt > 0
+        ? `api/execution/bots/events?conversationId=${encodeURIComponent(id)}&since=${encodeURIComponent(lastAt)}`
+        : `api/execution/bots/events?conversationId=${encodeURIComponent(id)}`;
+      const data = await apiJson(query);
+      if (seq !== botWakeUi.seq || botWakeUi.conversationId !== id) return;
+      const incoming = Array.isArray(data?.events) ? data.events : [];
+      let changed = false;
+      for (const event of incoming) {
+        if (!event) continue;
+        const eventId = String(event.eventId || '').trim();
+        if (!eventId || botWakeUi.seen.has(eventId)) continue;
+        botWakeUi.seen.add(eventId);
+        botWakeUi.events.push({
+          eventId,
+          at: Number(event.at) || 0,
+          label: String(event.label || ''),
+          trigger: String(event.trigger || ''),
+          botId: String(event.botId || '')
+        });
+        changed = true;
+      }
+      if (changed) botWakeUi.events.sort((a, b) => a.at - b.at || a.eventId.localeCompare(b.eventId));
+      botWakeUi.fetchedAt = Date.now();
+      botWakeUi.loading = false;
+      if (changed) applyBotWakeTimeline();
+    } catch (error) {
+      if (seq === botWakeUi.seq) {
+        botWakeUi.loading = false;
+        botWakeUi.fetchedAt = Date.now();
+      }
+      if (isBotFeatureUnavailableError(error) || isAutomationUnavailableError(error)) botWakeUi.disabled = true;
+    }
+  }
+
+  function applyBotWakeTimeline() {
+    if (state.pane !== 'detail' || !state.data?.trace) return;
+    const id = String(state.data.selected || state.conversation || '');
+    if (botWakeUi.conversationId && id && botWakeUi.conversationId !== id) return;
+    state._forceTimeline = true;
+    render(state.data);
+  }
+
+  function renderBotWakeStep(step) {
+    const wrap = el('div', 'cx-bot-wake');
+    wrap.dataset.eventId = String(step.id || '');
+    const chip = el('span', 'cx-bot-wake-chip');
+    const trigger = String(step.trigger || '');
+    chip.append(
+      svgIcon(trigger === 'event' ? 'sparkle' : (trigger === 'manual' ? 'flag' : 'clock')),
+      el('span', 'cx-bot-wake-label', String(step.label || '唤醒'))
+    );
+    const time = el('time', 'cx-bot-wake-time', clockText(Number(step.at) || 0));
+    wrap.append(chip, time);
+    return wrap;
+  }
+
+  // ---------- 上下文来源浮层：Bot 上下文组（context-sources 的 bot 块） ----------
+  function appendBotContextSourceGroup(box, bot) {
+    const group = el('div', 'cx-context-source-group cx-bot-ctx-group');
+    group.append(el('div', 'cx-context-source-title', 'Bot 上下文'));
+    const items = [];
+    const soul = bot.soul && typeof bot.soul === 'object' ? bot.soul : {};
+    if (soul.chars || soul.hash || soul.injected !== undefined) {
+      const injected = soul.injected === true ? '已注入' : '未注入（下一轮全量）';
+      items.push(`SOUL · ${Number(soul.chars) || 0} 字符 · ${injected}`);
+    }
+    const memory = bot.memory && typeof bot.memory === 'object' ? bot.memory : {};
+    if (memory.lines || memory.chars || memory.truncated !== undefined) {
+      items.push(`MEMORY · ${Number(memory.lines) || 0} 条 · ${Number(memory.chars) || 0} 字符${memory.truncated ? ' · 已截断' : ''}`);
+    }
+    const topics = Array.isArray(bot.topics) ? bot.topics : [];
+    const topicNames = topics.slice(0, 4).map((topic) => String(topic?.name || '')).filter(Boolean);
+    items.push(topics.length ? `主题 · ${topics.length} 个：${topicNames.join('、')}${topics.length > 4 ? '…' : ''}` : '主题 · 0 个');
+    if (bot.refreshedAt) items.push(`最近刷新 · ${botFormatTime(bot.refreshedAt)}`);
+    for (const text of items) {
+      const row = el('div', 'cx-context-source-item', text);
+      row.title = text;
+      group.append(row);
+    }
+    const ctx = composerContext();
+    const conversation = ctx && !ctx.draft ? String(ctx.conversationId || '') : '';
+    const info = conversation ? botSessionInfoFor(conversation) : null;
+    const refresh = document.createElement('button');
+    refresh.type = 'button';
+    refresh.className = 'cx-context-source-action';
+    refresh.textContent = '刷新 Bot 上下文';
+    refresh.title = '清空上下文指纹，下一轮重新注入 SOUL 与记忆';
+    refresh.addEventListener('click', async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const botId = info?.botId || String(bot.botId || '').trim();
+      const chatId = info?.chatId || String(bot.chatId || 'home');
+      if (!botId) {
+        showCenterTip('未识别到 Bot 会话，无法刷新上下文', 'error');
+        return;
+      }
+      refresh.disabled = true;
+      refresh.textContent = '正在刷新…';
+      const ok = await refreshBotContext(botId, chatId || 'home');
+      refresh.disabled = false;
+      refresh.textContent = '刷新 Bot 上下文';
+      if (ok) await loadContextSources();
+    });
+    group.append(refresh);
+    box.append(group);
+  }
+
+  // ---------- 渠道连接页（GET /bots/connectors；GitHub connect；其余渠道明确未连接/敬请期待） ----------
+  function connectorsPageOpen() {
+    const page = $('connectorsPage');
+    return Boolean(page && !page.hidden);
+  }
+
+  function hooksPageOpen() {
+    const page = $('hooksPage');
+    return Boolean(page && !page.hidden);
+  }
+
+  function connectorGithubState(data) {
+    const root = data && typeof data === 'object' ? data : {};
+    const groups = [];
+    if (root.github && typeof root.github === 'object') groups.push(root.github);
+    if (root.connectors && typeof root.connectors === 'object' && !Array.isArray(root.connectors)) {
+      if (root.connectors.github && typeof root.connectors.github === 'object') groups.push(root.connectors.github);
+    }
+    if (Array.isArray(root.connectors)) {
+      const hit = root.connectors.find((item) => item && (item.id === 'github' || item.source === 'github'));
+      if (hit) groups.push(hit);
+    }
+    if (root.connector && typeof root.connector === 'object') groups.push(root.connector);
+    const gh = groups.find((item) => typeof item?.connected === 'boolean') || groups[0] || {};
+    return {
+      connected: gh.connected === true,
+      account: String(gh.account || gh.login || gh.user || '').trim()
+    };
+  }
+
+  function connectorConnectModalOpen() {
+    const modal = $('connectorConnectModal');
+    return Boolean(modal && !modal.hidden);
+  }
+
+  function connectorCard(item) {
+    const card = el('article', 'cx-bot-conn-card');
+    const mark = el('span', 'cx-bot-conn-mark', item.mark);
+    mark.dataset.tone = item.tone || 'sub';
+    const main = el('div', 'cx-bot-conn-main');
+    const connected = item.id === 'github' ? connectorsUi.github.connected === true : false;
+    const nameLine = el('div', 'cx-bot-conn-name');
+    nameLine.append(
+      el('span', 'cx-bot-conn-title', item.name),
+      el('span', `cx-bot-conn-chip${connected ? ' is-ok' : ''}`, connected ? '已连接' : '未连接')
+    );
+    main.append(nameLine);
+    main.append(el('div', 'cx-bot-conn-desc', item.desc));
+    const ident = `${item.ident}${item.id === 'github' && connected && connectorsUi.github.account ? ` · ${connectorsUi.github.account}` : ''}`;
+    main.append(el('div', 'cx-bot-conn-ident', ident));
+    card.append(mark, main);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `cx-btn cx-bot-set-sm${item.id === 'github' && !connected ? ' cx-btn-primary' : ''}`;
+    if (item.id === 'github') {
+      button.textContent = connected ? '重新检测' : '连接';
+      button.disabled = connectorsUi.loading;
+      button.addEventListener('click', () => {
+        if (connectorsUi.github.connected) void loadConnectors();
+        else openConnectorConnectModal();
+      });
+    } else if (item.id === 'webhook') {
+      button.textContent = '管理 Hooks';
+      button.title = 'Webhook 事件源在 Hooks 管理中配置密钥与启停';
+      button.addEventListener('click', () => { void openHooksPage(); });
+    } else {
+      button.textContent = '敬请期待';
+      button.disabled = true;
+      button.title = '该渠道尚未支持，暂不可连接';
+    }
+    card.append(button);
+    return card;
+  }
+
+  function renderConnectorsPage() {
+    if (!connectorsPageOpen()) return;
+    const status = $('connectorsStatus');
+    const list = $('connectorsList');
+    let statusText = '';
+    let statusKind = 'info';
+    if (connectorsUi.unavailable) {
+      statusText = '当前桥接版本不支持渠道连接（接口不存在），请升级桥接服务后重试；不影响现有功能。';
+    } else if (connectorsUi.loading && !connectorsUi.loaded) {
+      statusText = '正在读取渠道状态…';
+    } else if (connectorsUi.error) {
+      statusText = `读取渠道状态失败：${connectorsUi.error}`;
+      statusKind = 'error';
+    }
+    if (status) {
+      status.hidden = !statusText;
+      status.textContent = statusText;
+      status.dataset.kind = statusKind;
+    }
+    if (!list) return;
+    list.textContent = '';
+    if (connectorsUi.unavailable || connectorsUi.error) return;
+    if (connectorsUi.loading && !connectorsUi.loaded) return;
+    for (const item of CONNECTOR_CATALOG) list.append(connectorCard(item));
+  }
+
+  async function loadConnectors() {
+    const seq = ++connectorsUi.seq;
+    connectorsUi.loading = true;
+    connectorsUi.error = '';
+    renderConnectorsPage();
+    try {
+      const data = await apiJson('api/execution/bots/connectors');
+      if (seq !== connectorsUi.seq) return;
+      connectorsUi.github = connectorGithubState(data);
+      connectorsUi.unavailable = false;
+      connectorsUi.loaded = true;
+      connectorsUi.loading = false;
+      updateDisplayControls();
+      renderConnectorsPage();
+    } catch (error) {
+      if (seq !== connectorsUi.seq) return;
+      connectorsUi.loading = false;
+      if (isBotFeatureUnavailableError(error)) {
+        connectorsUi.unavailable = true;
+        connectorsUi.error = '';
+        updateDisplayControls();
+      } else {
+        connectorsUi.error = String(error?.payload?.error || error?.message || error);
+      }
+      renderConnectorsPage();
+    }
+  }
+
+  async function openConnectorsPage() {
+    if (state.botMode?.enabled !== true) return;
+    const page = $('connectorsPage');
+    if (!page) return;
+    closeSelectPicker();
+    if (botHubOpen()) closeBotHub();
+    if (connectorsPageOpen()) { await loadConnectors(); return; }
+    connectorsUi.open = true;
+    connectorsUi.error = '';
+    page.hidden = false;
+    void page.offsetWidth;
+    trackOverlayOpen('connectorsPage', closeConnectorsPage);
+    renderConnectorsPage();
+    await loadConnectors();
+  }
+
+  function closeConnectorsPage() {
+    if (connectorConnectModalOpen()) {
+      closeConnectorConnectModal({force: true});
+      return;
+    }
+    const page = $('connectorsPage');
+    if (!page || page.hidden) return;
+    connectorsUi.open = false;
+    connectorsUi.seq += 1;
+    page.hidden = true;
+    trackOverlayClosed('connectorsPage');
+  }
+
+  function openConnectorConnectModal() {
+    const modal = $('connectorConnectModal');
+    if (!modal) return;
+    connectorsUi.modalOpen = true;
+    const error = $('connectorConnectError');
+    if (error) { error.hidden = true; error.textContent = ''; }
+    const status = $('connectorConnectStatus');
+    if (status) status.textContent = '尚未检测：点击「重新检测」调用 GitHub 连接接口。';
+    const check = $('connectorConnectCheck');
+    if (check) { check.disabled = false; check.textContent = '重新检测'; }
+    modal.hidden = false;
+    trackOverlayOpen('connectorConnectModal', closeConnectorConnectModal);
+    setTimeout(() => { try { check?.focus(); } catch { /* ignore */ } }, 30);
+  }
+
+  function closeConnectorConnectModal({force = false} = {}) {
+    const modal = $('connectorConnectModal');
+    if (!modal || modal.hidden) return;
+    if (connectorsUi.busy && !force) return;
+    modal.hidden = true;
+    connectorsUi.modalOpen = false;
+    trackOverlayClosed('connectorConnectModal');
+  }
+
+  async function checkGithubConnect() {
+    if (connectorsUi.busy) return;
+    connectorsUi.busy = true;
+    const check = $('connectorConnectCheck');
+    const status = $('connectorConnectStatus');
+    const error = $('connectorConnectError');
+    if (check) { check.disabled = true; check.textContent = '检测中…'; }
+    if (error) { error.hidden = true; error.textContent = ''; }
+    if (status) status.textContent = '正在检测本机 gh 登录状态…';
+    let connected = false;
+    let failure = '';
+    try {
+      const data = await apiJson('api/execution/bots/connectors/github/connect', {method: 'POST', body: {}});
+      const gh = connectorGithubState(data);
+      if (gh.connected) {
+        connectorsUi.github = gh;
+        connected = true;
+        if (status) status.textContent = gh.account ? `已连接：${gh.account}` : 'GitHub 已连接';
+        showCenterTip('已连接 GitHub', 'info');
+      } else {
+        failure = String(data?.error || data?.message || data?.hint || data?.guidance || '').trim()
+          || '未检测到已登录的 gh 账号';
+      }
+    } catch (err) {
+      failure = String(err?.payload?.error || err?.message || err);
+    } finally {
+      connectorsUi.busy = false;
+    }
+    if (connected) {
+      updateDisplayControls();
+      renderConnectorsPage();
+      closeConnectorConnectModal({force: true});
+      return;
+    }
+    const guidance = /gh auth login|安装/i.test(failure)
+      ? failure
+      : `${failure}：请先在本机终端执行 gh auth login 完成登录，再点「重新检测」`;
+    if (status) status.textContent = /安装/i.test(failure)
+      ? '未检测到可用的 GitHub CLI（gh）：请先在本机安装 gh 并登录。'
+      : '未检测到已登录的 gh 账号：请先在本机执行 gh auth login。';
+    if (error) { error.hidden = false; error.textContent = guidance; }
+    if (check) { check.disabled = false; check.textContent = '重新检测'; }
+  }
+
+  // ---------- Hooks 管理页（GET /bots/hooks；PATCH enabled；POST secret 明文仅展示一次） ----------
+  function hookSecretModalOpen() {
+    const modal = $('hookSecretModal');
+    return Boolean(modal && !modal.hidden);
+  }
+
+  function renderHooksPage() {
+    if (!hooksPageOpen()) return;
+    const status = $('hooksStatus');
+    const list = $('hooksList');
+    let statusText = '';
+    let statusKind = 'info';
+    if (hooksUi.unavailable) {
+      statusText = '当前桥接版本不支持 Hooks 管理（接口不存在），请升级桥接服务后重试；不影响现有功能。';
+    } else if (hooksUi.loading && !hooksUi.loaded) {
+      statusText = '正在读取事件源…';
+    } else if (hooksUi.error) {
+      statusText = `读取事件源失败：${hooksUi.error}`;
+      statusKind = 'error';
+    }
+    if (status) {
+      status.hidden = !statusText;
+      status.textContent = statusText;
+      status.dataset.kind = statusKind;
+    }
+    if (!list) return;
+    list.textContent = '';
+    if (hooksUi.unavailable || hooksUi.error) return;
+    if (hooksUi.loading && !hooksUi.loaded) return;
+    const hooks = Array.isArray(hooksUi.hooks) ? hooksUi.hooks : [];
+    if (!hooks.length) {
+      const empty = el('div', 'cx-bot-hooks-empty');
+      empty.append(el('div', 'cx-bot-hooks-empty-title', '还没有 Webhook 事件源'));
+      empty.append(el('div', 'cx-bot-hooks-empty-desc', '在上方输入 source 名称（例如 custom）并点「生成密钥」创建；随后用该密钥对入站请求签名。'));
+      list.append(empty);
+      return;
+    }
+    for (const hook of hooks) {
+      const card = el('article', 'cx-bot-hook-card');
+      const head = el('div', 'cx-bot-hook-head');
+      const titleLine = el('div', 'cx-bot-hook-title-line');
+      titleLine.append(
+        el('span', 'cx-bot-hook-name', hook.source),
+        el('span', `cx-bot-hook-chip${hook.enabled ? ' is-ok' : ''}`, hook.enabled ? '已启用' : '已停用'),
+        el('span', `cx-bot-hook-chip${hook.configured ? ' is-accent' : ''}`, hook.configured ? '已配置密钥' : '未配置密钥')
+      );
+      head.append(titleLine);
+      const toggle = document.createElement('input');
+      toggle.type = 'checkbox';
+      toggle.className = 'cx-switch';
+      toggle.checked = hook.enabled;
+      toggle.disabled = Boolean(hooksUi.toggling[hook.source]);
+      toggle.setAttribute('aria-label', `启用事件源 ${hook.source}`);
+      toggle.addEventListener('change', () => { void toggleHookSource(hook, toggle.checked); });
+      head.append(toggle);
+      card.append(head);
+      const meta = el('div', 'cx-bot-hook-meta');
+      const addMeta = (label, value) => {
+        const row = el('div', 'cx-bot-hook-meta-row');
+        row.append(el('span', 'cx-bot-hook-meta-label', label), el('span', 'cx-bot-hook-meta-value', value));
+        meta.append(row);
+      };
+      addMeta('入站地址', `POST /api/execution/hooks/${hook.source}`);
+      addMeta('上次事件', hook.lastEventAt ? botFormatTime(hook.lastEventAt) : '—');
+      addMeta('最近状态', hook.lastStatus || '—');
+      card.append(meta);
+      const actions = el('div', 'cx-bot-hook-actions');
+      const rotate = document.createElement('button');
+      rotate.type = 'button';
+      rotate.className = 'cx-btn cx-bot-set-sm';
+      rotate.textContent = hooksUi.rotating === hook.source ? '生成中…' : (hook.configured ? '轮换密钥' : '生成密钥');
+      rotate.disabled = Boolean(hooksUi.rotating);
+      rotate.addEventListener('click', () => { void generateHookSecret(hook.source); });
+      actions.append(rotate);
+      card.append(actions);
+      list.append(card);
+    }
+  }
+
+  async function loadHooks() {
+    const seq = ++hooksUi.seq;
+    hooksUi.loading = true;
+    hooksUi.error = '';
+    renderHooksPage();
+    try {
+      const data = await apiJson('api/execution/bots/hooks');
+      if (seq !== hooksUi.seq) return;
+      const raw = Array.isArray(data?.hooks) ? data.hooks : (Array.isArray(data?.sources) ? data.sources : []);
+      hooksUi.hooks = raw.map((item) => {
+        const source = String(item?.source || item?.name || '').trim();
+        return {
+          source,
+          enabled: item?.enabled === true,
+          configured: item?.configured === true,
+          lastEventAt: Number(item?.lastEventAt) || 0,
+          lastStatus: String(item?.lastStatus || '')
+        };
+      }).filter((item) => item.source);
+      hooksUi.unavailable = false;
+      hooksUi.loaded = true;
+      hooksUi.loading = false;
+      updateDisplayControls();
+      renderHooksPage();
+    } catch (error) {
+      if (seq !== hooksUi.seq) return;
+      hooksUi.loading = false;
+      if (isBotFeatureUnavailableError(error)) {
+        hooksUi.unavailable = true;
+        hooksUi.error = '';
+        updateDisplayControls();
+      } else {
+        hooksUi.error = String(error?.payload?.error || error?.message || error);
+      }
+      renderHooksPage();
+    }
+  }
+
+  async function openHooksPage() {
+    if (state.botMode?.enabled !== true) return;
+    const page = $('hooksPage');
+    if (!page) return;
+    closeSelectPicker();
+    if (botHubOpen()) closeBotHub();
+    if (hooksPageOpen()) { await loadHooks(); return; }
+    hooksUi.open = true;
+    hooksUi.error = '';
+    page.hidden = false;
+    void page.offsetWidth;
+    trackOverlayOpen('hooksPage', closeHooksPage);
+    renderHooksPage();
+    await loadHooks();
+    setTimeout(() => { try { $('hookSourceInput')?.focus(); } catch { /* ignore */ } }, 30);
+  }
+
+  function closeHooksPage() {
+    if (hookSecretModalOpen()) {
+      closeHookSecretModal();
+      return;
+    }
+    const page = $('hooksPage');
+    if (!page || page.hidden) return;
+    hooksUi.open = false;
+    hooksUi.seq += 1;
+    page.hidden = true;
+    trackOverlayClosed('hooksPage');
+  }
+
+  async function toggleHookSource(hook, enabled) {
+    const source = String(hook?.source || '').trim();
+    if (!source || hooksUi.toggling[source]) return;
+    hooksUi.toggling[source] = true;
+    renderHooksPage();
+    try {
+      const data = await apiJson(`api/execution/bots/hooks/${encodeURIComponent(source)}`, {method: 'PATCH', body: {enabled: Boolean(enabled)}});
+      const nextEnabled = data && typeof data.enabled === 'boolean' ? data.enabled : Boolean(enabled);
+      hooksUi.hooks = hooksUi.hooks.map((item) => (item.source === source ? {...item, enabled: nextEnabled} : item));
+      showCenterTip(`已${nextEnabled ? '启用' : '停用'}事件源「${source}」`, 'info');
+    } catch (error) {
+      showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+    } finally {
+      hooksUi.toggling[source] = false;
+      renderHooksPage();
+    }
+  }
+
+  function openHookSecretModal(source, secret) {
+    const modal = $('hookSecretModal');
+    if (!modal) return;
+    const sourceNode = $('hookSecretSource');
+    if (sourceNode) sourceNode.textContent = String(source || '');
+    const value = $('hookSecretValue');
+    if (value) value.textContent = String(secret || '');
+    const title = $('hookSecretTitle');
+    if (title) title.textContent = `事件源密钥 · ${source || ''}`;
+    modal.hidden = false;
+    if (!overlays.some((entry) => entry.id === 'hookSecretModal')) trackOverlayOpen('hookSecretModal', closeHookSecretModal);
+  }
+
+  function closeHookSecretModal() {
+    const modal = $('hookSecretModal');
+    if (!modal || modal.hidden) return;
+    const value = $('hookSecretValue');
+    if (value) value.textContent = '';
+    modal.hidden = true;
+    trackOverlayClosed('hookSecretModal');
+  }
+
+  async function generateHookSecret(rawSource) {
+    const source = String(rawSource ?? $('hookSourceInput')?.value ?? '').trim();
+    if (!source) {
+      showCenterTip('请输入事件源名称（例如 custom）', 'error');
+      try { $('hookSourceInput')?.focus(); } catch { /* ignore */ }
+      return;
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(source)) {
+      showCenterTip('事件源名称需为字母 / 数字 / 连字符，长度 1–40', 'error');
+      return;
+    }
+    if (hooksUi.rotating) return;
+    hooksUi.rotating = source;
+    renderHooksPage();
+    const addBtn = $('hookSourceAdd');
+    if (addBtn) { addBtn.disabled = true; addBtn.textContent = '生成中…'; }
+    try {
+      const data = await apiJson(`api/execution/bots/hooks/${encodeURIComponent(source)}/secret`, {method: 'POST', body: {}});
+      const secret = String(data?.secret || '').trim();
+      if (!secret) throw new Error('未返回密钥');
+      const input = $('hookSourceInput');
+      if (input) input.value = '';
+      openHookSecretModal(data?.source ? String(data.source) : source, secret);
+      await loadHooks();
+    } catch (error) {
+      showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+    } finally {
+      hooksUi.rotating = '';
+      if (addBtn) { addBtn.disabled = false; addBtn.textContent = '生成密钥'; }
+      renderHooksPage();
+    }
+  }
+
+  // ---------- 绑定 M3 剩余界面事件（wire 内调用） ----------
+  function wireBotM3Surface() {
+    $('displayHomeBots')?.addEventListener('change', (event) => setHomeSectionSetting('showBots', event.target?.checked === true, {sync: true}));
+    $('displayBotHubEntry')?.addEventListener('click', () => {
+      closeDisplaySettings({immediate: true});
+      openBotHub();
+    });
+    $('displayBotConnectorsEntry')?.addEventListener('click', () => {
+      closeDisplaySettings({immediate: true});
+      void openConnectorsPage();
+    });
+    $('displayBotHooksEntry')?.addEventListener('click', () => {
+      closeDisplaySettings({immediate: true});
+      void openHooksPage();
+    });
+    $('botHubConnectors')?.addEventListener('click', () => { void openConnectorsPage(); });
+    $('botHubHooks')?.addEventListener('click', () => { void openHooksPage(); });
+    $('sidebarBotNeeds')?.addEventListener('click', () => { void openBotNeedsPage(); });
+    // 待办聚合页
+    $('botNeedsBack')?.addEventListener('click', closeBotNeedsPage);
+    $('botNeedsRefresh')?.addEventListener('click', () => { void loadBotNeedsData(); });
+    // 渠道连接页 + Connect 弹层
+    $('connectorsBack')?.addEventListener('click', closeConnectorsPage);
+    $('connectorsRefresh')?.addEventListener('click', () => { void loadConnectors(); });
+    $('connectorConnectBackdrop')?.addEventListener('click', () => closeConnectorConnectModal());
+    $('connectorConnectClose')?.addEventListener('click', () => closeConnectorConnectModal());
+    $('connectorConnectCancel')?.addEventListener('click', () => closeConnectorConnectModal());
+    $('connectorConnectCheck')?.addEventListener('click', () => { void checkGithubConnect(); });
+    $('connectorConnectModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeConnectorConnectModal(); }
+    });
+    // Hooks 管理页 + 密钥弹层
+    $('hooksBack')?.addEventListener('click', closeHooksPage);
+    $('hooksRefresh')?.addEventListener('click', () => { void loadHooks(); });
+    $('hookSourceAdd')?.addEventListener('click', () => { void generateHookSecret(); });
+    $('hookSourceInput')?.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); void generateHookSecret(); }
+    });
+    $('hookSecretBackdrop')?.addEventListener('click', closeHookSecretModal);
+    $('hookSecretClose')?.addEventListener('click', closeHookSecretModal);
+    $('hookSecretDone')?.addEventListener('click', closeHookSecretModal);
+    $('hookSecretCopy')?.addEventListener('click', async () => {
+      const text = String($('hookSecretValue')?.textContent || '');
+      if (!text) return;
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+        await navigator.clipboard.writeText(text);
+        showCenterTip('已复制密钥（请妥善保存）', 'info');
+      } catch { showCenterTip('复制失败，请手动选择并复制', 'error'); }
+    });
+    $('hookSecretModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeHookSecretModal(); }
+    });
+    // 创建 Bot 4 步向导
+    $('createBotPrev')?.addEventListener('click', createBotPrevStep);
+    $('createBotNext')?.addEventListener('click', createBotNextStep);
+    $('createBotDoneList')?.addEventListener('click', () => { void finishCreateBotAction('bots'); });
+    $('botCreateSoulAi')?.addEventListener('click', () => { void aiRewriteCreateBotSoul(); });
+    $('botTemplateToggle')?.addEventListener('click', () => {
+      createBotUi.showTemplates = !createBotUi.showTemplates;
+      renderBotCreateTemplates();
+    });
+    $('botBriefInput')?.addEventListener('input', (event) => {
+      createBotUi.brief = String(event.target?.value || '');
+      showBotCreateError('');
+    });
+    $('botCreateAutoBtn')?.addEventListener('click', () => { void createBotSuggestedAutomation(); });
+    $('botCreateConnectBtn')?.addEventListener('click', () => { void finishCreateBotConnect(); });
+    // 页面级 Escape（仅当自身为 overlay 栈顶）
+    for (const [isOpen, overlayId, close, nested] of [
+      [botNeedsPageOpen, 'botNeedsPage', closeBotNeedsPage, () => false],
+      [connectorsPageOpen, 'connectorsPage', closeConnectorsPage, connectorConnectModalOpen],
+      [hooksPageOpen, 'hooksPage', closeHooksPage, hookSecretModalOpen],
+      [createBotWizardOpen, 'createBotModal', () => closeCreateBotModal(), () => false]
+    ]) {
+      document.addEventListener('keydown', (event) => {
+        if (event.defaultPrevented || event.key !== 'Escape') return;
+        if (!isOpen() || nested()) return;
+        const top = overlays[overlays.length - 1];
+        if (!top || top.id !== overlayId) return;
+        event.preventDefault();
+        close();
+      });
+    }
+    // 图标初始化（新页面按钮）
+    for (const [id, icon] of [
+      ['botNeedsBack', 'back'], ['botNeedsRefresh', 'refresh'],
+      ['connectorsBack', 'back'], ['connectorsRefresh', 'refresh'],
+      ['hooksBack', 'back'], ['hooksRefresh', 'refresh'],
+      ['connectorConnectClose', 'close'], ['hookSecretClose', 'close']
+    ]) {
+      const node = $(id);
+      if (node && !node.firstChild) node.append(svgIcon(icon));
+    }
   }
 
   // ---------- 记忆卡（㉒-2）：跨会话长期偏好，服务端发送时自动注入 extraContext ----------
@@ -21153,8 +23191,8 @@ ${projectName}` : ''}`;
     items.push({separator: true});
     if (topMenuVisible('search')) items.push({icon: 'search', label: '全局搜索', action: () => openGlobalSearch()});
     if (state.botMode?.enabled === true && state.botsAvailable !== false) {
-      items.push({icon: 'sparkle', label: 'Bot', action: () => openBotHub()});
-      if (automationUi.unavailable !== true) {
+      if (topMenuVisible('bot')) items.push({icon: 'sparkle', label: 'Bot', action: () => openBotHub()});
+      if (topMenuVisible('automation') && automationUi.unavailable !== true) {
         items.push({icon: 'clock', label: '自动化', action: () => { void openAutomationsPage(); }});
       }
     }
@@ -22759,12 +24797,71 @@ ${projectName}` : ''}`;
     const box = $('summary');
     const conv = trace.conversation;
     const alias = state.projectLayout?.sessionNames?.[conv.id] || '';
-    const summarySig = JSON.stringify({conv, live: trace.live || null, alias});
+    const convBotInfo = state.botMode?.enabled === true && state.botsAvailable !== false ? botSessionInfoFor(conv.id) : null;
+    const convBot = convBotInfo ? (state.bots.find((item) => item.id === convBotInfo.botId) || null) : null;
+    const convBotStatus = convBotInfo
+      ? botStatusInfo(convBot || {id: convBotInfo.botId, name: convBotInfo.botName || 'Bot', paused: false})
+      : null;
+    const convBotChats = convBotInfo ? botSessionChatsFor(convBotInfo.botId) : [];
+    const botSummarySig = convBotInfo
+      ? {
+        botId: convBotInfo.botId,
+        chatId: convBotInfo.chatId,
+        botName: convBotInfo.botName || convBot?.name || '',
+        paused: convBot?.paused === true,
+        status: convBotStatus?.state || '',
+        chats: convBotChats.map((chat) => [chat.chatId, chat.title, chat.sessionId, Boolean(chat.isOldHome)])
+      }
+      : null;
+    const summarySig = JSON.stringify({conv, live: trace.live || null, alias, bot: botSummarySig});
     if (summarySig === uiSigs.summary) return;
     uiSigs.summary = summarySig;
     box.hidden = false;
     box.textContent = '';
     const summaryTitle = sessionDisplayName(conv.id, conv.title) || '（无标题）';
+    if (convBotInfo) {
+      if (!convBotChats.length) ensureBotSessionChats(convBotInfo.botId);
+      const botObj = convBot || {id: convBotInfo.botId, name: convBotInfo.botName || 'Bot', glyph: '', tone: 'a'};
+      const info = convBotStatus || {state: 'idle'};
+      const currentChat = convBotChats.find((chat) => String(chat.sessionId || '') === String(conv.id))
+        || convBotChats.find((chat) => convBotInfo.chatId && String(chat.chatId || '') === String(convBotInfo.chatId))
+        || null;
+      const chatTitle = String(currentChat?.title || (convBotInfo.chatId === 'home' ? 'Home Chat' : (summaryTitle || 'Chat')));
+      const head = el('div', 'cx-bot-summary-head');
+      const identity = el('div', 'cx-bot-summary-id');
+      const nameLine = el('div', 'cx-bot-summary-name-line');
+      const dot = el('span', 'cx-dot');
+      dot.dataset.state = info.state;
+      nameLine.append(botAvatarNode(botObj, 'is-md'), el('span', 'cx-bot-summary-name', String(botObj.name || convBotInfo.botName || 'Bot')), dot);
+      const stateLabel = info.state === 'running' ? '运行中' : (info.state === 'paused' ? '已暂停' : '空闲');
+      identity.append(nameLine, el('div', 'cx-bot-summary-sub', `Bot · ${stateLabel}`));
+      const actions = el('div', 'cx-bot-summary-actions');
+      const switchBtn = document.createElement('button');
+      switchBtn.type = 'button';
+      switchBtn.id = 'botChatSwitch';
+      switchBtn.className = 'cx-bot-chat-switch';
+      switchBtn.title = '切换 Chat';
+      switchBtn.setAttribute('aria-label', `切换 Chat（当前：${chatTitle}）`);
+      switchBtn.append(svgIcon('layers'), el('span', 'cx-bot-chat-switch-label', chatTitle), svgIcon('chevronDown'));
+      switchBtn.addEventListener('click', (event) => { event.stopPropagation(); openBotChatSwitchMenu(switchBtn, convBotInfo); });
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.id = 'botChatMore';
+      moreBtn.className = 'cx-bot-chat-more';
+      moreBtn.title = '会话菜单';
+      moreBtn.setAttribute('aria-label', '更多操作');
+      moreBtn.append(svgIcon('more'));
+      moreBtn.addEventListener('click', (event) => { event.stopPropagation(); openBotChatMoreMenu(moreBtn, convBotInfo); });
+      actions.append(switchBtn, moreBtn);
+      head.append(identity, actions);
+      box.append(head);
+      const metaParts = [
+        String(conv.workspace || botObj.workspace || '').trim(),
+        String(botObj.modelId || '').trim(),
+        convBotChats.length ? `${convBotChats.length} 个 Chat` : ''
+      ].filter(Boolean);
+      if (metaParts.length) box.append(el('div', 'cx-bot-summary-meta', metaParts.join(' · ')));
+    }
     const titleNode = el('div', 'cx-summary-title', summaryTitle);
     titleNode.title = summaryTitle;
     box.append(titleNode);
@@ -31018,6 +33115,7 @@ ${projectName}` : ''}`;
     state.folds.clear();
     state._renderedTrace = null;
     state._renderedConversationId = '';
+    state._renderedWakeSig = '';
     state._interactionSig = undefined;
   }
 
@@ -31027,6 +33125,7 @@ ${projectName}` : ''}`;
   }
 
   function stepNodeKey(step) {
+    if (step.kind === 'wake') return `w:${step.id}`;
     return `${step.kind === 'user' ? 'u' : 'r'}:${step.id}`;
   }
 
@@ -31083,11 +33182,21 @@ ${projectName}` : ''}`;
       state.folds.clear();
     }
     state.foldReset = false;
-    const steps = Array.isArray(trace.steps) ? trace.steps : [];
+    const baseSteps = Array.isArray(trace.steps) ? trace.steps : [];
+    const stepConversationId = trace?.conversation?.id || viewId;
+    // 合并 Bot 唤醒来源胶囊（伪步骤 kind='wake'）：按时间排序，同一时刻唤醒排在轮次之前
+    const wakeEvents = botWakeEventsFor(stepConversationId);
+    let steps = baseSteps;
+    if (wakeEvents.length) {
+      steps = [
+        ...baseSteps,
+        ...wakeEvents.map((event) => ({kind: 'wake', id: event.eventId, at: Number(event.at) || 0, label: event.label, trigger: event.trigger}))
+      ].sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0)
+        || (a.kind === 'wake' && b.kind !== 'wake' ? -1 : (b.kind === 'wake' && a.kind !== 'wake' ? 1 : 0)));
+    }
     const ordered = [];
     const nextNodes = new Map();
     const activeKeys = new Set();
-    const stepConversationId = trace?.conversation?.id || viewId;
     for (const step of steps) {
       const key = stepNodeKey(step);
       activeKeys.add(key);
@@ -31109,7 +33218,9 @@ ${projectName}` : ''}`;
         dropNodeFoldKeys(oldNode);
       }
       if (oldNode) releaseStepImageNodes(oldNode);
-      const node = step.kind === 'user' ? renderUserStep(step, stepConversationId) : renderRoundStep(step, stepOpenKeys);
+      const node = step.kind === 'wake'
+        ? renderBotWakeStep(step)
+        : (step.kind === 'user' ? renderUserStep(step, stepConversationId) : renderRoundStep(step, stepOpenKeys));
       node.dataset.stepKey = key;
       nextNodes.set(key, {node, sig});
       ordered.push(node);
@@ -31318,9 +33429,17 @@ ${projectName}` : ''}`;
     renderApprovalDock();
     renderTodoDock();
     renderComposerQueue();
-    const traceChanged = trace !== state._renderedTrace || viewId !== state._renderedConversationId || state._forceTimeline;
+    if (state.botMode?.enabled === true && state.botsAvailable !== false && viewId && botSessionInfoFor(viewId)) {
+      ensureBotWakeEvents(viewId);
+    }
+    const wakeSig = botWakeEventsSignature(viewId);
+    const traceChanged = trace !== state._renderedTrace
+      || viewId !== state._renderedConversationId
+      || state._forceTimeline
+      || wakeSig !== state._renderedWakeSig;
     state._forceTimeline = false;
     if (traceChanged) {
+      state._renderedWakeSig = wakeSig;
       renderTimeline(trace);
       state._renderedTrace = trace;
       state._renderedConversationId = viewId;
@@ -32513,8 +34632,12 @@ ${projectName}` : ''}`;
     $('botSoulInput')?.addEventListener('input', updateBotSoulCount);
     $('createBotModal')?.addEventListener('keydown', (event) => {
       if (event.defaultPrevented) return;
-      if (event.key === 'Escape') closeCreateBotModal();
+      if (event.key === 'Escape') {
+        const top = overlays[overlays.length - 1];
+        if (top && top.id === 'createBotModal') closeCreateBotModal();
+      }
     });
+    wireBotM3Surface();
     for (const button of document.querySelectorAll('#displayDensity .cx-seg-btn')) {
       button.addEventListener('click', () => setConversationDensity(button.dataset.density, {sync: true}));
     }

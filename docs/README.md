@@ -21,6 +21,7 @@
 | 查看 Bot 模式 M1 真机端到端测试报告（真实 daemon/模型、Web 浏览器、Android 模拟器） | [M1 真机测试报告](m1-live-e2e-report.md) |
 | 查看 Bot 模式 M3 前端（Bot 入口/设置页）实施与真实环境真机验收报告 | [M3 前端真机验收报告](m3-bot-ui-e2e-report.md) |
 | 查看 Bot 模式 M2 自动化与通知（含 App 4 类 Bot 通知）实施与隔离/真实环境真机验收报告 | [M2 自动化与通知真机验收报告](m2-bot-automation-notify-e2e-report.md) |
+| 查看 Bot 模式 M4 事件与渠道 + M3 剩余界面（待办页/向导/渠道/hooks 等）实施与双环境验收报告 | [M4 事件与 M3 剩余界面真机验收报告](m4-events-m3-ui-e2e-report.md) |
 | 查看 Orca bot 记忆与上下文机制的实机调研（Orca 1.4.271） | [Orca bot 记忆与上下文调研](orca-bot-memory-context.md) |
 | 查看消息提醒（系统通知）重设计方案（App 端任务完成 / 审批 / 问答通知） | [消息提醒重设计方案](notifications-design.md) |
 | 查看实况通知（Android Live Updates）调研与实施方案（0.3.85 / App 0.2.5） | [实况通知调研与方案](live-notifications-design.md) |

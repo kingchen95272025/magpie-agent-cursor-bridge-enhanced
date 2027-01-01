@@ -91,6 +91,37 @@ export function ghEnv(environment = process.env, plat = process.platform) {
   };
 }
 
+// 从 git remote URL 解析 GitHub 仓库 owner/name：支持 scp 风格
+// （git@github.com:owner/name.git）、https/ssh/git 协议以及可选 userinfo / 端口。
+export function parseGitHubRepoFromUrl(url) {
+  const raw = String(url ?? '').trim();
+  if (!raw) return '';
+  let owner = '';
+  let name = '';
+  const scp = /^git@(?:www\.)?github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(raw);
+  if (scp) {
+    owner = scp[1];
+    name = scp[2];
+  } else {
+    const match = /^(?:https?|ssh|git):\/\/(?:[^@/\s]+@)?(?:www\.)?github\.com(?::\d+)?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(raw);
+    if (!match) return '';
+    owner = match[1];
+    name = match[2];
+  }
+  if (!owner || !name || owner === '.' || owner === '..' || name === '.' || name === '..') return '';
+  return `${owner}/${name}`;
+}
+
+// 从 `gh auth status` 输出解析已登录账号（新版输出在 stderr，形如
+// `✓ Logged in to github.com account <name> (keyring)`；旧版为 `as <name>`）。
+export function parseGhAuthAccount(text) {
+  const source = String(text ?? '');
+  const match = /Logged in to \S+ account ([^\s(]+)/i.exec(source)
+    || /Logged in to \S+ as ([^\s(]+)/i.exec(source)
+    || /account ([A-Za-z0-9][A-Za-z0-9-]*)/i.exec(source);
+  return match ? match[1] : '';
+}
+
 // ---------- process runner (injectable for tests) ----------
 
 // Returns {code, stdout, stderr, failure} where failure is '' | 'not_found' |
@@ -1756,6 +1787,72 @@ export function createGitService({
     return {available: false, reason: 'error', message: line ? `${label}失败：${line}` : `${label}失败`};
   }
 
+  // ---------- GitHub 通用 gh api / 认证探测（M4：bot-events 轮询与渠道连接） ----------
+
+  // 通用 `gh api` 封装：args 为 `api` 之后的参数数组（如 ['repos/o/r/issues?state=all']），
+  // 经 ghProcess 执行并走 withProcSlot 并发闸；返回 {available, ok, reason, message, data}，不抛错。
+  async function ghApi(args, {cwd, timeout = GIT_GH_TIMEOUT_MS, maxBuffer = 1024 * 1024, parseJson = true} = {}) {
+    if (!Array.isArray(args) || !args.length || args.some((item) => typeof item !== 'string')) {
+      return {available: true, ok: false, reason: 'invalid_args', message: 'gh api 参数无效', data: null};
+    }
+    const result = await withProcSlot(() => ghProcess(ghBinary, ['api', ...args], {
+      timeout, maxBuffer, env: ghEnvironment, ...(cwd ? {cwd} : {})
+    }));
+    if (result.failure || result.code !== 0) {
+      const interpreted = interpretGhError(result, '查询 GitHub');
+      return {available: interpreted.available, ok: false, reason: interpreted.reason, message: interpreted.message, data: null};
+    }
+    const stdout = String(result.stdout || '');
+    if (!parseJson) {
+      return {available: true, ok: true, reason: '', message: '', data: stdout, stdout};
+    }
+    try {
+      const data = stdout.trim() ? JSON.parse(stdout) : null;
+      return {available: true, ok: true, reason: '', message: '', data, stdout};
+    } catch {
+      return {available: true, ok: false, reason: 'invalid_response', message: 'GitHub 返回内容无法解析', data: null, stdout};
+    }
+  }
+
+  // 探测本机 `gh` 登录状态（现有 GitHub 能力同源，不新增 OAuth）。
+  async function ghAuthStatus() {
+    const result = await withProcSlot(() => ghProcess(ghBinary, ['auth', 'status'], {
+      timeout: GIT_GH_TIMEOUT_MS, maxBuffer: 256 * 1024, env: ghEnvironment
+    }));
+    const missing = {available: false, connected: false, account: '', reason: 'gh_missing', message: '未安装 GitHub CLI（gh），请在电脑上安装并登录后重试'};
+    if (result.failure === 'not_found') return missing;
+    if (result.failure === 'timeout') return {available: false, connected: false, account: '', reason: 'error', message: '检查 GitHub 登录状态超时，请稍后重试'};
+    if (result.failure === 'failed') return {available: false, connected: false, account: '', reason: 'error', message: '无法运行 GitHub CLI'};
+    const combined = `${String(result.stdout || '')}\n${String(result.stderr || '')}`;
+    if (result.code === 0 && !/not logged into/i.test(combined)) {
+      return {available: true, connected: true, account: parseGhAuthAccount(combined), reason: '', message: ''};
+    }
+    const text = combined.toLowerCase();
+    if (/not logged into|auth login|no oauth token|not authenticated|authentication|unauthorized|bad credentials/.test(text)) {
+      return {available: true, connected: false, account: '', reason: 'gh_unauthenticated', message: '请先在本机执行 gh auth login 登录 GitHub'};
+    }
+    const line = combined.split('\n').map((item) => item.trim()).find(Boolean) || '';
+    return {available: true, connected: false, account: '', reason: 'error', message: line ? `检查 GitHub 登录状态失败：${line}` : '检查 GitHub 登录状态失败'};
+  }
+
+  // 工作区 `git remote get-url origin` → GitHub 仓库 owner/name；解析不到返回空串（不抛错）。
+  async function githubRepoFor(workspace) {
+    let repo;
+    try {
+      repo = await resolveRepo(workspace);
+    } catch {
+      return '';
+    }
+    let result;
+    try {
+      result = await gitExec(repo.repoRoot, ['remote', 'get-url', 'origin'], {timeout: 5000});
+    } catch {
+      return '';
+    }
+    if (!result || result.code !== 0) return '';
+    return parseGitHubRepoFromUrl(String(result.stdout || '').trim());
+  }
+
   function normalizeIssueLabels(labels) {
     if (!Array.isArray(labels)) return [];
     return labels.map((label) => String(label?.name || label || '').trim()).filter(Boolean).slice(0, 12);
@@ -1869,6 +1966,9 @@ export function createGitService({
     pr,
     issues,
     issueDetail,
+    ghApi,
+    ghAuthStatus,
+    githubRepoFor,
     invalidate: invalidateRepoCaches
   };
 }

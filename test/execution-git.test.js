@@ -13,7 +13,9 @@ import {
   normalizeStatusCheckRollup,
   normalizeDisplayPath,
   gitEnv,
-  ghEnv
+  ghEnv,
+  parseGitHubRepoFromUrl,
+  parseGhAuthAccount
 } from '../control/execution-git.js';
 
 let hasGit = true;
@@ -921,4 +923,105 @@ test('git and gh environments are whitelisted per platform', () => {
   assert.equal(gh.GITHUB_TOKEN, 'tok2');
   assert.equal(gh.GH_PROMPT_DISABLED, '1');
   assert.equal(gh.SECRET, undefined);
+});
+
+test('parseGitHubRepoFromUrl and parseGhAuthAccount parse common shapes', () => {
+  assert.equal(parseGitHubRepoFromUrl('git@github.com:Owner/Repo.git'), 'Owner/Repo');
+  assert.equal(parseGitHubRepoFromUrl('git@github.com:Owner/Repo'), 'Owner/Repo');
+  assert.equal(parseGitHubRepoFromUrl('https://github.com/Owner/Repo.git'), 'Owner/Repo');
+  assert.equal(parseGitHubRepoFromUrl('https://github.com/Owner/Repo'), 'Owner/Repo');
+  assert.equal(parseGitHubRepoFromUrl('https://user:pass@github.com/Owner/Repo.git'), 'Owner/Repo');
+  assert.equal(parseGitHubRepoFromUrl('ssh://git@github.com:22/Owner/Repo.git'), 'Owner/Repo');
+  assert.equal(parseGitHubRepoFromUrl('git://github.com/Owner/Repo.git'), 'Owner/Repo');
+  assert.equal(parseGitHubRepoFromUrl('https://gitlab.com/Owner/Repo.git'), '');
+  assert.equal(parseGitHubRepoFromUrl('not a url'), '');
+  assert.equal(parseGitHubRepoFromUrl(''), '');
+
+  assert.equal(parseGhAuthAccount('github.com\n  ✓ Logged in to github.com account octocat (keyring)'), 'octocat');
+  assert.equal(parseGhAuthAccount('✓ Logged in to github.com as old-user (oauth_token)'), 'old-user');
+  assert.equal(parseGhAuthAccount('You are not logged into any GitHub hosts'), '');
+});
+
+test('ghApi wrapper runs `gh api` through the proc slot, parses JSON and maps failures', async () => {
+  const calls = [];
+  let reply = {code: 0, stdout: JSON.stringify([{number: 1}]), stderr: '', failure: ''};
+  const ghRunner = async (binary, args, options) => {
+    calls.push({binary, args, options});
+    return reply;
+  };
+  const svc = makeSvc({ghRunner});
+  let result = await svc.ghApi(['repos/o/r/issues?state=all', '--method', 'GET']);
+  assert.equal(result.ok, true);
+  assert.equal(result.available, true);
+  assert.deepEqual(result.data, [{number: 1}]);
+  assert.equal(calls[0].args[0], 'api');
+  assert.deepEqual(calls[0].args.slice(1), ['repos/o/r/issues?state=all', '--method', 'GET']);
+  assert.equal(calls[0].options.env.GH_PROMPT_DISABLED, '1');
+
+  // 非 JSON 输出需显式 parseJson:false；默认 JSON 解析
+  reply = {code: 0, stdout: 'hello', stderr: '', failure: ''};
+  result = await svc.ghApi(['user', '--jq', '.login'], {parseJson: false});
+  assert.equal(result.ok, true);
+  assert.equal(result.data, 'hello');
+  // 空输出按 null
+  reply = {code: 0, stdout: '  ', stderr: '', failure: ''};
+  result = await svc.ghApi(['repos/o/r']);
+  assert.equal(result.ok, true);
+  assert.equal(result.data, null);
+  // JSON 解析失败
+  reply = {code: 0, stdout: '{bad', stderr: '', failure: ''};
+  result = await svc.ghApi(['repos/o/r']);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'invalid_response');
+  // 未登录 / 缺 gh 映射
+  reply = {code: 4, stdout: '', stderr: 'To get started with GitHub CLI, please run: gh auth login', failure: ''};
+  result = await svc.ghApi(['repos/o/r/issues']);
+  assert.equal(result.ok, false);
+  assert.equal(result.available, false);
+  assert.equal(result.reason, 'gh_unauthenticated');
+  reply = {code: null, stdout: '', stderr: '', failure: 'not_found'};
+  result = await svc.ghApi(['repos/o/r/issues']);
+  assert.equal(result.reason, 'gh_missing');
+  // 参数校验
+  result = await svc.ghApi('repos/o/r');
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'invalid_args');
+  result = await svc.ghApi([]);
+  assert.equal(result.reason, 'invalid_args');
+});
+
+test('ghAuthStatus probes `gh auth status` and parses account or guidance', async () => {
+  const argsLog = [];
+  let reply = {code: 0, stdout: '', stderr: 'github.com\n  ✓ Logged in to github.com account octocat (keyring)\n', failure: ''};
+  const svc = makeSvc({ghRunner: async (binary, args) => { argsLog.push(args); return reply; }});
+  let status = await svc.ghAuthStatus();
+  assert.deepEqual(status, {available: true, connected: true, account: 'octocat', reason: '', message: ''});
+  assert.deepEqual(argsLog[0], ['auth', 'status']);
+
+  reply = {code: 1, stdout: '', stderr: 'You are not logged into any GitHub hosts. To log in, run: gh auth login\n', failure: ''};
+  status = await svc.ghAuthStatus();
+  assert.equal(status.connected, false);
+  assert.equal(status.account, '');
+  assert.equal(status.reason, 'gh_unauthenticated');
+  assert.match(status.message, /gh auth login/);
+
+  reply = {code: null, stdout: '', stderr: '', failure: 'not_found'};
+  status = await svc.ghAuthStatus();
+  assert.equal(status.available, false);
+  assert.equal(status.reason, 'gh_missing');
+
+  reply = {code: null, stdout: '', stderr: '', failure: 'timeout'};
+  status = await svc.ghAuthStatus();
+  assert.equal(status.reason, 'error');
+});
+
+test('githubRepoFor resolves origin remote to owner/name via git', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = makeSvc();
+  assert.equal(await svc.githubRepoFor(repo), '');
+  gitIn(repo, ['remote', 'add', 'origin', 'git@github.com:Acme/App.git']);
+  assert.equal(await svc.githubRepoFor(repo), 'Acme/App');
+  gitIn(repo, ['remote', 'set-url', 'origin', 'https://github.com/Acme/Web.git']);
+  assert.equal(await svc.githubRepoFor(repo), 'Acme/Web');
+  assert.equal(await svc.githubRepoFor('/nonexistent/path'), '');
 });

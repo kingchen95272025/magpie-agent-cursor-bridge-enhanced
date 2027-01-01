@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   EXECUTION_UI_SETTING_KEYS,
   EXECUTION_UI_SETTINGS_FILE,
+  EXECUTION_UI_TOP_MENU_ITEMS,
   createExecutionUiSettingsStore,
   normalizeExecutionUiBotMode,
   normalizeExecutionUiBotNotify,
@@ -121,4 +122,49 @@ test('saving botNotify persists partial switches and normalizes malformed values
   assert.equal(migrated.changed, true);
   assert.ok(migrated.adopted.includes('botNotify'));
   assert.deepEqual(fresh.snapshot().settings.botNotify, {autoDone: true, autoFailed: true, ask: false, approval: true});
+});
+
+test('homeSections.showBots defaults on and stays compatible with legacy values', () => {
+  const defaults = {showLast: true, showActive: true, activeCount: 3, showBots: true};
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', undefined), defaults);
+  // 旧配置（不含 showBots）归一化后补齐默认 true，行为不变
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showLast: false, activeCount: 5}), {
+    showLast: false, showActive: true, activeCount: 5, showBots: true
+  });
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showBots: false, extra: true}), {
+    showLast: true, showActive: true, activeCount: 3, showBots: false
+  });
+  // 非布尔值按默认 true 处理
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showBots: 'no'}), defaults);
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showBots: 0}), defaults);
+
+  const root = tmpRoot('ui-homesections-');
+  const store = createExecutionUiSettingsStore({root, now: () => 3000});
+  const saved = store.set('homeSections', {showLast: false, showActive: true, activeCount: 2, showBots: false});
+  assert.equal(saved.changed, true);
+  assert.deepEqual(saved.settings.homeSections, {showLast: false, showActive: true, activeCount: 2, showBots: false});
+  assert.deepEqual(createExecutionUiSettingsStore({root}).snapshot().settings.homeSections, {
+    showLast: false, showActive: true, activeCount: 2, showBots: false
+  });
+  const legacy = createExecutionUiSettingsStore({root: tmpRoot('ui-homesections-legacy-')});
+  const migrated = legacy.migrate({homeSections: {showLast: true, showActive: true, activeCount: 3}});
+  assert.equal(migrated.changed, true);
+  assert.deepEqual(legacy.snapshot().settings.homeSections, defaults);
+});
+
+test('topMenu whitelist includes bot and automation while rejecting unknown ids', () => {
+  assert.ok(EXECUTION_UI_TOP_MENU_ITEMS.includes('bot'));
+  assert.ok(EXECUTION_UI_TOP_MENU_ITEMS.includes('automation'));
+  assert.deepEqual(
+    sanitizeExecutionUiSetting('topMenu', {hidden: ['bot', 'automation', 'bot', 'bogus', ' search ']}),
+    {hidden: ['bot', 'automation', 'search']}
+  );
+  const root = tmpRoot('ui-topmenu-');
+  const store = createExecutionUiSettingsStore({root, now: () => 4000});
+  const saved = store.set('topMenu', {hidden: ['bot']});
+  assert.equal(saved.changed, true);
+  assert.deepEqual(saved.settings.topMenu, {hidden: ['bot']});
+  // 保存其它设置不会丢掉已纳入白名单的 bot / automation
+  store.set('theme', 'dark');
+  assert.deepEqual(createExecutionUiSettingsStore({root}).snapshot().settings.topMenu, {hidden: ['bot']});
 });

@@ -69,6 +69,7 @@ import {createBotStore, BotStoreError, BOT_SESSIONS_FILE_NAME, BOTS_FILE_NAME} f
 import {createBotAi, toHttpError} from './bot-ai.js';
 import {createBotRunner} from './bot-runner.js';
 import {createBotScheduler} from './bot-scheduler.js';
+import {createBotEvents, HOOK_BODY_LIMIT} from './bot-events.js';
 import {annotateBotFeed} from './bot-notify.js';
 import {sqlite, quoteText} from './database.js';
 import * as botMemory from './bot-memory.js';
@@ -1063,7 +1064,10 @@ export function createExecutionServer({
   // Bot 自动化运行时（M2）测试注入点：轮询/超时/定时参数覆盖（向后兼容，缺省走生产值）。
   botRunnerOptions = null,
   botSchedulerOptions = null,
-  botSchedulerTickMs = null
+  botSchedulerTickMs = null,
+  // Bot 事件与渠道（M4）测试注入点（定时器 / 轮询间隔 / 限流窗口覆盖）。
+  botEventsOptions = null,
+  botEventsPollMs = null
 } = {}) {
   const homeDir = home || process.env.CURSOR_BRIDGE_HOME || os.homedir();
   const root = platform.current.paths(homeDir).config;
@@ -2056,6 +2060,41 @@ export function createExecutionServer({
   // the existing auth/origin/token guards; command execution lives in
   // control/execution-git.js so it can be unit-tested with injected runners.
   const git = createGitService({gitRunner, ghRunner, now, log});
+  // Bot 事件与渠道（M4，E2E §5.6 / §7.3-7.5）：webhook 入站、GitHub 轮询、hooks 管理、
+  // 渠道连接。gh api 与 `gh auth status` 探测复用 git service（同一 GH_BIN_CANDIDATES
+  // 与 withProcSlot 并发闸）；轮询定时器随服务启停（listen start / close stop，unref）。
+  const BOT_GITHUB_REPO_CACHE_MS = 5 * 60 * 1000;
+  const botGithubRepoCache = new Map();
+  async function resolveGitHubRepoForWorkspace(workspace) {
+    const key = String(workspace || '').trim();
+    if (!key) return '';
+    const hit = botGithubRepoCache.get(key);
+    if (hit && now() - hit.at < BOT_GITHUB_REPO_CACHE_MS) return hit.repo;
+    let repo = '';
+    try { repo = await git.githubRepoFor(key); } catch { repo = ''; }
+    botGithubRepoCache.set(key, {at: now(), repo: repo || ''});
+    if (botGithubRepoCache.size > 500) {
+      const oldest = botGithubRepoCache.keys().next().value;
+      if (oldest !== undefined) botGithubRepoCache.delete(oldest);
+    }
+    return repo || '';
+  }
+  const botEventsOptionValues = {
+    ...(botEventsOptions && typeof botEventsOptions === 'object' ? botEventsOptions : {})
+  };
+  if (botEventsPollMs !== null && botEventsPollMs !== undefined) botEventsOptionValues.pollIntervalMs = botEventsPollMs;
+  const botEvents = createBotEvents({
+    ...botEventsOptionValues,
+    configDir: root,
+    store: botStore,
+    scheduler: botScheduler,
+    botModeEnabled: () => botStore.botModeEnabled(),
+    ghApi: (args, options) => git.ghApi(args, options),
+    ghAuthStatus: () => git.ghAuthStatus(),
+    resolveRepo: (workspace) => resolveGitHubRepoForWorkspace(workspace),
+    now,
+    log: (line) => log(line)
+  });
   // Prompt optimization / commit-message generation: calls the Magpie gateway
   // with the connected model (see lib/ai-assist.js). Tests inject a stub.
   const aiAssist = ai || createAiAssist({home: homeDir});
@@ -4586,7 +4625,6 @@ export function createExecutionServer({
   // 全部做成函数声明（提升），可在 botStore 旁的 runner 初始化处直接引用。
   // ---------------------------------------------------------------------------
 
-  const BOT_HOOKS_FILE_NAME = 'hooks.json';
   const BOT_MSG_TEXT_EXPR = "CASE WHEN json_valid(payload_json) THEN COALESCE(json_extract(payload_json,'$.content.parts[0].text'), json_extract(payload_json,'$.content.text'), '') ELSE '' END";
 
   // 只读查询 bridge.db（sqlite3 子进程，不放长连接；任何失败返回空数组，降级不阻断）。
@@ -4846,24 +4884,59 @@ export function createExecutionServer({
     return tokens > 0 ? tokens : 0;
   }
 
-  // 事件源校验（§4.4）：github 为内置源（M4 接入连接探测），其余 source 必须已在
-  // hooks.json 中配置（存在 sources[source] 条目）。
+  // 事件源校验（§4.4）：github 为内置源，其余 source 必须已在 hooks.json 中配置
+  // （存在 sources[source] 条目；读取与归一化由 bot-events 统一负责）。
   function validateEventSourceConfigured(trigger) {
     const source = trigger && typeof trigger === 'object' ? String(trigger.source || '').trim() : '';
     if (!source || source === 'github') return;
-    let hooks = null;
+    let configured = false;
     try {
-      hooks = JSON.parse(fs.readFileSync(path.join(root, BOT_HOOKS_FILE_NAME), 'utf8'));
+      configured = botEvents.hasSource(source);
     } catch {
-      hooks = null;
+      configured = false;
     }
-    const sources = hooks && typeof hooks === 'object' && hooks.sources && typeof hooks.sources === 'object'
-      ? hooks.sources
-      : {};
-    const entry = sources[source];
-    if (!entry || typeof entry !== 'object') {
+    if (!configured) {
       throw new BotStoreError(400, 'invalid_request', `事件源未配置：${source}`);
     }
+  }
+
+  // 通用 webhook 入站（M4 §7.5）：在 /api/* 鉴权闸之前显式分叉处理，仍受外层 Host/Origin
+  // 白名单保护，独立 HMAC 验签 / 限流 / 去重 / Bot 模式门控均在 bot-events 内完成。
+  async function handleHookInboundRequest(req, res, url, {hostHeader, access} = {}) {
+    const match = /^\/api\/execution\/hooks\/([^/]+)$/.exec(url.pathname);
+    if (!match) return sendJson(res, 404, {ok: false, code: 'not_found', error: '接口不存在'});
+    let source = '';
+    try {
+      source = decodeURIComponent(match[1]);
+    } catch {
+      source = '';
+    }
+    let rawBody;
+    try {
+      rawBody = await readRawBody(req, HOOK_BODY_LIMIT);
+    } catch (error) {
+      try { req.resume?.(); } catch { /* ignore */ }
+      const tooLarge = /过大/.test(String(error?.message || error));
+      return sendJson(res, tooLarge ? 413 : 400, {
+        ok: false,
+        code: tooLarge ? 'too_large' : 'invalid_request',
+        error: tooLarge ? '请求体过大' : '读取请求体失败'
+      });
+    }
+    let result;
+    try {
+      result = botEvents.handleInboundHook({
+        source,
+        headers: req.headers,
+        rawBody,
+        clientId: authClientId(req, hostHeader, access)
+      });
+    } catch (error) {
+      log(`[bot] hook inbound failed: ${String(error?.message || error)}`);
+      return sendJson(res, 500, {ok: false, code: 'internal_error', error: '服务器内部错误'});
+    }
+    if (result.retryAfter) res.setHeader('retry-after', String(result.retryAfter));
+    return sendJson(res, result.status, result.payload);
   }
 
   // 调度器重排（不阻塞 HTTP）：automations / settings 变更后调用。
@@ -5014,6 +5087,64 @@ export function createExecutionServer({
     };
     const notFound = () => reply(404, {ok: false, code: 'not_found', error: '接口不存在'});
     const botId = segments[0] || '';
+
+    // ---- 事件渠道（hooks）管理（M4 §4.4 / §7.5；静态段必须先于 /:id 匹配）----
+    if (segments[0] === 'hooks') {
+      if (segments.length === 1) {
+        if (method !== 'GET') return notFound();
+        if (!allow('read')) return true;
+        try {
+          return reply(200, {ok: true, hooks: botEvents.listHooks()});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 2 && method === 'PATCH') {
+        if (!allow('write')) return true;
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        try {
+          const result = botEvents.setHookEnabled(segments[1], parsed.body.enabled);
+          return reply(200, {ok: true, source: result.source, enabled: result.enabled});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 3 && segments[2] === 'secret' && method === 'POST') {
+        if (!allow('write')) return true;
+        try {
+          const result = botEvents.rotateHookSecret(segments[1]);
+          return reply(200, {ok: true, source: result.source, secret: result.secret});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      return notFound();
+    }
+
+    // ---- 渠道连接（connectors，M4 §4.4 / §7.4；GitHub 仅探测本机 gh 登录）----
+    if (segments[0] === 'connectors') {
+      if (segments.length === 1) {
+        if (method !== 'GET') return notFound();
+        if (!allow('read')) return true;
+        try {
+          const result = await botEvents.connectorStatus();
+          return reply(200, {ok: true, ...result});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 3 && segments[1] === 'github' && segments[2] === 'connect' && method === 'POST') {
+        if (!allow('write')) return true;
+        try {
+          const result = await botEvents.connectGitHub();
+          return reply(200, {ok: true, ...result});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      return notFound();
+    }
 
     // ---- AI 协助（静态段 /ai/* 必须先于 /:id 匹配）----
     if (segments[0] === 'ai') {
@@ -5499,6 +5630,13 @@ export function createExecutionServer({
       const origin = req.headers.origin;
       if (origin !== undefined && !originAllowed(ownPort, access, origin)) {
         return sendText(res, 403, 'origin not allowed');
+      }
+
+      // 通用 webhook 入站（M4 §7.5）：必须在 /api/* 鉴权闸之前显式分叉处理
+      // （Host/Origin 白名单已在上方校验；独立 HMAC 验签 + 限流见 bot-events.js）。
+      if (url.pathname === '/api/execution/hooks' || url.pathname.startsWith('/api/execution/hooks/')) {
+        if (req.method !== 'POST') return sendJson(res, 404, {ok: false, code: 'not_found', error: '接口不存在'});
+        return handleHookInboundRequest(req, res, url, {hostHeader, access});
       }
 
       if (req.method === 'GET' && url.pathname === '/healthz') {
@@ -6494,14 +6632,50 @@ export function createExecutionServer({
         let body;
         try { body = await readJsonBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
         try {
+          // 语音绑定 Bot（M4 / §5.8）：带 botId 时先 ensure-home 得到 sessionId，并受 Bot 模式
+          // 门控（关闭 403 / Bot 不存在 404）；不带 botId 时行为不变；会话命中 Bot 映射时
+          // 补 botName 供 voice instructions 提示（仅 Bot 模式开启时）。
+          let sessionId = String(body.sessionId || '').trim();
+          let title = String(body.title || '');
+          let workspace = String(body.workspace || '');
+          const botIdRaw = String(body.botId || '').trim();
+          let botName = '';
+          if (botIdRaw) {
+            if (!botStore.botModeEnabled()) {
+              return sendJson(res, 403, {ok: false, code: 'bot_mode_disabled', error: 'Bot 模式未开启'});
+            }
+            let bot;
+            try {
+              bot = botStore.getBot(botIdRaw);
+            } catch (error) {
+              const status = Number(error?.statusCode) || (error?.code === 'bot_not_found' ? 404 : 400);
+              const code = error?.code || (status === 404 ? 'bot_not_found' : 'invalid_request');
+              return sendJson(res, status, {ok: false, code, error: String(error?.message || 'Bot 不存在')});
+            }
+            const home = await botStore.ensureHome(bot.id);
+            const homeSid = String(home?.chat?.sessionId || '').trim();
+            if (!homeSid) {
+              return sendJson(res, 502, {ok: false, code: 'session_create_failed', error: '准备 Home Chat 失败'});
+            }
+            sessionId = homeSid;
+            botName = String(bot.name || '');
+            if (!workspace) workspace = String(bot.workspace || '');
+            if (!title) title = String(home?.chat?.title || 'Home Chat');
+          } else if (sessionId && botStore.botModeEnabled()) {
+            try {
+              const bot = botStore.findBotBySession(sessionId);
+              if (bot?.name) botName = String(bot.name);
+            } catch { /* 非 Bot 会话 */ }
+          }
           const started = await voiceApi.callStart({
-            sessionId: String(body.sessionId || '').trim(),
+            sessionId,
             language: String(body.language || 'zh'),
             speed: body.speed,
             voiceId: String(body.voiceId || ''),
             audioFormat: String(body.audioFormat || ''),
-            title: String(body.title || ''),
-            workspace: String(body.workspace || '')
+            title,
+            workspace,
+            ...(botName ? {botName} : {})
           });
           return sendJson(res, 200, {ok: true, ...started});
         } catch (error) {
@@ -8176,10 +8350,11 @@ export function createExecutionServer({
     }
   }
 
-  // Bot 运行时清理：停止调度器定时器，并取消在途自动 run（不阻塞关闭）。
+  // Bot 运行时清理：停止调度器与事件轮询定时器，并取消在途自动 run（不阻塞关闭）。
   let botRuntimeStopping = false;
   function stopBotRuntime() {
     try { botScheduler.stop(); } catch { /* ignore */ }
+    try { botEvents.stop(); } catch { /* ignore */ }
     if (botRuntimeStopping) return;
     botRuntimeStopping = true;
     try {
@@ -8229,10 +8404,16 @@ export function createExecutionServer({
       } catch (error) {
         log(`[bot] scheduler start failed: ${error?.message || error}`);
       }
+      // 启动 GitHub 事件轮询器（60s unref 定时器；无启用 github 事件规则时 poll 直接跳过）。
+      try {
+        botEvents.start();
+      } catch (error) {
+        log(`[bot] events start failed: ${error?.message || error}`);
+      }
       ideSyncTimer = unrefTimer(setInterval(() => {
         ideSyncTick().catch((error) => log(`cursor ide sweep failed: ${error?.message || error}`));
       }, IDE_SYNC_SWEEP_MS));
-      resolve({server, port: ownPort, token, url, lanUrls, database, voice: voiceApi, botStore, botRunner, botScheduler});
+      resolve({server, port: ownPort, token, url, lanUrls, database, voice: voiceApi, botStore, botRunner, botScheduler, botEvents});
     });
   });
 }
