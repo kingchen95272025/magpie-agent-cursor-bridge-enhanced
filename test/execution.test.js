@@ -3968,7 +3968,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -4425,7 +4425,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -6862,4 +6862,170 @@ test('commands and skills preview wiring in execution-ui', () => {
   assert.match(css, /\.cx-template-preview \{ padding: 10px 12px 12px; border: 1px solid var\(--line\); border-top: 0; border-radius: 0 0 14px 14px;/);
   assert.match(css, /\.cx-template-toggle\[aria-expanded="true"\] \.cx-template-caret \{ transform: rotate\(90deg\); color: var\(--cx-accent\); \}/);
   assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
+});
+
+test('bot mode F1 wiring: settings toggle, home/sidebar entries, create and hub dialogs', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // 设置弹窗「Bot 模式」分组与总开关（默认关闭；ui settings 键 botMode）
+  assert.match(html, /data-group="bot"/);
+  assert.match(html, /class="cx-settings-group-title">Bot 模式</);
+  assert.match(html, /id="displayBotMode"/);
+  assert.match(html, /id="displayBotModeHint"/);
+  assert.match(script, /'topMenu', 'botMode'\]/);
+  assert.match(script, /queueSettingSync\('botMode'/);
+  assert.match(script, /function normalizeBotMode/);
+  assert.match(script, /botMode: \{enabled: false\}/);
+  // 首页 Bot 区块 / 侧栏 Bot 分组 / Bot 列表与新建 Bot 弹窗
+  for (const id of [
+    'homeBotBlock', 'homeBotAdd', 'homeBotList', 'sidebarBots', 'sidebarBotAdd', 'sidebarBotsList',
+    'botHubModal', 'botHubBackdrop', 'botHubClose', 'botHubList', 'botHubAdd', 'botHubDone',
+    'createBotModal', 'createBotBackdrop', 'createBotClose', 'botBriefInput', 'botAiGenerate',
+    'botNameInput', 'botTonePicks', 'botSoulInput', 'botSoulCount', 'botWorkspaceInput',
+    'botWorkspaceBrowse', 'botModelSelect', 'botCodeWorkSelect', 'botQuestionsSelect',
+    'botCreateError', 'createBotCancel', 'createBotSubmit'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  assert.ok(html.indexOf('id="homeBotBlock"') < html.indexOf('id="homeLastBlock"'), '首页 Bot 区块应在「上次会话」之前');
+  assert.ok(html.indexOf('id="sidebarBots"') < html.indexOf('id="sessionList"'), '侧栏 Bot 分组应在项目与会话之前');
+  for (const fn of [
+    'loadBots', 'renderSidebarBots', 'renderHomeBotBlock', 'openBotChat', 'openBotHub', 'renderBotHubList',
+    'openCreateBotModal', 'closeCreateBotModal', 'submitCreateBot', 'aiGenerateBotConfig', 'applyBotDraft',
+    'botSessionHidden', 'overviewBotSessionIds', 'applyBotModeChange', 'setBotMode', 'normalizeBotMode'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /api\/execution\/bots\/\$\{encodeURIComponent\(id\)\}\/chats/);
+  assert.match(script, /api\/execution\/bots\/ai\/generate/);
+  assert.match(script, /method: 'POST', body: \{home: true\}/);
+  assert.match(script, /\{icon: 'sparkle', label: 'Bot', action: \(\) => openBotHub\(\)\}/);
+  assert.match(script, /if \(botSessionHidden\(session\)\) return;/);
+  assert.match(script, /!ephemeralHas\(session\?\.id\) && !botSessionHidden\(session\)/);
+  assert.match(script, /const sessions = allSessions\.filter\(\(session\) => !botSessionHidden\(session\)\)/);
+  assert.match(script, /selectConversation\(sessionId, \{source: 'bot'\}\)/);
+  assert.match(script, /queueSettingSync\('botMode', normalized\)/);
+  // 样式：新类均有规则、使用 cx-* 变量（暗黑兼容）、不使用左侧强调条
+  for (const cls of [
+    '.cx-bot-avatar', '.cx-bot-home-card', '.cx-bot-guide', '.cx-bot-placeholder', '.cx-home-link',
+    '.cx-side-bots', '.cx-side-bots-head', '.cx-side-bots-title', '.cx-side-bots-count', '.cx-side-bots-add',
+    '.cx-side-bots-list', '.cx-side-bot', '.cx-side-bot-main', '.cx-side-bot-head', '.cx-side-bot-name',
+    '.cx-side-bot-desc', '.cx-side-bots-empty', '.cx-bot-hub-card', '.cx-bot-hub-hint', '.cx-bot-hub-list',
+    '.cx-bot-hub-row', '.cx-bot-hub-main', '.cx-bot-hub-head', '.cx-bot-hub-name', '.cx-bot-hub-desc',
+    '.cx-bot-hub-arrow', '.cx-bot-hub-empty', '.cx-bot-create-card', '.cx-bot-ai-box', '.cx-bot-brief',
+    '.cx-bot-ai-row', '.cx-bot-ai-btn', '.cx-bot-tone-picks', '.cx-bot-tone-btn', '.cx-bot-soul-head',
+    '.cx-bot-soul-count', '.cx-bot-mode-hint'
+  ]) {
+    assert.ok(css.includes(cls), `execution.css 缺少 ${cls} 规则`);
+  }
+  assert.match(css, /\.cx-bot-avatar\[data-tone="a"\]/);
+  assert.match(css, /\.cx-dot\[data-state="paused"\]/);
+  assert.doesNotMatch(css, /\.cx-bot-[^{]*\{[^}]*border-left:/, 'Bot 样式不得使用左侧强调条');
+});
+
+test('bot mode F2 wiring: management/settings page, memory/history, AI review and pending Home Chat first message', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // 入口：首页 / 侧栏「管理」与设置面板容器
+  for (const id of [
+    'homeBotManage', 'sidebarBotManage', 'botHubSubtitle', 'botSetBack', 'botManageRoot', 'botSettingsPane',
+    'botSetPlaceholder', 'botSetContent', 'botSetAvatar', 'botSetName', 'botSetNameSave', 'botSetPaused',
+    'botSetStatus', 'botSetSoul', 'botSetSoulCount', 'botSetSoulSave', 'botSetSoulAi', 'botSetSoulError',
+    'botMemTabMemories', 'botMemTabHistory', 'botMemPanelMemories', 'botMemPanelHistory', 'botMemStats',
+    'botMemAiBtn', 'botMemAiSuggest', 'botMemList', 'botMemAddInput', 'botMemAddBtn', 'botMemTopics',
+    'botMemHistoryStats', 'botMemHistoryList', 'botSetChatList', 'botSetOpenHome', 'botSetResetHome',
+    'botSetRefreshContext', 'botSetModel', 'botSetWorkspace', 'botSetCodeWork', 'botSetQuestions', 'botSetDelete',
+    'botAiSoulModal', 'botAiSoulBackdrop', 'botAiSoulClose', 'botAiSoulTitle', 'botAiSoulModes',
+    'botAiSoulCustom', 'botAiSoulPreview', 'botAiSoulGenerate', 'botAiSoulApply', 'botAiSoulCancel', 'botAiSoulError',
+    'botAiMemoriesModal', 'botAiMemoriesBackdrop', 'botAiMemoriesClose', 'botAiMemSoulMeta', 'botAiMemMemoryMeta',
+    'botAiMemoriesConfirm', 'botAiMemoriesCancel',
+    'botTopicModal', 'botTopicBackdrop', 'botTopicTitle', 'botTopicMeta', 'botTopicContent', 'botTopicClose', 'botTopicDone',
+    'botMemoryEditModal', 'botMemoryEditBackdrop', 'botMemoryEditInput', 'botMemoryEditSave', 'botMemoryEditCancel',
+    'botMemoryEditClose', 'botMemoryEditError',
+    'botDeleteModal', 'botDeleteBackdrop', 'botDeleteName', 'botDeleteCascade', 'botDeleteKeepFiles',
+    'botDeleteConfirm', 'botDeleteCancel', 'botDeleteClose', 'botDeleteError'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  for (const fn of [
+    'openBotSettings', 'renderBotSettings', 'renderBotManageView', 'renderBotIdentitySection', 'renderBotSoulSection',
+    'renderBotMemorySection', 'renderBotMemoryEntries', 'renderBotMemoryTopics', 'renderBotMemoryHistory',
+    'renderBotAiSuggestions', 'renderBotChatsSection', 'renderBotDefaultsSection', 'saveBotName', 'toggleBotPaused',
+    'saveBotSoul', 'openBotAiSoulModal', 'generateBotAiSoul', 'applyBotAiSoul', 'addBotMemory', 'openBotMemoryEdit',
+    'saveBotMemoryEdit', 'confirmDeleteBotMemory', 'undoBotMemory', 'openBotAiMemoriesConfirm', 'confirmBotAiMemories',
+    'adoptBotMemorySuggestion', 'openBotTopic', 'switchBotMemoryTab', 'refreshBotContext', 'confirmResetBotHome',
+    'currentBotSessionInfo', 'openBotDeleteModal', 'confirmBotDelete', 'enterPendingBotHome', 'renderPendingBotHome',
+    'awaitPendingBotHomeSynced', 'openBotSession', 'activePendingBotHome', 'clearPendingBotHome'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  // 接口对接：设置 PATCH / 记忆条目 / 历史撤销 / 主题 / AI / reset-home / context refresh / DELETE keepFiles
+  assert.match(script, /api\/execution\/bots\/ai\/rewrite-soul/);
+  assert.match(script, /api\/execution\/bots\/ai\/memories/);
+  assert.match(script, /body: \{botId, confirmed: true, chatLimit: 5\}/);
+  assert.match(script, /\/chats\/reset-home/);
+  assert.match(script, /\/context\/refresh/);
+  assert.match(script, /\/memory\/entries/);
+  assert.match(script, /\/memory\/topics\/\$\{encodeURIComponent\(topicName\)\}/);
+  assert.match(script, /\/memory\/history\/\$\{encodeURIComponent\(id\)\}\/undo/);
+  assert.match(script, /memory\/history\?limit=\$\{BOT_HISTORY_LIMIT\}/);
+  assert.match(script, /\?keepFiles=1/);
+  assert.match(script, /source: '手动添加'/);
+  assert.match(script, /source: 'AI 整理', actor: 'ai'/);
+  assert.match(script, /'memory_duplicate'/);
+  assert.match(script, /'memory_full'/);
+  assert.match(script, /'undo_stale'/);
+  assert.match(script, /'empty_input'/);
+  // 会话详情 Bot 菜单
+  assert.match(script, /\{icon: 'gear', label: 'Bot 设置', action: \(\) => openBotHub\(\{botId: botSession\.botId\}\)\}/);
+  assert.match(script, /label: '新建 Home Chat', action: \(\) => confirmResetBotHome\(botSession\.botId\)/);
+  assert.match(script, /label: '刷新上下文', action: \(\) => \{ void refreshBotContext\(botSession\.botId, botSession\.chatId \|\| 'home'\); \}\}/);
+  // 空 Home Chat 首条消息闭环：待发视图 + /api/execution/message + overview 轮询 + 切回真实会话
+  assert.match(script, /botPendingHome: null/);
+  assert.match(script, /给 \$\{pendingBot\.botName \|\| 'Bot'\} 发消息…/);
+  assert.match(script, /未读取到可用模型，请稍后重试/);
+  assert.match(script, /awaitPendingBotHomeSynced\(conversationId\)/);
+  assert.match(script, /api\/execution\/message/);
+  assert.match(script, /renderPendingBotHome\(data, pendingBotHome\)/);
+  // 样式：新类均有规则（暗黑兼容变量）、无左侧强调条
+  for (const cls of [
+    '.cx-bot-manage-card', '.cx-bot-manage-head', '.cx-bot-manage-sub', '.cx-bot-manage-body',
+    '.cx-bot-manage', '.cx-bot-manage-list', '.cx-bot-manage-pane', '.cx-bot-manage-placeholder',
+    '.cx-bot-set-content', '.cx-bot-set-scroll', '.cx-bot-set-card', '.cx-bot-set-head', '.cx-bot-set-title',
+    '.cx-bot-set-identity', '.cx-bot-set-field', '.cx-bot-set-inline', '.cx-bot-set-sm', '.cx-bot-set-ai',
+    '.cx-bot-set-toggle', '.cx-bot-set-meta', '.cx-bot-set-meta-label', '.cx-bot-set-status', '.cx-bot-set-soul',
+    '.cx-bot-set-soul-foot', '.cx-bot-set-hint', '.cx-bot-set-actions', '.cx-bot-set-actions-wrap',
+    '.cx-bot-set-tabs', '.cx-bot-set-row', '.cx-bot-set-row-danger', '.cx-bot-set-row-main',
+    '.cx-bot-set-row-title', '.cx-bot-set-row-label', '.cx-bot-set-row-val', '.cx-bot-set-path', '.cx-bot-danger-zone',
+    '.cx-bot-mem-panel', '.cx-bot-mem-bar', '.cx-bot-mem-stats', '.cx-bot-mem-list', '.cx-bot-mem-empty',
+    '.cx-bot-mem-item', '.cx-bot-mem-main', '.cx-bot-mem-meta', '.cx-bot-mem-date', '.cx-bot-mem-src',
+    '.cx-bot-mem-text', '.cx-bot-mem-actions', '.cx-bot-mem-action', '.cx-bot-mem-add',
+    '.cx-bot-ai-suggest', '.cx-bot-ai-head', '.cx-bot-ai-title', '.cx-bot-ai-sub', '.cx-bot-ai-note',
+    '.cx-bot-ai-suggest-row', '.cx-bot-ai-suggest-main', '.cx-bot-ai-suggest-text', '.cx-bot-ai-suggest-meta',
+    '.cx-bot-ai-suggest-actions', '.cx-bot-ai-dismiss', '.cx-bot-ai-adopt',
+    '.cx-bot-topics', '.cx-bot-topics-head', '.cx-bot-topics-title', '.cx-bot-topics-count',
+    '.cx-bot-topics-empty', '.cx-bot-topics-note', '.cx-bot-topic-list', '.cx-bot-topic-row', '.cx-bot-topic-name',
+    '.cx-bot-topic-meta', '.cx-bot-topic-arrow', '.cx-bot-chip', '.cx-bot-chip-accent',
+    '.cx-bot-hist-list', '.cx-bot-hist-empty', '.cx-bot-hist-item', '.cx-bot-hist-head', '.cx-bot-hist-by',
+    '.cx-bot-hist-of', '.cx-bot-hist-at', '.cx-bot-hist-undo', '.cx-bot-hist-change', '.cx-bot-hist-line',
+    '.cx-bot-hist-tag', '.cx-bot-hist-text', '.cx-bot-hist-empty-line', '.cx-bot-hist-note',
+    '.cx-bot-chat-list', '.cx-bot-chat-empty', '.cx-bot-chat-row', '.cx-bot-chat-main',
+    '.cx-bot-chat-title-line', '.cx-bot-chat-title', '.cx-bot-chat-meta',
+    '.cx-bot-hub-row-main', '.cx-bot-hub-open',
+    '.cx-bot-pending', '.cx-bot-pending-copy', '.cx-bot-pending-title', '.cx-bot-pending-sub',
+    '.cx-bot-nested-modal', '.cx-bot-dialog-card', '.cx-bot-topic-card', '.cx-bot-dialog-lead',
+    '.cx-bot-outbound-note', '.cx-bot-outbound-box', '.cx-bot-outbound-row', '.cx-bot-mode-picks',
+    '.cx-bot-mode-pick', '.cx-bot-ai-preview', '.cx-bot-topic-meta-row', '.cx-bot-topic-pre'
+  ]) {
+    assert.ok(css.includes(cls), `execution.css 缺少 ${cls} 规则`);
+  }
+  assert.doesNotMatch(css, /\.cx-bot-[^{]*\{[^}]*border-left:/, 'Bot 样式不得使用左侧强调条');
+  assert.match(css, /#botSetBack \{ display: none; flex-shrink: 0; \}/);
+  assert.match(css, /#botHubModal\[data-view="detail"\] #botSetBack \{ display: inline-flex; \}/);
+  const demoScript = fs.readFileSync(path.join(repoRoot, 'demo/execution-ui.js'), 'utf8');
+  const demoCss = fs.readFileSync(path.join(repoRoot, 'demo/execution.css'), 'utf8');
+  assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
+  assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
 });
