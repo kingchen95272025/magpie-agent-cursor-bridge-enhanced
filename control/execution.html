@@ -84,6 +84,13 @@
       </div>
     </header>
     <div class="cx-notice" id="notice" hidden></div>
+    <div class="cx-ephemeral-bar" id="ephemeralBar" hidden>
+      <span class="cx-ephemeral-label">无痕会话 · 离开后自动彻底删除</span>
+      <span class="cx-ephemeral-actions">
+        <button id="ephemeralKeep" class="cx-ephemeral-btn" type="button">转为正式会话</button>
+        <button id="ephemeralEnd" class="cx-ephemeral-btn cx-ephemeral-end" type="button">结束并删除</button>
+      </span>
+    </div>
     <div class="cx-scroll" id="scroll">
       <section class="cx-home" id="homeView" aria-label="首页">
         <div class="cx-home-inner">
@@ -211,6 +218,7 @@
         </div>
       </div>
       <div class="cx-quick-phrases" id="composerQuickPhrases" hidden></div>
+      <div class="cx-ephemeral-hint" id="composerEphemeralHint" hidden>无痕模式：下一条消息将创建无痕会话（不进入列表，离开后自动删除）</div>
       <div class="cx-composer-box" id="composerBox">
         <div class="cx-composer-tools">
           <button id="composerUsage" class="cx-context-ring" type="button" aria-label="查看上下文占用"></button>
@@ -254,6 +262,7 @@
           <div class="cx-context-pop-row"><span>上下文窗口</span><strong id="composerUsageLimit">—</strong></div>
           <div class="cx-context-pop-row"><span>占用比例</span><strong id="composerUsagePct">—</strong></div>
           <div class="cx-context-pop-hint">按最近一次模型请求输入 token / 当前所选上下文窗口估算</div>
+          <div class="cx-context-sources" id="composerUsageSources" hidden></div>
         </div>
       </div>
       <div class="cx-composer-collapsed-bar" id="composerCollapsedBar" hidden>
@@ -313,11 +322,45 @@
         <div class="cx-mode-picks" id="newSessionModes" role="group" aria-label="运行模式"></div>
       </div>
       <p class="cx-field-hint">这里只设置新会话的工作区、模型与运行模式；确认后在底部会话输入栏输入首条提示词（支持图片/文件附件与技能/命令）。</p>
+      <label class="cx-toggle-row" for="newSessionEphemeral">
+        <span class="cx-toggle-copy"><strong>无痕会话</strong><span>不出现在会话列表；离开后自动彻底删除（不写 IDE 历史）</span></span>
+        <input id="newSessionEphemeral" class="cx-switch" type="checkbox" aria-label="无痕会话">
+      </label>
       <p class="cx-field-error" id="newSessionError" hidden></p>
     </div>
     <footer class="cx-modal-foot">
+      <button id="newSessionGuided" class="cx-btn" type="button">引导我写</button>
       <button id="newSessionCancel" class="cx-btn" type="button">取消</button>
       <button id="newSessionSubmit" class="cx-btn cx-btn-primary" type="button">开始会话</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="exportSaveModal" hidden>
+  <div class="cx-modal-backdrop" id="exportSaveBackdrop"></div>
+  <section class="cx-modal-card cx-export-save-card" role="dialog" aria-modal="true" aria-labelledby="exportSaveTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="exportSaveTitle">导出文件</span>
+      <button id="exportSaveClose" class="cx-icon-btn" type="button" aria-label="关闭导出"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-export-save-info">
+        <span class="cx-export-save-name" id="exportSaveName">export.png</span>
+        <span class="cx-export-save-meta" id="exportSaveMeta"></span>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">保存到电脑目录</span>
+        <div class="cx-export-save-dir">
+          <span class="cx-export-save-dir-path" id="exportSaveDir">未选择</span>
+          <button id="exportSaveDirPick" class="cx-btn" type="button">选择路径…</button>
+        </div>
+        <p class="cx-field-hint">文件将写入运行桥接的电脑上的该目录；重名时自动加序号，不覆盖已有文件。也可以选择「下载到手机」。</p>
+      </div>
+      <p class="cx-field-error" id="exportSaveError" hidden></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="exportSaveCancel" class="cx-btn" type="button">取消</button>
+      <button id="exportSaveDownload" class="cx-btn" type="button">下载到手机</button>
+      <button id="exportSaveSubmit" class="cx-btn cx-btn-primary" type="button">保存到电脑</button>
     </footer>
   </section>
 </div>
@@ -511,10 +554,39 @@
         <p class="cx-field-hint">常用话术存为模板：输入 / 或点 + →「快捷短语」一键插入；置顶的模板会显示在输入框上方。</p>
       </div>
       <div class="cx-field">
+        <span class="cx-field-label">记忆卡</span>
+        <button id="displayMemories" class="cx-settings-logout cx-settings-link" type="button">
+          <span>管理记忆卡</span>
+        </button>
+        <p class="cx-field-hint">跨会话长期偏好（如「回答用中文」）：发送消息时自动把生效的记忆卡注入上下文。</p>
+      </div>
+      <div class="cx-field">
         <span class="cx-field-label">输入建议</span>
         <label class="cx-toggle-row" for="displayFollowUpsEnabled">
           <span class="cx-toggle-copy"><strong>回合结束后给出建议回复</strong><span>输入框上方显示 2–4 条「下一句可能想说」，点一下填入输入框</span></span>
           <input id="displayFollowUpsEnabled" class="cx-switch" type="checkbox" aria-label="下轮输入预测" checked>
+        </label>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">提醒</span>
+        <label class="cx-toggle-row" for="displayNoticeSound">
+          <span class="cx-toggle-copy"><strong>提示音</strong><span>任务完成 / 等待授权 / 等待回答时响铃（页面开着时生效）</span></span>
+          <input id="displayNoticeSound" class="cx-switch" type="checkbox" aria-label="提示音" checked>
+        </label>
+        <label class="cx-toggle-row" for="displayNoticeVibrate">
+          <span class="cx-toggle-copy"><strong>震动</strong><span>手机端提醒时震动（iOS 不支持，自动忽略）</span></span>
+          <input id="displayNoticeVibrate" class="cx-switch" type="checkbox" aria-label="震动" checked>
+        </label>
+        <label class="cx-toggle-row" for="displayNoticeSystem">
+          <span class="cx-toggle-copy"><strong>系统通知</strong><span>页面开着时用浏览器通知弹出提醒（首次开启需授权）</span></span>
+          <input id="displayNoticeSystem" class="cx-switch" type="checkbox" aria-label="系统通知" checked>
+        </label>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">链接预览</span>
+        <label class="cx-toggle-row" for="displayLinkPreview">
+          <span class="cx-toggle-copy"><strong>消息内链接显示预览卡片</strong><span>服务端抓取标题 / 摘要 / 站点图标；关闭后不发任何外网请求</span></span>
+          <input id="displayLinkPreview" class="cx-switch" type="checkbox" aria-label="链接预览" checked>
         </label>
       </div>
       <div class="cx-field">
@@ -905,6 +977,7 @@
     </div>
     <div class="cx-file-viewer-tools">
       <div class="cx-file-viewer-tabs" id="fileViewerTabs" role="tablist" hidden></div>
+      <button id="fileViewerHistory" class="cx-icon-btn" type="button" aria-label="文件历史" title="文件历史" hidden></button>
       <button id="fileViewerDownload" class="cx-icon-btn" type="button" aria-label="下载文件" title="下载文件"></button>
       <button id="fileViewerClose" class="cx-icon-btn" type="button" aria-label="关闭全屏查看" title="关闭（Esc）"></button>
     </div>
@@ -993,11 +1066,20 @@
         <span class="cx-attach-sheet-icon" data-icon="list"></span>
         <span class="cx-attach-sheet-label">项目说明</span>
       </button>
+      <button type="button" class="cx-attach-sheet-item" data-attach-action="guided" role="menuitem">
+        <span class="cx-attach-sheet-icon" data-icon="sparkle"></span>
+        <span class="cx-attach-sheet-label">引导我写</span>
+      </button>
     </div>
     <div class="cx-attach-sheet-group">
       <button type="button" class="cx-attach-sheet-item cx-attach-sheet-toggle" id="attachPlanRow" aria-pressed="false">
         <span class="cx-attach-sheet-icon" data-icon="plan"></span>
         <span class="cx-attach-sheet-label">先做计划</span>
+        <span class="cx-toggle-track" aria-hidden="true"><span class="cx-toggle-knob"></span></span>
+      </button>
+      <button type="button" class="cx-attach-sheet-item cx-attach-sheet-toggle" id="attachEphemeralRow" aria-pressed="false">
+        <span class="cx-attach-sheet-icon" data-icon="shield"></span>
+        <span class="cx-attach-sheet-label">无痕会话</span>
         <span class="cx-toggle-track" aria-hidden="true"><span class="cx-toggle-knob"></span></span>
       </button>
     </div>
@@ -1101,7 +1183,14 @@
           <button type="button" class="cx-seg-btn" data-distill-kind="command" aria-pressed="false">斜杠命令（.md）</button>
         </div>
       </div>
-      <p class="cx-field-hint">AI 会把当前会话的结论 / 约定整理成 .cursor/rules/&lt;name&gt;.mdc 或 .cursor/commands/&lt;name&gt;.md；生成后可编辑再保存。</p>
+      <div class="cx-field">
+        <span class="cx-field-label">生效范围</span>
+        <div class="cx-seg cx-seg-2" id="distillScope" role="group" aria-label="生效范围">
+          <button type="button" class="cx-seg-btn" data-distill-scope="workspace" aria-pressed="true">当前项目</button>
+          <button type="button" class="cx-seg-btn" data-distill-scope="user" aria-pressed="false">用户全局</button>
+        </div>
+      </div>
+      <p class="cx-field-hint" id="distillHint">AI 会把当前会话的结论 / 约定整理成 .cursor/rules/&lt;name&gt;.mdc 或 .cursor/commands/&lt;name&gt;.md；生成后可编辑再保存。</p>
       <label class="cx-field-label" for="distillName">文件名（字母 / 数字 / 连字符）</label>
       <input id="distillName" class="cx-select" maxlength="64" placeholder="生成后自动填写" autocomplete="off" spellcheck="false">
       <label class="cx-field-label" for="distillContent">内容（可编辑）</label>
@@ -1141,6 +1230,72 @@
   <div class="cx-annotate-stage" id="annotateStage">
     <canvas id="annotateCanvas" class="cx-annotate-canvas"></canvas>
   </div>
+</div>
+<div class="cx-modal" id="guidedPromptModal" hidden>
+  <div class="cx-modal-backdrop" id="guidedPromptBackdrop"></div>
+  <section class="cx-modal-card cx-guided-card" role="dialog" aria-modal="true" aria-labelledby="guidedPromptTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="guidedPromptTitle">引导我写</span>
+      <button id="guidedPromptClose" class="cx-icon-btn" type="button" aria-label="关闭引导我写"></button>
+    </header>
+    <div class="cx-modal-body">
+      <p class="cx-field-hint">回答几个问题，AI 会结合工作区生成一份结构化提示词，填进输入框后可继续修改再发送。</p>
+      <div class="cx-field">
+        <label class="cx-field-label" for="guidedGoal">要做的事（目标）*</label>
+        <textarea id="guidedGoal" class="cx-template-textarea" rows="2" maxlength="2000" placeholder="例如：给会话列表加按项目筛选"></textarea>
+      </div>
+      <div class="cx-field">
+        <label class="cx-field-label" for="guidedModules">涉及模块 / 文件（可选）</label>
+        <input id="guidedModules" class="cx-select" maxlength="1000" placeholder="例如：control/execution-ui.js、侧栏会话列表" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="cx-field">
+        <label class="cx-field-label" for="guidedConstraints">约束与注意事项（可选）</label>
+        <textarea id="guidedConstraints" class="cx-template-textarea" rows="2" maxlength="1000" placeholder="例如：不要引入新依赖、保持手机端布局"></textarea>
+      </div>
+      <div class="cx-field">
+        <label class="cx-field-label" for="guidedExpected">期望结果（可选）</label>
+        <textarea id="guidedExpected" class="cx-template-textarea" rows="2" maxlength="1000" placeholder="例如：点击筛选后只显示对应项目的会话"></textarea>
+      </div>
+      <p class="cx-field-error" id="guidedError" hidden></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="guidedCancel" class="cx-btn" type="button">取消</button>
+      <button id="guidedGenerate" class="cx-btn cx-btn-primary" type="button">生成提示词</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="memoryCardsModal" hidden>
+  <div class="cx-modal-backdrop" id="memoryCardsBackdrop"></div>
+  <section class="cx-modal-card cx-memory-card" role="dialog" aria-modal="true" aria-labelledby="memoryCardsTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="memoryCardsTitle">记忆卡</span>
+      <span class="cx-favorites-subtitle" id="memoryCardsSubtitle"></span>
+      <button id="memoryCardsClose" class="cx-icon-btn" type="button" aria-label="关闭记忆卡"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-template-editor" id="memoryEditor" hidden>
+        <strong class="cx-template-editor-title" id="memoryEditorTitle">新建记忆卡</strong>
+        <label class="cx-field-label" for="memoryText">记忆内容</label>
+        <textarea id="memoryText" class="cx-template-textarea" maxlength="500" rows="3" placeholder="例如：回答一律使用简体中文"></textarea>
+        <label class="cx-field-label" for="memoryScope">生效范围</label>
+        <select id="memoryScope" class="cx-select">
+          <option value="global">全局（所有项目）</option>
+          <option value="workspace">当前项目</option>
+        </select>
+        <p class="cx-field-hint" id="memoryScopeHint"></p>
+        <p class="cx-field-error" id="memoryError" hidden></p>
+        <div class="cx-template-editor-actions">
+          <button id="memoryCancel" class="cx-btn" type="button">取消</button>
+          <button id="memorySave" class="cx-btn cx-btn-primary" type="button">添加记忆卡</button>
+        </div>
+      </div>
+      <div class="cx-template-list" id="memoryCardsList"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="memoryAdd" class="cx-btn" type="button">新建</button>
+      <button id="memoryCardsDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </footer>
+  </section>
 </div>
 <div class="cx-pull-hint" id="pullHint" hidden role="status" aria-live="polite"></div>
 <div class="cx-global-busy" id="globalBusy" hidden role="status" aria-live="polite" aria-busy="true">

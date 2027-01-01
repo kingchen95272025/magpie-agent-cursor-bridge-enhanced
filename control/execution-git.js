@@ -1153,6 +1153,57 @@ export function createGitService({
     };
   }
 
+  // 文件历史版本（⑪-3）：跟随重命名列出某文件在 git 中的提交（sha / 作者 / 时间 /
+  // subject / 该提交下该文件的加删行数）。未跟踪或非 git 仓库返回空列表。
+  async function fileLog(workspace, {path: displayPathRaw, limit = 30, skip = 0} = {}) {
+    const displayPath = validateDisplayPathArg(displayPathRaw);
+    const repo = await resolveRepo(workspace);
+    const repoPath = normalizeRepoPath(repo, displayPath);
+    const lim = Math.max(1, Math.min(50, Number(limit) || 30));
+    const off = Math.max(0, Math.min(10000, Number(skip) || 0));
+    const headRes = await gitExec(repo.repoRoot, ['rev-parse', '--verify', 'HEAD'], {timeout: 5000});
+    if (headRes.code !== 0) return {path: displayPath, commits: [], hasMore: false};
+    const res = await gitExec(repo.repoRoot, [
+      'log', '--follow', '--format=%x1e%H%x1f%an%x1f%at%x1f%s', '--numstat',
+      '-n', String(lim + 1), `--skip=${off}`, '--', repoPath
+    ], {timeout: 15000});
+    if (res.code !== 0) throw mapGitFailure(['log'], res);
+    const commits = [];
+    for (const record of String(res.stdout || '').split('\x1e')) {
+      const trimmed = record.replace(/^\n+/, '');
+      if (!trimmed.trim()) continue;
+      const lines = trimmed.split('\n');
+      const fields = (lines[0] || '').split('\x1f');
+      if (fields.length < 4) continue;
+      const sha = fields[0].trim();
+      if (!/^[0-9a-f]{7,40}$/i.test(sha)) continue;
+      let additions = 0;
+      let deletions = 0;
+      let binary = false;
+      for (const line of lines.slice(1)) {
+        const cells = line.split('\t');
+        if (cells.length < 3) continue;
+        if (cells[0] === '-') { binary = true; continue; }
+        const add = Number(cells[0]);
+        const del = Number(cells[1]);
+        if (Number.isFinite(add)) additions += add;
+        if (Number.isFinite(del)) deletions += del;
+      }
+      commits.push({
+        sha,
+        short: sha.slice(0, 7),
+        author: fields[1],
+        date: Number(fields[2]) || 0,
+        subject: fields.slice(3).join('\x1f').trim(),
+        additions,
+        deletions,
+        binary
+      });
+    }
+    const hasMore = commits.length > lim;
+    return {path: displayPath, commits: commits.slice(0, lim), hasMore};
+  }
+
   // Windows: fs.realpathSync and git can disagree on 8.3 short names / drive
   // case. Canonicalize through the native realpath (long path) and compare
   // case-insensitively so worktree occupancy checks stay consistent.
@@ -1799,6 +1850,7 @@ export function createGitService({
     changesDiff,
     log,
     commitDetail,
+    fileLog,
     branches,
     stage,
     unstage,

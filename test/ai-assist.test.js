@@ -8,6 +8,7 @@ import {
   DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS,
   DEFAULT_DISTILL_INSTRUCTIONS,
   DEFAULT_FOLLOW_UP_INSTRUCTIONS,
+  DEFAULT_GUIDED_PROMPT_INSTRUCTIONS,
   DEFAULT_PROJECT_GUIDE_INSTRUCTIONS,
   DEFAULT_PROMPT_OPTIMIZE_INSTRUCTIONS,
   DEFAULT_RETRO_INSTRUCTIONS,
@@ -25,6 +26,7 @@ import {
   createAiAssist,
   distillOutput,
   followUpOutput,
+  guidedPromptInstructions,
   promptAdjustInstructions,
   promptOptimizeInstructions,
   promptOptimizeOutput,
@@ -420,4 +422,31 @@ test('generateSessionRetrospective combines stats + transcript and unwraps fence
   assert.match(calls[0].body.messages[1].content, /<session_stats>\n模型回合数: 2\n<\/session_stats>/);
   assert.match(calls[0].body.messages[1].content, /<transcript>\n\[user\]\n修 bug\n<\/transcript>/);
   await assert.rejects(ai.generateSessionRetrospective({facts: '', transcript: ''}), (error) => error.code === 'invalid_request' && error.statusCode === 409);
+});
+
+test('guidedPromptInstructions default and custom override', () => {
+  assert.match(DEFAULT_GUIDED_PROMPT_INSTRUCTIONS, /engineering brief/);
+  assert.match(DEFAULT_GUIDED_PROMPT_INSTRUCTIONS, /<answers>/);
+  assert.equal(guidedPromptInstructions('  '), DEFAULT_GUIDED_PROMPT_INSTRUCTIONS);
+  assert.equal(guidedPromptInstructions('CUSTOM'), 'CUSTOM');
+});
+
+test('generateGuidedPrompt sends answers + workspace context and unwraps an outer fence', async (t) => {
+  const dir = tempDir(t);
+  const file = writeConnection(dir, CONNECTION);
+  const calls = [];
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch(calls, '```markdown\n## 目标\n给会话列表加筛选\n```')});
+  const prompt = await ai.generateGuidedPrompt({
+    answers: {goal: '给会话列表加筛选', modules: '侧栏会话列表', constraints: '不加依赖', expected: '可点击筛选'},
+    context: '<workspace_context>\nlayout\n</workspace_context>'
+  });
+  assert.equal(prompt, '## 目标\n给会话列表加筛选');
+  assert.equal(calls[0].body.messages[0].content, DEFAULT_GUIDED_PROMPT_INSTRUCTIONS);
+  const user = calls[0].body.messages[1].content;
+  assert.match(user, /<workspace_context>\nlayout\n<\/workspace_context>/);
+  assert.match(user, /<answers>\n目标: 给会话列表加筛选/);
+  assert.match(user, /涉及模块 \/ 文件: 侧栏会话列表/);
+  assert.match(user, /约束: 不加依赖/);
+  assert.match(user, /期望输出: 可点击筛选/);
+  await assert.rejects(ai.generateGuidedPrompt({answers: {goal: '  '}}), (error) => error.code === 'invalid_request' && error.statusCode === 400);
 });

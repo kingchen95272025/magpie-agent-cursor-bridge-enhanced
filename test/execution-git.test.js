@@ -583,6 +583,41 @@ test('log pagination and commit detail for root, normal and merge commits', {ski
   await expectCode(svc.commitDetail(repo, {sha: 'deadbeef'}), 'commit_not_found', 404);
 });
 
+test('fileLog follows one file across commits with per-commit numstat totals', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const repo = initRepo(path.join(root, 'repo'));
+  writeFile(path.join(repo, 'keep.txt'), 'one\ntwo\n');
+  writeFile(path.join(repo, 'other.txt'), 'x\n');
+  commitAll(repo, 'first');
+  writeFile(path.join(repo, 'keep.txt'), 'one\ntwo\nthree\n');
+  writeFile(path.join(repo, 'other.txt'), 'x\ny\n');
+  commitAll(repo, 'second');
+  writeFile(path.join(repo, 'keep.txt'), 'one\n');
+  commitAll(repo, 'third');
+
+  const svc = makeSvc();
+  const result = await svc.fileLog(repo, {path: 'keep.txt', limit: 10});
+  assert.equal(result.path, 'keep.txt');
+  assert.deepEqual(result.commits.map((item) => item.subject), ['third', 'second', 'first']);
+  assert.equal(result.commits[0].additions, 0);
+  assert.equal(result.commits[0].deletions, 2);
+  assert.equal(result.commits[1].additions, 1);
+  assert.equal(result.commits[1].deletions, 0);
+  assert.equal(result.commits[2].additions, 2);
+  assert.equal(result.commits[2].deletions, 0);
+  assert.equal(result.commits[0].author, 'T');
+  assert.ok(Number(result.commits[0].date) > 0);
+  assert.equal(result.hasMore, false);
+
+  const page = await svc.fileLog(repo, {path: 'keep.txt', limit: 1});
+  assert.equal(page.commits.length, 1);
+  assert.equal(page.hasMore, true);
+
+  const none = await svc.fileLog(repo, {path: 'untracked.txt'});
+  assert.deepEqual(none.commits, []);
+  assert.equal(none.hasMore, false);
+});
+
 test('ignored resolves gitignore entries relative to the repository root', {skip: SKIP}, async (t) => {
   const root = tempDir(t);
   const repo = initRepo(path.join(root, 'repo'));

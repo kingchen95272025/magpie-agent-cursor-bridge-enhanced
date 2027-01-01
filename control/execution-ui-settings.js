@@ -15,7 +15,7 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions'
 ]);
 // 快捷短语 / 提示词模板：{id, name, text, pinned}，最多 50 条；置顶最多 5 条
 // （置顶的在输入框上方显示为快捷按钮）。单条正文最多 2000 字符。
@@ -396,6 +396,68 @@ export function normalizeExecutionUiFollowUps(value) {
   return {enabled: source.enabled !== false};
 }
 
+// 记忆卡（㉒-2）：{id, scope: 'global'|'workspace', workspace, text, enabled, updatedAt}，
+// 最多 50 条；每条正文最多 500 字；workspace 作用域必须带工作区路径；按 id 去重。
+export const EXECUTION_UI_MEMORY_LIMIT = 50;
+const MEMORY_TEXT_MAX = 500;
+const MEMORY_WORKSPACE_MAX = 500;
+
+export function normalizeExecutionUiMemories(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    if (out.length >= EXECUTION_UI_MEMORY_LIMIT) break;
+    const id = cleanText(String(item.id ?? ''), 64);
+    const text = typeof item.text === 'string' ? item.text.trim().slice(0, MEMORY_TEXT_MAX) : '';
+    if (!id || !text || seen.has(id)) continue;
+    const scope = item.scope === 'workspace' ? 'workspace' : 'global';
+    const workspace = scope === 'workspace' ? cleanText(String(item.workspace ?? ''), MEMORY_WORKSPACE_MAX) : '';
+    if (scope === 'workspace' && !workspace) continue;
+    seen.add(id);
+    const updatedAt = Number(item.updatedAt);
+    out.push({
+      id,
+      scope,
+      ...(workspace ? {workspace} : {}),
+      text,
+      enabled: item.enabled !== false,
+      updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? Math.floor(updatedAt) : 0
+    });
+  }
+  return out;
+}
+
+// 链接预览总开关（⑬-1）：{enabled}，默认开启；关闭后前后端都不发起外网抓取。
+export function normalizeExecutionUiLinkPreview(value) {
+  const source = isPlainObject(value) ? value : {};
+  return {enabled: source.enabled !== false};
+}
+
+// 无痕会话（㉓-7）：{[conversationId]: {createdAt, title}}，最多 200 条。
+// 记录被标记为无痕的会话：列表隐藏 + 离开后自动彻底删除的依据。
+export const EXECUTION_UI_EPHEMERAL_LIMIT = 200;
+
+export function normalizeExecutionUiEphemeralSessions(raw) {
+  const out = {};
+  if (!isPlainObject(raw)) return out;
+  let count = 0;
+  for (const [id, value] of Object.entries(raw)) {
+    if (count >= EXECUTION_UI_EPHEMERAL_LIMIT) break;
+    const cleanId = String(id || '').trim().slice(0, 200);
+    if (!cleanId) continue;
+    const source = isPlainObject(value) ? value : {};
+    const createdAt = Number(source.createdAt);
+    out[cleanId] = {
+      createdAt: Number.isFinite(createdAt) && createdAt > 0 ? Math.floor(createdAt) : 0,
+      title: cleanText(String(source.title ?? ''), 100)
+    };
+    count += 1;
+  }
+  return out;
+}
+
 // Validate + normalize one setting value. Throws an Error with statusCode 400
 // for unknown keys or malformed payloads; callers (migrate) may skip invalid
 // entries instead.
@@ -455,6 +517,12 @@ export function sanitizeExecutionUiSetting(key, value) {
       return normalizeExecutionUiFavorites(value);
     case 'followUps':
       return normalizeExecutionUiFollowUps(value);
+    case 'memories':
+      return normalizeExecutionUiMemories(value);
+    case 'linkPreview':
+      return normalizeExecutionUiLinkPreview(value);
+    case 'ephemeralSessions':
+      return normalizeExecutionUiEphemeralSessions(value);
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }

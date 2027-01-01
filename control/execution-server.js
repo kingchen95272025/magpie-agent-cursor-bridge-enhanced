@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import https from 'node:https';
+import dns from 'node:dns';
 import {gzipSync} from 'node:zlib';
 import {randomBytes, timingSafeEqual, createHash, createHmac} from 'node:crypto';
 import {isIP} from 'node:net';
@@ -59,7 +61,7 @@ import {
 } from './execution-uploads.js';
 import {createGitService} from './execution-git.js';
 import {createAiAssist, promptAdjustInstructions} from '../lib/ai-assist.js';
-import {buildWorkspaceContext} from '../lib/ai-context.js';
+import {buildWorkspaceContext, listWorkspaceRuleEntries} from '../lib/ai-context.js';
 import {version} from '../version.js';
 
 // Standalone HTTP service for the 执行过程（实时） page.
@@ -122,6 +124,19 @@ const ASSETS = new Map([
   ['/pwa/icon-512.png', {file: 'pwa/icon-512.png', type: 'image/png'}],
   ['/pwa/icon-maskable-512.png', {file: 'pwa/icon-maskable-512.png', type: 'image/png'}]
 ]);
+// Mermaid / KaTeX 静态资源（⑩-5）：只在消息里出现 ```mermaid 或 $公式$ 时由页面懒加载（同源自托管）。
+ASSETS.set('/vendor/mermaid.min.js', {file: 'vendor/mermaid/mermaid.min.js', type: 'text/javascript; charset=utf-8'});
+ASSETS.set('/vendor/katex/katex.min.js', {file: 'vendor/katex/katex.min.js', type: 'text/javascript; charset=utf-8'});
+ASSETS.set('/vendor/katex/katex.min.css', {file: 'vendor/katex/katex.min.css', type: 'text/css; charset=utf-8'});
+for (const font of [
+  'KaTeX_AMS-Regular', 'KaTeX_Caligraphic-Bold', 'KaTeX_Caligraphic-Regular', 'KaTeX_Fraktur-Bold',
+  'KaTeX_Fraktur-Regular', 'KaTeX_Main-Bold', 'KaTeX_Main-BoldItalic', 'KaTeX_Main-Italic',
+  'KaTeX_Main-Regular', 'KaTeX_Math-BoldItalic', 'KaTeX_Math-Italic', 'KaTeX_SansSerif-Bold',
+  'KaTeX_SansSerif-Italic', 'KaTeX_SansSerif-Regular', 'KaTeX_Script-Regular', 'KaTeX_Size1-Regular',
+  'KaTeX_Size2-Regular', 'KaTeX_Size3-Regular', 'KaTeX_Size4-Regular', 'KaTeX_Typewriter-Regular'
+]) {
+  ASSETS.set(`/vendor/katex/fonts/${font}.woff2`, {file: `vendor/katex/fonts/${font}.woff2`, type: 'font/woff2'});
+}
 // System-bar / splash colors per page theme. Mirrored by THEME_BAR_COLORS /
 // THEME_NAV_COLORS in execution-ui.js so server-rendered HTML + manifest and
 // runtime meta updates always agree — both match the page canvas (--bg) so the
@@ -247,7 +262,7 @@ function originAllowed(port, access, origin) {
 }
 
 function pageCsp() {
-  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }
 
 function readJson(file) {
@@ -3815,6 +3830,73 @@ export function createExecutionServer({
     return out;
   }
 
+  // ---------- 记忆卡（㉒-2）：ui settings memories 中 enabled 且作用域命中的条目 ----------
+  // 作用域：global（所有工作区）或 workspace（仅指定工作区路径）；注入顺序 global → workspace。
+  function activeMemoriesFor(workspace) {
+    let list = [];
+    try {
+      const value = settingsStore.snapshot().settings?.memories;
+      if (Array.isArray(value)) list = value;
+    } catch { list = []; }
+    const target = cleanWorkspace(String(workspace || '').trim());
+    const global = [];
+    const scoped = [];
+    for (const item of list) {
+      if (!item || item.enabled === false || !String(item.text || '').trim()) continue;
+      if (item.scope === 'workspace') {
+        if (target && cleanWorkspace(String(item.workspace || '').trim()) === target) scoped.push(item);
+      } else {
+        global.push(item);
+      }
+    }
+    return [...global, ...scoped];
+  }
+
+  // 记忆卡注入文本：拼成 extraContext 片段（总量 ≤ 4000 字符）。
+  function memoryExtraContextFor(workspace) {
+    const list = activeMemoriesFor(workspace);
+    if (!list.length) return '';
+    const lines = [];
+    let used = 0;
+    for (const item of list) {
+      const line = `[记忆] ${String(item.text || '').trim()}`;
+      if (used + line.length > 4000) break;
+      lines.push(line);
+      used += line.length + 1;
+    }
+    return lines.join('\n');
+  }
+
+  // ---------- 会话 @ 引用（⑮-6）：被引用会话的最近对话截断后拼进 extraContext ----------
+  // 最多 3 个引用、每个最近 ≤ 2000 字符、总量 ≤ 6000 字符；排除当前会话本身。
+  async function conversationRefsExtraContext(rawRefs, {exclude = ''} = {}) {
+    const ids = [];
+    for (const raw of Array.isArray(rawRefs) ? rawRefs : []) {
+      const id = String(raw || '').trim();
+      if (!id || !CONVERSATION_ID.test(id) || id === exclude || ids.includes(id)) continue;
+      ids.push(id);
+      if (ids.length >= 3) break;
+    }
+    if (!ids.length) return '';
+    const blocks = [];
+    for (const id of ids) {
+      try {
+        const steps = await sessionStepsFor(id);
+        const transcript = recentTranscriptFromSteps(steps, 2000);
+        if (!transcript) continue;
+        let title = '';
+        for (let i = 0; i < steps.length; i += 1) {
+          const text = String(steps[i]?.kind === 'user' ? (steps[i]?.text?.text || '') : '').trim();
+          if (text) { title = text.replace(/\s+/g, ' ').slice(0, 60); break; }
+        }
+        blocks.push(`[引用会话${title ? `：${title}` : ''}]\n${transcript}`);
+      } catch { /* 单条引用失败忽略 */ }
+    }
+    if (!blocks.length) return '';
+    const text = blocks.join('\n\n');
+    return text.length > 6000 ? `${text.slice(0, 6000)}\n...[引用内容已截断]` : text;
+  }
+
   function stepDurationMs(step) {
     const llmMs = Number(step?.llm?.durationMs);
     if (Number.isFinite(llmMs) && llmMs > 0) return llmMs;
@@ -3891,19 +3973,28 @@ export function createExecutionServer({
     return value === 'rules' || value === 'commands' ? value : '';
   }
 
-  function cursorFileTarget(workspace, area, name) {
+  // 作用域：workspace（当前项目 .cursor/…）或 user（用户全局 ~/.cursor/…）。
+  function normalizeCursorScope(value) {
+    return value === 'user' ? 'user' : 'workspace';
+  }
+
+  function cursorFileTarget(workspace, area, name, {scope = 'workspace', home = homeDir} = {}) {
     const safeName = String(name || '').trim();
     if (!CURSOR_FILE_NAME_RE.test(safeName) || safeName.includes('..')) {
       throw workspaceRouteError('名称无效：仅支持字母、数字、点、下划线和连字符', 400, 'invalid_request');
     }
-    const dir = path.join(workspace, '.cursor', area);
+    const userScope = scope === 'user';
+    const base = userScope ? path.resolve(String(home || '')) : path.resolve(String(workspace || ''));
+    if (!userScope && !workspace) throw workspaceRouteError('请选择工作区', 400, 'invalid_request');
+    if (userScope && !String(home || '')) throw workspaceRouteError('无法定位用户主目录', 400, 'invalid_request');
+    const dir = path.join(base, '.cursor', area);
     const ext = area === 'rules' ? '.mdc' : '.md';
     const file = path.join(dir, `${safeName}${ext}`);
-    const rel = path.relative(path.resolve(workspace), path.resolve(file));
+    const rel = path.relative(base, path.resolve(file));
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
       throw workspaceRouteError('文件路径无效', 400, 'invalid_request');
     }
-    return {name: safeName, dir, file, ext};
+    return {name: safeName, dir, file, ext, scope: userScope ? 'user' : 'workspace'};
   }
 
   // 工作区解析：会话优先（服务端来源）；无会话时允许显式绝对路径目录（已认证页面）。
@@ -3930,6 +4021,257 @@ export function createExecutionServer({
     const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     if (contentType !== 'application/json') throw workspaceRouteError('请求格式无效：需要 application/json', 415, 'unsupported_media_type');
     return readJsonBody(req);
+  }
+
+  // 导出文件保存（长图 / Markdown）：文件名白名单（无路径分隔符），扩展名按类型强制；
+  // 目标目录必须已存在的绝对路径目录；重名自动追加 -1/-2…，不覆盖已有文件。
+  const EXPORT_IMAGE_MAX_BASE64 = 30 * 1024 * 1024;
+  const EXPORT_MARKDOWN_MAX_CHARS = 2 * 1024 * 1024;
+  const EXPORT_SAVE_BODY_LIMIT = 24 * 1024 * 1024;
+
+  function exportSaveTarget(dir, rawName, kind) {
+    const ext = kind === 'image' ? '.png' : '.md';
+    let base = path.basename(String(rawName || '').trim());
+    base = base.replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (base.toLowerCase().endsWith(ext)) base = base.slice(0, -ext.length).trim();
+    if (!base) base = kind === 'image' ? 'export' : 'conversation';
+    let file = path.join(dir, `${base}${ext}`);
+    for (let i = 1; i < 200 && fs.existsSync(file); i += 1) {
+      file = path.join(dir, `${base}-${i}${ext}`);
+    }
+    const rel = path.relative(dir, file);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw workspaceRouteError('文件名无效', 400, 'invalid_request');
+    }
+    return file;
+  }
+
+  // ---------- 消息内 URL 链接预览（⑬-1）：服务端抓取（SSRF 防护）→ og/title/description/favicon ----------
+  const LINK_PREVIEW_TIMEOUT_MS = 4500;
+  const LINK_PREVIEW_MAX_BYTES = 512 * 1024;
+  const LINK_PREVIEW_MAX_REDIRECTS = 3;
+  const LINK_PREVIEW_CACHE_LIMIT = 200;
+  const LINK_PREVIEW_CACHE_TTL_MS = 60 * 60 * 1000;
+  const LINK_PREVIEW_FAIL_TTL_MS = 10 * 60 * 1000;
+  const LINK_PREVIEW_FAVICON_MAX_BYTES = 96 * 1024;
+  const linkPreviewCache = new Map();
+
+  // 私网 / 环回 / 链路本地 / 保留地址判定（IPv4 + IPv6，含 IPv4-mapped）。
+  function linkPreviewPrivateIp(raw) {
+    const value = String(raw || '').toLowerCase().replace(/^\[|\]$/g, '');
+    const family = isIP(value);
+    if (family === 4) {
+      const parts = value.split('.').map(Number);
+      if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+      const [a, b, c] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+      if (a === 198 && (b === 18 || b === 19)) return true;
+      if (a === 198 && b === 51 && c === 100) return true;
+      if (a === 203 && b === 0 && c === 113) return true;
+      if (a >= 224) return true;
+      return false;
+    }
+    if (family === 6) {
+      if (value === '::' || value === '::1') return true;
+      if (value.startsWith('fc') || value.startsWith('fd')) return true;
+      if (/^fe[89ab]/.test(value)) return true;
+      if (value.startsWith('ff')) return true;
+      const mapped = /^::ffff:(.+)$/.exec(value);
+      if (mapped) return linkPreviewPrivateIp(mapped[1]);
+      return false;
+    }
+    return true;
+  }
+
+  async function linkPreviewResolveHost(hostname) {
+    const name = String(hostname || '').replace(/^\[|\]$/g, '').trim().toLowerCase();
+    if (!name) return null;
+    const literal = isIP(name);
+    if (literal) return linkPreviewPrivateIp(name) ? null : {address: name, family: literal};
+    let list = [];
+    try { list = await dns.promises.lookup(name, {all: true, verbatim: true}); } catch { return null; }
+    if (!list.length) return null;
+    // 任一解析结果为私网 / 环回 / 保留地址即拒绝整个域名（防混合解析绕过）
+    if (list.some((item) => !item?.address || linkPreviewPrivateIp(item.address))) return null;
+    const first = list[0];
+    return {address: first.address, family: first.family === 6 ? 6 : 4};
+  }
+
+  // 单次 GET 抓取：自定义 lookup 固定到已校验 IP（防 DNS rebinding），逐跳校验重定向。
+  function linkPreviewFetch(targetUrl, {
+    deadline,
+    accept = 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+    maxBytes = LINK_PREVIEW_MAX_BYTES,
+    redirects = LINK_PREVIEW_MAX_REDIRECTS
+  } = {}) {
+    return new Promise((resolve, reject) => {
+      const attempt = (url, left) => {
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') { reject(new Error('bad_protocol')); return; }
+        if (url.username || url.password) { reject(new Error('bad_url')); return; }
+        linkPreviewResolveHost(url.hostname).then((resolved) => {
+          if (!resolved) { reject(new Error('blocked_host')); return; }
+          const remaining = deadline - now();
+          if (remaining <= 0) { reject(new Error('timeout')); return; }
+          const isHttps = url.protocol === 'https:';
+          const transport = isHttps ? https : http;
+          const req = transport.request({
+            protocol: url.protocol,
+            hostname: url.hostname.replace(/^\[|\]$/g, ''),
+            port: url.port || (isHttps ? 443 : 80),
+            path: `${url.pathname}${url.search}`,
+            method: 'GET',
+            headers: {
+              accept,
+              'accept-language': 'zh-CN,zh;q=0.9,en;q=0.6',
+              'user-agent': 'Mozilla/5.0 (compatible; MagpieBridgeLinkPreview/1.0)'
+            },
+            lookup: (_hostname, options, callback) => {
+              if (typeof options === 'function') { callback = options; options = {}; }
+              if (options && options.all) callback(null, [{address: resolved.address, family: resolved.family}]);
+              else callback(null, resolved.address, resolved.family);
+            }
+          }, (response) => {
+            const status = Number(response.statusCode) || 0;
+            if (status >= 300 && status < 400 && response.headers.location && left > 0) {
+              try {
+                const next = new URL(response.headers.location, url);
+                response.resume();
+                attempt(next, left - 1);
+                return;
+              } catch { /* fall through: treat as final response */ }
+            }
+            const chunks = [];
+            let size = 0;
+            const finish = () => resolve({
+              status,
+              contentType: String(response.headers['content-type'] || ''),
+              finalUrl: url.toString(),
+              body: Buffer.concat(chunks)
+            });
+            response.on('data', (chunk) => {
+              const room = maxBytes - size;
+              if (room <= 0) { try { response.destroy(); } catch { /* ignore */ } return; }
+              chunks.push(chunk.length > room ? chunk.subarray(0, room) : chunk);
+              size += Math.min(chunk.length, room);
+              if (chunk.length > room) { try { response.destroy(); } catch { /* ignore */ } }
+            });
+            response.on('close', finish);
+            response.on('error', finish);
+          });
+          req.on('error', (error) => reject(error));
+          req.setTimeout(Math.max(200, remaining), () => { try { req.destroy(new Error('timeout')); } catch { /* ignore */ } });
+          req.end();
+        }).catch((error) => reject(error));
+      };
+      let initial;
+      try { initial = new URL(targetUrl); } catch { reject(new Error('bad_url')); return; }
+      attempt(initial, redirects);
+    });
+  }
+
+  function linkPreviewDecodeEntities(text) {
+    return String(text || '')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => { try { return String.fromCodePoint(parseInt(hex, 16)); } catch { return ''; } })
+      .replace(/&#(\d+);/g, (_, dec) => { try { return String.fromCodePoint(Number(dec)); } catch { return ''; } });
+  }
+
+  function linkPreviewParseHtml(html, baseUrl) {
+    const source = String(html || '');
+    const metas = new Map();
+    for (const match of source.matchAll(/<meta\b[^>]*>/gi)) {
+      const tag = match[0];
+      const attr = (name) => {
+        const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(tag);
+        return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
+      };
+      const key = (attr('property') || attr('name') || '').trim().toLowerCase();
+      const value = attr('content').replace(/\s+/g, ' ').trim();
+      if (key && value && !metas.has(key)) metas.set(key, value);
+    }
+    const titleTag = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(source);
+    const clean = (value, cap) => linkPreviewDecodeEntities(String(value || '').replace(/\s+/g, ' ').trim()).slice(0, cap);
+    const title = clean(metas.get('og:title') || metas.get('twitter:title') || (titleTag ? titleTag[1] : ''), 140);
+    const description = clean(metas.get('og:description') || metas.get('twitter:description') || metas.get('description') || '', 260);
+    const siteName = clean(metas.get('og:site_name') || metas.get('application-name') || '', 60);
+    let faviconUrl = '';
+    for (const match of source.matchAll(/<link\b[^>]*>/gi)) {
+      const tag = match[0];
+      const rel = /\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+      const href = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+      const relValue = String(rel ? (rel[1] ?? rel[2] ?? rel[3] ?? '') : '').toLowerCase();
+      const hrefValue = String(href ? (href[1] ?? href[2] ?? href[3] ?? '') : '').trim();
+      if (!hrefValue || !/(^|\s)icon(\s|$)|shortcut icon/.test(relValue)) continue;
+      try { faviconUrl = new URL(linkPreviewDecodeEntities(hrefValue), baseUrl).toString(); } catch { faviconUrl = ''; }
+      if (faviconUrl) break;
+    }
+    if (!faviconUrl) {
+      try { faviconUrl = new URL('/favicon.ico', baseUrl).toString(); } catch { faviconUrl = ''; }
+    }
+    return {title, description, siteName, faviconUrl};
+  }
+
+  async function linkPreviewFor(rawUrl) {
+    const key = String(rawUrl || '').trim().slice(0, 2048);
+    const hit = linkPreviewCache.get(key);
+    if (hit && now() - hit.at < (hit.result?.ok ? LINK_PREVIEW_CACHE_TTL_MS : LINK_PREVIEW_FAIL_TTL_MS)) {
+      linkPreviewCache.delete(key);
+      linkPreviewCache.set(key, hit);
+      return hit.result;
+    }
+    let result = {ok: false, code: 'preview_failed'};
+    try {
+      const page = await linkPreviewFetch(key, {deadline: now() + LINK_PREVIEW_TIMEOUT_MS});
+      if (page.status >= 200 && page.status < 300 && /text\/html|application\/xhtml/i.test(page.contentType)) {
+        const parsed = linkPreviewParseHtml(page.body.toString('utf8'), page.finalUrl);
+        let favicon = '';
+        if (parsed.faviconUrl) {
+          try {
+            const icon = await linkPreviewFetch(parsed.faviconUrl, {
+              deadline: now() + 2500,
+              accept: 'image/*,*/*;q=0.5',
+              maxBytes: LINK_PREVIEW_FAVICON_MAX_BYTES,
+              redirects: 2
+            });
+            if (icon.status >= 200 && icon.status < 300 && /^image\//i.test(icon.contentType) && icon.body.length) {
+              favicon = `data:${icon.contentType.split(';')[0].trim()};base64,${icon.body.toString('base64')}`;
+            }
+          } catch { /* favicon is optional */ }
+        }
+        let domain = '';
+        try { domain = new URL(page.finalUrl).hostname; } catch { domain = ''; }
+        if (parsed.title || parsed.description || parsed.siteName) {
+          result = {
+            ok: true,
+            preview: {
+              url: page.finalUrl,
+              domain,
+              title: parsed.title,
+              description: parsed.description,
+              siteName: parsed.siteName,
+              favicon
+            }
+          };
+        }
+      }
+    } catch { /* keep failed result */ }
+    linkPreviewCache.delete(key);
+    linkPreviewCache.set(key, {at: now(), result});
+    while (linkPreviewCache.size > LINK_PREVIEW_CACHE_LIMIT) {
+      const oldest = linkPreviewCache.keys().next().value;
+      if (oldest === undefined) break;
+      linkPreviewCache.delete(oldest);
+    }
+    return result;
   }
 
   async function workspaceTreePayload(workspace, dir) {
@@ -5075,6 +5417,70 @@ export function createExecutionServer({
         }
       }
 
+      // 导出文件保存到服务端目录（导出长图 / 导出 Markdown）：用户选择保存路径后写入电脑。
+      if (req.method === 'POST' && url.pathname === '/api/execution/export/save') {
+        if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
+        let body;
+        try { body = await readJsonBody(req, EXPORT_SAVE_BODY_LIMIT); } catch (error) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: String(error?.message || error)});
+        }
+        const kind = body.kind === 'markdown' ? 'markdown' : (body.kind === 'image' ? 'image' : '');
+        if (!kind) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '导出类型无效'});
+        const rawDir = String(body.dir || '').trim();
+        if (!rawDir || !path.isAbsolute(rawDir) || rawDir.length > 1024) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '请选择保存路径（服务端目录）'});
+        }
+        let dirReal = '';
+        try {
+          dirReal = fs.realpathSync(rawDir);
+          if (!fs.statSync(dirReal).isDirectory()) throw new Error('not a directory');
+        } catch {
+          return sendJson(res, 404, {ok: false, code: 'dir_not_found', error: `保存目录不存在：${rawDir}`});
+        }
+        let buffer = null;
+        if (kind === 'image') {
+          const data = typeof body.dataBase64 === 'string' ? body.dataBase64 : '';
+          if (!data) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '缺少图片数据'});
+          if (data.length > EXPORT_IMAGE_MAX_BASE64) return sendJson(res, 413, {ok: false, code: 'too_large', error: '图片过大（最大 30MB）'});
+          try { buffer = Buffer.from(data, 'base64'); } catch { buffer = null; }
+          if (!buffer?.length) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '图片数据无效'});
+        } else {
+          const content = typeof body.content === 'string' ? body.content : '';
+          if (!content.trim()) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: 'Markdown 内容为空'});
+          if (content.length > EXPORT_MARKDOWN_MAX_CHARS) return sendJson(res, 413, {ok: false, code: 'too_large', error: 'Markdown 内容过大（最大 2MB）'});
+          buffer = Buffer.from(content, 'utf8');
+        }
+        try {
+          const file = exportSaveTarget(dirReal, body.filename, kind);
+          atomic(file, buffer);
+          log(`export save ok kind=${kind} dir=${path.basename(dirReal)} size=${buffer.length}`);
+          return sendJson(res, 200, {ok: true, path: file, size: buffer.length});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          log(`export save failed kind=${kind} code=${error?.code || ''}`);
+          return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : 'write_failed', error: `保存失败：${String(error?.message || error)}`});
+        }
+      }
+
+      // 消息内 URL 链接预览（⑬-1）：服务端抓取（SSRF 防护）+ LRU 缓存；失败静默返回 ok:false。
+      if (req.method === 'GET' && url.pathname === '/api/execution/link-preview') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const target = String(url.searchParams.get('url') || '').trim();
+        if (!/^https?:\/\//i.test(target) || target.length > 2048) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '链接无效'});
+        }
+        // 总开关（ui settings linkPreview.enabled，默认开）：关闭后不发任何外网抓取请求。
+        if (settingsStore.snapshot().settings?.linkPreview?.enabled === false) {
+          return sendJson(res, 200, {ok: false, code: 'disabled'});
+        }
+        try {
+          const result = await linkPreviewFor(target);
+          return sendJson(res, 200, result);
+        } catch {
+          return sendJson(res, 200, {ok: false, code: 'preview_failed'});
+        }
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/execution/workspace-files') {
         const conversation = String(url.searchParams.get('conversation') || '').trim();
         const requestedWorkspace = String(url.searchParams.get('workspace') || '').trim();
@@ -5166,6 +5572,37 @@ export function createExecutionServer({
           const workspace = await resolveGitWorkspace(conversation);
           const result = await git.commitDetail(workspace, {sha});
           return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      // 文件历史版本（⑪-3）：按文件过滤的提交历史（git log --follow --numstat）。
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/file-log') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const filePath = String(url.searchParams.get('path') || '');
+        if (!filePath) return sendJson(res, 400, {ok: false, error: '缺少文件路径'});
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.fileLog(workspace, {path: filePath, limit: url.searchParams.get('limit'), skip: url.searchParams.get('skip')});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      // 文件历史版本（⑪-3）：单个提交下该文件的差异（复用 commit diff 的 before/after）。
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/file-diff') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const filePath = String(url.searchParams.get('path') || '');
+        const sha = String(url.searchParams.get('sha') || '');
+        if (!filePath || !sha) return sendJson(res, 400, {ok: false, error: '缺少文件路径或提交'});
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.diff(workspace, {path: filePath, scope: 'commit', commit: sha});
+          return sendJson(res, 200, {ok: true, sha, ...result});
         } catch (error) {
           return sendGitRouteError(res, error);
         }
@@ -5301,6 +5738,43 @@ export function createExecutionServer({
             return;
           }
           log(`prompt optimize failed code=${error?.code || ''} ms=${now() - started}`);
+          return sendAiRouteError(res, error);
+        }
+      }
+
+      // 引导式新建会话（㉖-3）：3–4 问向导答案 + 工作区上下文 → 结构化 prompt（填进输入框，不落盘）。
+      if (req.method === 'POST' && url.pathname === '/api/execution/prompt/guided') {
+        if (!enforceWorkspaceRate(res, 'ai', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        if (typeof aiAssist.generateGuidedPrompt !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持引导式提问'});
+        }
+        const answers = {
+          goal: String(body.goal || '').slice(0, 2000),
+          modules: String(body.modules || '').slice(0, 1000),
+          constraints: String(body.constraints || '').slice(0, 1000),
+          expected: String(body.expected || '').slice(0, 1000)
+        };
+        if (!answers.goal.trim()) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '请先填写要做的事情（目标）'});
+        const controller = aiRouteAbort(res);
+        const started = now();
+        try {
+          let workspace = '';
+          try {
+            if (body.conversation) workspace = await resolveConversationWorkspace(String(body.conversation).trim());
+            if (!workspace && body.workspace) workspace = await resolveCommandWorkspace({workspace: String(body.workspace)});
+          } catch { workspace = ''; }
+          const context = workspace ? await workspaceContextFor(workspace, answers.goal) : '';
+          const prompt = await aiAssist.generateGuidedPrompt({answers, context, signal: controller.signal});
+          log(`guided prompt ok goal=${answers.goal.length} context=${context.length} result=${prompt.length} ms=${now() - started}`);
+          return sendJson(res, 200, {ok: true, prompt});
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            log('guided prompt cancelled');
+            return;
+          }
+          log(`guided prompt failed code=${error?.code || ''} ms=${now() - started}`);
           return sendAiRouteError(res, error);
         }
       }
@@ -5496,6 +5970,57 @@ export function createExecutionServer({
         }
       }
 
+      // 上下文来源清单（㉔-1）：实际会带给模型的规则文件 / 记忆卡 / 本会话附件（只读）。
+      if (req.method === 'GET' && url.pathname === '/api/execution/context-sources') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const explicit = String(url.searchParams.get('workspace') || '').trim();
+        if (conversation && !CONVERSATION_ID.test(conversation)) {
+          return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+        }
+        try {
+          let workspace = '';
+          if (conversation) workspace = await resolveConversationWorkspace(conversation);
+          if (!workspace && explicit) {
+            try { workspace = await resolveCommandWorkspace({workspace: explicit}); } catch { workspace = ''; }
+          }
+          let root = workspace;
+          if (workspace) {
+            try { root = (await git.resolveRepo(workspace)).repoRoot || workspace; } catch { root = workspace; }
+          }
+          const rules = listWorkspaceRuleEntries({workspace, root, home: homeDir}).map((item) => ({
+            label: item.label,
+            scope: item.scope,
+            kind: item.kind,
+            name: item.name,
+            description: item.description,
+            alwaysApply: item.alwaysApply,
+            globs: item.globs,
+            bytes: item.bytes
+          }));
+          const memories = activeMemoriesFor(workspace).map((item) => ({
+            id: item.id,
+            scope: item.scope,
+            text: item.text,
+            ...(item.workspace ? {workspace: item.workspace} : {})
+          }));
+          let attachments = [];
+          if (conversation) {
+            try {
+              attachments = uploads.listMetas()
+                .filter((meta) => meta && meta.conversation === conversation)
+                .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+                .slice(0, 30)
+                .map((meta) => ({name: meta.name || '', kind: meta.kind || 'file', mime: meta.mime || '', size: Number(meta.size) || 0}));
+            } catch { attachments = []; }
+          }
+          return sendJson(res, 200, {ok: true, workspace, rules, memories, attachments});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
+        }
+      }
+
       // 命令管理（⑧-6）：列出工作区 + 用户的自定义斜杠命令（readCommands）。
       if (req.method === 'GET' && url.pathname === '/api/execution/commands') {
         if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
@@ -5518,16 +6043,18 @@ export function createExecutionServer({
         }
       }
 
-      // .cursor 写入（⑧-6 命令保存 / ⑩-1 Rule 保存）：只允许工作区 .cursor/commands|rules + 合法文件名。
+      // .cursor 写入（⑧-6 命令保存 / ⑩-1 Rule 保存）：工作区 .cursor/commands|rules 或
+      // 用户全局 ~/.cursor/commands|rules（scope=user），文件名白名单。
       if (req.method === 'POST' && url.pathname === '/api/execution/cursor/save') {
         if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
         let body;
         try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
         const area = normalizeCursorArea(body.area);
         if (!area) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '目标类型无效（仅支持 commands / rules）'});
+        const scope = normalizeCursorScope(body.scope);
         try {
-          const workspace = await resolveCommandWorkspace({conversation: body.conversation, workspace: body.workspace});
-          const target = cursorFileTarget(workspace, area, body.name);
+          const workspace = scope === 'user' ? '' : await resolveCommandWorkspace({conversation: body.conversation, workspace: body.workspace});
+          const target = cursorFileTarget(workspace, area, body.name, {scope, home: homeDir});
           const content = typeof body.content === 'string' ? body.content : '';
           if (!content.trim()) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '内容不能为空'});
           if (content.length > CURSOR_FILE_CONTENT_LIMIT) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '内容过长（最多 64KB）'});
@@ -5541,8 +6068,8 @@ export function createExecutionServer({
           fs.mkdirSync(target.dir, {recursive: true});
           atomic(target.file, content.endsWith('\n') ? content : `${content}\n`);
           if (existsAlt) { try { fs.unlinkSync(altFile); } catch { /* ignore */ } }
-          log(`cursor ${area} save ok name=${target.name} bytes=${content.length} overwrite=${existsMd || existsAlt ? 1 : 0}`);
-          return sendJson(res, 200, {ok: true, area, name: target.name, file: path.basename(target.file), created: !existsMd && !existsAlt});
+          log(`cursor ${area} save ok scope=${scope} name=${target.name} bytes=${content.length} overwrite=${existsMd || existsAlt ? 1 : 0}`);
+          return sendJson(res, 200, {ok: true, area, scope, name: target.name, file: path.basename(target.file), created: !existsMd && !existsAlt});
         } catch (error) {
           const status = Number(error?.statusCode) || 500;
           log(`cursor save failed code=${error?.code || ''} status=${status}`);
@@ -5550,16 +6077,17 @@ export function createExecutionServer({
         }
       }
 
-      // .cursor 删除：只删除工作区 .cursor/commands|rules 下与名称匹配的文件。
+      // .cursor 删除：只删除 .cursor/commands|rules 下与名称匹配的文件（工作区或用户全局）。
       if (req.method === 'POST' && url.pathname === '/api/execution/cursor/delete') {
         if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
         let body;
         try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
         const area = normalizeCursorArea(body.area);
         if (!area) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '目标类型无效（仅支持 commands / rules）'});
+        const scope = normalizeCursorScope(body.scope);
         try {
-          const workspace = await resolveCommandWorkspace({conversation: body.conversation, workspace: body.workspace});
-          const target = cursorFileTarget(workspace, area, body.name);
+          const workspace = scope === 'user' ? '' : await resolveCommandWorkspace({conversation: body.conversation, workspace: body.workspace});
+          const target = cursorFileTarget(workspace, area, body.name, {scope, home: homeDir});
           const candidates = [target.file];
           if (area === 'commands') candidates.push(path.join(target.dir, `${target.name}.txt`));
           const removed = [];
@@ -5569,8 +6097,8 @@ export function createExecutionServer({
             removed.push(path.basename(file));
           }
           if (!removed.length) return sendJson(res, 404, {ok: false, code: 'not_found', error: `未找到命令文件：${target.name}`});
-          log(`cursor ${area} delete ok name=${target.name} files=${removed.join(',')}`);
-          return sendJson(res, 200, {ok: true, area, name: target.name, removed});
+          log(`cursor ${area} delete ok scope=${scope} name=${target.name} files=${removed.join(',')}`);
+          return sendJson(res, 200, {ok: true, area, scope, name: target.name, removed});
         } catch (error) {
           const status = Number(error?.statusCode) || 500;
           return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
@@ -5637,10 +6165,18 @@ export function createExecutionServer({
           };
           if (prepared.images.length) sendArgs.images = prepared.images;
           if (prepared.files.length) sendArgs.files = prepared.files;
-          if (prepared.extraContext?.length) sendArgs.extraContext = prepared.extraContext;
+          const extraContext = prepared.extraContext?.length ? [...prepared.extraContext] : [];
+          const memoryText = memoryExtraContextFor(workspace);
+          if (memoryText) extraContext.push(memoryText);
+          const refsText = await conversationRefsExtraContext(body.conversationRefs, {exclude: ''});
+          if (refsText) extraContext.push(refsText);
+          if (extraContext.length) sendArgs.extraContext = extraContext;
           const sent = await control.sendUserMessage(sendArgs);
           const autoTitle = await setNewSessionTitle(sessionId, text);
-          ideSync.schedule({id: sessionId, title: autoTitle || sessionTitleFromText(text), workspace, createdAt: now()});
+          // 无痕会话（㉓-7）：不写 Cursor IDE 历史镜像；由前端离开时自动彻底删除。
+          if (body.ephemeral !== true) {
+            ideSync.schedule({id: sessionId, title: autoTitle || sessionTitleFromText(text), workspace, createdAt: now()});
+          }
           if (prepared.ids.length) {
             uploads.markSent(prepared.ids, {
               conversation: sessionId,
@@ -5728,7 +6264,12 @@ export function createExecutionServer({
           };
           if (prepared.images.length) sendArgs.images = prepared.images;
           if (prepared.files.length) sendArgs.files = prepared.files;
-          if (prepared.extraContext?.length) sendArgs.extraContext = prepared.extraContext;
+          const extraContext = prepared.extraContext?.length ? [...prepared.extraContext] : [];
+          const memoryText = memoryExtraContextFor(workspace);
+          if (memoryText) extraContext.push(memoryText);
+          const refsText = await conversationRefsExtraContext(body.conversationRefs, {exclude: conversation});
+          if (refsText) extraContext.push(refsText);
+          if (extraContext.length) sendArgs.extraContext = extraContext;
           const sent = await control.sendUserMessage(sendArgs);
           if (prepared.ids.length) {
             uploads.markSent(prepared.ids, {

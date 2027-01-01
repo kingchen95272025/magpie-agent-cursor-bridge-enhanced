@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {AI_CONTEXT_LIMITS, buildWorkspaceContext, parseRuleFrontmatter} from '../lib/ai-context.js';
+import {AI_CONTEXT_LIMITS, buildWorkspaceContext, listWorkspaceRuleEntries, parseRuleFrontmatter} from '../lib/ai-context.js';
 
 function tempDir(t, prefix = 'ai-context-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -120,4 +120,32 @@ test('buildWorkspaceContext truncates oversized rules and returns empty for empt
   assert.ok(context.includes('... [truncated]'));
   assert.ok(context.length <= 4000);
   assert.equal(buildWorkspaceContext({home}), '');
+});
+
+test('listWorkspaceRuleEntries returns structured metadata without bodies', (t) => {
+  const home = tempDir(t, 'ai-context-home-');
+  const repo = tempDir(t, 'ai-context-repo-');
+  writeFile(path.join(home, '.claude', 'CLAUDE.md'), '# 全局\nGLOBAL_MARKER');
+  writeFile(path.join(repo, 'AGENTS.md'), '# Demo\nAGENTS_MARKER');
+  writeFile(path.join(repo, '.cursor', 'rules', 'enum-conventions.mdc'), [
+    '---', 'description: (Enum)枚举层编写规范', 'alwaysApply: true', 'globs: "**/*.php"', '---', '# 枚举', 'BODY_SECRET_MARKER'
+  ].join('\n'));
+  const entries = listWorkspaceRuleEntries({workspace: repo, root: repo, home});
+  const global = entries.find((item) => item.label === '~/.claude/CLAUDE.md');
+  assert.ok(global, 'global user rule is listed');
+  assert.equal(global.scope, 'global');
+  const agents = entries.find((item) => item.kind === 'instruction' && item.name === 'AGENTS.md');
+  assert.ok(agents, 'project instruction is listed');
+  const rule = entries.find((item) => item.name === 'enum-conventions.mdc');
+  assert.ok(rule, 'project rule is listed');
+  assert.equal(rule.scope, 'project');
+  assert.equal(rule.alwaysApply, true);
+  assert.equal(rule.globs, '**/*.php');
+  assert.match(rule.description, /枚举层编写规范/);
+  assert.ok(rule.bytes > 0);
+  assert.equal(Object.hasOwn(rule, 'body'), false, 'bodies are not exposed in the inventory');
+  assert.equal(JSON.stringify(entries).includes('BODY_SECRET_MARKER'), false);
+  const homeOnly = listWorkspaceRuleEntries({home});
+  assert.ok(homeOnly.some((item) => item.scope === 'global' && item.label === '~/.claude/CLAUDE.md'));
+  assert.equal(homeOnly.some((item) => item.scope === 'project'), false);
 });

@@ -3967,7 +3967,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -4424,7 +4424,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -6350,4 +6350,195 @@ test('batch B ui wiring: modals, buttons and helpers are present', () => {
   assert.match(css, /\.cx-project-menu\.is-pinned \{/);
   assert.match(css, /\.cx-composer-suggestions \{/);
   assert.match(css, /\.cx-annotate \{/);
+});
+
+test('batch C ui settings: memories, linkPreview and ephemeralSessions normalize', () => {
+  const memories = sanitizeExecutionUiSetting('memories', [
+    {id: ' m1 ', scope: 'global', text: ' 回答用中文 ', enabled: false, updatedAt: 123},
+    {id: 'm2', scope: 'workspace', workspace: '/repo', text: '用 pnpm'},
+    {id: 'm3', scope: 'workspace', workspace: '', text: '无工作区的丢弃'},
+    {id: 'm4', scope: 'global', text: '   '},
+    {id: 'm1', scope: 'global', text: '重复 id 丢弃'}
+  ]);
+  assert.equal(memories.length, 2);
+  assert.deepEqual(memories[0], {id: 'm1', scope: 'global', text: '回答用中文', enabled: false, updatedAt: 123});
+  assert.deepEqual(memories[1], {id: 'm2', scope: 'workspace', workspace: '/repo', text: '用 pnpm', enabled: true, updatedAt: 0});
+  assert.deepEqual(sanitizeExecutionUiSetting('memories', null), []);
+
+  assert.deepEqual(sanitizeExecutionUiSetting('linkPreview', {}), {enabled: true});
+  assert.deepEqual(sanitizeExecutionUiSetting('linkPreview', {enabled: false}), {enabled: false});
+
+  const ephemeral = sanitizeExecutionUiSetting('ephemeralSessions', {
+    'conv-1': {createdAt: 111, title: '临时'},
+    'conv-2': 'bad',
+    '': {createdAt: 1}
+  });
+  assert.deepEqual(Object.keys(ephemeral), ['conv-1', 'conv-2']);
+  assert.deepEqual(ephemeral['conv-1'], {createdAt: 111, title: '临时'});
+  assert.deepEqual(sanitizeExecutionUiSetting('ephemeralSessions', []), {});
+});
+
+test('batch C routes: user-scope cursor writes, export save, context sources, link preview guard, guided prompt, file log', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-batchc-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const repo = path.join(root, 'repo');
+  initWorkspaceGitRepo(repo);
+  fs.mkdirSync(path.join(repo, '.cursor', 'rules'), {recursive: true});
+  fs.writeFileSync(path.join(repo, '.cursor', 'rules', 'style.mdc'), '---\ndescription: 风格\nalwaysApply: true\n---\n\n用中文\n');
+  execFileSync('git', ['-C', repo, 'add', '-A']);
+  execFileSync('git', ['-C', repo, 'commit', '-q', '--no-verify', '-m', 'add rule']);
+  const realRepo = fs.realpathSync(repo);
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-c', NULL, ${T(800000)});
+INSERT INTO messages VALUES ('conv-c', 'c-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${realRepo}\n</user_info>`))}, NULL, ${T(799900)});
+`);
+  const calls = [];
+  const ai = {
+    async generateGuidedPrompt(input) { calls.push({route: 'guided', ...input}); return '## 目标\n加筛选'; }
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, ai});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const getJson = async (pathname) => {
+    const response = await request(port, {path: pathname, headers});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+  const post = async (pathname, body) => {
+    const response = await request(port, {method: 'POST', path: pathname, headers, body: JSON.stringify(body)});
+    let data = null;
+    try { data = JSON.parse(response.body); } catch { data = null; }
+    return {status: response.status, data};
+  };
+  const putSetting = async (key, value) => {
+    const response = await request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key, value})});
+    let data = null;
+    try { data = JSON.parse(response.body); } catch { data = null; }
+    return {status: response.status, data};
+  };
+
+  // ui settings round-trip for the three new keys
+  const mem = await putSetting('memories', [
+    {id: 'g1', scope: 'global', text: '回答用中文'},
+    {id: 'w1', scope: 'workspace', workspace: realRepo, text: '用 pnpm'}
+  ]);
+  assert.equal(mem.status, 200);
+  assert.equal(mem.data.settings.memories.length, 2);
+  const lpOff = await putSetting('linkPreview', {enabled: false});
+  assert.equal(lpOff.status, 200);
+  assert.deepEqual(lpOff.data.settings.linkPreview, {enabled: false});
+  const eph = await putSetting('ephemeralSessions', {'conv-e': {createdAt: 1, title: '临时'}});
+  assert.equal(eph.status, 200);
+  assert.equal(eph.data.settings.ephemeralSessions['conv-e'].title, '临时');
+  assert.equal((await putSetting('linkPreview', {enabled: true})).status, 200);
+
+  // cursor save/delete with scope=user writes ~/.cursor/rules (home of the test server)
+  const userRule = await post('/api/execution/cursor/save', {area: 'rules', scope: 'user', name: 'global-style', content: '---\ndescription: 全局\n---\n\n用中文'});
+  assert.equal(userRule.status, 200, JSON.stringify(userRule.data));
+  assert.equal(userRule.data.scope, 'user');
+  const homeRule = path.join(layout.home, '.cursor', 'rules', 'global-style.mdc');
+  assert.equal(fs.existsSync(homeRule), true);
+  const delUser = await post('/api/execution/cursor/delete', {area: 'rules', scope: 'user', name: 'global-style'});
+  assert.equal(delUser.status, 200, JSON.stringify(delUser.data));
+  assert.equal(fs.existsSync(homeRule), false);
+
+  // export save: markdown, duplicate numbering, image base64, invalid dir/kind
+  const outDir = path.join(root, 'exports');
+  fs.mkdirSync(outDir, {recursive: true});
+  const md = await post('/api/execution/export/save', {kind: 'markdown', dir: outDir, filename: '会话 记录.md', content: '# 标题\n'});
+  assert.equal(md.status, 200, JSON.stringify(md.data));
+  assert.equal(md.data.path, path.join(fs.realpathSync(outDir), '会话 记录.md'));
+  assert.equal(fs.readFileSync(md.data.path, 'utf8'), '# 标题\n');
+  const md2 = await post('/api/execution/export/save', {kind: 'markdown', dir: outDir, filename: '会话 记录.md', content: '# 2'});
+  assert.equal(md2.status, 200, JSON.stringify(md2.data));
+  assert.equal(path.basename(md2.data.path), '会话 记录-1.md');
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const img = await post('/api/execution/export/save', {kind: 'image', dir: outDir, filename: 'conv.png', dataBase64: png});
+  assert.equal(img.status, 200, JSON.stringify(img.data));
+  assert.ok(fs.statSync(img.data.path).size > 0);
+  assert.equal((await post('/api/execution/export/save', {kind: 'markdown', dir: path.join(root, 'missing'), filename: 'a.md', content: 'x'})).status, 404);
+  assert.equal((await post('/api/execution/export/save', {kind: 'bogus', dir: outDir, filename: 'a.md', content: 'x'})).status, 400);
+
+  // context sources: project rule + effective memories
+  const cs = await getJson('/api/execution/context-sources?conversation=conv-c');
+  assert.equal(cs.status, 200, JSON.stringify(cs.data));
+  assert.ok(cs.data.rules.some((rule) => rule.name === 'style.mdc' && rule.scope === 'project' && rule.alwaysApply === true));
+  assert.equal(cs.data.memories.length, 2);
+  assert.ok(cs.data.memories.some((item) => item.scope === 'workspace' && /pnpm/.test(item.text)));
+
+  // link preview: loopback is blocked without any network round trip
+  const blocked = await getJson(`/api/execution/link-preview?url=${encodeURIComponent('http://127.0.0.1:9/secret')}`);
+  assert.equal(blocked.status, 200);
+  assert.equal(blocked.data.ok, false);
+  assert.equal((await getJson('/api/execution/link-preview?url=ftp%3A%2F%2Fx')).status, 400);
+
+  // guided prompt route wires the AI stub with the workspace context
+  const guided = await post('/api/execution/prompt/guided', {goal: '给会话列表加筛选', modules: '侧栏', constraints: '', expected: '', conversation: 'conv-c'});
+  assert.equal(guided.status, 200, JSON.stringify(guided.data));
+  assert.equal(guided.data.prompt, '## 目标\n加筛选');
+  const gCall = calls.find((call) => call.route === 'guided');
+  assert.match(gCall.answers.goal, /加筛选/);
+  assert.ok(gCall.context.length > 0, 'workspace context is passed to the guided prompt');
+  assert.equal((await post('/api/execution/prompt/guided', {goal: ' '})).status, 400);
+
+  // file history: file-log + file-diff for the committed rule file
+  const fl = await getJson(`/api/execution/git/file-log?conversation=conv-c&path=${encodeURIComponent('.cursor/rules/style.mdc')}`);
+  assert.equal(fl.status, 200, JSON.stringify(fl.data));
+  assert.ok(fl.data.commits.length >= 1);
+  assert.equal(fl.data.commits[0].subject, 'add rule');
+  assert.ok(fl.data.commits[0].additions >= 4);
+  const fd = await getJson(`/api/execution/git/file-diff?conversation=conv-c&path=${encodeURIComponent('.cursor/rules/style.mdc')}&sha=${fl.data.commits[0].sha}`);
+  assert.equal(fd.status, 200, JSON.stringify(fd.data));
+  assert.match(fd.data.after, /用中文/);
+  assert.equal((await getJson('/api/execution/git/file-log?conversation=conv-c')).status, 400);
+});
+
+test('batch C ui wiring: new modals, buttons and helpers are present', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const server = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
+  const sw = fs.readFileSync(path.join(repoRoot, 'control/pwa/sw.js'), 'utf8');
+  for (const id of [
+    'exportSaveModal', 'exportSaveDirPick', 'exportSaveSubmit', 'exportSaveDownload',
+    'fileViewerHistory', 'guidedPromptModal', 'newSessionGuided', 'guidedGoal', 'memoryCardsModal', 'memoryAdd',
+    'ephemeralBar', 'ephemeralKeep', 'ephemeralEnd', 'newSessionEphemeral', 'attachEphemeralRow',
+    'displayNoticeSound', 'displayNoticeVibrate', 'displayNoticeSystem', 'displayLinkPreview', 'displayMemories',
+    'composerUsageSources', 'composerEphemeralHint', 'distillScope'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  for (const fn of [
+    'openExportSaveModal', 'submitExportSaveToComputer', 'openFileViewerHistory', 'renderViewerHistory',
+    'openGuidedPromptModal', 'generateGuidedPromptAction', 'openMemoryCardsModal', 'renderMemoryCardsModal',
+    'pageNoticeOnFrame', 'initPageNotice', 'playNoticeSound', 'showSystemNotice', 'refreshDocumentTitle',
+    'loadContextSources', 'renderContextSources', 'openReplay', 'stopReplay', 'applyReplayVisibility',
+    'attachLinkPreviews', 'linkPreviewForUrl', 'upgradeMermaidNodes', 'upgradeMathNodes', 'ensureMermaid', 'ensureKatex',
+    'conversationRefsForText', 'ephemeralHas', 'disposeEphemeralSession', 'rememberEphemeralSession'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  for (const route of [
+    '/api/execution/git/file-log', '/api/execution/git/file-diff', '/api/execution/link-preview',
+    '/api/execution/prompt/guided', '/api/execution/context-sources', '/api/execution/export/save'
+  ]) {
+    assert.ok(server.includes(route), `execution-server.js 缺少路由 ${route}`);
+  }
+  assert.match(server, /function linkPreviewPrivateIp/);
+  assert.match(server, /function conversationRefsExtraContext/);
+  assert.match(server, /function memoryExtraContextFor/);
+  assert.match(server, /function exportSaveTarget/);
+  assert.match(server, /normalizeCursorScope/);
+  assert.match(server, /\/vendor\/mermaid\.min\.js/);
+  assert.match(server, /font-src 'self'/);
+  assert.match(sw, /notificationclick/);
+  assert.match(html, /data-distill-scope="user"/);
+  assert.match(css, /\.cx-history-row \{/);
+  assert.match(css, /\.cx-mermaid \{/);
+  assert.match(css, /\.cx-link-preview \{/);
+  assert.match(css, /\.cx-ephemeral-bar \{/);
+  assert.match(css, /\.cx-replay-bar \{/);
+  assert.match(css, /\.cx-context-sources \{/);
+  assert.match(css, /\.cx-export-save-info \{/);
 });
