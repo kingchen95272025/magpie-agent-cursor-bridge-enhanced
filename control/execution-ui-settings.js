@@ -15,7 +15,7 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps'
 ]);
 // 快捷短语 / 提示词模板：{id, name, text, pinned}，最多 50 条；置顶最多 5 条
 // （置顶的在输入框上方显示为快捷按钮）。单条正文最多 2000 字符。
@@ -390,6 +390,12 @@ export function normalizeExecutionUiKeywordHighlight(raw) {
   };
 }
 
+// 下轮输入预测（⑨-补）：{enabled}，默认开启（AI 未连接/超时时前端静默不显示）。
+export function normalizeExecutionUiFollowUps(value) {
+  const source = isPlainObject(value) ? value : {};
+  return {enabled: source.enabled !== false};
+}
+
 // Validate + normalize one setting value. Throws an Error with statusCode 400
 // for unknown keys or malformed payloads; callers (migrate) may skip invalid
 // entries instead.
@@ -447,6 +453,8 @@ export function sanitizeExecutionUiSetting(key, value) {
       return normalizeExecutionUiPromptTemplates(value);
     case 'favorites':
       return normalizeExecutionUiFavorites(value);
+    case 'followUps':
+      return normalizeExecutionUiFollowUps(value);
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }

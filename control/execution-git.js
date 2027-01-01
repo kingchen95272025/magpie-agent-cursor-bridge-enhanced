@@ -1678,6 +1678,119 @@ export function createGitService({
     return promise;
   }
 
+  // ---------- GitHub issues (via gh CLI，⑧-5 Issue → 会话) ----------
+
+  const GIT_ISSUES_CACHE_MS = 30000;
+  const GIT_ISSUES_LIMIT_MAX = 50;
+  const GIT_ISSUE_BODY_MAX_CHARS = 6000;
+  const issuesCache = new Map();
+  const issuesInflight = new Map();
+
+  // gh 失败的统一中文解释（issue 路由复用 PR 的判定口径）
+  function interpretGhError(result, label) {
+    if (result.failure === 'not_found') {
+      return {available: false, reason: 'gh_missing', message: '未安装 GitHub CLI（gh），请在电脑上安装并登录后重试'};
+    }
+    if (result.failure === 'timeout') return {available: false, reason: 'error', message: `${label}超时，请稍后重试`};
+    if (result.failure === 'failed') return {available: false, reason: 'error', message: '无法运行 GitHub CLI'};
+    const stderr = String(result.stderr || '');
+    const text = stderr.toLowerCase();
+    if (/auth login|not logged into|bad credentials|http 401|gh_token|authentication|unauthorized/.test(text)) {
+      return {available: false, reason: 'gh_unauthenticated', message: 'GitHub CLI 未登录，请在电脑上执行 gh auth login'};
+    }
+    if (/none of the git remotes|not a github repository|could not resolve to a repository|no github remote|remote.*not.*github/.test(text)) {
+      return {available: false, reason: 'no_github_remote', message: '当前仓库没有配置 GitHub 远端'};
+    }
+    const line = stderr.split('\n').map((item) => item.trim()).find(Boolean) || '';
+    return {available: false, reason: 'error', message: line ? `${label}失败：${line}` : `${label}失败`};
+  }
+
+  function normalizeIssueLabels(labels) {
+    if (!Array.isArray(labels)) return [];
+    return labels.map((label) => String(label?.name || label || '').trim()).filter(Boolean).slice(0, 12);
+  }
+
+  async function fetchIssues(repo, {state = 'open', limit = 30} = {}) {
+    const args = ['issue', 'list', '--json', 'number,title,state,labels,author,updatedAt,url', '--limit', String(limit)];
+    if (state === 'open' || state === 'closed') args.push('--state', state);
+    const result = await withProcSlot(() => ghProcess(ghBinary, args, {
+      timeout: GIT_GH_TIMEOUT_MS, maxBuffer: 1024 * 1024, env: ghEnvironment, cwd: repo.repoRoot
+    }));
+    if (result.failure || result.code !== 0) {
+      return {...interpretGhError(result, '查询 Issue'), issues: []};
+    }
+    let list = null;
+    try { list = JSON.parse(String(result.stdout || '[]')); } catch { list = null; }
+    const issues = (Array.isArray(list) ? list : []).map((item) => ({
+      number: Number(item?.number) || 0,
+      title: String(item?.title || ''),
+      state: String(item?.state || '').toUpperCase(),
+      labels: normalizeIssueLabels(item?.labels),
+      author: String(item?.author?.login || ''),
+      updatedAt: String(item?.updatedAt || ''),
+      url: /^https:\/\//i.test(String(item?.url || '')) ? String(item.url) : ''
+    })).filter((item) => item.number > 0);
+    return {available: true, reason: '', message: '', issues, total: issues.length};
+  }
+
+  async function issues(workspace, {state = 'open', limit = 30, fresh = false} = {}) {
+    const repo = await resolveRepo(workspace);
+    const safeState = state === 'closed' || state === 'all' ? state : 'open';
+    const safeLimit = Math.min(GIT_ISSUES_LIMIT_MAX, Math.max(1, Number(limit) || 30));
+    const key = `${repo.repoRoot}::${safeState}::${safeLimit}`;
+    const hit = issuesCache.get(key);
+    const minAge = fresh ? GIT_PR_FRESH_MIN_MS : GIT_ISSUES_CACHE_MS;
+    if (hit && now() - hit.at < minAge) return hit.data;
+    const active = issuesInflight.get(key);
+    if (active) return active;
+    const promise = (async () => {
+      const data = await fetchIssues(repo, {state: safeState, limit: safeLimit});
+      issuesCache.set(key, {at: now(), data});
+      return data;
+    })().finally(() => {
+      if (issuesInflight.get(key) === promise) issuesInflight.delete(key);
+    });
+    issuesInflight.set(key, promise);
+    return promise;
+  }
+
+  async function issueDetail(workspace, {number} = {}) {
+    const repo = await resolveRepo(workspace);
+    const issueNumber = Number(number);
+    if (!Number.isInteger(issueNumber) || issueNumber <= 0) throw gitError('Issue 编号无效', 400, 'invalid_request');
+    const args = ['issue', 'view', String(issueNumber), '--json', 'number,title,body,state,labels,author,updatedAt,url'];
+    const result = await withProcSlot(() => ghProcess(ghBinary, args, {
+      timeout: GIT_GH_TIMEOUT_MS, maxBuffer: 1024 * 1024, env: ghEnvironment, cwd: repo.repoRoot
+    }));
+    if (result.failure || result.code !== 0) {
+      const stderr = String(result.stderr || '').toLowerCase();
+      if (result.code !== 0 && /could not resolve to an issue|no issues found/.test(stderr)) {
+        return {available: true, reason: '', message: '', issue: null};
+      }
+      return {...interpretGhError(result, '读取 Issue'), issue: null};
+    }
+    let item = null;
+    try { item = JSON.parse(String(result.stdout || 'null')); } catch { item = null; }
+    if (!item || !item.number) return {available: true, reason: '', message: '', issue: null};
+    const body = String(item.body || '');
+    return {
+      available: true,
+      reason: '',
+      message: '',
+      issue: {
+        number: Number(item.number) || issueNumber,
+        title: String(item.title || ''),
+        state: String(item.state || '').toUpperCase(),
+        labels: normalizeIssueLabels(item.labels),
+        author: String(item.author?.login || ''),
+        updatedAt: String(item.updatedAt || ''),
+        url: /^https:\/\//i.test(String(item.url || '')) ? String(item.url) : '',
+        body: body.length > GIT_ISSUE_BODY_MAX_CHARS ? `${body.slice(0, GIT_ISSUE_BODY_MAX_CHARS)}…` : body,
+        bodyTruncated: body.length > GIT_ISSUE_BODY_MAX_CHARS
+      }
+    };
+  }
+
   return {
     resolveRepo,
     status,
@@ -1702,6 +1815,8 @@ export function createGitService({
     branchCompare,
     ignored,
     pr,
+    issues,
+    issueDetail,
     invalidate: invalidateRepoCaches
   };
 }

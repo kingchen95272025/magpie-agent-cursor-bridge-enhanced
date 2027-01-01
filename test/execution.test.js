@@ -3967,7 +3967,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -4424,7 +4424,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -6108,4 +6108,246 @@ INSERT INTO messages VALUES ('parent-ws', 'p-0', 'user', 'prompt', ${S(parts(`<u
   const unknown = await json('/api/execution/git/status?conversation=unknown-session');
   assert.equal(unknown.status, 404);
   assert.equal(unknown.data.code, 'workspace_not_found');
+});
+
+// ---------- 批次 B（0.3.90）：文件下载 / Issue / 命令管理 / AI 路由 ----------
+
+test('execution file raw download streams original bytes with attachment headers', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-raw-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(workspace, {recursive: true});
+  const readme = '# 说明\n\n下载测试\n';
+  fs.writeFileSync(path.join(workspace, 'README.md'), readme);
+  fs.writeFileSync(path.join(workspace, '报告 数据.txt'), '中文文件名内容');
+  const binary = Buffer.from([0, 1, 2, 3, 250, 251, 252, 253, 254, 255]);
+  fs.writeFileSync(path.join(workspace, 'data.bin'), binary);
+  fs.writeFileSync(path.join(root, 'outside.txt'), 'outside secret');
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-raw', NULL, ${T(510000)});
+INSERT INTO runs VALUES ('run-raw', 'conv-raw', 'completed', ${T(509000)}, ${T(510000)}, NULL, NULL);
+INSERT INTO messages VALUES ('conv-raw', 'raw-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${workspace}\n</user_info>`))}, NULL, ${T(508900)});
+`);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token};
+  const rawGet = (pathname, extraHeaders = {}) => new Promise((resolve, reject) => {
+    const req = http.request({host: '127.0.0.1', port, path: pathname, method: 'GET', headers: {...headers, ...extraHeaders}}, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({status: res.statusCode, headers: res.headers, buffer: Buffer.concat(chunks)}));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  const rawUrl = (rel) => `/api/execution/file/raw?conversation=conv-raw&path=${encodeURIComponent(rel)}`;
+
+  const text = await rawGet(rawUrl('README.md'));
+  assert.equal(text.status, 200);
+  assert.equal(text.buffer.toString('utf8'), readme);
+  assert.match(String(text.headers['content-type']), /text\/markdown/);
+  assert.equal(String(text.headers['content-disposition']), "attachment; filename=\"README.md\"; filename*=UTF-8''README.md");
+  assert.equal(text.headers['x-content-type-options'], 'nosniff');
+
+  const bin = await rawGet(rawUrl('data.bin'));
+  assert.equal(bin.status, 200);
+  assert.ok(bin.buffer.equals(binary));
+  assert.equal(bin.headers['content-type'], 'application/octet-stream');
+
+  const cn = await rawGet(rawUrl('报告 数据.txt'));
+  assert.equal(cn.status, 200);
+  assert.equal(cn.buffer.toString('utf8'), '中文文件名内容');
+  const disposition = String(cn.headers['content-disposition'] || '');
+  assert.match(disposition, /^attachment; filename="[^"]+"; filename\*=UTF-8''/);
+  assert.equal(decodeURIComponent(disposition.split("filename*=UTF-8''")[1] || ''), '报告 数据.txt');
+
+  assert.equal((await rawGet(rawUrl('../outside.txt'))).status, 403);
+  assert.equal((await rawGet(rawUrl('missing.txt'))).status, 404);
+  assert.equal((await rawGet('/api/execution/file/raw?conversation=bad%20id&path=README.md')).status, 400);
+  assert.equal((await rawGet(rawUrl('README.md'), {[TOKEN_HEADER_NAME]: 'wrong'})).status, 403);
+});
+
+test('commands manager API lists commands and writes .cursor files with boundary checks', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-cmds-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(path.join(workspace, '.cursor', 'commands'), {recursive: true});
+  fs.writeFileSync(path.join(workspace, '.cursor', 'commands', 'hello.md'), '---\ndescription: 示例命令\n---\n打印问候\n');
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const getJson = async (pathname) => {
+    const response = await request(port, {path: pathname, headers});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+  const postJson = async (pathname, body) => {
+    const response = await request(port, {method: 'POST', path: pathname, headers, body: JSON.stringify(body)});
+    return {status: response.status, data: JSON.parse(response.body)};
+  };
+
+  const listed = await getJson(`/api/execution/commands?workspace=${encodeURIComponent(workspace)}`);
+  assert.equal(listed.status, 200, JSON.stringify(listed.data));
+  assert.equal(listed.data.ok, true);
+  const hello = listed.data.commands.find((item) => item.name === 'hello');
+  assert.ok(hello, 'workspace command is listed');
+  assert.equal(hello.scope, 'workspace');
+  assert.equal(hello.description, '示例命令');
+  assert.match(hello.content, /打印问候/);
+
+  // save new (created) → update without overwrite 409 → overwrite ok
+  const create = await postJson('/api/execution/cursor/save', {workspace, area: 'commands', name: 'deploy', content: '部署步骤'});
+  assert.equal(create.status, 200, JSON.stringify(create.data));
+  assert.equal(create.data.created, true);
+  assert.equal(fs.readFileSync(path.join(workspace, '.cursor', 'commands', 'deploy.md'), 'utf8'), '部署步骤\n');
+  const exists = await postJson('/api/execution/cursor/save', {workspace, area: 'commands', name: 'deploy', content: '新内容'});
+  assert.equal(exists.status, 409);
+  assert.equal(exists.data.code, 'file_exists');
+  const overwrite = await postJson('/api/execution/cursor/save', {workspace, area: 'commands', name: 'deploy', content: '新内容', overwrite: true});
+  assert.equal(overwrite.status, 200, JSON.stringify(overwrite.data));
+  assert.equal(overwrite.data.created, false);
+  assert.equal(fs.readFileSync(path.join(workspace, '.cursor', 'commands', 'deploy.md'), 'utf8'), '新内容\n');
+
+  // rules (.mdc)
+  const ruleSave = await postJson('/api/execution/cursor/save', {workspace, area: 'rules', name: 'my-rule', content: '---\ndescription: x\n---\n\n规则正文'});
+  assert.equal(ruleSave.status, 200, JSON.stringify(ruleSave.data));
+  assert.equal(fs.existsSync(path.join(workspace, '.cursor', 'rules', 'my-rule.mdc')), true);
+
+  // invalid inputs & boundaries
+  assert.equal((await postJson('/api/execution/cursor/save', {workspace, area: 'commands', name: '../evil', content: 'x'})).status, 400);
+  assert.equal((await postJson('/api/execution/cursor/save', {workspace, area: 'commands', name: 'a..b', content: 'x'})).status, 400);
+  assert.equal((await postJson('/api/execution/cursor/save', {workspace, area: 'other', name: 'x', content: 'x'})).status, 400);
+  assert.equal((await postJson('/api/execution/cursor/save', {workspace, area: 'commands', name: 'x', content: '  '})).status, 400);
+  assert.equal(fs.existsSync(path.join(root, 'evil.md')), false);
+
+  // delete
+  const del = await postJson('/api/execution/cursor/delete', {workspace, area: 'commands', name: 'deploy'});
+  assert.equal(del.status, 200, JSON.stringify(del.data));
+  assert.deepEqual(del.data.removed, ['deploy.md']);
+  assert.equal(fs.existsSync(path.join(workspace, '.cursor', 'commands', 'deploy.md')), false);
+  assert.equal((await postJson('/api/execution/cursor/delete', {workspace, area: 'commands', name: 'deploy'})).status, 404);
+  assert.equal((await postJson('/api/execution/cursor/delete', {workspace, area: 'commands', name: '../hello'})).status, 400);
+});
+
+test('session retro / suggestions / distill / project guide routes wire AI and guard input', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-batchb-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const workspace = path.join(root, 'workspace');
+  fs.mkdirSync(workspace, {recursive: true});
+  fs.writeFileSync(path.join(workspace, 'README.md'), '# Demo\n\npnpm test\n');
+  sql(layout.dbPath, `
+INSERT INTO conversations VALUES ('conv-b', NULL, ${T(600000)});
+INSERT INTO runs VALUES ('run-b2', 'conv-b', 'completed', ${T(599000)}, ${T(600000)}, NULL, NULL);
+INSERT INTO messages VALUES ('conv-b', 'b-p', 'user', 'prompt', ${S(parts(`<user_info>\nWorkspace Path: ${workspace}\n</user_info>`))}, NULL, ${T(598900)});
+INSERT INTO messages VALUES ('conv-b', 'b-u', 'user', 'runtime', ${S(parts('<user_query>请修复登录</user_query>'))}, NULL, ${T(598950)});
+INSERT INTO tool_rounds VALUES ('run-b2:round:0', 'run-b2', 'settled', ${S(JSON.stringify({text: '已修复登录问题', thinking: '', model_call_id: 'call-bb'}))}, ${T(599100)}, ${T(599500)});
+INSERT INTO llm_calls VALUES ('call-bb', 'run-b2', 'conv-b', 'group/opus', 'Opus', 'completed', 1200, 300, 1000, 100, 0, 0, ${T(599100)}, ${T(599500)}, 'stop', NULL, NULL, 'high', 0);
+`);
+  const calls = [];
+  const ai = {
+    async generateSessionRetrospective(input) { calls.push({route: 'retro', ...input}); return '## 总览\n正常'; },
+    async generateFollowUps(input) { calls.push({route: 'followups', ...input}); return ['继续', '跑测试']; },
+    async generateDistilledMarkdown(input) { calls.push({route: 'distill', ...input}); return {name: 'login-rule', content: '使用约定'}; },
+    async generateProjectGuide(input) { calls.push({route: 'guide', ...input}); return '## 安装\n- pnpm i'; }
+  };
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}, ai});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const post = async (pathname, body) => {
+    const response = await request(port, {method: 'POST', path: pathname, headers, body: JSON.stringify(body)});
+    let data = null;
+    try { data = JSON.parse(response.body); } catch { data = null; }
+    return {status: response.status, data};
+  };
+
+  // retro
+  assert.equal((await post('/api/execution/sessions/retro', {conversation: 'bad id|'})).status, 400);
+  const retro = await post('/api/execution/sessions/retro', {conversation: 'conv-b'});
+  assert.equal(retro.status, 200, JSON.stringify(retro.data));
+  assert.equal(retro.data.report, '## 总览\n正常');
+  const retroCall = calls.find((call) => call.route === 'retro');
+  assert.match(retroCall.facts, /用户消息轮数: 1/);
+  assert.match(retroCall.facts, /模型回合数: 1/);
+  assert.match(retroCall.facts, /总时长:/);
+  assert.match(retroCall.transcript, /\[user\]\n请修复登录/);
+  assert.match(retroCall.transcript, /\[assistant\]\n已修复登录问题/);
+
+  // suggestions
+  assert.equal((await post('/api/execution/suggestions', {conversation: 'bad id|'})).status, 400);
+  const suggestions = await post('/api/execution/suggestions', {conversation: 'conv-b'});
+  assert.equal(suggestions.status, 200, JSON.stringify(suggestions.data));
+  assert.deepEqual(suggestions.data.suggestions, ['继续', '跑测试']);
+  const followCall = calls.find((call) => call.route === 'followups');
+  assert.match(followCall.transcript, /\[assistant\]\n已修复登录问题/);
+
+  // distill
+  const distill = await post('/api/execution/sessions/distill', {conversation: 'conv-b', kind: 'command'});
+  assert.equal(distill.status, 200, JSON.stringify(distill.data));
+  assert.equal(distill.data.kind, 'command');
+  assert.equal(distill.data.name, 'login-rule');
+  assert.equal(distill.data.content, '使用约定');
+  const distillCall = calls.find((call) => call.route === 'distill');
+  assert.equal(distillCall.kind, 'command');
+  assert.match(distillCall.transcript, /<transcript>|\[user\]\n请修复登录/);
+
+  // project guide via conversation → cached; refresh recomputes; explicit workspace works
+  const guide = await post('/api/execution/project/guide', {conversation: 'conv-b'});
+  assert.equal(guide.status, 200, JSON.stringify(guide.data));
+  assert.equal(guide.data.guide, '## 安装\n- pnpm i');
+  assert.equal(guide.data.cached, false);
+  const guideAgain = await post('/api/execution/project/guide', {conversation: 'conv-b'});
+  assert.equal(guideAgain.data.cached, true);
+  assert.equal(calls.filter((call) => call.route === 'guide').length, 1);
+  const guideRefresh = await post('/api/execution/project/guide', {conversation: 'conv-b', refresh: true});
+  assert.equal(guideRefresh.data.cached, false);
+  assert.equal(calls.filter((call) => call.route === 'guide').length, 2);
+  const guideCall = calls.find((call) => call.route === 'guide');
+  assert.ok(guideCall.context.length > 0, 'workspace context is passed to the model');
+  const guideByWorkspace = await post('/api/execution/project/guide', {workspace});
+  assert.equal(guideByWorkspace.status, 200, JSON.stringify(guideByWorkspace.data));
+  assert.equal(guideByWorkspace.data.guide, '## 安装\n- pnpm i');
+  assert.equal((await post('/api/execution/project/guide', {workspace: path.join(root, 'missing')})).status, 404);
+});
+
+test('followUps ui setting syncs with boolean normalization', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, host: '127.0.0.1', log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {[TOKEN_HEADER_NAME]: token, 'content-type': 'application/json'};
+  const put = (value) => request(port, {method: 'PUT', path: '/api/execution/settings', headers, body: JSON.stringify({key: 'followUps', value})});
+  const off = await put({enabled: false});
+  assert.equal(off.status, 200);
+  assert.deepEqual(JSON.parse(off.body).settings.followUps, {enabled: false});
+  const def = await put({});
+  assert.equal(def.status, 200);
+  assert.deepEqual(JSON.parse(def.body).settings.followUps, {enabled: true});
+});
+
+test('batch B ui wiring: modals, buttons and helpers are present', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  for (const id of [
+    'composerSuggestions', 'composerOptimizeMore', 'composerFullscreenOptimizeMore', 'fileViewerDownload',
+    'displayFollowUpsEnabled', 'displayCommands', 'sessionRetroModal', 'projectGuideModal',
+    'commandsModal', 'distillModal', 'imageAnnotateModal', 'annotateCanvas'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  for (const fn of [
+    'openSessionRetro', 'openProjectGuide', 'openDistillModal', 'openCommandsModal',
+    'openImageAnnotate', 'finishImageAnnotate', 'exportMessagesToImage', 'downloadViewerFile',
+    'loadWsIssues', 'wsStartIssueSession', 'maybeFetchSuggestions', 'openPromptAdjustMenu', 'saveBlobDownload'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(css, /\.cx-project-menu\.is-pinned \{/);
+  assert.match(css, /\.cx-composer-suggestions \{/);
+  assert.match(css, /\.cx-annotate \{/);
 });

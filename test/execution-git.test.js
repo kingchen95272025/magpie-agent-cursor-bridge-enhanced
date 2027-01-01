@@ -742,6 +742,68 @@ test('gh PR view: availability fallbacks, no PR, checks normalization and cachin
   assert.equal(calls, 2, 'normal calls reuse the cached PR');
 });
 
+test('gh issue list / view: fallbacks, normalization, detail clipping and validation', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const ghArgs = [];
+  let reply = {code: 0, stdout: '[]', stderr: ''};
+  const ghRunner = async (binary, args) => {
+    ghArgs.push(args);
+    return reply;
+  };
+  const svc = makeSvc({ghRunner});
+
+  reply = {
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify([
+      {number: 12, title: 'Fix login', state: 'OPEN', labels: [{name: 'bug'}, {name: 'ui'}], author: {login: 'alice'}, updatedAt: '2026-12-31T00:00:00Z', url: 'https://github.com/example/repo/issues/12'},
+      {number: 0, title: 'invalid entry', state: 'OPEN'}
+    ])
+  };
+  let result = await svc.issues(repo, {fresh: true});
+  assert.equal(result.available, true);
+  assert.equal(result.issues.length, 1);
+  assert.equal(result.issues[0].number, 12);
+  assert.equal(result.issues[0].title, 'Fix login');
+  assert.deepEqual(result.issues[0].labels, ['bug', 'ui']);
+  assert.equal(result.issues[0].author, 'alice');
+  assert.ok(ghArgs[0].includes('issue') && ghArgs[0].includes('list'));
+
+  const unauth = makeSvc({ghRunner: async () => ({code: 4, stdout: '', stderr: 'To get started with GitHub CLI, please run: gh auth login', failure: ''})});
+  result = await unauth.issues(repo, {fresh: true});
+  assert.equal(result.available, false);
+  assert.equal(result.reason, 'gh_unauthenticated');
+
+  const missing = makeSvc({ghRunner: async () => ({code: null, stdout: '', stderr: '', failure: 'not_found'})});
+  result = await missing.issues(repo, {fresh: true});
+  assert.equal(result.reason, 'gh_missing');
+
+  const noRemote = makeSvc({ghRunner: async () => ({code: 1, stdout: '', stderr: 'none of the git remotes configured for this repository', failure: ''})});
+  result = await noRemote.issues(repo, {fresh: true});
+  assert.equal(result.reason, 'no_github_remote');
+
+  const longBody = 'x'.repeat(6500);
+  const detailSvc = makeSvc({ghRunner: async () => ({
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify({
+      number: 12, title: 'Fix login', body: longBody, state: 'OPEN',
+      labels: [{name: 'bug'}], author: {login: 'alice'},
+      updatedAt: '2026-12-31T00:00:00Z', url: 'https://github.com/example/repo/issues/12'
+    })
+  })});
+  const detail = await detailSvc.issueDetail(repo, {number: 12});
+  assert.equal(detail.available, true);
+  assert.equal(detail.issue.number, 12);
+  assert.equal(detail.issue.body.length, 6001);
+  assert.equal(detail.issue.bodyTruncated, true);
+  await expectCode(detailSvc.issueDetail(repo, {number: 0}), 'invalid_request', 400);
+  const notFoundSvc = makeSvc({ghRunner: async () => ({code: 1, stdout: '', stderr: 'GraphQL: Could not resolve to an Issue with the number of 99.', failure: ''})});
+  const notFound = await notFoundSvc.issueDetail(repo, {number: 99});
+  assert.equal(notFound.available, true);
+  assert.equal(notFound.issue, null);
+});
+
 test('normalizeStatusCheckRollup maps both shapes and unknown conclusions', () => {
   const checks = normalizeStatusCheckRollup([
     {name: 'a', status: 'COMPLETED', conclusion: 'TIMED_OUT', detailsUrl: 'https://x/1'},

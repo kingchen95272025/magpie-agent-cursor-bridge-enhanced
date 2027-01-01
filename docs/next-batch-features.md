@@ -6,6 +6,8 @@
 > 实施进度（2026-12-31，第一批 7 项已实现，随 0.3.86 发布）：补充记录「会话列表待授权/待提问提示」、② AI 自动会话标题、③ 快捷短语/提示词模板、⑥-6 常用命令快捷按钮、第五批 消息引用回复、⑥-3 会话总结/交接、⑦-1 收藏消息；另加 桌面端顶栏标题栏（手机端不变）。其余需求仍未开工。
 >
 > 实施进度（2027-01-01，批次 A · 展示与交互已实现，随 0.3.89 发布）：⑦-2 会话标签/颜色、⑧-1 对话大纲、⑩-2 回复重新生成、㉕-7 关键词命中提醒、㉖-7 代码块语言自动识别+高亮、㉗-5 图片预览旋转/翻转、㉘-4 正文与代码分开缩放、⑦-3 耗时小补（0ms 隐藏 / 轮次兜底）；另加用户追加的 项目自定义名称/重命名、顶栏右上角收敛为三点功能菜单、语音对话 502 系统代理修复。剩余批次 B/C/D 仍待实施。
+>
+> 实施进度（2027-01-01，批次 B · 效率与工作区已实现，随 0.3.90 发布）：⑮-4 文件下载到手机、⑧-5 GitHub Issue → 会话、⑧-6 斜杠命令 / 技能管理 UI、⑩-1 对话沉淀为 Cursor Rule / 命令、⑩-4 提示词微调快捷动作、㉒-6 会话复盘、㉒-8 项目使用指南、⑨-补 下轮输入预测候选、⑨-3 发图前标注、⑧-2 会话导出长图。实现要点：服务端新增 `GET /api/execution/file/raw`、`GET /api/execution/git/issues|issue`、`GET /api/execution/commands`、`POST /api/execution/cursor/save|delete`、`POST /api/execution/sessions/retro|distill`、`POST /api/execution/project/guide`、`POST /api/execution/suggestions`，`prompt/optimize` 支持 `mode`（shorter/detailed/translate_en/translate_zh，服务端固定映射）；ui settings 新键 `followUps`；`lib/ai-assist.js` 新增复盘/指南/建议/沉淀方法与 `followUpOutput`/`distillOutput`。测试：`npm test` 917 项 887 通过 0 失败；Web（ego-browser 移动视口）与 Android 模拟器 App（AVD cursor-bridge-api36 + tunnel-test + WebView CDP）双端 E2E 通过；App WebView 无下载监听（既有平台限制），长图/文件下载仅验证流程与 toast。重新评估结论：⑲-7「继续上次会话」已由 0.3.81 首页「上次会话 / 活跃会话」快捷区块等价实现（剔除）；㉒-2 记忆卡与 0.3.88「项目说明注入」重合，重新定位为批次 D 候选；页内提醒设计文档可从 Orca checkpoint `53722e4` 找回（批次 C 实施时恢复）。
 
 ## 背景
 

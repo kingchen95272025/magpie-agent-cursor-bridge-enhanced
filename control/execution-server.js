@@ -45,7 +45,7 @@ import {
 } from './execution.js';
 import {createExecutionUiSettingsStore} from './execution-ui-settings.js';
 import {createExecutionVoice, VOICE_MAX_PCM_BYTES} from './execution-voice.js';
-import {createAgentHostControl, createAgentHostKeepalive, AGENT_MODES} from './agent-host.js';
+import {createAgentHostControl, createAgentHostKeepalive, readCommands, AGENT_MODES} from './agent-host.js';
 import {createCursorIdeSync} from './cursor-ide-sync.js';
 import {
   UPLOADS_DIR_NAME,
@@ -58,7 +58,7 @@ import {
   createUploadStore
 } from './execution-uploads.js';
 import {createGitService} from './execution-git.js';
-import {createAiAssist} from '../lib/ai-assist.js';
+import {createAiAssist, promptAdjustInstructions} from '../lib/ai-assist.js';
 import {buildWorkspaceContext} from '../lib/ai-context.js';
 import {version} from '../version.js';
 
@@ -289,10 +289,11 @@ function findWorkspaceBasename(workspaceReal, name) {
   return {match: matches.length === 1 ? matches[0] : '', ambiguous: false};
 }
 
-// Read a text file for the file-reference preview. The path is resolved inside
-// the conversation workspace (after realpath, so symlinks cannot escape); only
-// regular files within that boundary are readable.
-export function readWorkspacePreview(workspace, requested, {homeDir = os.homedir(), limit = FILE_PREVIEW_LIMIT} = {}) {
+// Resolve a workspace-relative / absolute / ~ path to a real file inside the
+// conversation workspace (after realpath, so symlinks cannot escape); only
+// regular files within that boundary are accepted. Shared by the text preview
+// (readWorkspacePreview) and the raw download route (file/raw).
+export function resolveWorkspaceFile(workspace, requested, {homeDir = os.homedir()} = {}) {
   const rawWorkspace = String(workspace || '').trim();
   const rawPath = String(requested || '').trim();
   if (!rawWorkspace) throw filePreviewError(404, '未找到会话工作区');
@@ -336,6 +337,17 @@ export function readWorkspacePreview(workspace, requested, {homeDir = os.homedir
     throw filePreviewError(404, `文件不存在：${rawPath}`);
   }
   if (!stat.isFile()) throw filePreviewError(400, '仅支持预览普通文件');
+  const displayPath = rawPath.startsWith('~') || path.isAbsolute(rawPath)
+    ? rawPath
+    : relative.split(path.sep).join('/');
+  return {real, stat, relative, displayPath};
+}
+
+// Read a text file for the file-reference preview. The path is resolved inside
+// the conversation workspace (after realpath, so symlinks cannot escape); only
+// regular files within that boundary are readable.
+export function readWorkspacePreview(workspace, requested, {homeDir = os.homedir(), limit = FILE_PREVIEW_LIMIT} = {}) {
+  const {real, stat, displayPath} = resolveWorkspaceFile(workspace, requested, {homeDir});
   const maxBytes = Math.max(1, Number(limit) || FILE_PREVIEW_LIMIT);
   const want = Math.min(stat.size, maxBytes);
   const buffer = Buffer.alloc(want);
@@ -357,9 +369,6 @@ export function readWorkspacePreview(workspace, requested, {homeDir = os.homedir
   const text = data.toString('utf8');
   const normalized = text.replace(/\r\n/g, '\n');
   const lines = normalized ? normalized.split('\n').length - (normalized.endsWith('\n') ? 1 : 0) : 0;
-  const displayPath = rawPath.startsWith('~') || path.isAbsolute(rawPath)
-    ? rawPath
-    : relative.split(path.sep).join('/');
   return {
     path: displayPath,
     text,
@@ -368,6 +377,42 @@ export function readWorkspacePreview(workspace, requested, {homeDir = os.homedir
     lines: Math.max(lines, normalized ? 1 : 0),
     modifiedAt: Math.round(Number(stat.mtimeMs) || 0)
   };
+}
+
+// Raw download (⑮-4 文件下载到手机): only bounded regular files; the route
+// streams the bytes with an attachment Content-Disposition.
+const RAW_FILE_LIMIT = 50 * 1024 * 1024;
+const RAW_FILE_MIME_TYPES = new Map(Object.entries({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.pdf': 'application/pdf',
+  '.zip': 'application/zip',
+  '.gz': 'application/gzip',
+  '.tar': 'application/x-tar',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.ts': 'text/plain; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8'
+}));
+
+function rawFileContentType(filePath) {
+  return RAW_FILE_MIME_TYPES.get(path.extname(String(filePath || '')).toLowerCase()) || 'application/octet-stream';
+}
+
+function rawFileDisposition(name) {
+  const base = String(name || 'file');
+  const fallback = base.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'file';
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(base)}`;
 }
 
 function buildWorkspaceIndex(workspaceReal, {maxEntries = WORKSPACE_SCAN_MAX, deadlineMs = WORKSPACE_SCAN_DEADLINE} = {}) {
@@ -3570,6 +3615,9 @@ export function createExecutionServer({
   //   3. Agent Host `sessionState` — pending / not-yet-flushed sessions
   const CONVERSATION_WORKSPACE_CACHE_MS = 30 * 1000;
   const conversationWorkspaceCache = new Map();
+  // 项目使用指南内存缓存：workspace → {at, guide}（30 分钟，可 refresh 强制重算）
+  const PROJECT_GUIDE_CACHE_MS = 30 * 60 * 1000;
+  const projectGuideCache = new Map();
 
   async function resolveConversationWorkspace(conversationId, seen = new Set()) {
     const id = String(conversationId || '').trim();
@@ -3659,12 +3707,9 @@ export function createExecutionServer({
   // Context for the prompt optimizer: workspace state + global User Rules +
   // project Cursor Rules, resolved from the conversation (server-side paths
   // only). Best effort — an unavailable workspace/repo simply yields no context.
-  async function promptOptimizeContextFor(conversation, draft) {
-    const id = String(conversation || '').trim();
-    if (!id || !CONVERSATION_ID.test(id)) return '';
+  async function workspaceContextFor(workspace, draft = '') {
+    if (!workspace) return '';
     try {
-      const workspace = await resolveConversationWorkspace(id);
-      if (!workspace) return '';
       let root = workspace;
       try { root = (await git.resolveRepo(workspace)).repoRoot || workspace; } catch { /* not a git repo */ }
       let status = null;
@@ -3672,6 +3717,18 @@ export function createExecutionServer({
       let commits = [];
       try { commits = (await git.log(workspace, {limit: 6}))?.commits || []; } catch { commits = []; }
       return buildWorkspaceContext({workspace, root, home: homeDir, draft, status, commits});
+    } catch {
+      return '';
+    }
+  }
+
+  async function promptOptimizeContextFor(conversation, draft) {
+    const id = String(conversation || '').trim();
+    if (!id || !CONVERSATION_ID.test(id)) return '';
+    try {
+      const workspace = await resolveConversationWorkspace(id);
+      if (!workspace) return '';
+      return await workspaceContextFor(workspace, draft);
     } catch {
       return '';
     }
@@ -3710,7 +3767,7 @@ export function createExecutionServer({
     return `${value.slice(0, head)}\n\n...[中间部分已省略]...\n\n${value.slice(value.length - tail)}`;
   }
 
-  async function sessionTranscriptFor(conversation) {
+  async function sessionStepsFor(conversation) {
     let steps = [];
     try {
       const result = await ensureTraceEntry(conversation);
@@ -3729,7 +3786,144 @@ export function createExecutionServer({
         steps = trace?.steps || [];
       } catch { steps = []; }
     }
+    return steps;
+  }
+
+  async function sessionTranscriptFor(conversation) {
+    const steps = await sessionStepsFor(conversation);
     return clipSummaryTranscript(transcriptFromSteps(steps));
+  }
+
+  // 最近一两轮 user / assistant 文本（下轮输入预测用）：从末尾向前取，总长 ≤ max。
+  function recentTranscriptFromSteps(steps, max = 4000) {
+    const blocks = [];
+    for (const step of Array.isArray(steps) ? steps : []) {
+      if (!step) continue;
+      const kind = step.kind === 'user' ? 'user' : (step.kind === 'round' ? 'assistant' : '');
+      if (!kind) continue;
+      const text = String(step.text?.text || '').trim();
+      if (!text) continue;
+      blocks.push(`[${kind}]\n${text}`);
+    }
+    let out = '';
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const next = out ? `${blocks[i]}\n\n${out}` : blocks[i];
+      if (next.length > max) break;
+      out = next;
+      if (blocks.length - i >= 4) break;
+    }
+    return out;
+  }
+
+  function stepDurationMs(step) {
+    const llmMs = Number(step?.llm?.durationMs);
+    if (Number.isFinite(llmMs) && llmMs > 0) return llmMs;
+    const at = Number(step?.at) || 0;
+    const updated = Number(step?.updatedAt) || at;
+    return Math.max(0, updated - at);
+  }
+
+  // 会话复盘（㉒-6）的机器统计：轮数、时长、慢步、失败/重试工具与错误摘录。
+  function retroFactsFromSteps(steps) {
+    const list = Array.isArray(steps) ? steps : [];
+    const users = list.filter((step) => step?.kind === 'user').length;
+    const rounds = list.filter((step) => step?.kind === 'round');
+    const stamps = list.map((step) => Number(step?.at) || 0).filter((value) => value > 0);
+    const endStamps = list.map((step) => Number(step?.updatedAt || step?.at) || 0).filter((value) => value > 0);
+    const firstAt = stamps.length ? Math.min(...stamps) : 0;
+    const lastAt = endStamps.length ? Math.max(...endStamps) : 0;
+    const totalMs = firstAt && lastAt > firstAt ? lastAt - firstAt : 0;
+    const fmtMs = (ms) => (ms >= 60000 ? `${Math.round(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s` : `${(ms / 1000).toFixed(1)}s`);
+    const slowRounds = rounds
+      .map((step) => ({ms: stepDurationMs(step), ttftMs: Number(step.llm?.ttftMs) || 0, model: String(step.llm?.model || '')}))
+      .filter((item) => item.ms > 0)
+      .sort((a, b) => b.ms - a.ms)
+      .slice(0, 5);
+    const calls = [];
+    for (const step of rounds) {
+      for (const call of step.calls || []) {
+        calls.push({
+          name: String(call?.name || ''),
+          status: String(call?.status || ''),
+          isError: Boolean(call?.result?.isError),
+          ms: Number(call?.durationMs) || 0,
+          text: String(call?.result?.text || '')
+        });
+      }
+    }
+    const failedCalls = calls.filter((call) => call.isError || /error|fail|denied|cancel/i.test(call.status));
+    const failedNames = [...new Set(failedCalls.map((call) => call.name).filter(Boolean))].slice(0, 6);
+    const repeatCounts = new Map();
+    for (const call of calls) repeatCounts.set(call.name, (repeatCounts.get(call.name) || 0) + 1);
+    const repeated = [...repeatCounts.entries()].filter(([name, count]) => name && count >= 3)
+      .sort((a, b) => b[1] - a[1]).slice(0, 6).map(([name, count]) => `${name}×${count}`);
+    const slowCalls = calls.filter((call) => call.ms > 0).sort((a, b) => b.ms - a.ms).slice(0, 5);
+    const errors = [];
+    for (const step of rounds) {
+      const err = String(step.llm?.error || '').trim();
+      if (err) errors.push(err);
+      for (const call of step.calls || []) {
+        if (call?.result?.isError) {
+          const text = String(call.result.text || '').trim();
+          if (text) errors.push(text);
+        }
+      }
+      if (errors.length >= 3) break;
+    }
+    return [
+      `用户消息轮数: ${users}`,
+      `模型回合数: ${rounds.length}`,
+      `总时长: ${totalMs ? fmtMs(totalMs) : '未知'}`,
+      `工具调用总数: ${calls.length}`,
+      `失败或异常的调用: ${failedCalls.length}${failedCalls.length ? `（${failedNames.join('、')}）` : ''}`,
+      `重复调用 (≥3 次): ${repeated.length ? repeated.join(', ') : '无'}`,
+      `最慢模型回合: ${slowRounds.length ? slowRounds.map((item) => `${fmtMs(item.ms)}${item.ttftMs ? `(TTFT ${fmtMs(item.ttftMs)})` : ''}${item.model ? ` ${item.model}` : ''}`).join('; ') : '无数据'}`,
+      `最慢工具调用: ${slowCalls.length ? slowCalls.map((call) => `${call.name} ${fmtMs(call.ms)}`).join('; ') : '无数据'}`,
+      `错误摘录: ${errors.length ? errors.map((item) => item.replace(/\s+/g, ' ').slice(0, 200)).join(' | ') : '无'}`
+    ].join('\n');
+  }
+
+  // ---------- .cursor 写接口（⑧-6 命令/技能管理、⑩-1 沉淀 Rule/命令共用） ----------
+  const CURSOR_FILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+  const CURSOR_FILE_CONTENT_LIMIT = 64 * 1024;
+
+  function normalizeCursorArea(value) {
+    return value === 'rules' || value === 'commands' ? value : '';
+  }
+
+  function cursorFileTarget(workspace, area, name) {
+    const safeName = String(name || '').trim();
+    if (!CURSOR_FILE_NAME_RE.test(safeName) || safeName.includes('..')) {
+      throw workspaceRouteError('名称无效：仅支持字母、数字、点、下划线和连字符', 400, 'invalid_request');
+    }
+    const dir = path.join(workspace, '.cursor', area);
+    const ext = area === 'rules' ? '.mdc' : '.md';
+    const file = path.join(dir, `${safeName}${ext}`);
+    const rel = path.relative(path.resolve(workspace), path.resolve(file));
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw workspaceRouteError('文件路径无效', 400, 'invalid_request');
+    }
+    return {name: safeName, dir, file, ext};
+  }
+
+  // 工作区解析：会话优先（服务端来源）；无会话时允许显式绝对路径目录（已认证页面）。
+  async function resolveCommandWorkspace({conversation = '', workspace: explicit = ''} = {}) {
+    const id = String(conversation || '').trim();
+    if (id) {
+      if (!CONVERSATION_ID.test(id)) throw workspaceRouteError('会话 ID 无效', 400, 'invalid_request');
+      const workspace = await resolveConversationWorkspace(id);
+      if (!workspace) throw workspaceRouteError('未找到会话工作区', 404, 'workspace_not_found');
+      return workspace;
+    }
+    const raw = String(explicit || '').trim();
+    if (!raw || !path.isAbsolute(raw) || raw.length > 1024) throw workspaceRouteError('请选择工作区', 400, 'invalid_request');
+    try {
+      const real = fs.realpathSync(raw);
+      if (!fs.statSync(real).isDirectory()) throw new Error('not a directory');
+      return real;
+    } catch {
+      throw workspaceRouteError('工作区目录不存在', 404, 'workspace_not_found');
+    }
   }
 
   async function readWorkspaceJsonBody(req) {
@@ -4851,6 +5045,36 @@ export function createExecutionServer({
         }
       }
 
+      // 文件下载到手机（⑮-4）：原样流式返回工作区内的普通文件（≤ 50MB）。
+      if (req.method === 'GET' && url.pathname === '/api/execution/file/raw') {
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const requested = String(url.searchParams.get('path') || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        try {
+          const workspace = await resolveConversationWorkspace(conversation);
+          const file = resolveWorkspaceFile(workspace, requested, {homeDir});
+          if (file.stat.size > RAW_FILE_LIMIT) {
+            return sendJson(res, 413, {ok: false, error: `文件过大（最大 ${Math.round(RAW_FILE_LIMIT / 1024 / 1024)}MB）`});
+          }
+          const name = path.basename(file.real);
+          res.writeHead(200, {
+            'content-type': rawFileContentType(file.real),
+            'content-length': String(file.stat.size),
+            'content-disposition': rawFileDisposition(name),
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'no-referrer'
+          });
+          const stream = fs.createReadStream(file.real);
+          stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+          stream.pipe(res);
+          return;
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, error: `下载文件失败：${error?.message || error}`});
+        }
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/execution/workspace-files') {
         const conversation = String(url.searchParams.get('conversation') || '').trim();
         const requestedWorkspace = String(url.searchParams.get('workspace') || '').trim();
@@ -4972,6 +5196,35 @@ export function createExecutionServer({
         }
       }
 
+      // GitHub Issue 列表 / 详情（⑧-5 Issue → 会话），经 gh CLI。
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/issues') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const state = String(url.searchParams.get('state') || 'open');
+        const limit = url.searchParams.get('limit');
+        const fresh = url.searchParams.get('fresh') === '1';
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.issues(workspace, {state, limit, fresh});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/execution/git/issue') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const number = Number(url.searchParams.get('number') || 0);
+        try {
+          const workspace = await resolveGitWorkspace(conversation);
+          const result = await git.issueDetail(workspace, {number});
+          return sendJson(res, 200, {ok: true, ...result});
+        } catch (error) {
+          return sendGitRouteError(res, error);
+        }
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/execution/git/branch-compare') {
         if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
         const conversation = String(url.searchParams.get('conversation') || '').trim();
@@ -5021,17 +5274,26 @@ export function createExecutionServer({
         try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
         const prompt = typeof body.prompt === 'string' ? body.prompt : '';
         const conversation = typeof body.conversation === 'string' ? body.conversation.trim() : '';
+        const mode = typeof body.mode === 'string' ? body.mode.trim() : '';
         if (!prompt.trim()) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '请输入要优化的提示词'});
         const controller = aiRouteAbort(res);
         const started = now();
+        // 微调模式（⑩-4）：服务端固定映射内置指令，不接受客户端指令文本
+        const adjust = promptAdjustInstructions(mode);
         try {
-          const context = controller.signal.aborted ? '' : await promptOptimizeContextFor(conversation, prompt);
+          const context = adjust || controller.signal.aborted ? '' : await promptOptimizeContextFor(conversation, prompt);
           if (controller.signal.aborted) {
             log(`prompt optimize cancelled chars=${prompt.length}`);
             return;
           }
-          const optimized = await aiAssist.optimizePrompt({prompt, instructions: aiAssistPrompts().promptOptimize, context, signal: controller.signal});
-          log(`prompt optimize ok chars=${prompt.length} result=${optimized.length} context=${context.length} ms=${now() - started}`);
+          const optimized = await aiAssist.optimizePrompt({
+            prompt,
+            instructions: aiAssistPrompts().promptOptimize,
+            context,
+            signal: controller.signal,
+            mode: adjust ? mode : ''
+          });
+          log(`prompt optimize ok chars=${prompt.length} result=${optimized.length} context=${context.length} mode=${adjust ? mode : 'optimize'} ms=${now() - started}`);
           return sendJson(res, 200, {ok: true, prompt: optimized});
         } catch (error) {
           if (error?.name === 'AbortError') {
@@ -5098,6 +5360,220 @@ export function createExecutionServer({
           }
           log(`session summary failed conversation=${conversation} code=${error?.code || ''} ms=${now() - started}`);
           return sendAiRouteError(res, error);
+        }
+      }
+
+      // 对话沉淀为 Cursor Rule / 命令（⑩-1）：读会话 → AI 生成草稿（不落盘，保存走 cursor/save）。
+      if (req.method === 'POST' && url.pathname === '/api/execution/sessions/distill') {
+        if (!enforceWorkspaceRate(res, 'ai', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        const conversation = String(body.conversation || '').trim();
+        const kind = body.kind === 'command' ? 'command' : 'rule';
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+        if (typeof aiAssist.generateDistilledMarkdown !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持对话沉淀'});
+        }
+        const controller = aiRouteAbort(res);
+        const started = now();
+        try {
+          const transcript = await sessionTranscriptFor(conversation);
+          if (!transcript) return sendJson(res, 409, {ok: false, code: 'empty_conversation', error: '这个会话还没有可沉淀的消息'});
+          const result = await aiAssist.generateDistilledMarkdown({transcript, kind, signal: controller.signal});
+          const fallbackName = kind === 'rule' ? 'session-rule' : 'session-command';
+          log(`session distill ok conversation=${conversation} kind=${kind} transcript=${transcript.length} result=${result.content.length} ms=${now() - started}`);
+          return sendJson(res, 200, {ok: true, kind, name: result.name || fallbackName, content: result.content});
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            log(`session distill cancelled conversation=${conversation}`);
+            return;
+          }
+          log(`session distill failed conversation=${conversation} code=${error?.code || ''} ms=${now() - started}`);
+          return sendAiRouteError(res, error);
+        }
+      }
+
+      // 会话复盘（㉒-6）：机器统计 + 精简 transcript → AI 复盘报告。
+      if (req.method === 'POST' && url.pathname === '/api/execution/sessions/retro') {
+        if (!enforceWorkspaceRate(res, 'ai', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        const conversation = String(body.conversation || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+        if (typeof aiAssist.generateSessionRetrospective !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持会话复盘'});
+        }
+        const controller = aiRouteAbort(res);
+        const started = now();
+        try {
+          const steps = await sessionStepsFor(conversation);
+          if (!steps.length) return sendJson(res, 409, {ok: false, code: 'empty_conversation', error: '这个会话还没有可复盘的内容'});
+          const facts = retroFactsFromSteps(steps);
+          const transcript = clipSummaryTranscript(transcriptFromSteps(steps), 12000);
+          const report = await aiAssist.generateSessionRetrospective({facts, transcript, signal: controller.signal});
+          log(`session retro ok conversation=${conversation} steps=${steps.length} result=${report.length} ms=${now() - started}`);
+          return sendJson(res, 200, {ok: true, report});
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            log(`session retro cancelled conversation=${conversation}`);
+            return;
+          }
+          log(`session retro failed conversation=${conversation} code=${error?.code || ''} ms=${now() - started}`);
+          return sendAiRouteError(res, error);
+        }
+      }
+
+      // 项目使用指南（㉒-8）：buildWorkspaceContext → AI 速查指南；按工作区内存缓存 30 分钟。
+      if (req.method === 'POST' && url.pathname === '/api/execution/project/guide') {
+        if (!enforceWorkspaceRate(res, 'ai', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        if (typeof aiAssist.generateProjectGuide !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持项目使用指南'});
+        }
+        const conversation = String(body.conversation || '').trim();
+        const refresh = body.refresh === true;
+        const controller = aiRouteAbort(res);
+        const started = now();
+        try {
+          let workspace = '';
+          if (conversation) {
+            if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+            workspace = await resolveConversationWorkspace(conversation);
+          } else {
+            workspace = await resolveCommandWorkspace({workspace: body.workspace});
+          }
+          if (!workspace) return sendJson(res, 404, {ok: false, code: 'workspace_not_found', error: '未找到工作区'});
+          const hit = projectGuideCache.get(workspace);
+          if (!refresh && hit && now() - hit.at < PROJECT_GUIDE_CACHE_MS) {
+            return sendJson(res, 200, {ok: true, guide: hit.guide, cached: true, workspace});
+          }
+          const context = await workspaceContextFor(workspace, '请基于工作区现状说明这个项目如何安装、构建、测试和运行');
+          if (!context.trim()) return sendJson(res, 409, {ok: false, code: 'empty_context', error: '无法读取工作区上下文（目录不存在或无内容）'});
+          const guide = await aiAssist.generateProjectGuide({context, signal: controller.signal});
+          projectGuideCache.set(workspace, {at: now(), guide});
+          if (projectGuideCache.size > 50) {
+            for (const [key, item] of projectGuideCache) {
+              if (projectGuideCache.size <= 25) break;
+              if (now() - item.at >= PROJECT_GUIDE_CACHE_MS) projectGuideCache.delete(key);
+            }
+          }
+          log(`project guide ok workspace=${workspace} context=${context.length} result=${guide.length} ms=${now() - started}`);
+          return sendJson(res, 200, {ok: true, guide, cached: false, workspace});
+        } catch (error) {
+          if (error?.name === 'AbortError') {
+            log('project guide cancelled');
+            return;
+          }
+          log(`project guide failed code=${error?.code || ''} ms=${now() - started}`);
+          return sendAiRouteError(res, error);
+        }
+      }
+
+      // 下轮输入预测（⑨-补）：最近一两轮 → 2–4 条建议；无内容直接返回空数组。
+      if (req.method === 'POST' && url.pathname === '/api/execution/suggestions') {
+        if (!enforceWorkspaceRate(res, 'ai', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        const conversation = String(body.conversation || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '会话 ID 无效'});
+        if (typeof aiAssist.generateFollowUps !== 'function') {
+          return sendJson(res, 501, {ok: false, code: 'unsupported', error: '当前版本不支持输入预测'});
+        }
+        const controller = aiRouteAbort(res);
+        const started = now();
+        try {
+          const steps = await sessionStepsFor(conversation);
+          const transcript = recentTranscriptFromSteps(steps, 4000);
+          if (!transcript) return sendJson(res, 200, {ok: true, suggestions: []});
+          const suggestions = await aiAssist.generateFollowUps({transcript, signal: controller.signal});
+          log(`suggestions ok conversation=${conversation} count=${suggestions.length} ms=${now() - started}`);
+          return sendJson(res, 200, {ok: true, suggestions});
+        } catch (error) {
+          if (error?.name === 'AbortError') return;
+          log(`suggestions failed conversation=${conversation} code=${error?.code || ''}`);
+          return sendAiRouteError(res, error);
+        }
+      }
+
+      // 命令管理（⑧-6）：列出工作区 + 用户的自定义斜杠命令（readCommands）。
+      if (req.method === 'GET' && url.pathname === '/api/execution/commands') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        const conversation = String(url.searchParams.get('conversation') || '').trim();
+        const explicit = String(url.searchParams.get('workspace') || '').trim();
+        try {
+          let workspace = '';
+          if (conversation || explicit) workspace = await resolveCommandWorkspace({conversation, workspace: explicit});
+          const commands = readCommands({home: homeDir, workspacePaths: workspace ? [workspace] : []}).map((item) => ({
+            name: item.name,
+            description: item.description || '',
+            scope: item.scope,
+            sourceLabel: item.sourceLabel || '',
+            content: item.content || ''
+          }));
+          return sendJson(res, 200, {ok: true, workspace, commands});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
+        }
+      }
+
+      // .cursor 写入（⑧-6 命令保存 / ⑩-1 Rule 保存）：只允许工作区 .cursor/commands|rules + 合法文件名。
+      if (req.method === 'POST' && url.pathname === '/api/execution/cursor/save') {
+        if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        const area = normalizeCursorArea(body.area);
+        if (!area) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '目标类型无效（仅支持 commands / rules）'});
+        try {
+          const workspace = await resolveCommandWorkspace({conversation: body.conversation, workspace: body.workspace});
+          const target = cursorFileTarget(workspace, area, body.name);
+          const content = typeof body.content === 'string' ? body.content : '';
+          if (!content.trim()) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '内容不能为空'});
+          if (content.length > CURSOR_FILE_CONTENT_LIMIT) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '内容过长（最多 64KB）'});
+          // 命令同名 .txt（历史写法）视为同一命令：覆盖时清理旧 .txt
+          const altFile = area === 'commands' ? path.join(target.dir, `${target.name}.txt`) : '';
+          const existsMd = fs.existsSync(target.file);
+          const existsAlt = Boolean(altFile) && fs.existsSync(altFile);
+          if ((existsMd || existsAlt) && body.overwrite !== true) {
+            return sendJson(res, 409, {ok: false, code: 'file_exists', error: `已存在同名文件：${target.name}${existsMd ? target.ext : '.txt'}`});
+          }
+          fs.mkdirSync(target.dir, {recursive: true});
+          atomic(target.file, content.endsWith('\n') ? content : `${content}\n`);
+          if (existsAlt) { try { fs.unlinkSync(altFile); } catch { /* ignore */ } }
+          log(`cursor ${area} save ok name=${target.name} bytes=${content.length} overwrite=${existsMd || existsAlt ? 1 : 0}`);
+          return sendJson(res, 200, {ok: true, area, name: target.name, file: path.basename(target.file), created: !existsMd && !existsAlt});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          log(`cursor save failed code=${error?.code || ''} status=${status}`);
+          return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
+        }
+      }
+
+      // .cursor 删除：只删除工作区 .cursor/commands|rules 下与名称匹配的文件。
+      if (req.method === 'POST' && url.pathname === '/api/execution/cursor/delete') {
+        if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendAiRouteError(res, error); }
+        const area = normalizeCursorArea(body.area);
+        if (!area) return sendJson(res, 400, {ok: false, code: 'invalid_request', error: '目标类型无效（仅支持 commands / rules）'});
+        try {
+          const workspace = await resolveCommandWorkspace({conversation: body.conversation, workspace: body.workspace});
+          const target = cursorFileTarget(workspace, area, body.name);
+          const candidates = [target.file];
+          if (area === 'commands') candidates.push(path.join(target.dir, `${target.name}.txt`));
+          const removed = [];
+          for (const file of candidates) {
+            if (!fs.existsSync(file)) continue;
+            fs.unlinkSync(file);
+            removed.push(path.basename(file));
+          }
+          if (!removed.length) return sendJson(res, 404, {ok: false, code: 'not_found', error: `未找到命令文件：${target.name}`});
+          log(`cursor ${area} delete ok name=${target.name} files=${removed.join(',')}`);
+          return sendJson(res, 200, {ok: true, area, name: target.name, removed});
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
         }
       }
 

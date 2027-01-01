@@ -224,10 +224,12 @@
           </div>
           <button id="composerProjectNotes" class="cx-optimize-btn cx-project-notes-btn" type="button" aria-label="注入项目说明" title="注入项目说明"></button>
           <button id="composerOptimizeUndo" class="cx-optimize-btn cx-optimize-undo" type="button" aria-label="撤销优化" title="撤销优化" hidden></button>
+          <button id="composerOptimizeMore" class="cx-optimize-btn cx-optimize-more" type="button" aria-label="提示词微调" title="提示词微调：更简洁 / 更详细 / 翻译"></button>
           <button id="composerOptimize" class="cx-optimize-btn" type="button" aria-label="优化提示词" title="优化提示词"></button>
           <button id="composerClear" class="cx-optimize-btn cx-clear-btn" type="button" aria-label="清空输入" title="清空输入" hidden></button>
           <button id="composerFold" class="cx-composer-fold" type="button" aria-label="收起输入框" title="收起输入框" aria-controls="composerBox"></button>
         </div>
+        <div class="cx-composer-suggestions" id="composerSuggestions" hidden></div>
         <div class="cx-composer-quote" id="composerQuote" hidden>
           <span class="cx-composer-quote-label">引用</span>
           <span class="cx-composer-quote-text" id="composerQuoteText"></span>
@@ -507,6 +509,20 @@
           <span>管理快捷短语</span>
         </button>
         <p class="cx-field-hint">常用话术存为模板：输入 / 或点 + →「快捷短语」一键插入；置顶的模板会显示在输入框上方。</p>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">输入建议</span>
+        <label class="cx-toggle-row" for="displayFollowUpsEnabled">
+          <span class="cx-toggle-copy"><strong>回合结束后给出建议回复</strong><span>输入框上方显示 2–4 条「下一句可能想说」，点一下填入输入框</span></span>
+          <input id="displayFollowUpsEnabled" class="cx-switch" type="checkbox" aria-label="下轮输入预测" checked>
+        </label>
+      </div>
+      <div class="cx-field">
+        <span class="cx-field-label">命令与技能</span>
+        <button id="displayCommands" class="cx-settings-logout cx-settings-link" type="button">
+          <span>管理自定义命令</span>
+        </button>
+        <p class="cx-field-hint">管理 .cursor/commands 斜杠命令（工作区级可新建/编辑/删除，用户级只读）；技能列表只读展示。</p>
       </div>
       <div class="cx-field">
         <span class="cx-field-label">收藏</span>
@@ -852,6 +868,7 @@
       <span class="cx-fullscreen-meta" id="composerFullscreenMeta"></span>
       <button id="composerFullscreenAttach" class="cx-fullscreen-attach-btn" type="button" aria-label="添加图片或文件" title="添加图片或文件"></button>
       <button id="composerFullscreenOptimizeUndo" class="cx-fullscreen-optimize-btn cx-optimize-undo" type="button" aria-label="撤销优化" title="撤销优化" hidden></button>
+      <button id="composerFullscreenOptimizeMore" class="cx-fullscreen-optimize-btn cx-optimize-more" type="button" aria-label="提示词微调" title="提示词微调：更简洁 / 更详细 / 翻译"></button>
       <button id="composerFullscreenOptimize" class="cx-fullscreen-optimize-btn" type="button" aria-label="优化提示词" title="优化提示词"></button>
       <button id="composerFullscreenClear" class="cx-fullscreen-optimize-btn cx-clear-btn" type="button" aria-label="清空输入" title="清空输入" hidden></button>
       <button id="composerFullscreenSend" class="cx-btn cx-btn-primary" type="button">发送</button>
@@ -888,6 +905,7 @@
     </div>
     <div class="cx-file-viewer-tools">
       <div class="cx-file-viewer-tabs" id="fileViewerTabs" role="tablist" hidden></div>
+      <button id="fileViewerDownload" class="cx-icon-btn" type="button" aria-label="下载文件" title="下载文件"></button>
       <button id="fileViewerClose" class="cx-icon-btn" type="button" aria-label="关闭全屏查看" title="关闭（Esc）"></button>
     </div>
   </header>
@@ -1002,6 +1020,127 @@
 <div class="cx-sc-sheet" id="wsActionSheet" hidden>
   <div class="cx-sc-sheet-backdrop" id="wsActionSheetBackdrop"></div>
   <div class="cx-sc-sheet-panel" id="wsActionSheetPanel" role="menu" aria-label="源代码控制操作"></div>
+</div>
+<div class="cx-modal" id="sessionRetroModal" hidden>
+  <div class="cx-modal-backdrop" id="sessionRetroBackdrop"></div>
+  <section class="cx-modal-card cx-summary-card" role="dialog" aria-modal="true" aria-labelledby="sessionRetroTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="sessionRetroTitle">会话复盘</span>
+      <button id="sessionRetroClose" class="cx-icon-btn" type="button" aria-label="关闭会话复盘"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-summary-status" id="sessionRetroStatus" hidden></div>
+      <div class="cx-summary-content" id="sessionRetroContent"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="sessionRetroRegenerate" class="cx-btn" type="button">重新生成</button>
+      <button id="sessionRetroCopy" class="cx-btn cx-btn-primary" type="button">复制</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="projectGuideModal" hidden>
+  <div class="cx-modal-backdrop" id="projectGuideBackdrop"></div>
+  <section class="cx-modal-card cx-summary-card" role="dialog" aria-modal="true" aria-labelledby="projectGuideTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="projectGuideTitle">项目使用指南</span>
+      <button id="projectGuideClose" class="cx-icon-btn" type="button" aria-label="关闭项目使用指南"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-summary-status" id="projectGuideStatus" hidden></div>
+      <div class="cx-summary-content" id="projectGuideContent"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="projectGuideRefresh" class="cx-btn" type="button">重新生成</button>
+      <button id="projectGuideCopy" class="cx-btn cx-btn-primary" type="button">复制</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="commandsModal" hidden>
+  <div class="cx-modal-backdrop" id="commandsBackdrop"></div>
+  <section class="cx-modal-card cx-template-card" role="dialog" aria-modal="true" aria-labelledby="commandsTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="commandsTitle">命令与技能</span>
+      <button id="commandsClose" class="cx-icon-btn" type="button" aria-label="关闭命令与技能"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-template-editor" id="commandEditor" hidden>
+        <strong class="cx-template-editor-title" id="commandEditorTitle">新建命令</strong>
+        <label class="cx-field-label" for="commandName">命令名（文件名，字母 / 数字 / 连字符）</label>
+        <input id="commandName" class="cx-select" maxlength="64" placeholder="例如：run-tests" autocomplete="off" spellcheck="false">
+        <label class="cx-field-label" for="commandContent">命令内容（发送 /命令 时注入的正文）</label>
+        <textarea id="commandContent" class="cx-template-textarea" rows="8" placeholder="命令正文…"></textarea>
+        <p class="cx-field-error" id="commandError" hidden></p>
+        <div class="cx-template-editor-actions">
+          <button id="commandCancel" class="cx-btn" type="button">取消</button>
+          <button id="commandSave" class="cx-btn cx-btn-primary" type="button">保存命令</button>
+        </div>
+      </div>
+      <div class="cx-commands-section-head"><span>自定义命令</span><small id="commandsScopeHint"></small></div>
+      <div class="cx-template-list" id="commandsList"></div>
+      <div class="cx-commands-section-head"><span>技能（只读）</span><small id="skillsScopeHint"></small></div>
+      <div class="cx-template-list" id="skillsList"></div>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="commandAdd" class="cx-btn" type="button">新建命令</button>
+      <button id="commandsDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-modal" id="distillModal" hidden>
+  <div class="cx-modal-backdrop" id="distillBackdrop"></div>
+  <section class="cx-modal-card cx-template-card" role="dialog" aria-modal="true" aria-labelledby="distillTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="distillTitle">沉淀为 Rule / 命令</span>
+      <button id="distillClose" class="cx-icon-btn" type="button" aria-label="关闭沉淀"></button>
+    </header>
+    <div class="cx-modal-body">
+      <div class="cx-field">
+        <span class="cx-field-label">目标类型</span>
+        <div class="cx-seg cx-seg-2" id="distillKind" role="group" aria-label="目标类型">
+          <button type="button" class="cx-seg-btn" data-distill-kind="rule" aria-pressed="true">Cursor Rule（.mdc）</button>
+          <button type="button" class="cx-seg-btn" data-distill-kind="command" aria-pressed="false">斜杠命令（.md）</button>
+        </div>
+      </div>
+      <p class="cx-field-hint">AI 会把当前会话的结论 / 约定整理成 .cursor/rules/&lt;name&gt;.mdc 或 .cursor/commands/&lt;name&gt;.md；生成后可编辑再保存。</p>
+      <label class="cx-field-label" for="distillName">文件名（字母 / 数字 / 连字符）</label>
+      <input id="distillName" class="cx-select" maxlength="64" placeholder="生成后自动填写" autocomplete="off" spellcheck="false">
+      <label class="cx-field-label" for="distillContent">内容（可编辑）</label>
+      <textarea id="distillContent" class="cx-template-textarea" rows="10" placeholder="点击「生成草稿」后在这里预览和修改"></textarea>
+      <p class="cx-field-error" id="distillError" hidden></p>
+    </div>
+    <footer class="cx-modal-foot">
+      <button id="distillGenerate" class="cx-btn" type="button">生成草稿</button>
+      <button id="distillSave" class="cx-btn cx-btn-primary" type="button" disabled>保存到工作区</button>
+    </footer>
+  </section>
+</div>
+<div class="cx-annotate" id="imageAnnotateModal" hidden>
+  <header class="cx-annotate-head">
+    <button id="annotateCancel" class="cx-icon-btn" type="button" aria-label="取消标注" title="取消"></button>
+    <strong class="cx-annotate-title">标注图片</strong>
+    <div class="cx-annotate-colors" id="annotateColors" role="group" aria-label="画笔颜色">
+      <button type="button" class="cx-annotate-color" data-color="#ff3b30" aria-label="红色" title="红色" style="--swatch:#ff3b30"></button>
+      <button type="button" class="cx-annotate-color" data-color="#ffcc00" aria-label="黄色" title="黄色" style="--swatch:#ffcc00"></button>
+      <button type="button" class="cx-annotate-color" data-color="#0a84ff" aria-label="蓝色" title="蓝色" style="--swatch:#0a84ff"></button>
+      <button type="button" class="cx-annotate-color" data-color="#ffffff" aria-label="白色" title="白色" style="--swatch:#ffffff"></button>
+    </div>
+    <div class="cx-annotate-sizes" id="annotateSizes" role="group" aria-label="粗细">
+      <button type="button" class="cx-annotate-size" data-size="small" aria-label="细">细</button>
+      <button type="button" class="cx-annotate-size" data-size="medium" aria-label="中" aria-pressed="true">中</button>
+      <button type="button" class="cx-annotate-size" data-size="large" aria-label="粗">粗</button>
+    </div>
+    <div class="cx-annotate-tools" role="group" aria-label="标注工具">
+      <button type="button" class="cx-annotate-tool" data-tool="pen" aria-label="画笔" title="画笔">✎</button>
+      <button type="button" class="cx-annotate-tool" data-tool="arrow" aria-label="箭头" title="箭头">↗</button>
+      <button type="button" class="cx-annotate-tool" data-tool="rect" aria-label="矩形" title="矩形">▭</button>
+    </div>
+    <button id="annotateUndo" class="cx-annotate-btn" type="button">撤销</button>
+    <button id="annotateClear" class="cx-annotate-btn" type="button">清空</button>
+    <button id="annotateDone" class="cx-btn cx-btn-primary" type="button">完成</button>
+  </header>
+  <div class="cx-annotate-stage" id="annotateStage">
+    <canvas id="annotateCanvas" class="cx-annotate-canvas"></canvas>
+  </div>
 </div>
 <div class="cx-pull-hint" id="pullHint" hidden role="status" aria-live="polite"></div>
 <div class="cx-global-busy" id="globalBusy" hidden role="status" aria-live="polite" aria-busy="true">

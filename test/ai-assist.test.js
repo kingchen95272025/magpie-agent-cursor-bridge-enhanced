@@ -6,9 +6,16 @@ import path from 'node:path';
 import {
   COMMIT_DIFF_MAX_CHARS,
   DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS,
+  DEFAULT_DISTILL_INSTRUCTIONS,
+  DEFAULT_FOLLOW_UP_INSTRUCTIONS,
+  DEFAULT_PROJECT_GUIDE_INSTRUCTIONS,
   DEFAULT_PROMPT_OPTIMIZE_INSTRUCTIONS,
+  DEFAULT_RETRO_INSTRUCTIONS,
   DEFAULT_SESSION_SUMMARY_INSTRUCTIONS,
   DEFAULT_SESSION_TITLE_INSTRUCTIONS,
+  FOLLOW_UP_ITEM_MAX_CHARS,
+  FOLLOW_UP_MAX_ITEMS,
+  FOLLOW_UP_TRANSCRIPT_MAX_CHARS,
   PROMPT_OPTIMIZE_MAX_CHARS,
   SESSION_SUMMARY_MAX_CHARS,
   SESSION_TITLE_MAX_CHARS,
@@ -16,6 +23,9 @@ import {
   commitMessageInstructions,
   commitMessageOutput,
   createAiAssist,
+  distillOutput,
+  followUpOutput,
+  promptAdjustInstructions,
   promptOptimizeInstructions,
   promptOptimizeOutput,
   sessionSummaryInstructions,
@@ -291,4 +301,123 @@ test('generateConversationSummary sends the transcript and unwraps an outer fenc
   assert.equal(calls[1].body.messages[0].content, 'own summary');
   assert.equal(calls[1].body.messages[1].content.length, SESSION_SUMMARY_MAX_CHARS);
   await assert.rejects(ai.generateConversationSummary({transcript: '  '}), (error) => error.code === 'invalid_request' && error.statusCode === 409);
+});
+
+// ---------- 批次 B：提示词微调 / 下轮输入预测 / 沉淀 / 项目指南 / 会话复盘 ----------
+
+test('promptAdjustInstructions maps fixed modes and ignores unknown ones', () => {
+  assert.match(promptAdjustInstructions('shorter'), /MORE CONCISE/);
+  assert.match(promptAdjustInstructions('detailed'), /MORE DETAILED/);
+  assert.match(promptAdjustInstructions('translate_en'), /into natural, idiomatic English/);
+  assert.match(promptAdjustInstructions('translate_zh'), /Simplified Chinese/);
+  assert.equal(promptAdjustInstructions('optimize'), '');
+  assert.equal(promptAdjustInstructions('custom-instructions'), '');
+  assert.equal(promptAdjustInstructions(''), '');
+});
+
+test('optimizePrompt with an adjust mode uses the built-in instruction and skips workspace context', async (t) => {
+  const dir = tempDir(t);
+  const file = writeConnection(dir, CONNECTION);
+  const calls = [];
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch(calls, '更短的提示词')});
+  const result = await ai.optimizePrompt({prompt: '请帮我看看这个按钮错位的问题', mode: 'shorter', context: '<workspace_context>CTX</workspace_context>'});
+  assert.equal(result, '更短的提示词');
+  assert.equal(calls[0].body.messages[0].content, promptAdjustInstructions('shorter'));
+  assert.equal(calls[0].body.messages[1].content, '请帮我看看这个按钮错位的问题');
+  assert.doesNotMatch(calls[0].body.messages[1].content, /workspace_context/);
+  // Unknown mode falls back to the normal optimizer path (with context).
+  await ai.optimizePrompt({prompt: 'draft', mode: 'nonsense', context: 'CTX'});
+  assert.equal(calls[1].body.messages[0].content, DEFAULT_PROMPT_OPTIMIZE_INSTRUCTIONS);
+  assert.match(calls[1].body.messages[1].content, /<workspace_context>\nCTX\n<\/workspace_context>/);
+});
+
+test('followUpOutput cleans numbering, quotes, duplicates and over-long lines', () => {
+  const answer = [
+    '1. 继续',
+    '- 跑一下测试',
+    '「继续」',
+    '2) 提交改动',
+    '看看还有没有报错和需要继续处理的细节问题请继续深入分析全部内容',
+    '- 解释更多',
+    '多出来的一条'
+  ].join('\n');
+  const items = followUpOutput(answer);
+  assert.equal(items.length, FOLLOW_UP_MAX_ITEMS);
+  assert.equal(items[0], '继续');
+  assert.equal(items[1], '跑一下测试');
+  assert.equal(items[2], '提交改动');
+  // 超长行被截断到上限（含省略号）
+  assert.equal(items[3].length, FOLLOW_UP_ITEM_MAX_CHARS);
+  assert.ok(items[3].endsWith('…'));
+  assert.deepEqual(followUpOutput(''), []);
+});
+
+test('generateFollowUps sends the transcript tail and returns cleaned suggestions', async (t) => {
+  const dir = tempDir(t);
+  const file = writeConnection(dir, CONNECTION);
+  const calls = [];
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch(calls, '1. 继续\n2. 跑一下测试\n3. 提交改动')});
+  const suggestions = await ai.generateFollowUps({transcript: '[assistant]\n已修复登录页样式'});
+  assert.deepEqual(suggestions, ['继续', '跑一下测试', '提交改动']);
+  assert.equal(calls[0].body.messages[0].content, DEFAULT_FOLLOW_UP_INSTRUCTIONS);
+  assert.equal(calls[0].body.messages[1].content, '[assistant]\n已修复登录页样式');
+  assert.equal(calls[0].body.max_tokens, 128);
+
+  // 超长 transcript 取尾部（最近内容）
+  const long = `${'a'.repeat(FOLLOW_UP_TRANSCRIPT_MAX_CHARS + 100)}TAIL`;
+  await ai.generateFollowUps({transcript: long});
+  assert.equal(calls[1].body.messages[1].content.length, FOLLOW_UP_TRANSCRIPT_MAX_CHARS);
+  assert.ok(calls[1].body.messages[1].content.endsWith('TAIL'));
+  await assert.rejects(ai.generateFollowUps({transcript: '  '}), (error) => error.code === 'invalid_request' && error.statusCode === 409);
+});
+
+test('distillOutput parses the name line and keeps the rest as file content', () => {
+  const parsed = distillOutput('name: Login-Flow Rules\n---\ndescription: login flow\nglobs:\nalwaysApply: false\n---\n\n# 正文');
+  assert.equal(parsed.name, 'login-flow-rules');
+  assert.match(parsed.content, /^---\ndescription: login flow/);
+  // 没有 name 行时整段内容保留
+  const plain = distillOutput('```markdown\n# Command\nDo the thing\n```');
+  assert.equal(plain.name, '');
+  assert.equal(plain.content, '# Command\nDo the thing');
+});
+
+test('generateDistilledMarkdown states the target kind and returns name + content', async (t) => {
+  const dir = tempDir(t);
+  const file = writeConnection(dir, CONNECTION);
+  const calls = [];
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch(calls, 'name: commit-style\n---\ndescription: 提交风格\n---\n\n使用 Conventional Commits')});
+  const result = await ai.generateDistilledMarkdown({transcript: '[user]\n以后提交都用 Conventional Commits', kind: 'rule'});
+  assert.equal(result.name, 'commit-style');
+  assert.match(result.content, /使用 Conventional Commits/);
+  assert.equal(calls[0].body.messages[0].content, DEFAULT_DISTILL_INSTRUCTIONS);
+  assert.match(calls[0].body.messages[1].content, /^Target kind: rule/);
+  assert.match(calls[0].body.messages[1].content, /<transcript>\n\[user\]/);
+  await ai.generateDistilledMarkdown({transcript: 'x', kind: 'command'});
+  assert.match(calls[1].body.messages[1].content, /^Target kind: command/);
+  await assert.rejects(ai.generateDistilledMarkdown({transcript: ''}), (error) => error.code === 'invalid_request' && error.statusCode === 409);
+});
+
+test('generateProjectGuide sends the workspace context and unwraps an outer fence', async (t) => {
+  const dir = tempDir(t);
+  const file = writeConnection(dir, CONNECTION);
+  const calls = [];
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch(calls, '```markdown\n## 安装\n- pnpm i\n```')});
+  const guide = await ai.generateProjectGuide({context: '<workspace_context>...package.json...</workspace_context>'});
+  assert.equal(guide, '## 安装\n- pnpm i');
+  assert.equal(calls[0].body.messages[0].content, DEFAULT_PROJECT_GUIDE_INSTRUCTIONS);
+  assert.match(calls[0].body.messages[1].content, /package\.json/);
+  await assert.rejects(ai.generateProjectGuide({context: '  '}), (error) => error.code === 'invalid_request' && error.statusCode === 409);
+});
+
+test('generateSessionRetrospective combines stats + transcript and unwraps fences', async (t) => {
+  const dir = tempDir(t);
+  const file = writeConnection(dir, CONNECTION);
+  const calls = [];
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeFetch(calls, '```markdown\n## 总览\n一切正常\n```')});
+  const report = await ai.generateSessionRetrospective({facts: '模型回合数: 2', transcript: '[user]\n修 bug'});
+  assert.equal(report, '## 总览\n一切正常');
+  assert.equal(calls[0].body.messages[0].content, DEFAULT_RETRO_INSTRUCTIONS);
+  assert.match(calls[0].body.messages[1].content, /<session_stats>\n模型回合数: 2\n<\/session_stats>/);
+  assert.match(calls[0].body.messages[1].content, /<transcript>\n\[user\]\n修 bug\n<\/transcript>/);
+  await assert.rejects(ai.generateSessionRetrospective({facts: '', transcript: ''}), (error) => error.code === 'invalid_request' && error.statusCode === 409);
 });
