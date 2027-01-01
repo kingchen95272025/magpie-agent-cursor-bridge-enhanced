@@ -1116,6 +1116,76 @@ test('agent host sends selected images and files, and preserves queue attachment
   assert.deepEqual(resend.body.action.userMessageAction.userMessage.selectedContext, queuedContext);
 });
 
+test('agent host writes bot context as a single subagentSystemReminder string and keeps existing fields', {skip: SKIP}, async (t) => {
+  const botContext = '<system_reminder>\n## SOUL.md\n你是 Bot「值班」\n\n## 本次唤醒\n手动\n</system_reminder>';
+  const daemon = startFakeDaemon(t, {
+    SendAction: ({stream, body}) => respondJson(stream, body?.replaceQueuedTurnId
+      ? {turnId: 'turn-now', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_INTERRUPTED'}
+      : {turnId: 'turn-bot', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'}),
+    ListSessions: ({stream}) => respondJson(stream, {
+      sessions: [{sessionId: 's-bot', requestedModel: {modelId: 'm-bot', parameters: []}}]
+    }),
+    ListQueuedTurns: ({stream}) => respondJson(stream, {
+      turns: [{
+        turnId: 'queued-bot',
+        action: {userMessageAction: {userMessage: {text: 'queued bot text', messageId: 'msg-bot'}}}
+      }],
+      queueRevision: 1
+    }),
+    EditQueuedTurn: ({stream}) => respondJson(stream, {edited: true})
+  });
+  await daemon.ready;
+  const control = createAgentHostControl({home: os.tmpdir(), environment: {}, socketPath: daemon.socket});
+  t.after(() => control.close());
+
+  // 带 botContext：单字符串原样写入 subagentSystemReminder，语音/extraContext 等既有字段不受影响
+  const sent = await control.sendUserMessage({
+    sessionId: 's-bot',
+    text: 'hello bot',
+    voiceCall: true,
+    extraContext: ['[上传文件] data.pdf\n本地路径：/tmp/data.pdf'],
+    botContext
+  });
+  assert.deepEqual(sent, {turnId: 'turn-bot', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE'});
+  const action = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  const message = action.body.action.userMessageAction.userMessage;
+  assert.equal(message.subagentSystemReminder, botContext);
+  assert.equal(typeof message.subagentSystemReminder, 'string');
+  assert.equal(message.text, 'hello bot');
+  assert.equal(message.sentByVoiceCall, true);
+  assert.deepEqual(message.selectedContext.extraContext, ['[上传文件] data.pdf\n本地路径：/tmp/data.pdf']);
+  // 除 subagentSystemReminder 外不多写任何字段
+  assert.deepEqual(Object.keys(message).sort(), ['messageId', 'selectedContext', 'sentByVoiceCall', 'subagentSystemReminder', 'text']);
+
+  // 空串 / 空白 / 非字符串：载荷不含 subagentSystemReminder
+  for (const empty of ['', '   \n\t ', null, undefined]) {
+    await control.sendUserMessage({sessionId: 's-bot', text: 'no bot', botContext: empty});
+    const payload = daemon.calls.filter((call) => call.method === 'SendAction').at(-1).body.action.userMessageAction.userMessage;
+    assert.equal(Object.hasOwn(payload, 'subagentSystemReminder'), false);
+    assert.deepEqual(Object.keys(payload).sort(), ['messageId', 'text']);
+  }
+
+  // 排队消息立即发送：传入的 botContext 同样写入 userMessage；不传/空白不写
+  await control.sendQueuedTurnNow({sessionId: 's-bot', turnId: 'queued-bot', botContext});
+  const nowCall = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  assert.equal(nowCall.body.delivery, 'AGENT_HOST_SEND_DELIVERY_NOW');
+  assert.equal(nowCall.body.action.userMessageAction.userMessage.subagentSystemReminder, botContext);
+  assert.equal(typeof nowCall.body.action.userMessageAction.userMessage.subagentSystemReminder, 'string');
+  assert.equal(nowCall.body.action.userMessageAction.userMessage.text, 'queued bot text');
+  await control.sendQueuedTurnNow({sessionId: 's-bot', turnId: 'queued-bot'});
+  const nowPlain = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  assert.equal(Object.hasOwn(nowPlain.body.action.userMessageAction.userMessage, 'subagentSystemReminder'), false);
+  await control.sendQueuedTurnNow({sessionId: 's-bot', turnId: 'queued-bot', botContext: '  '});
+  const nowBlank = daemon.calls.filter((call) => call.method === 'SendAction').at(-1);
+  assert.equal(Object.hasOwn(nowBlank.body.action.userMessageAction.userMessage, 'subagentSystemReminder'), false);
+
+  // 编辑排队消息不写 subagentSystemReminder（发送时由 sendQueuedTurnNow 补）
+  await control.editQueuedTurn({sessionId: 's-bot', turnId: 'queued-bot', text: 'edited'});
+  const edit = daemon.calls.filter((call) => call.method === 'EditQueuedTurn').at(-1);
+  assert.deepEqual(edit.body.userMessage, {text: 'edited'});
+  assert.equal(Object.hasOwn(edit.body.userMessage, 'subagentSystemReminder'), false);
+});
+
 function startFakeSurfaceDaemon(t, {heartbeat = true} = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-host-surface-'));
   const socket = path.join(dir, 'daemon.sock');

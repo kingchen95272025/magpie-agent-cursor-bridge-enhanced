@@ -65,6 +65,10 @@ import {readHtmlPreviewTunnelState, hasHtmlPreviewTunnelToken} from '../lib/html
 import {createGitService} from './execution-git.js';
 import {createAiAssist, promptAdjustInstructions} from '../lib/ai-assist.js';
 import {buildWorkspaceContext, listWorkspaceRuleEntries} from '../lib/ai-context.js';
+import {createBotStore, BotStoreError, BOT_SESSIONS_FILE_NAME, BOTS_FILE_NAME} from './bot-store.js';
+import {createBotAi, toHttpError} from './bot-ai.js';
+import * as botMemory from './bot-memory.js';
+import * as botContext from './bot-context.js';
 import {version} from '../version.js';
 
 // Standalone HTTP service for the 执行过程（实时） page.
@@ -1063,6 +1067,10 @@ export function createExecutionServer({
   // （lib/html-preview-tunnel.js）发布到公网；按需在首个预览请求时启动。
   const htmlPreview = createHtmlPreviewService({now, log: (line) => log(line)});
   const control = agentHost || createAgentHostControl({home: homeDir, log});
+  // Bot 模式存储（M0/M1）：bots.json / bot-sessions.json / bots/<id>/ 与上下文装配。
+  // configDir 与 settingsStore 同为 root（execution-ui-settings.json 所在目录），
+  // 测试通过注入 home 使用临时目录。
+  const botStore = createBotStore({configDir: root, control, now});
   // Mirrors sessions created / forked outside the IDE into Cursor's own chat
   // history (composerHeaders + composerData + bubble rows), so the IDE's Chat
   // History lists them and opens the transcript. Best effort: a failure only
@@ -1523,7 +1531,8 @@ export function createExecutionServer({
       if (!target) throw new Error('创建新会话失败');
       createdNew = true;
     }
-    const sent = await control.sendUserMessage({
+    // 语音发送同样走 Bot 上下文包装（命中 Bot 会话且 Bot 模式开启时注入并回写指纹）。
+    const sent = await sendBotAwareUserMessage({
       sessionId: target,
       text: request,
       mode: 'agent',
@@ -1531,7 +1540,7 @@ export function createExecutionServer({
       parameters,
       workspace: targetWorkspace,
       voiceCall: true
-    });
+    }, {kind: 'voice', trigger: {kind: 'voice', label: '语音'}});
     if (createdNew) {
       const autoTitle = await setNewSessionTitle(target, request);
       ideSync.schedule({id: target, title: autoTitle || sessionTitleFromText(request), workspace: targetWorkspace, createdAt: now()});
@@ -2007,6 +2016,13 @@ export function createExecutionServer({
   // Prompt optimization / commit-message generation: calls the Magpie gateway
   // with the connected model (see lib/ai-assist.js). Tests inject a stub.
   const aiAssist = ai || createAiAssist({home: homeDir});
+  // Bot AI 协助（M1）：5 个具名方法走 aiAssist；会话摘录现算（不依赖持久化摘要）。
+  const botAi = createBotAi({
+    aiAssist,
+    store: botStore,
+    botMemory,
+    readBotChatExcerpts: (botId, chatLimit) => readBotChatExcerpts(botId, chatLimit)
+  });
 
   function normalizeAttachmentIds(raw) {
     if (raw === undefined || raw === null) return {ids: []};
@@ -2163,7 +2179,8 @@ export function createExecutionServer({
   async function overviewSnapshot({force = false} = {}) {
     const stamp = now();
     const mode = readMode();
-    const signature = `${executionFileSignature(files)}|forks:${forkPreviewsSignature()}`;
+    const botSig = botMappingSignature();
+    const signature = `${executionFileSignature(files)}|forks:${forkPreviewsSignature()}|bots:${botSig}`;
     if (!force && overviewMemo && overviewMemo.signature === signature && overviewMemo.mode === mode
       && stamp - overviewMemo.at < OVERVIEW_MEMO_TTL) {
       return overviewMemo;
@@ -2178,14 +2195,17 @@ export function createExecutionServer({
       active: merged.active,
       allProjects: merged.allProjects || []
     };
+    // Bot 映射（bot-sessions.json）与 Bot 名（bots.json）变化会改变 etag，触发页面刷新注解；
+    // context-state.json 不参与任何 etag / 缓存签名。
     const etag = shortHash({
       exists: data.exists,
       selected: data.selected,
       projects: data.projects,
       active: data.active,
-      mode
+      mode,
+      bots: botSig
     });
-    const finalSignature = `${executionFileSignature(files)}|forks:${forkPreviewsSignature()}`;
+    const finalSignature = `${executionFileSignature(files)}|forks:${forkPreviewsSignature()}|bots:${botMappingSignature()}`;
     overviewMemo = {signature: finalSignature, mode, etag, at: stamp, data};
     return overviewMemo;
   }
@@ -4330,6 +4350,500 @@ export function createExecutionServer({
     return tree;
   }
 
+  // ---------------------------------------------------------------------------
+  // Bot 模式（M0/M1）：上下文注入包装、会话注解、/api/execution/bots/* 路由
+  // 设计：docs/bot-memory-context-design.md §3/§4/§7、docs/bot-mode-e2e-design.md §4.2/§4.3/§4.5
+  // ---------------------------------------------------------------------------
+  const BOT_JSON_LIMIT = 256 * 1024;
+  // 错误对象上的附加字段随 {ok:false, code, error} 一起返回（设计 §7.3：currentHash /
+  // duplicate / entry / 上限等），便于前端提示与刷新。
+  const BOT_ERROR_EXTRA_FIELDS = Object.freeze([
+    'duplicate', 'entry', 'currentHash', 'entryId', 'lines', 'chars', 'lineLimit', 'charLimit',
+    'count', 'limit', 'reason', 'detail'
+  ]);
+
+  // bot-sessions.json / bots.json 的 mtime+size：映射或 Bot 名变化时让 overview 的
+  // memo 失效并刷新 etag（context-state.json 不纳入任何 etag / 缓存签名）。
+  function botMappingSignature() {
+    const parts = [];
+    for (const name of [BOT_SESSIONS_FILE_NAME, BOTS_FILE_NAME]) {
+      try {
+        const info = fs.statSync(path.join(root, name));
+        parts.push(`${name}:${info.size}:${Math.floor(info.mtimeMs)}`);
+      } catch {
+        parts.push(`${name}:-`);
+      }
+    }
+    return parts.join(',');
+  }
+
+  // 会话对象注解（botId / chatId / botName）：只浅拷贝命中的会话，不改源对象。
+  function annotateBotSessions(list) {
+    if (!Array.isArray(list)) return [];
+    if (!botStore || !list.length) return list;
+    try {
+      return botStore.annotateSessions(list);
+    } catch {
+      return list;
+    }
+  }
+
+  function annotateBotProjects(projects) {
+    if (!Array.isArray(projects) || !botStore) return projects;
+    return projects.map((project) => {
+      if (!project || !Array.isArray(project.sessions)) return project;
+      return {...project, sessions: annotateBotSessions(project.sessions)};
+    });
+  }
+
+  // GET /bots/:id/memory 的 inject 窗口（A 档 ≤200 行且 ≤6000 字符，按行拼接计换行）。
+  function computeMemoryInjectWindow(raw) {
+    const text = String(raw ?? '').replace(/\r\n?/g, '\n');
+    const lines = text === '' ? [] : text.split('\n');
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+    const loaded = [];
+    let chars = 0;
+    for (const line of lines) {
+      if (loaded.length >= botContext.MEM_A_LINES) break;
+      const next = chars + (loaded.length ? 1 : 0) + line.length;
+      if (next > botContext.MEM_A_CHARS) break;
+      loaded.push(line);
+      chars = next;
+    }
+    return {lines: loaded.length, chars, truncated: loaded.length < lines.length};
+  }
+
+  // 发送前装配 Bot 上下文（不写 context-state）：命中映射且 Bot 模式开启时返回
+  // {botId, bot, text, nextCtx}，否则 null（普通会话 / Bot 模式关闭不读不写 state）。
+  function prepareBotContextForSession(sessionId, ctx = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid || !botStore) return null;
+    try {
+      const options = ctx && typeof ctx === 'object' ? ctx : {};
+      return botStore.contextForSession(sid, {
+        kind: options.kind || 'manual',
+        trigger: options.trigger,
+        ...(options.opts && typeof options.opts === 'object' ? options.opts : {})
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  // 发送成功后回写 nextCtx（失败不写，下一轮按旧指纹重算）。
+  function commitBotContextAfterSend(prepared, sessionId) {
+    if (!prepared || !prepared.botId || !prepared.nextCtx) return;
+    try {
+      botStore.commitContextState(prepared.botId, String(sessionId || '').trim(), prepared.nextCtx);
+    } catch { /* 回写失败不影响发送结果 */ }
+  }
+
+  // sendUserMessage 统一包装：注入 botContext 并在成功后提交指纹（设计 §3.8）。
+  async function sendBotAwareUserMessage(sendArgs, ctx = {}) {
+    const sid = String(sendArgs?.sessionId || '').trim();
+    const prepared = prepareBotContextForSession(sid, ctx);
+    const payload = {...sendArgs};
+    if (prepared?.text) payload.botContext = prepared.text;
+    const sent = await control.sendUserMessage(payload);
+    if (sent && !sent.error) commitBotContextAfterSend(prepared, sid);
+    return sent;
+  }
+
+  // ai/memories v2 的会话摘录：最近 chatLimit 个 Bot chat 的现算转录摘要
+  // （按 lastActivityAt||createdAt 倒序；单 chat ≤1500、总 ≤6000；异常返回 []）。
+  async function readBotChatExcerpts(botId, chatLimit) {
+    try {
+      const rawLimit = Number(chatLimit);
+      const limit = Number.isFinite(rawLimit) ? Math.min(5, Math.max(1, Math.trunc(rawLimit))) : 5;
+      const chats = botStore.listChats(botId);
+      const ordered = (Array.isArray(chats) ? chats : [])
+        .filter((chat) => chat && typeof chat.sessionId === 'string' && chat.sessionId.trim())
+        .map((chat) => ({...chat, activityAt: Number(chat.lastActivityAt ?? chat.createdAt) || 0}))
+        .sort((a, b) => b.activityAt - a.activityAt)
+        .slice(0, limit);
+      const excerpts = [];
+      let used = 0;
+      for (const chat of ordered) {
+        let text = '';
+        try {
+          const steps = await sessionStepsFor(chat.sessionId.trim());
+          text = clipSummaryTranscript(transcriptFromSteps(steps), 1500);
+        } catch {
+          text = '';
+        }
+        const clean = String(text || '').trim();
+        if (!clean) continue;
+        const sep = excerpts.length ? 1 : 0;
+        const room = Math.min(1500, 6000 - used - sep);
+        if (room <= 0) break;
+        const clipped = clean.length > room ? clean.slice(0, room).trimEnd() : clean;
+        if (!clipped) continue;
+        excerpts.push({
+          chatId: String(chat.chatId || ''),
+          title: String(chat.title || ''),
+          at: chat.activityAt,
+          text: clipped
+        });
+        used += sep + clipped.length;
+      }
+      return excerpts;
+    } catch {
+      return [];
+    }
+  }
+
+  // context-sources 的 Bot 块（设计 §3.9）：会话命中映射且 Bot 模式开启时返回，
+  // 否则 null（旧响应不变）。失败降级省略该块。
+  function botContextSourcesFor(conversation) {
+    const id = String(conversation || '').trim();
+    if (!id || !botStore) return null;
+    try {
+      if (!botStore.botModeEnabled()) return null;
+      const bot = botStore.findBotBySession(id);
+      if (!bot) return null;
+      const dir = botStore.botDir(bot.id);
+      const state = botContext.readContextState(dir);
+      const entry = state && state.sessions && state.sessions[id] ? state.sessions[id] : null;
+      const prevTopics = entry && entry.topics && typeof entry.topics === 'object' ? entry.topics : {};
+      const soul = botStore.readSoul(bot.id);
+      const soulHash = botContext.sha16(soul);
+      try { botMemory.syncExternalMemory(dir, {now: now()}); } catch { /* best effort */ }
+      const mem = botMemory.readMemory(dir);
+      const memoryRaw = typeof mem?.memory === 'string' ? mem.memory : '';
+      const inject = computeMemoryInjectWindow(memoryRaw);
+      const topics = [];
+      for (const item of botMemory.listTopics(dir)) {
+        if (!item || item.isArchive === true || item.name === 'archive.md') continue;
+        let injected = false;
+        try {
+          const read = botMemory.readTopic(dir, item.name);
+          const hash = botContext.sha16(typeof read?.content === 'string' ? read.content : '');
+          injected = Boolean(entry && typeof prevTopics[item.name] === 'string' && prevTopics[item.name] === hash);
+        } catch {
+          injected = false;
+        }
+        topics.push({name: item.name, bytes: Number(item.bytes) || 0, injected});
+      }
+      return {
+        kind: 'bot',
+        soul: {chars: soul.length, hash: soulHash, injected: Boolean(entry && entry.soulHash && entry.soulHash === soulHash)},
+        memory: {lines: inject.lines, chars: inject.chars, truncated: inject.truncated},
+        topics,
+        refreshedAt: Number(entry?.lastFullAt) || 0
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // Bot 路由统一错误映射：BotAiError / BotMemoryError / BotStoreError / ai-assist / AbortError
+  // → {ok:false, code, error}（+ 附加字段）；未知错误 500 且不透传内部细节。
+  function sendBotRouteError(res, error) {
+    if (res.writableEnded) return;
+    const mapped = toHttpError(error);
+    const payload = {ok: false, code: mapped.code, error: mapped.message};
+    if (error && typeof error === 'object') {
+      for (const key of BOT_ERROR_EXTRA_FIELDS) {
+        if (error[key] !== undefined && payload[key] === undefined) payload[key] = error[key];
+      }
+    }
+    if (mapped.status >= 500) {
+      log(`bot route error status=${mapped.status} code=${mapped.code} message=${String(error?.message || error)}`);
+    }
+    sendJson(res, mapped.status, payload);
+  }
+
+  // /api/execution/bots/* 路由链（鉴权沿用外层 /api/execution 门禁）。
+  // 顺序：/ai/*（静态段）→ /bots 集合 → /:id → chats（reset-home 先于 :chatId）
+  // → memory（entries/archive/topics/history/undo）；未匹配返回 JSON 404。
+  async function handleBotRoutes(req, res, url, {hostHeader, access} = {}) {
+    const method = req.method;
+    const segments = url.pathname.slice('/api/execution/bots'.length).split('/').filter(Boolean).map((raw) => {
+      try { return decodeURIComponent(raw); } catch { return raw; }
+    });
+    const reply = (status, payload) => { sendJson(res, status, payload); return true; };
+    const replyError = (error) => { sendBotRouteError(res, error); return true; };
+    const allow = (kind) => enforceWorkspaceRate(res, kind, req, hostHeader, access);
+    const readBody = async () => {
+      try {
+        return {ok: true, body: await readJsonBody(req, BOT_JSON_LIMIT)};
+      } catch (error) {
+        return {ok: false, message: String(error?.message || '请求格式无效')};
+      }
+    };
+    const notFound = () => reply(404, {ok: false, code: 'not_found', error: '接口不存在'});
+    const botId = segments[0] || '';
+
+    // ---- AI 协助（静态段 /ai/* 必须先于 /:id 匹配）----
+    if (segments[0] === 'ai') {
+      const handlers = {
+        generate: (body) => botAi.generate({brief: body.brief, templates: body.templates}),
+        'rewrite-soul': (body) => botAi.rewriteSoul({botId: body.botId, soul: body.soul, brief: body.brief, mode: body.mode, custom: body.custom}),
+        memories: (body) => botAi.suggestMemories({botId: body.botId, confirmed: body.confirmed, chatLimit: body.chatLimit}),
+        automation: (body) => botAi.generateAutomation({brief: body.brief, bots: body.bots}),
+        'polish-prompt': (body) => botAi.polishPrompt({prompt: body.prompt})
+      };
+      const action = segments.length === 2 ? segments[1] : '';
+      const handler = action && Object.hasOwn(handlers, action) ? handlers[action] : null;
+      if (method !== 'POST' || !handler) return notFound();
+      if (!allow('ai')) return true;
+      const parsed = await readBody();
+      if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+      try {
+        const result = await handler(parsed.body);
+        return reply(200, {ok: true, ...(result && typeof result === 'object' ? result : {})});
+      } catch (error) {
+        return replyError(error);
+      }
+    }
+
+    // ---- 集合：GET /bots 列表 / POST /bots 创建 ----
+    if (segments.length === 0) {
+      if (method === 'GET') {
+        if (!allow('read')) return true;
+        try {
+          const bots = botStore.listBots().map((bot) => {
+            let soulSummary = '';
+            try { soulSummary = botStore.soulSummary(bot.id); } catch { soulSummary = ''; }
+            return {...bot, soulSummary};
+          });
+          return reply(200, {ok: true, available: true, bots});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (method === 'POST') {
+        if (!allow('write')) return true;
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        try {
+          const bot = botStore.createBot(parsed.body);
+          return reply(200, {ok: true, bot});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      return notFound();
+    }
+
+    // ---- 单个 Bot：/bots/:id ----
+    if (segments.length === 1) {
+      if (method === 'GET') {
+        if (!allow('read')) return true;
+        try {
+          const bot = botStore.getBot(botId);
+          const dir = botStore.botDir(bot.id);
+          const soul = botStore.readSoul(bot.id);
+          const mem = botMemory.readMemory(dir);
+          const chats = botStore.listChats(bot.id);
+          return reply(200, {
+            ok: true,
+            bot,
+            soul,
+            memory: mem.memory,
+            memoryHash: mem.memoryHash,
+            memorySummary: {lines: mem.stats.lines, chars: mem.stats.chars},
+            chats,
+            automationsCount: 0
+          });
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (method === 'PATCH') {
+        if (!allow('write')) return true;
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        try {
+          const result = botStore.updateBot(botId, parsed.body);
+          return reply(200, {ok: true, ...result});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (method === 'DELETE') {
+        if (!allow('write')) return true;
+        let body = {};
+        try { body = await readJsonBody(req, BOT_JSON_LIMIT); } catch { body = {}; }
+        const keepFiles = url.searchParams.get('keepFiles') === '1' || body?.keepFiles === true;
+        try {
+          const result = botStore.deleteBot(botId, {keepFiles});
+          return reply(200, {ok: true, ...result});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      return notFound();
+    }
+
+    // ---- Chats：/bots/:id/chats（reset-home 与 context/refresh 先于通用 :chatId）----
+    if (segments[1] === 'chats') {
+      if (segments.length === 2 && method === 'GET') {
+        if (!allow('read')) return true;
+        try {
+          return reply(200, {ok: true, chats: botStore.listChats(botId), home: 'home'});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 2 && method === 'POST') {
+        if (!allow('write')) return true;
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        try {
+          const body = parsed.body;
+          if (body.home === true) {
+            const result = await botStore.ensureHome(botId);
+            return reply(200, {ok: true, chat: result.chat, created: result.created === true});
+          }
+          const result = await botStore.createChat(botId, {title: body.title});
+          return reply(200, {ok: true, chat: result.chat, created: result.created === true});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 3 && segments[2] === 'reset-home' && method === 'POST') {
+        if (!allow('write')) return true;
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        if (parsed.body.home !== true) {
+          return reply(400, {ok: false, code: 'invalid_request', error: '需要 {home:true}'});
+        }
+        try {
+          const result = await botStore.resetHome(botId);
+          return reply(200, {ok: true, chat: result.chat, oldChatId: result.oldChatId});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 3 && method === 'PATCH') {
+        if (!allow('write')) return true;
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        try {
+          const result = await botStore.renameChat(botId, segments[2], parsed.body.title);
+          return reply(200, {ok: true, ...result});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      if (segments.length === 5 && segments[3] === 'context' && segments[4] === 'refresh' && method === 'POST') {
+        if (!allow('write')) return true;
+        try {
+          const bot = botStore.getBot(botId);
+          const chatId = segments[2];
+          const chats = botStore.listChats(bot.id);
+          // 旧 Home 保留 chatId:'home'：优先当前 home，其次同名/同 sessionId（旧 home 可按旧 sessionId 刷新）
+          const target = chats.find((chat) => chat.chatId === chatId && chat.isOldHome !== true)
+            || chats.find((chat) => chat.chatId === chatId)
+            || chats.find((chat) => chat.sessionId === chatId);
+          if (!target || !target.sessionId) throw new BotStoreError(404, 'chat_not_found', 'Chat 不存在');
+          botContext.resetSessionContext(botStore.botDir(bot.id), target.sessionId, now());
+          return reply(200, {ok: true});
+        } catch (error) {
+          return replyError(error);
+        }
+      }
+      return notFound();
+    }
+
+    // ---- Memory：/bots/:id/memory/**（先校验 Bot 存在，避免对不存在 Bot 建目录/写文件）----
+    if (segments[1] === 'memory') {
+      const sub = segments.slice(2);
+      let kind = '';
+      if (sub.length === 0 && method === 'GET') kind = 'read';
+      else if (sub.length === 0 && method === 'PUT') kind = 'write';
+      else if (sub.length === 1 && sub[0] === 'entries' && method === 'POST') kind = 'write';
+      else if (sub.length === 2 && sub[0] === 'entries' && (method === 'PATCH' || method === 'DELETE')) kind = 'write';
+      else if (sub.length === 1 && sub[0] === 'archive' && method === 'POST') kind = 'write';
+      else if (sub.length === 1 && sub[0] === 'topics' && method === 'GET') kind = 'read';
+      else if (sub.length === 2 && sub[0] === 'topics' && method === 'GET') kind = 'read';
+      else if (sub.length === 2 && sub[0] === 'topics' && method === 'PUT') kind = 'write';
+      else if (sub.length === 1 && sub[0] === 'history' && method === 'GET') kind = 'read';
+      else if (sub.length === 3 && sub[0] === 'history' && sub[2] === 'undo' && method === 'POST') kind = 'write';
+      if (!kind) return notFound();
+      if (!allow(kind)) return true;
+      let body = {};
+      if (kind === 'write') {
+        const parsed = await readBody();
+        if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        body = parsed.body;
+      }
+      try {
+        const bot = botStore.getBot(botId);
+        const dir = botStore.botDir(bot.id);
+        if (sub.length === 0 && method === 'GET') {
+          const mem = botMemory.readMemory(dir);
+          return reply(200, {
+            ok: true,
+            memory: mem.memory,
+            memoryHash: mem.memoryHash,
+            entries: mem.entries,
+            stats: mem.stats,
+            topics: botMemory.listTopics(dir),
+            inject: computeMemoryInjectWindow(mem.memory)
+          });
+        }
+        if (sub.length === 0 && method === 'PUT') {
+          const result = botMemory.putMemory(dir, {memory: body.memory, expectedHash: body.expectedHash});
+          return reply(200, {
+            ok: true, memory: result.memory, entries: result.entries, warnings: result.warnings, hash: result.hash
+          });
+        }
+        if (sub.length === 1 && sub[0] === 'entries' && method === 'POST') {
+          const result = botMemory.addEntry(dir, {
+            text: body.text, date: body.date, source: body.source, actor: body.actor
+          });
+          return reply(200, {ok: true, entry: result.entry, memory: result.memory});
+        }
+        if (sub.length === 2 && sub[0] === 'entries' && method === 'PATCH') {
+          const result = botMemory.editEntry(dir, sub[1], {text: body.text, expectedHash: body.expectedHash});
+          return reply(200, {ok: true, entry: result.entry, memory: result.memory});
+        }
+        if (sub.length === 2 && sub[0] === 'entries' && method === 'DELETE') {
+          const expectedHash = body.expectedHash !== undefined
+            ? body.expectedHash
+            : (url.searchParams.get('expectedHash') ?? undefined);
+          const result = botMemory.deleteEntry(dir, sub[1], {expectedHash});
+          return reply(200, {ok: true, memory: result.memory});
+        }
+        if (sub.length === 1 && sub[0] === 'archive' && method === 'POST') {
+          const result = botMemory.archiveEntries(dir, body.entryIds, {actor: body.actor});
+          return reply(200, {
+            ok: true, archived: result.archived, memory: result.memory, archiveBytes: result.archiveBytes
+          });
+        }
+        if (sub.length === 1 && sub[0] === 'topics' && method === 'GET') {
+          return reply(200, {ok: true, topics: botMemory.listTopics(dir)});
+        }
+        if (sub.length === 2 && sub[0] === 'topics' && method === 'GET') {
+          return reply(200, botMemory.readTopic(dir, sub[1]));
+        }
+        if (sub.length === 2 && sub[0] === 'topics' && method === 'PUT') {
+          return reply(200, botMemory.writeTopic(dir, sub[1], body.content));
+        }
+        if (sub.length === 1 && sub[0] === 'history' && method === 'GET') {
+          const options = {};
+          const rawLimit = url.searchParams.get('limit');
+          if (rawLimit !== null && rawLimit !== '') options.limit = Number(rawLimit);
+          const before = String(url.searchParams.get('before') || '').trim();
+          if (before) options.before = before;
+          const result = botMemory.readHistory(dir, options);
+          return reply(200, {ok: true, entries: result.entries, undoableCount: result.undoableCount});
+        }
+        if (sub.length === 3 && sub[0] === 'history' && sub[2] === 'undo' && method === 'POST') {
+          const result = botMemory.undoHistoryEntry(dir, sub[1]);
+          return reply(200, {ok: true, memory: result.memory, entryId: result.entryId});
+        }
+        return notFound();
+      } catch (error) {
+        return replyError(error);
+      }
+    }
+
+    return notFound();
+  }
+
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${urlHost(host)}:${ownPort}`);
@@ -4650,6 +5164,12 @@ export function createExecutionServer({
         return handleStreamRequest(req, res, url);
       }
 
+      // ---------- Bot 模式（M0/M1）：/api/execution/bots/*（设计 §7；鉴权沿用外层门禁）----------
+      if (url.pathname === '/api/execution/bots' || url.pathname.startsWith('/api/execution/bots/')) {
+        await handleBotRoutes(req, res, url, {hostHeader, access});
+        return;
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/execution/overview') {
         const etagParam = String(url.searchParams.get('etag') || '').trim();
         const stamp = now();
@@ -4667,8 +5187,8 @@ export function createExecutionServer({
             ok: true, etag, now: stamp, mode, settingsVersion, host,
             exists: data.exists,
             selected: data.selected,
-            projects: data.projects,
-            active: data.active
+            projects: annotateBotProjects(data.projects),
+            active: annotateBotSessions(data.active)
           });
         } catch (error) {
           return sendJson(res, 500, {ok: false, error: `读取执行概览失败：${error.message}`});
@@ -6126,7 +6646,11 @@ export function createExecutionServer({
                 .map((meta) => ({name: meta.name || '', kind: meta.kind || 'file', mime: meta.mime || '', size: Number(meta.size) || 0}));
             } catch { attachments = []; }
           }
-          return sendJson(res, 200, {ok: true, workspace, rules, memories, attachments});
+          // Bot 块（设计 §3.9，可选）：会话属 Bot 且 Bot 模式开启时追加；失败/无映射不返回该字段。
+          const bot = conversation ? botContextSourcesFor(conversation) : null;
+          const payload = {ok: true, workspace, rules, memories, attachments};
+          if (bot) payload.bot = bot;
+          return sendJson(res, 200, payload);
         } catch (error) {
           const status = Number(error?.statusCode) || 500;
           return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
@@ -6151,7 +6675,9 @@ export function createExecutionServer({
             sessionNames: layout.sessionNames || {},
             projectNames: layout.projectNames || {}
           });
-          return sendJson(res, 200, {ok: true, query: result.query, sessions: result.sessions, messages: result.messages});
+          return sendJson(res, 200, {
+            ok: true, query: result.query, sessions: annotateBotSessions(result.sessions), messages: result.messages
+          });
         } catch (error) {
           const status = Number(error?.statusCode) || 500;
           return sendJson(res, status, {ok: false, code: typeof error?.code === 'string' ? error.code : '', error: String(error?.message || error)});
@@ -6426,7 +6952,10 @@ export function createExecutionServer({
           const refsText = await conversationRefsExtraContext(body.conversationRefs, {exclude: conversation});
           if (refsText) extraContext.push(refsText);
           if (extraContext.length) sendArgs.extraContext = extraContext;
-          const sent = await control.sendUserMessage(sendArgs);
+          // Bot 会话（命中映射且 Bot 模式开启）注入 reminder 并在成功后回写指纹；普通会话行为不变。
+          const sent = await sendBotAwareUserMessage(sendArgs, {
+            kind: 'manual', trigger: {kind: 'manual', label: '手动消息'}
+          });
           if (prepared.ids.length) {
             uploads.markSent(prepared.ids, {
               conversation,
@@ -6545,7 +7074,13 @@ export function createExecutionServer({
           const fallbackContext = selectedContextFromAttachments(uploads.attachmentsForTurn({conversation, turnId}));
           const sendArgs = {sessionId: conversation, turnId};
           if (fallbackContext) sendArgs.selectedContext = fallbackContext;
+          // 排队立即发送：发送前现算 Bot 上下文（编辑排队消息时不重算），成功后回写指纹。
+          const prepared = prepareBotContextForSession(conversation, {
+            kind: 'manual', trigger: {kind: 'manual', label: '手动消息'}
+          });
+          if (prepared?.text) sendArgs.botContext = prepared.text;
           const result = await control.sendQueuedTurnNow(sendArgs);
+          if (result && !result.error) commitBotContextAfterSend(prepared, conversation);
           if (fallbackContext) uploads.clearQueued(turnId, {turnId: result?.turnId || turnId});
           invalidateQueueCache(conversation);
           noteSessionTouched(conversation);
@@ -6871,6 +7406,12 @@ export function createExecutionServer({
           for (const id of ids) {
             try { await ideSync.forgetSession(id); } catch { /* IDE mirror cleanup is best effort */ }
           }
+          // Bot 会话删除：清理映射并同步清掉 context-state 条目（best effort）。
+          if (botStore) {
+            for (const id of ids) {
+              try { botStore.forgetSession(id); } catch { /* 清理失败不阻断删除 */ }
+            }
+          }
           memo = null;
           invalidateConversationCaches(ids);
           sessionsMemo.clear();
@@ -6902,7 +7443,8 @@ export function createExecutionServer({
           }
           const cap = Number.isFinite(Number(limit)) && Number(limit) >= 1 ? Math.min(100, Math.floor(Number(limit))) : 5;
           if (!found) return sendJson(res, 200, {ok: true, project: null, sessions: [], offset, limit: cap, hasMore: false});
-          const sessions = found.sessions.slice(offset, offset + cap);
+          // 注解在响应路径做（sessionsMemo 可能缓存了映射变化前的项目对象）
+          const sessions = annotateBotSessions(found.sessions.slice(offset, offset + cap));
           const {sessions: _all, ...summary} = found;
           return sendJson(res, 200, {
             ok: true, project: summary, sessions, offset, limit: cap,
