@@ -4725,6 +4725,7 @@ export function createExecutionServer({
           });
           return sendJson(res, 200, {ok: true, ...started});
         } catch (error) {
+          log(`voice call start failed: code=${error?.code || ''} ${String(error?.message || error)}`);
           return sendJson(res, Number(error?.statusCode) || 502, {ok: false, code: error?.code || '', error: String(error?.message || error)});
         }
       }

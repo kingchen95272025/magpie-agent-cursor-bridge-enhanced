@@ -12,7 +12,7 @@ import platform from '../lib/platform.js';
 import {GIT_STATUS_CACHE_MS} from '../control/execution-git.js';
 import {version as appVersion} from '../version.js';
 import {createExecutionServer, executionAllowedHosts, readWorkspacePreview, listWorkspaceEntries, listServerDirectories} from '../control/execution-server.js';
-import {createExecutionUiSettingsStore, EXECUTION_UI_SETTINGS_FILE, normalizeExecutionUiFavorites, normalizeExecutionUiHomeSections, normalizeExecutionUiPromptTemplates, sanitizeExecutionUiSetting} from '../control/execution-ui-settings.js';
+import {createExecutionUiSettingsStore, EXECUTION_UI_KEYWORD_HIGHLIGHT_DEFAULT_KEYWORDS, EXECUTION_UI_SETTINGS_FILE, normalizeExecutionUiFavorites, normalizeExecutionUiHomeSections, normalizeExecutionUiKeywordHighlight, normalizeExecutionUiPromptTemplates, sanitizeExecutionUiSetting} from '../control/execution-ui-settings.js';
 import {AGENT_MODES} from '../control/agent-host.js';
 import {createControlServer, executionOpenUrl} from '../control/server.js';
 import {normalize as normalizeBridgeSettings} from '../lib/bridge-settings.js';
@@ -1860,6 +1860,181 @@ test('execution UI settings normalize prompt templates and favorites', (t) => {
   assert.deepEqual(adopted.adopted.sort(), ['favorites', 'promptTemplates']);
   assert.equal(adopted.settings.promptTemplates.length, 1);
   assert.equal(adopted.settings.favorites.length, 1);
+});
+
+test('execution UI settings normalize code font size, keyword highlight and session tags', (t) => {
+  // ㉘-4 代码字号：与字号/缩放同规则（百分比、5% 步进、80–160 钳制）
+  assert.equal(sanitizeExecutionUiSetting('codeFontSize', 123), 125);
+  assert.equal(sanitizeExecutionUiSetting('codeFontSize', 10), 80);
+  assert.equal(sanitizeExecutionUiSetting('codeFontSize', 999), 160);
+  assert.equal(sanitizeExecutionUiSetting('codeFontSize', '130'), 130);
+  assert.throws(() => sanitizeExecutionUiSetting('codeFontSize', 'big'), (error) => error.statusCode === 400);
+
+  // ㉕-7 提醒词：默认开启 + 默认词表；ASCII 大小写不敏感去重、20 词上限、空回退默认
+  const defaults = sanitizeExecutionUiSetting('keywordHighlight', {});
+  assert.equal(defaults.enabled, true);
+  assert.deepEqual(defaults.keywords, [...EXECUTION_UI_KEYWORD_HIGHLIGHT_DEFAULT_KEYWORDS]);
+  const parsed = sanitizeExecutionUiSetting('keywordHighlight', {enabled: false, keywords: 'Error, error, 报错, , 失败'});
+  assert.equal(parsed.enabled, false);
+  assert.deepEqual(parsed.keywords, ['Error', '报错', '失败']);
+  assert.equal(sanitizeExecutionUiSetting('keywordHighlight', {keywords: 'x'.repeat(40)}).keywords[0].length, 24);
+  const many = sanitizeExecutionUiSetting('keywordHighlight', {keywords: Array.from({length: 30}, (_, i) => `w${i}`)});
+  assert.equal(many.keywords.length, 20);
+  assert.deepEqual(sanitizeExecutionUiSetting('keywordHighlight', {enabled: true, keywords: []}).keywords, [...EXECUTION_UI_KEYWORD_HIGHLIGHT_DEFAULT_KEYWORDS]);
+  assert.deepEqual(normalizeExecutionUiKeywordHighlight(null), defaults);
+  assert.throws(() => sanitizeExecutionUiSetting('keywordHighlight', true), (error) => error.statusCode === 400);
+
+  // ⑦-2 会话标签/颜色：label ≤ 12 字、color 仅预设色板、两者皆空丢弃
+  const layout = sanitizeExecutionUiSetting('layout', {
+    sessionTags: {
+      'conv-1': {label: '  重要  项目  ', color: 'red'},
+      'conv-2': {label: '', color: 'purple'},
+      'conv-3': {label: 'x'.repeat(20), color: 'not-a-color'},
+      'conv-4': {label: '   ', color: 'invalid'},
+      '': {label: '缺 id', color: 'red'}
+    }
+  });
+  assert.deepEqual(layout.sessionTags['conv-1'], {label: '重要 项目', color: 'red'});
+  assert.deepEqual(layout.sessionTags['conv-2'], {label: '', color: 'purple'});
+  assert.deepEqual(layout.sessionTags['conv-3'], {label: 'x'.repeat(12), color: ''});
+  assert.equal(Object.hasOwn(layout.sessionTags, 'conv-4'), false);
+  assert.equal(Object.hasOwn(layout.sessionTags, ''), false);
+  // 项目自定义名称：名称压缩空白、60 字上限、空名称（恢复默认）丢弃
+  const named = sanitizeExecutionUiSetting('layout', {
+    projectNames: {
+      '/tmp/proj-a': '  我的   项目  ',
+      '/tmp/proj-b': '   ',
+      '/tmp/proj-c': 'n'.repeat(80)
+    }
+  });
+  assert.equal(named.projectNames['/tmp/proj-a'], '我的 项目');
+  assert.equal(Object.hasOwn(named.projectNames, '/tmp/proj-b'), false);
+  assert.equal(named.projectNames['/tmp/proj-c'].length, 60);
+
+  // 存储往返与首次迁移
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-batch-a-'));
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  const store = createExecutionUiSettingsStore({root, now: () => 2});
+  assert.equal(store.set('codeFontSize', 140).settings.codeFontSize, 140);
+  assert.equal(store.set('keywordHighlight', {enabled: true, keywords: ['fatal', '崩溃']}).changed, true);
+  assert.equal(store.set('keywordHighlight', {enabled: true, keywords: ['fatal', '崩溃']}).changed, false);
+  assert.equal(store.set('layout', {sessionTags: {'conv-1': {label: '测试', color: 'green'}}}).changed, true);
+  const reloaded = createExecutionUiSettingsStore({root}).snapshot();
+  assert.equal(reloaded.settings.codeFontSize, 140);
+  assert.deepEqual(reloaded.settings.keywordHighlight, {enabled: true, keywords: ['fatal', '崩溃']});
+  assert.deepEqual(reloaded.settings.layout.sessionTags, {'conv-1': {label: '测试', color: 'green'}});
+  const migrateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-batch-a-migrate-'));
+  t.after(() => fs.rmSync(migrateRoot, {recursive: true, force: true}));
+  const fresh = createExecutionUiSettingsStore({root: migrateRoot});
+  const adopted = fresh.migrate({codeFontSize: 115, keywordHighlight: {enabled: true, keywords: ['boom']}});
+  assert.deepEqual(adopted.adopted.sort(), ['codeFontSize', 'keywordHighlight']);
+  assert.equal(adopted.settings.codeFontSize, 115);
+  assert.deepEqual(adopted.settings.keywordHighlight.keywords, ['boom']);
+});
+
+test('execution page ships batch A display interactions', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+
+  // ㉘-4 代码字号：独立设置键 + CSS 变量 + 滑块
+  assert.match(html, /id="displayCodeFontSize"[^>]*min="80" max="160" step="5"/);
+  assert.match(script, /CODE_FONT_SIZE_STORAGE = 'bridge-execution-code-font-size'/);
+  assert.match(script, /root\.style\.setProperty\('--cx-code-scale', String\(state\.codeFontSize \/ 100\)\)/);
+  assert.match(script, /function clampCodeFontSize/);
+  assert.match(script, /queueSettingSync\('codeFontSize', state\.codeFontSize\)/);
+  assert.match(css, /\.cx-md-pre \{[^}]*font-size: calc\(12\.5px \* var\(--cx-code-scale, 1\)\)/);
+  assert.match(css, /\.cx-code-body \{[^}]*font-size: calc\(12px \* var\(--cx-code-scale, 1\)\)/);
+  assert.match(css, /\.cx-diff, \.cx-code-body, \.cx-pre \{ font-size: calc\(11\.5px \* var\(--cx-code-scale, 1\)\); \}/);
+
+  // ㉖-7 代码块语言识别与高亮
+  assert.match(script, /function normalizeMarkdownCodeLang/);
+  assert.match(script, /function inferMarkdownCodeLang/);
+  assert.match(script, /function appendMarkdownCodeTokens/);
+  assert.match(script, /pre\.dataset\.lang = lang/);
+  assert.match(script, /MD_CODE_HIGHLIGHT_MAX = 20 \* 1024/);
+  assert.match(css, /\.cx-md-pre\[data-lang\]::after/);
+
+  // ㉕-7 提醒词高亮
+  assert.match(html, /id="displayKeywordEnabled"/);
+  assert.match(html, /id="displayKeywords"/);
+  assert.match(script, /KEYWORD_HIGHLIGHT_DEFAULT_KEYWORDS = Object\.freeze/);
+  assert.match(script, /function appendKeywordHighlighted/);
+  assert.match(script, /cx-kw-\$\{severity\}/);
+  assert.match(script, /queueSettingSync\('keywordHighlight', normalized\)/);
+  assert.match(script, /appendPlainWithFileRefs\(wrap, text, \{keywords: false\}\)/);
+  assert.match(css, /\.cx-kw-error \{/);
+  assert.match(css, /\.cx-kw-warn \{/);
+
+  // ⑦-2 会话标签/颜色
+  assert.match(html, /id="sessionRenameTagColors"/);
+  assert.match(html, /id="sessionRenameTagLabel"[^>]*maxlength="12"/);
+  assert.match(script, /function sessionTagChip/);
+  assert.match(script, /function sessionTagOf/);
+  assert.match(script, /layout\.sessionTags\[id\] = \{label: tagLabel, color: tagColor\}/);
+  assert.match(script, /sessionTags: state\.projectLayout\?\.sessionTags \|\| \{\}/);
+  assert.match(script, /sessionTagSignature\(session\.id\)/);
+  assert.match(css, /\.cx-tag-chip \{/);
+  assert.match(css, /\.cx-tag-pick\[aria-pressed="true"\]/);
+
+  // ⑧-1 对话大纲
+  assert.match(html, /id="topMoreOpen"/);
+  assert.match(html, /id="sessionOutlineModal"/);
+  assert.match(html, /id="sessionOutlineList"/);
+  assert.match(script, /icon: 'list', label: '对话大纲', action: \(\) => openSessionOutline\(\)/);
+  assert.match(script, /function openSessionOutline/);
+  assert.match(script, /function jumpToOutlineStep/);
+  assert.match(script, /function outlineUserSteps/);
+  assert.match(script, /loadOlder\(\{auto: false\}\)/);
+  assert.match(css, /\.cx-outline-row \{/);
+  // 顶栏右上角收敛为三点菜单：图标 + 功能名称
+  assert.match(html, /id="topMoreOpen"[^>]*aria-haspopup="menu"/);
+  assert.doesNotMatch(html, /id="displaySettingsOpen"|id="workspaceOpen"|id="sessionSummaryOpen"|id="sessionOutlineOpen"|id="composerVoiceChat"|id="sessionHistoryOpen"/);
+  assert.match(script, /function topMenuItems/);
+  assert.match(script, /function openTopMenu/);
+  assert.match(script, /icon: 'gear', label: '设置'/);
+  assert.match(script, /icon: 'branch', label: '工作区'/);
+  assert.match(script, /icon: 'file', label: '会话总结'/);
+  assert.match(script, /label: '语音对话'/);
+  assert.match(script, /icon: 'clock', label: '历史会话'/);
+  assert.match(css, /\.cx-project-menu-icon \{/);
+
+  // ⑩-2 回复重新生成（复用编辑重发链路）
+  assert.match(script, /label: '重新生成回复'/);
+  assert.match(script, /function openMessageRegenerate/);
+  assert.match(script, /function previousUserStepFor/);
+  assert.match(script, /messageEditMode = 'regenerate'/);
+  assert.match(script, /title\.textContent = '重新生成回复'/);
+  assert.match(script, /showCenterTip\(regenerating \? '已重新生成' : '已重新发送'/);
+
+  // ㉗-5 图片旋转/翻转
+  assert.match(html, /id="imageViewerRotate"/);
+  assert.match(html, /id="imageViewerFlip"/);
+  assert.match(script, /function rotateViewer/);
+  assert.match(script, /function flipViewer/);
+  assert.match(script, /function applyViewerRotationFit/);
+  assert.match(script, /scale\(\$\{scaleX\}, \$\{viewer\.scale\}\) rotate\(\$\{rotation\}deg\)/);
+  assert.match(script, /rotation: 0,\n\s+flipX: false/);
+
+  // ⑦-3 耗时小补：0ms 不再显示，轮次耗时兜底
+  assert.doesNotMatch(script, /if \(call\.durationMs !== null && call\.durationMs !== undefined\)/);
+  assert.match(script, /const roundDuration = Number\(llm\?\.durationMs\) > 0/);
+
+  // 项目自定义名称 / 重命名（layout.projectNames 跨端同步）
+  assert.match(html, /id="projectRenameModal"/);
+  assert.match(html, /id="projectRenameInput"[^>]*maxlength="60"/);
+  assert.match(script, /function openProjectRenameModal/);
+  assert.match(script, /function saveProjectRename/);
+  assert.match(script, /function projectAliasName/);
+  assert.match(script, /function projectDisplayName/);
+  assert.match(script, /label: '重命名项目…'/);
+  assert.match(script, /layout\.projectNames\[key\] = alias/);
+  assert.match(script, /projectNames: state\.projectLayout\?\.projectNames \|\| \{\}/);
+  assert.match(script, /projectDisplayNameByKey\(session\.projectKey, session\.projectName\)/);
+  assert.match(script, /const projectName = projectDisplayName\(project\)/);
+  // 移动端大纲跳转：关闭浮层等待历史回退滚动恢复稳定，并跳出粘底跟随
+  assert.match(script, /if \(isMobileView\(\)\) await new Promise\(\(resolve\) => setTimeout\(resolve, 300\)\)/);
+  assert.match(script, /state\.stickBottom = false;\s*\n\s*try \{ node\.scrollIntoView\(\{block: 'center', behavior: 'smooth'\}\);/);
 });
 
 test('execution page ships home quick sections (last + active sessions)', () => {
@@ -3792,7 +3967,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /queueSettingSync\('conversationModes'/);
   assert.match(script, /queueSettingSync\('conversationDensity'/);
   // 跳转按钮位置仅本机有效：不进服务端同步键，不 PUT，也不应用远端值
-  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'\]/);
+  assert.match(script, /SERVER_SETTING_KEYS = \['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'\]/);
   assert.doesNotMatch(script, /queueSettingSync\('jumpPosition'/);
   assert.doesNotMatch(script, /key === 'jumpPosition'/);
   assert.match(script, /JUMP_POSITION_STORAGE = 'bridge-execution-jump-position-v3'/);
@@ -4153,10 +4328,10 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.ok(page.indexOf('id="composerUsage"') < page.indexOf('id="composerSettingsOpen"'), 'context ring sits left of the tools-row summary');
   assert.ok(page.indexOf('class="cx-composer-tools"') < page.indexOf('id="composerUsage"') && page.indexOf('id="composerUsage"') < page.indexOf('class="cx-composer-main"'), 'context ring belongs to the tools row, not the input row');
   assert.ok(page.indexOf('id="composerInput"') < page.indexOf('id="composerExpand"') && page.indexOf('id="composerExpand"') < page.indexOf('id="composerVoiceInput"') && page.indexOf('id="composerVoiceInput"') < page.indexOf('id="composerStop"') && page.indexOf('id="composerStop"') < page.indexOf('id="composerSend"'), 'input row order: textarea -> expand -> voice input -> stop -> send');
-  assert.ok(page.indexOf('class="cx-top-right"') < page.indexOf('id="composerVoiceChat"') && page.indexOf('id="workspaceOpen"') < page.indexOf('id="composerVoiceChat"'), 'voice chat button sits rightmost in top-right header');
+  assert.ok(page.indexOf('class="cx-top-right"') < page.indexOf('id="topMoreOpen"'), 'top-right header ends with the single three-dot menu button');
+  assert.match(script, /icon: 'wave',\s*\n\s*label: '语音对话'/);
   assert.ok(page.indexOf('class="cx-side-brand"') < page.indexOf('id="sidebarDisplaySettings"') && page.indexOf('id="sidebarDisplaySettings"') < page.indexOf('class="cx-side-head-actions"'), 'sidebar settings button moved to header top-right, out of actions row');
   assert.match(page, /id="composerVoiceInput"[^>]*\bhidden\b/);
-  assert.match(page, /id="composerVoiceChat"[^>]*\bhidden\b/);
   assert.match(page, /id="voiceCallPanel"[^>]*\bhidden\b/);
   assert.match(page, /id="displayVoiceInput"/);
   assert.match(page, /id="displayVoiceChat"/);
@@ -4229,7 +4404,8 @@ test('console keeps an execution entry and settings card while the page stays st
   }
 
   // 显示设置：字体大小 / 缩放比例（整体界面缩放）+ 手机双指捏合
-  assert.match(page, /id="displaySettingsOpen"/);
+  assert.match(page, /id="topMoreOpen"/);
+  assert.match(script, /icon: 'gear', label: '设置'/);
   assert.match(page, /id="sidebarDisplaySettings"/);
   assert.match(page, /id="displaySettingsModal"/);
   assert.match(page, /id="displayFontSize"[^>]*min="80" max="160" step="5"/);
@@ -4248,7 +4424,7 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(script, /gesturestart/);
   assert.match(script, /function openDisplaySettings/);
   assert.match(script, /function resetDisplaySettings/);
-  assert.match(script, /'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'\]/);
+  assert.match(script, /'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'\]/);
   assert.match(script, /function cancelSessionSwipe/);
   assert.match(script, /function updateCompactMode/);
   assert.match(css, /html\[data-compact="1"\] \.cx-app/);
@@ -4512,7 +4688,7 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
   const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
 
-  assert.match(html, /<button id="workspaceOpen" class="cx-ws-open"/);
+  assert.match(html, /id="topMoreOpen"[^>]*aria-haspopup="menu"/);
   assert.match(html, /<div class="cx-ws" id="workspacePanel" hidden>/);
   assert.match(html, /id="wsBack"/);
   assert.match(html, /id="wsTitle"/);
@@ -4525,7 +4701,7 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.match(html, /id="wsBody"/);
   assert.match(html, /id="wsFoot" hidden/);
   // The topbar entry must not reuse .cx-display-toggle (that class opens display settings).
-  assert.equal(/id="workspaceOpen"[^>]*cx-display-toggle/.test(html), false);
+  assert.equal(/id="topMoreOpen"[^>]*cx-display-toggle/.test(html), false);
 
   // Panel sits above the topbar/composer but below modal (70) and fileViewer (110).
   assert.match(css, /\.cx-ws \{ position: fixed; inset: 0; z-index: 65;/);
@@ -4557,11 +4733,13 @@ test('execution page ships the workspace panel shell, styles and API wiring', ()
   assert.doesNotMatch(html, /id="themeToggle"/);
   assert.doesNotMatch(html, /cx-theme-toggle/);
   assert.doesNotMatch(html, /cx-logout-btn/);
-  // 顶栏顺序：设置（齿轮）在左、工作区其次、语音对话最右；顶栏主机名隐藏，手机端图标加大
-  assert.ok(html.indexOf('id="displaySettingsOpen"') < html.indexOf('id="workspaceOpen"') && html.indexOf('id="workspaceOpen"') < html.indexOf('id="composerVoiceChat"'));
+  // 顶栏右上角收敛为一个三点功能菜单按钮（图标 + 功能名称列表）
+  assert.ok(html.indexOf('class="cx-top-right"') < html.indexOf('id="topMoreOpen"'));
+  assert.match(html, /id="topMoreOpen"[^>]*aria-label="功能菜单"/);
+  assert.match(js, /function topMenuItems/);
+  assert.match(js, /icon: 'branch', label: '工作区', action: \(\) => wsOpenPanel\(\)/);
   assert.match(css, /#topHostTag \{ display: none; \}/);
-  assert.match(css, /\.cx-top-right #displaySettingsOpen,\s*\.cx-top-right #workspaceOpen,\s*\.cx-ws-open \{ width: 42px; height: 42px; border-radius: 13px; \}/);
-  assert.match(css, /\.cx-top-right #displaySettingsOpen svg,\s*\.cx-top-right #workspaceOpen svg,\s*\.cx-ws-open svg \{ width: 22px; height: 22px; \}/);
+  assert.match(css, /#topMoreOpen svg \{ width: 20px; height: 20px; \}/);
   assert.match(js, /button\.append\(svgIcon\('gear'\)\)/);
   assert.match(js, /name === 'gear'/);
   // 双击会话标题回到顶部
@@ -4642,9 +4820,8 @@ test('session history quick switcher and single-line composer placeholder are wi
   const pageHtml = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8').replace(/\r\n/g, '\n');
   const styleSheet = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
   const scriptSource = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
-  const historyOpen = pageHtml.indexOf('id="sessionHistoryOpen"');
-  assert.ok(historyOpen > 0, 'history session button exists in the top bar');
-  assert.ok(historyOpen > pageHtml.indexOf('id="composerVoiceChat"'), 'history button sits rightmost after the voice button');
+  assert.match(pageHtml, /id="topMoreOpen"[^>]*aria-haspopup="menu"/);
+  assert.match(scriptSource, /icon: 'clock', label: '历史会话', action: \(\) => openSessionHistory\(\)/);
   // 整页历史会话（对齐工作区/git 管理），不再是弹窗
   assert.match(pageHtml, /id="sessionHistoryPage" hidden/);
   assert.match(pageHtml, /id="sessionHistoryBack"/);
@@ -4700,10 +4877,9 @@ test('session history quick switcher and single-line composer placeholder are wi
   assert.match(scriptSource, /st\.cxOverlay === 'sessionHistory' && state\.sessionHistory\.underDetail && overlays\.some\(\(entry\) => entry\.id === 'sessionHistory'\)/);
   assert.match(scriptSource, /if \(isMobileView\(\) && state\.sessionHistoryReturn && state\.sessionHistoryReturn\.sessionId === String\(state\.conversation \|\| ''\)\) \{/);
   assert.match(scriptSource, /if \(state\.sessionHistory\.underDetail && state\.sessionHistoryReturn && id !== state\.sessionHistoryReturn\.sessionId\)/);
-  assert.match(scriptSource, /\$\('sessionHistoryOpen'\)\?\.addEventListener\('click', openSessionHistory\)/);
+  assert.match(scriptSource, /icon: 'clock', label: '历史会话', action: \(\) => openSessionHistory\(\)/);
   assert.match(scriptSource, /\$\('sessionHistoryBack'\)\?\.addEventListener\('click', handleSessionHistoryBack\)/);
   assert.match(scriptSource, /\$\('sessionHistoryRefresh'\)\?\.addEventListener\('click', refreshSessionHistory\)/);
-  assert.match(scriptSource, /if \(sessionHistoryOpen && !sessionHistoryOpen\.firstChild\) sessionHistoryOpen\.append\(svgIcon\('clock'\)\)/);
   assert.match(scriptSource, /if \(sessionHistoryBack && !sessionHistoryBack\.firstChild\) sessionHistoryBack\.append\(svgIcon\('back'\)\)/);
   assert.match(scriptSource, /if \(sessionHistoryRefresh && !sessionHistoryRefresh\.firstChild\) sessionHistoryRefresh\.append\(svgIcon\('refresh'\)\)/);
   // 打开缓存秒开 + 过期后台静默刷新 + 刷新按钮强制 fresh；渲染用 DocumentFragment 批量挂载

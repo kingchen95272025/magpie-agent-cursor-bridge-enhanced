@@ -50,6 +50,7 @@
 | 选 Magpie 模型后必然失败：`llm_calls` 是 49–63 ms 的 502（空响应体），Magpie `usage.jsonl` 零记录 | 引擎发往本机 Magpie（`127.0.0.1:3425`）的请求被系统代理（Clash/mihomo 等）劫走；Rust 客户端没有浏览器的隐式 loopback 例外 | 升级到 0.2.66+ 并**重启桥接**（引擎子进程只在启动时读取环境变量），引擎会带上 `NO_PROXY=127.0.0.1,localhost,::1`。仍复现时用 `RUST_LOG=debug` 启动引擎，检查是否出现 `proxy(...) intercepts 'http://127.0.0.1:3425/'` |
 | 修改代理后桥接暂停 | 检测到外部程序改动 `http.proxy` 或 `http.noProxy` | 在 Magpie 中断开后重新连接；连接期间不要手动修改这两个键，尤其不要清空 `http.noProxy` 的桥接过滤结果 |
 | 点「停止」后官方模型仍反复重连，或登录环境仍带旧桥接代理 | 0.2.90 及以前强杀 supervisor 时 `agent-env` 未清理，`agents-window` 钩子继续注入旧 `HTTPS_PROXY` | 升级到 0.2.91；临时可删除 `~/.config/magpie-cursor-bridge/agent-env` 后完全退出并重新打开 Grok Build |
+| 语音对话提示「语音对话连接失败：HTTP 502」/ 无法连接语音服务 | 执行服务进程不继承系统代理：DoH（cloudflare-dns.com）被阻断超时，或直连 api.x.ai 被网络拦截（系统 DNS 也可能被污染） | 升级到 0.3.89+：保持代理软件的系统代理开启（Clash / mihomo / Surge 等的系统代理模式），或给执行服务设置 `HTTPS_PROXY`；仍失败时查看 `execution-service.log` 的 `voice call start failed`（含代理提示与失败阶段） |
 
 ## 账号与官方功能
 

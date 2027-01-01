@@ -509,6 +509,7 @@ test('voice chat relay mints, connects, relays audio, runs send_task and closes'
     root,
     readToken: async () => token,
     dohResolver: async () => ['104.18.18.80', '104.18.19.80'],
+    proxyResolver: async () => '',
     voiceSocketFactory: (url, options) => {
       const socket = new FakeSocket(url, options);
       sockets.push(socket);
@@ -581,6 +582,7 @@ test('voice chat relay rejects when too many calls are active', async (t) => {
     readToken: async () => token,
     maxActiveCalls: 1,
     dohResolver: async () => ['104.18.18.80'],
+    proxyResolver: async () => '',
     voiceSocketFactory: (url, options) => new FakeSocket(url, options),
     fetchImpl: async (url) => {
       if (String(url).endsWith('/__byok-api__/account')) return jsonResponse(200, {account: {mode: 'real'}});
@@ -589,6 +591,69 @@ test('voice chat relay rejects when too many calls are active', async (t) => {
   });
   await voice.callStart({language: 'zh'});
   await assert.rejects(() => voice.callStart({language: 'zh'}), /语音通话过多/);
+  voice.close();
+});
+
+test('voice chat relay uses the resolved proxy for the WebSocket endpoint', async (t) => {
+  const {root} = fakeRoot(t);
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({state: 'connected', backend: 'http://127.0.0.1:4321'}));
+  const token = makeJwt({sub: 'user', exp: Math.floor(Date.now() / 1000) + 3600});
+  const sockets = [];
+  let dohCalls = 0;
+  const voice = createExecutionVoice({
+    root,
+    readToken: async () => token,
+    proxyResolver: async () => 'http://127.0.0.1:7897/',
+    dohResolver: async () => { dohCalls += 1; return ['104.18.18.80']; },
+    voiceSocketFactory: (url, options) => {
+      const socket = new FakeSocket(url, options);
+      sockets.push(socket);
+      return socket;
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/__byok-api__/account')) return jsonResponse(200, {account: {mode: 'real'}});
+      return jsonResponse(200, {clientSecret: 'cs_proxy', model: 'm', websocketUrl: 'wss://api.x.ai/v1/realtime', voiceId: 'ara', idleSeconds: 60});
+    }
+  });
+  const started = await voice.callStart({language: 'zh'});
+  assert.ok(started.callId);
+  assert.equal(dohCalls, 0, 'proxy path skips DoH and lets the proxy resolve the hostname');
+  const socket = sockets[0];
+  const url = new URL(socket.url);
+  assert.equal(url.hostname, 'api.x.ai');
+  assert.equal(socket.options.proxy, 'http://127.0.0.1:7897');
+  assert.deepEqual(socket.options.protocols, ['xai-client-secret.cs_proxy']);
+  assert.equal(socket.options.headers.Host, 'api.x.ai');
+  assert.equal(socket.options.tls.serverName, 'api.x.ai');
+  voice.close();
+});
+
+test('voice chat relay reports the proxy hint when every connection attempt fails', async (t) => {
+  const {root} = fakeRoot(t);
+  fs.writeFileSync(path.join(root, 'status.json'), JSON.stringify({state: 'connected', backend: 'http://127.0.0.1:4321'}));
+  const token = makeJwt({sub: 'user', exp: Math.floor(Date.now() / 1000) + 3600});
+  const attempts = [];
+  const voice = createExecutionVoice({
+    root,
+    readToken: async () => token,
+    proxyResolver: async () => 'http://127.0.0.1:7897',
+    voiceSocketFactory: (url, options) => {
+      attempts.push({url, options});
+      throw new Error('connect refused');
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith('/__byok-api__/account')) return jsonResponse(200, {account: {mode: 'real'}});
+      return jsonResponse(200, {clientSecret: 'cs', model: 'm', websocketUrl: 'wss://api.x.ai/v1/realtime', voiceId: 'ara', idleSeconds: 60});
+    }
+  });
+  await assert.rejects(
+    () => voice.callStart({language: 'zh'}),
+    (error) => error.statusCode === 502 && error.code === 'realtime_unreachable'
+      && /无法连接语音服务：connect refused/.test(error.message)
+      && /127\.0\.0\.1:7897/.test(error.message)
+  );
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].options.proxy, 'http://127.0.0.1:7897');
   voice.close();
 });
 
@@ -896,6 +961,7 @@ async function startVoiceRelay(t, extra = {}, startOptions = null) {
     root,
     readToken: async () => token,
     dohResolver: async () => ['104.18.18.80'],
+    proxyResolver: async () => '',
     voiceSocketFactory: (url, options) => {
       const socket = new FakeSocket(url, options);
       sockets.push(socket);

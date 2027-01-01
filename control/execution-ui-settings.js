@@ -15,7 +15,7 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'
 ]);
 // 快捷短语 / 提示词模板：{id, name, text, pinned}，最多 50 条；置顶最多 5 条
 // （置顶的在输入框上方显示为快捷按钮）。单条正文最多 2000 字符。
@@ -37,6 +37,21 @@ export const EXECUTION_UI_DENSITIES = Object.freeze(['compact', 'balanced', 'det
 // 存整数百分比，按 5% 步进归一，范围以外钳制、非数字拒绝。
 export const EXECUTION_UI_FONT_SIZE_RANGE = Object.freeze({min: 80, max: 160, step: 5, fallback: 100});
 export const EXECUTION_UI_ZOOM_RANGE = Object.freeze({min: 50, max: 200, step: 5, fallback: 100});
+// 代码字号：只影响代码块（回复里的代码块、文件预览、diff、终端输出等），
+// 与整体字体大小 / 缩放比例独立，在整体缩放之上再乘一层。
+export const EXECUTION_UI_CODE_FONT_SIZE_RANGE = Object.freeze({min: 80, max: 160, step: 5, fallback: 100});
+// 提醒词高亮：{enabled, keywords}，默认开启并使用内置词表；最多 20 个词、
+// 每词 24 字符，ASCII 大小写不敏感去重；清空时回退默认词表（用 enabled 总开关关闭）。
+export const EXECUTION_UI_KEYWORD_HIGHLIGHT_LIMIT = 20;
+export const EXECUTION_UI_KEYWORD_HIGHLIGHT_DEFAULT_KEYWORDS = Object.freeze([
+  'error', 'failed', 'exception', 'warning', '失败', '报错', '异常', '警告'
+]);
+const KEYWORD_HIGHLIGHT_WORD_MAX = 24;
+// 会话标签 / 颜色：layout.sessionTags = {[conversationId]: {label, color}}，
+// 颜色取预设色板 key，label 最多 12 字；两者皆为空的条目丢弃。
+export const EXECUTION_UI_SESSION_TAG_COLORS = Object.freeze(['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink']);
+const SESSION_TAG_LABEL_MAX = 12;
+const SESSION_TAG_LIMIT = 500;
 const SETTING_JSON_LIMIT = 128 * 1024;
 
 function invalid(message) {
@@ -96,7 +111,9 @@ export function normalizeExecutionUiLayout(raw) {
     expandedSessionSubagents: [],
     collapsedProjects: [],
     collapsedGroups: [],
-    projectNotes: {}
+    projectNotes: {},
+    projectNames: {},
+    sessionTags: {}
   };
   if (!isPlainObject(raw)) return layout;
   if (Array.isArray(raw.groups)) {
@@ -124,6 +141,19 @@ export function normalizeExecutionUiLayout(raw) {
       const note = cleanText(value, 500);
       if (!cleanKey || !note) continue;
       layout.projectNotes[cleanKey] = note;
+      count += 1;
+    }
+  }
+  // 项目自定义名称（按项目 key 即工作区绝对路径存）：仅显示名，不改实际路径；
+  // 最多 300 项、名称 60 字，空名称丢弃（留空即恢复默认名称）。
+  if (isPlainObject(raw.projectNames)) {
+    let count = 0;
+    for (const [key, value] of Object.entries(raw.projectNames)) {
+      if (count >= 300) break;
+      const cleanKey = String(key ?? '').trim().slice(0, 500);
+      const name = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+      if (!cleanKey || !name) continue;
+      layout.projectNames[cleanKey] = name;
       count += 1;
     }
   }
@@ -196,6 +226,23 @@ export function normalizeExecutionUiLayout(raw) {
   layout.collapsedGroups = cleanStringList(raw.collapsedGroups, 100, 64).filter((id) => groupIds.has(id));
   layout.expandedPinnedSessions = cleanStringList(raw.expandedPinnedSessions, 200, 500);
   layout.expandedSessionSubagents = cleanStringList(raw.expandedSessionSubagents, 200, 200);
+  // 会话标签/颜色：label 压缩空白并截断 12 字，color 仅接受预设色板；
+  // 两者皆为空的条目不保存。
+  if (isPlainObject(raw.sessionTags)) {
+    let count = 0;
+    for (const [id, value] of Object.entries(raw.sessionTags)) {
+      if (count >= SESSION_TAG_LIMIT) break;
+      if (!isPlainObject(value)) continue;
+      const cleanId = String(id || '').trim().slice(0, 200);
+      const label = typeof value.label === 'string'
+        ? value.label.replace(/\s+/g, ' ').trim().slice(0, SESSION_TAG_LABEL_MAX)
+        : '';
+      const color = EXECUTION_UI_SESSION_TAG_COLORS.includes(value.color) ? value.color : '';
+      if (!cleanId || (!label && !color)) continue;
+      layout.sessionTags[cleanId] = {label, color};
+      count += 1;
+    }
+  }
   return layout;
 }
 
@@ -315,6 +362,34 @@ export function normalizeExecutionUiFavorites(raw) {
   return out;
 }
 
+// 提醒词高亮：{enabled, keywords}。数组或字符串（逗号 / 换行分隔）也接受；
+// 词条去空白、ASCII 大小写不敏感去重、截断到上限；空词表回退默认词表。
+export function normalizeExecutionUiKeywordHighlight(raw) {
+  const source = Array.isArray(raw)
+    ? {keywords: raw}
+    : (typeof raw === 'string' ? {keywords: raw} : (isPlainObject(raw) ? raw : {}));
+  const enabled = source.enabled !== false;
+  let items = source.keywords;
+  if (typeof items === 'string') items = items.split(/[\n,，、;；]+/);
+  if (!Array.isArray(items)) items = [];
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const word = item.trim().slice(0, KEYWORD_HIGHLIGHT_WORD_MAX);
+    if (!word) continue;
+    const key = word.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(word);
+    if (out.length >= EXECUTION_UI_KEYWORD_HIGHLIGHT_LIMIT) break;
+  }
+  return {
+    enabled,
+    keywords: out.length ? out : [...EXECUTION_UI_KEYWORD_HIGHLIGHT_DEFAULT_KEYWORDS]
+  };
+}
+
 // Validate + normalize one setting value. Throws an Error with statusCode 400
 // for unknown keys or malformed payloads; callers (migrate) may skip invalid
 // entries instead.
@@ -354,6 +429,12 @@ export function sanitizeExecutionUiSetting(key, value) {
       return percentSetting(value, EXECUTION_UI_FONT_SIZE_RANGE, '字体大小');
     case 'zoom':
       return percentSetting(value, EXECUTION_UI_ZOOM_RANGE, '缩放比例');
+    case 'codeFontSize':
+      return percentSetting(value, EXECUTION_UI_CODE_FONT_SIZE_RANGE, '代码字号');
+    case 'keywordHighlight': {
+      if (!isPlainObject(value) && !Array.isArray(value) && typeof value !== 'string') throw invalid('提醒词设置无效');
+      return normalizeExecutionUiKeywordHighlight(value);
+    }
     case 'conversationDensity': {
       if (typeof value !== 'string' || !EXECUTION_UI_DENSITIES.includes(value)) throw invalid('对话密度取值无效');
       return value;

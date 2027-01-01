@@ -44,6 +44,7 @@
   const CONVERSATION_MODES_STORAGE = 'bridge-execution-conversation-modes';
   const FONT_SIZE_STORAGE = 'bridge-execution-font-size';
   const ZOOM_STORAGE = 'bridge-execution-zoom';
+  const CODE_FONT_SIZE_STORAGE = 'bridge-execution-code-font-size';
   const DENSITY_STORAGE = 'bridge-execution-density';
   const FONT_SIZE_DEFAULT = 100;
   const FONT_SIZE_MIN = 80;
@@ -51,10 +52,13 @@
   const ZOOM_DEFAULT = 100;
   const ZOOM_MIN = 50;
   const ZOOM_MAX = 200;
+  const CODE_FONT_SIZE_DEFAULT = 100;
+  const CODE_FONT_SIZE_MIN = 80;
+  const CODE_FONT_SIZE_MAX = 160;
   const DENSITY_DEFAULT = 'balanced';
   const DENSITY_MODES = ['compact', 'balanced', 'detailed'];
   const SIZE_STEP = 5;
-  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'];
+  const SERVER_SETTING_KEYS = ['layout', 'theme', 'sidebar', 'sidebarWidth', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites'];
   // 首页快捷区块（上次会话 / 活跃会话）显示开关与活跃会话数量；默认显示两个区块、
   // 活跃会话展示 3 个，可配置 1–10 个，超出部分点「更多」展开。
   const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';
@@ -77,6 +81,20 @@
   const FAVORITES_STORAGE = 'cx-favorites-v1';
   const FAVORITE_LIMIT = 200;
   const FAVORITE_SNIPPET_MAX = 200;
+  // 提醒词高亮：{enabled, keywords}，默认开启；规则与服务端 execution-ui-settings.js 保持一致
+  // （最多 20 个词、每词 24 字符、ASCII 大小写不敏感去重，空词表回退默认词表）。
+  const KEYWORD_HIGHLIGHT_STORAGE = 'cx-keyword-highlight-v1';
+  const KEYWORD_HIGHLIGHT_LIMIT = 20;
+  const KEYWORD_HIGHLIGHT_WORD_MAX = 24;
+  const KEYWORD_HIGHLIGHT_DEFAULT_KEYWORDS = Object.freeze(['error', 'failed', 'exception', 'warning', '失败', '报错', '异常', '警告']);
+  const KEYWORD_HIGHLIGHT_ERROR_WORDS = new Set(['error', 'errors', 'failed', 'fail', 'failure', 'fatal', 'exception', 'crash', 'panic', '报错', '错误', '失败', '异常', '崩溃', '致命']);
+  const KEYWORD_HIGHLIGHT_WARN_WORDS = new Set(['warning', 'warnings', 'warn', 'deprecated', '警告', '注意', '风险']);
+  // 会话标签 / 颜色：layout.sessionTags = {[conversationId]: {label, color}}
+  const SESSION_TAG_COLORS = Object.freeze(['red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink']);
+  const SESSION_TAG_COLOR_LABELS = Object.freeze({red: '红色', orange: '橙色', yellow: '黄色', green: '绿色', teal: '青色', blue: '蓝色', purple: '紫色', pink: '粉色'});
+  const SESSION_TAG_LABEL_MAX = 12;
+  // Markdown 代码块：语言标注 / 启发式推断后高亮，超长代码块跳过高亮（仍显示语言角标）
+  const MD_CODE_HIGHLIGHT_MAX = 20 * 1024;
   // 语音按钮（麦克风 Voice Input / 波形 Voice Chat）显示开关：各自独立、默认都不显示。
   const VOICE_BUTTONS_STORAGE = 'cx-voice-buttons-v1';
   const VOICE_BUTTONS_DEFAULT = Object.freeze({input: false, chat: false});
@@ -262,6 +280,120 @@
 
   function clampFontSize(value) { return clampSizePercent(value, FONT_SIZE_MIN, FONT_SIZE_MAX); }
   function clampZoom(value) { return clampSizePercent(value, ZOOM_MIN, ZOOM_MAX); }
+  function clampCodeFontSize(value) { return clampSizePercent(value, CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX); }
+
+  // ---------- 提醒词高亮（ui settings keywordHighlight，跨端同步） ----------
+  // 与服务端 execution-ui-settings.js 的 normalizeExecutionUiKeywordHighlight 同规则：
+  // 词表去空白、ASCII 大小写不敏感去重、最多 20 个词、每词 24 字符；空词表回退默认词表。
+  function normalizeKeywordHighlight(raw) {
+    const source = Array.isArray(raw)
+      ? {keywords: raw}
+      : (typeof raw === 'string' ? {keywords: raw} : (raw && typeof raw === 'object' ? raw : {}));
+    const enabled = source.enabled !== false;
+    let items = source.keywords;
+    if (typeof items === 'string') items = items.split(/[\n,，、;；]+/);
+    if (!Array.isArray(items)) items = [];
+    const out = [];
+    const seen = new Set();
+    for (const item of items) {
+      if (typeof item !== 'string') continue;
+      const word = item.trim().slice(0, KEYWORD_HIGHLIGHT_WORD_MAX);
+      if (!word) continue;
+      const key = word.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(word);
+      if (out.length >= KEYWORD_HIGHLIGHT_LIMIT) break;
+    }
+    return {enabled, keywords: out.length ? out : [...KEYWORD_HIGHLIGHT_DEFAULT_KEYWORDS]};
+  }
+
+  function loadKeywordHighlight() {
+    try {
+      const raw = localStorage.getItem(KEYWORD_HIGHLIGHT_STORAGE);
+      if (raw) return normalizeKeywordHighlight(JSON.parse(raw));
+    } catch { /* storage is optional */ }
+    return normalizeKeywordHighlight(null);
+  }
+
+  function saveKeywordHighlightLocal() {
+    try { localStorage.setItem(KEYWORD_HIGHLIGHT_STORAGE, JSON.stringify(state.keywordHighlight)); } catch { /* optional */ }
+  }
+
+  let keywordHighlightMatcher = {source: '', regex: null};
+
+  function keywordHighlightRegex() {
+    const highlight = state.keywordHighlight;
+    if (!highlight?.enabled) return null;
+    const words = Array.isArray(highlight.keywords) ? highlight.keywords.filter(Boolean) : [];
+    if (!words.length) return null;
+    const sourceKey = words.join('\u0000');
+    if (keywordHighlightMatcher.source === sourceKey) return keywordHighlightMatcher.regex;
+    // 长词优先，避免短词抢先匹配（例如 fail 先于 failed）
+    const sorted = [...words].sort((a, b) => b.length - a.length);
+    const escaped = sorted.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const regex = new RegExp(escaped.join('|'), 'gi');
+    keywordHighlightMatcher = {source: sourceKey, regex};
+    return regex;
+  }
+
+  function keywordSeverity(word) {
+    const key = String(word || '').trim().toLowerCase();
+    if (KEYWORD_HIGHLIGHT_ERROR_WORDS.has(key)) return 'error';
+    if (KEYWORD_HIGHLIGHT_WARN_WORDS.has(key)) return 'warn';
+    return '';
+  }
+
+  // 纯文本段按提醒词切分并包 <mark class="cx-kw">；不改原文（复制仍用原文本）
+  function appendKeywordHighlighted(parent, text) {
+    const source = String(text ?? '');
+    if (!source) return;
+    const regex = keywordHighlightRegex();
+    if (!regex) {
+      parent.append(document.createTextNode(source));
+      return;
+    }
+    regex.lastIndex = 0;
+    let last = 0;
+    let match;
+    while ((match = regex.exec(source))) {
+      if (!match[0]) { regex.lastIndex += 1; continue; }
+      if (match.index > last) parent.append(document.createTextNode(source.slice(last, match.index)));
+      const severity = keywordSeverity(match[0]);
+      const mark = document.createElement('mark');
+      mark.className = `cx-kw${severity ? ` cx-kw-${severity}` : ''}`;
+      mark.textContent = match[0];
+      parent.append(mark);
+      last = match.index + match[0].length;
+    }
+    if (last < source.length) parent.append(document.createTextNode(source.slice(last)));
+  }
+
+  // 提醒词设置变化后强制重建时间线（节点签名不含渲染配置，需要整表重绘）
+  function refreshTimelineMarkdown() {
+    if (!state.data?.trace) return;
+    const scroller = $('scroll');
+    const top = scroller ? scroller.scrollTop : 0;
+    resetTimelineState();
+    const timeline = $('timeline');
+    if (timeline) timeline.textContent = '';
+    state._forceTimeline = true;
+    render(state.data);
+    if (scroller) scroller.scrollTop = top;
+  }
+
+  function setKeywordHighlight(next, {sync = false} = {}) {
+    const normalized = normalizeKeywordHighlight(next);
+    const changed = JSON.stringify(normalized) !== JSON.stringify(state.keywordHighlight);
+    if (changed) {
+      state.keywordHighlight = normalized;
+      saveKeywordHighlightLocal();
+      refreshTimelineMarkdown();
+    }
+    updateDisplayControls();
+    if (sync && changed) queueSettingSync('keywordHighlight', normalized);
+    return changed;
+  }
 
   function displayTotalZoom() {
     const total = (state.fontSize / 100) * (state.zoom / 100);
@@ -333,10 +465,24 @@
     if (font && font.value !== String(state.fontSize)) font.value = String(state.fontSize);
     const zoom = $('displayZoom');
     if (zoom && zoom.value !== String(state.zoom)) zoom.value = String(state.zoom);
+    const codeFont = $('displayCodeFontSize');
+    if (codeFont && codeFont.value !== String(state.codeFontSize)) codeFont.value = String(state.codeFontSize);
     const fontValue = $('displayFontSizeValue');
     if (fontValue) fontValue.textContent = `${state.fontSize}%`;
     const zoomValue = $('displayZoomValue');
     if (zoomValue) zoomValue.textContent = `${state.zoom}%`;
+    const codeFontValue = $('displayCodeFontSizeValue');
+    if (codeFontValue) codeFontValue.textContent = `${state.codeFontSize}%`;
+    const keywordEnabled = $('displayKeywordEnabled');
+    if (keywordEnabled) keywordEnabled.checked = state.keywordHighlight?.enabled !== false;
+    const keywords = $('displayKeywords');
+    if (keywords) {
+      const text = (state.keywordHighlight?.keywords || []).join(', ');
+      if (document.activeElement !== keywords && keywords.value !== text) keywords.value = text;
+      const off = state.keywordHighlight?.enabled === false;
+      keywords.disabled = off;
+      keywords.closest('.cx-field')?.classList.toggle('is-disabled', off);
+    }
     const scaleTip = $('displayScaleTip');
     if (scaleTip) {
       scaleTip.textContent = `字体大小与缩放比例均为整体界面缩放，两者叠加生效，当前总缩放 ${Math.round(displayTotalZoom() * 100)}%；手机端可在页面上双指捏合调整缩放比例，松手后自动保存并同步。`;
@@ -379,9 +525,11 @@
     }
     appliedDisplayZoom = nextZoom;
     root.style.setProperty('--cx-zoom', String(nextZoom));
+    root.style.setProperty('--cx-code-scale', String(state.codeFontSize / 100));
     applyJumpZoom();
     root.dataset.fontSize = String(state.fontSize);
     root.dataset.zoom = String(state.zoom);
+    root.dataset.codeFontSize = String(state.codeFontSize);
     updateCompactMode();
     updateDisplayControls();
     syncWorkspaceLayoutOnResize();
@@ -497,6 +645,7 @@
     try {
       localStorage.setItem(FONT_SIZE_STORAGE, String(state.fontSize));
       localStorage.setItem(ZOOM_STORAGE, String(state.zoom));
+      localStorage.setItem(CODE_FONT_SIZE_STORAGE, String(state.codeFontSize));
     } catch { /* storage is optional */ }
   }
 
@@ -515,6 +664,8 @@
     if (storedFont !== null) state.fontSize = storedFont;
     const storedZoom = readStoredSize(ZOOM_STORAGE, ZOOM_MIN, ZOOM_MAX);
     if (storedZoom !== null) state.zoom = storedZoom;
+    const storedCodeFont = readStoredSize(CODE_FONT_SIZE_STORAGE, CODE_FONT_SIZE_MIN, CODE_FONT_SIZE_MAX);
+    if (storedCodeFont !== null) state.codeFontSize = storedCodeFont;
     try {
       const storedDensity = normalizeDensity(localStorage.getItem(DENSITY_STORAGE) || '');
       if (storedDensity) state.conversationDensity = storedDensity;
@@ -529,7 +680,7 @@
 
   // 本地即时应用（滑块拖动 / 双指捏合）；sync=true 时才写入服务端
   function applyDisplayValue(key, raw, {sync = false} = {}) {
-    const next = key === 'fontSize' ? clampFontSize(raw) : clampZoom(raw);
+    const next = key === 'fontSize' ? clampFontSize(raw) : (key === 'codeFontSize' ? clampCodeFontSize(raw) : clampZoom(raw));
     const changed = state[key] !== next;
     if (changed) {
       state[key] = next;
@@ -546,6 +697,7 @@
     let changed = false;
     if (state.fontSize !== FONT_SIZE_DEFAULT) { state.fontSize = FONT_SIZE_DEFAULT; changed = true; }
     if (state.zoom !== ZOOM_DEFAULT) { state.zoom = ZOOM_DEFAULT; changed = true; }
+    if (state.codeFontSize !== CODE_FONT_SIZE_DEFAULT) { state.codeFontSize = CODE_FONT_SIZE_DEFAULT; changed = true; }
     if (state.conversationDensity !== DENSITY_DEFAULT) {
       state.conversationDensity = DENSITY_DEFAULT;
       resetFoldStateForDensity();
@@ -574,9 +726,18 @@
     updateDisplayControls();
     queueSettingSync('fontSize', state.fontSize);
     queueSettingSync('zoom', state.zoom);
+    queueSettingSync('codeFontSize', state.codeFontSize);
     queueSettingSync('conversationDensity', state.conversationDensity);
     queueSettingSync('voiceButtons', state.voiceButtons);
     queueSettingSync('homeSections', state.homeSections);
+    const defaultKeywords = normalizeKeywordHighlight(null);
+    if (JSON.stringify(state.keywordHighlight) !== JSON.stringify(defaultKeywords)) {
+      state.keywordHighlight = defaultKeywords;
+      saveKeywordHighlightLocal();
+      refreshTimelineMarkdown();
+      updateDisplayControls();
+      queueSettingSync('keywordHighlight', defaultKeywords);
+    }
   }
 
   let displaySettingsCloseTimer = null;
@@ -877,6 +1038,12 @@
       add('path', {d: 'M9.6 3.7l2.7 2.7M4.8 8.4l2.8 2.8'});
     } else if (name === 'download') {
       add('path', {d: 'M8 2.6v7.2M5.2 7.2L8 10l2.8-2.8M3 12.8h10'});
+    } else if (name === 'rotate') {
+      add('path', {d: 'M13 8a5 5 0 1 1-1.46-3.54'});
+      add('path', {d: 'M13.1 2.4v3.1h-3.1'});
+    } else if (name === 'flip') {
+      add('path', {d: 'M8 2.4v11.2'});
+      add('path', {d: 'M6.3 4.7L3 8l3.3 3.3zM9.7 4.7L13 8l-3.3 3.3z'});
     } else if (name === 'branch') {
       add('circle', {cx: '4.3', cy: '3.4', r: '1.4'});
       add('circle', {cx: '11.7', cy: '3.4', r: '1.4'});
@@ -1015,7 +1182,14 @@
     return button;
   }
 
-  function appendPlainWithFileRefs(parent, text, {code = false} = {}) {
+  function appendPlainSegment(parent, text, {code = false, keywords = true} = {}) {
+    if (!text) return;
+    // 代码段（行内代码）不做提醒词高亮；正文 / 思考默认高亮（可在调用方关闭）
+    if (!code && keywords !== false) appendKeywordHighlighted(parent, text);
+    else parent.append(document.createTextNode(text));
+  }
+
+  function appendPlainWithFileRefs(parent, text, {code = false, keywords = true} = {}) {
     const source = String(text ?? '');
     if (!source) return;
     FILE_REF_TOKEN_RE.lastIndex = 0;
@@ -1027,11 +1201,11 @@
       if (before && /[A-Za-z0-9_./\\:@+~{}*?-]/.test(before)) continue;
       const info = parseFileRef(match[0]);
       if (!info) continue;
-      if (match.index > last) parent.append(document.createTextNode(source.slice(last, match.index)));
+      if (match.index > last) appendPlainSegment(parent, source.slice(last, match.index), {code, keywords});
       parent.append(createFileRefNode(info, {code}));
       last = match.lastIndex;
     }
-    if (last < source.length) parent.append(document.createTextNode(source.slice(last)));
+    if (last < source.length) appendPlainSegment(parent, source.slice(last), {code, keywords});
   }
 
   function appendCodeWithFileRefs(parent, text) {
@@ -1093,6 +1267,69 @@
     return 0;
   }
 
+  // ---------- Markdown 代码块：语言标注 / 自动识别 + 高亮 ----------
+  // 有语言标注按标注高亮；无标注时按内容启发式推断；超长代码块跳过高亮但仍显示语言角标。
+  const MD_CODE_LANG_ALIASES = {
+    typescript: 'ts', ts: 'ts', javascript: 'js', js: 'js', node: 'js', mjs: 'mjs', cjs: 'cjs',
+    jsx: 'jsx', tsx: 'tsx',
+    python: 'py', python3: 'py', py: 'py',
+    shell: 'sh', sh: 'sh', bash: 'bash', zsh: 'zsh', shellscript: 'sh', console: 'terminal', terminal: 'terminal', shellsession: 'sh',
+    json: 'json', jsonc: 'json', json5: 'json',
+    sql: 'sql', mysql: 'sql', postgres: 'sql', postgresql: 'sql', sqlite: 'sql',
+    html: 'html', htm: 'html', xml: 'xml', svg: 'xml', vue: 'vue', svelte: 'svelte',
+    css: 'css', scss: 'scss', sass: 'scss', less: 'less',
+    yaml: 'yml', yml: 'yml', toml: 'toml', ini: 'toml',
+    php: 'php', php7: 'php', php8: 'php',
+    go: 'go', golang: 'go', rust: 'rs', rs: 'rs', java: 'java', kotlin: 'kt', kt: 'kt',
+    'c++': 'cpp', cpp: 'cpp', cxx: 'cpp', c: 'c', h: 'c', 'c#': 'cs', csharp: 'cs', cs: 'cs',
+    swift: 'swift', dart: 'dart', ruby: 'rb', rb: 'rb', lua: 'lua', r: 'r', scala: 'scala', perl: 'pl', pl: 'pl',
+    proto: 'proto', protobuf: 'proto', graphql: 'graphql', gql: 'graphql', prisma: 'prisma',
+    dockerfile: 'dockerfile', makefile: 'makefile',
+    diff: 'diff', patch: 'diff',
+    markdown: 'md', md: 'md', mdx: 'mdx', mdc: 'mdc',
+    text: 'text', txt: 'text', plaintext: 'text', plain: 'text', log: 'log',
+    mermaid: 'mermaid'
+  };
+  // 这些语言不做 token 高亮（保持纯文本，仍显示语言角标）
+  const MD_CODE_PLAIN_LANGS = new Set(['md', 'markdown', 'mdx', 'mdc', 'txt', 'text', 'log', 'diff', 'patch', 'mermaid', 'plain']);
+
+  function normalizeMarkdownCodeLang(raw) {
+    const text = String(raw || '').trim().toLowerCase().replace(/^language-/, '').replace(/^\{\.?|\}$/g, '');
+    if (!text) return '';
+    if (Object.hasOwn(MD_CODE_LANG_ALIASES, text)) return MD_CODE_LANG_ALIASES[text];
+    if (/^[a-z0-9_+#.-]{1,16}$/.test(text)) return text;
+    return '';
+  }
+
+  // 无语言标注时的启发式推断：只在信号明确时返回语言，否则保持纯文本降级。
+  function inferMarkdownCodeLang(text) {
+    const source = String(text || '').replace(/\r\n?/g, '\n');
+    const trimmed = source.trim();
+    if (!trimmed || trimmed.length > MD_CODE_HIGHLIGHT_MAX) return '';
+    if (/^[\[{]/.test(trimmed) && /[\]}]$/.test(trimmed)) {
+      try { JSON.parse(trimmed); return 'json'; } catch { /* not json */ }
+    }
+    if (/^<!doctype\s+html/i.test(trimmed) || /<html[\s>]/i.test(trimmed)) return 'html';
+    if (/<\?php\b/.test(source)) return 'php';
+    if (/^(?:diff --git |--- |\+\+\+ |@@ -\d)/m.test(source) && /^(?:@@|[+-])/m.test(source)) return 'diff';
+    if (/^\s*(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|CREATE\s+(?:TABLE|INDEX|VIEW)|ALTER\s+TABLE|DROP\s+TABLE)\b/im.test(source)
+      && /\b(?:FROM|INTO|SET|TABLE|WHERE|VALUES)\b/i.test(source)) return 'sql';
+    if (/^#!\/bin\/(?:ba|z|da)?sh\b/m.test(source)) return 'sh';
+    const lines = source.split('\n').map((line) => line.trim()).filter(Boolean);
+    if (lines.length && lines.every((line) => /^\$ /.test(line))) return 'terminal';
+    if (/^(?:from\s+[\w.]+\s+import\s+|import\s+\w+|def\s+\w+\s*\(|class\s+\w+[^:]*:\s*$)/m.test(source)) return 'py';
+    if (/\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=|\bfunction\s+[A-Za-z_$][\w$]*\s*\(|=>\s*[{(]|\bimport\s+.+\s+from\s+['"]|\bexport\s+(?:default\s+)?(?:const|let|function|class|async)\b/.test(source)) {
+      if (/\binterface\s+\w+|\btype\s+\w+\s*=|:\s*(?:string|number|boolean|void|unknown|any)\b/.test(source)) return 'ts';
+      return 'js';
+    }
+    if (/^[.#@a-zA-Z][^{}\n]*\{\s*$/m.test(source) && /(^|\n)\s*[-a-zA-Z]+\s*:\s*[^;\n]+;/m.test(source)) return 'css';
+    return '';
+  }
+
+  function appendMarkdownCodeTokens(pre, text, ext) {
+    appendTokenSpans(pre, scanCodeTokens(text, ext));
+  }
+
   function renderMarkdown(text) {
     const fragment = document.createDocumentFragment();
     const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
@@ -1108,12 +1345,21 @@
       const line = lines[i];
       if (!line.trim()) { i += 1; continue; }
       if (/^\s*```/.test(line)) {
+        const fence = /^\s*```\s*([^\s`]*)/.exec(line);
+        const annotated = normalizeMarkdownCodeLang(fence ? fence[1] : '');
         const buffer = [];
         i += 1;
         while (i < lines.length && !/^\s*```/.test(lines[i])) { buffer.push(lines[i]); i += 1; }
         if (i < lines.length) i += 1;
+        const codeText = buffer.join('\n');
+        const lang = annotated || inferMarkdownCodeLang(codeText);
         const pre = el('pre', 'cx-md-pre');
-        pre.append(el('code', '', buffer.join('\n')));
+        if (lang) pre.dataset.lang = lang;
+        if (lang && !MD_CODE_PLAIN_LANGS.has(lang) && codeText.length <= MD_CODE_HIGHLIGHT_MAX) {
+          appendMarkdownCodeTokens(pre, codeText, lang);
+        } else {
+          pre.append(el('code', '', codeText));
+        }
         fragment.append(pre);
         continue;
       }
@@ -1311,6 +1557,8 @@
     jumpPosition: null,
     fontSize: FONT_SIZE_DEFAULT,
     zoom: ZOOM_DEFAULT,
+    codeFontSize: CODE_FONT_SIZE_DEFAULT,
+    keywordHighlight: loadKeywordHighlight(),
     conversationDensity: DENSITY_DEFAULT,
     voiceButtons: loadVoiceButtons(),
     homeSections: loadHomeSections(),
@@ -4197,6 +4445,10 @@
     if (imageViewerClose && !imageViewerClose.firstChild) imageViewerClose.append(svgIcon('close'));
     const imageViewerDownload = $('imageViewerDownload');
     if (imageViewerDownload && !imageViewerDownload.firstChild) imageViewerDownload.append(svgIcon('download'));
+    const imageViewerRotate = $('imageViewerRotate');
+    if (imageViewerRotate && !imageViewerRotate.firstChild) imageViewerRotate.append(svgIcon('rotate'));
+    const imageViewerFlip = $('imageViewerFlip');
+    if (imageViewerFlip && !imageViewerFlip.firstChild) imageViewerFlip.append(svgIcon('flip'));
     const imageViewerPrev = $('imageViewerPrev');
     if (imageViewerPrev && !imageViewerPrev.firstChild) imageViewerPrev.append(svgIcon('chevron'));
     const imageViewerNext = $('imageViewerNext');
@@ -4230,8 +4482,8 @@
     if (composerFold && !composerFold.firstChild) composerFold.append(svgIcon('chevron'));
     const voiceInputButton = $('composerVoiceInput');
     if (voiceInputButton && !voiceInputButton.firstChild) voiceInputButton.append(svgIcon('mic'));
-    const voiceChatButton = $('composerVoiceChat');
-    if (voiceChatButton && !voiceChatButton.firstChild) voiceChatButton.append(svgIcon('wave'));
+    const topMoreButton = $('topMoreOpen');
+    if (topMoreButton && !topMoreButton.firstChild) topMoreButton.append(svgIcon('more'));
     const composerUnfoldIcon = $('composerUnfoldIcon');
     if (composerUnfoldIcon && !composerUnfoldIcon.firstChild) composerUnfoldIcon.append(svgIcon('chevron'));
     const composerFullscreenClose = $('composerFullscreenClose');
@@ -4242,6 +4494,8 @@
     if (projectGroupClose && !projectGroupClose.firstChild) projectGroupClose.append(svgIcon('close'));
     const projectNoteClose = $('projectNoteClose');
     if (projectNoteClose && !projectNoteClose.firstChild) projectNoteClose.append(svgIcon('close'));
+    const projectRenameClose = $('projectRenameClose');
+    if (projectRenameClose && !projectRenameClose.firstChild) projectRenameClose.append(svgIcon('close'));
     const projectNotesClose = $('projectNotesClose');
     if (projectNotesClose && !projectNotesClose.firstChild) projectNotesClose.append(svgIcon('close'));
     const dirPickerClose = $('dirPickerClose');
@@ -4254,10 +4508,8 @@
     if (pwaOpenClose && !pwaOpenClose.firstChild) pwaOpenClose.append(svgIcon('close'));
     const displaySettingsClose = $('displaySettingsClose');
     if (displaySettingsClose && !displaySettingsClose.firstChild) displaySettingsClose.append(svgIcon('close'));
-    const sessionHistoryOpen = $('sessionHistoryOpen');
-    if (sessionHistoryOpen && !sessionHistoryOpen.firstChild) sessionHistoryOpen.append(svgIcon('clock'));
-    const sessionSummaryOpen = $('sessionSummaryOpen');
-    if (sessionSummaryOpen && !sessionSummaryOpen.firstChild) sessionSummaryOpen.append(svgIcon('file'));
+    const sessionOutlineClose = $('sessionOutlineClose');
+    if (sessionOutlineClose && !sessionOutlineClose.firstChild) sessionOutlineClose.append(svgIcon('close'));
     const sessionSummaryClose = $('sessionSummaryClose');
     if (sessionSummaryClose && !sessionSummaryClose.firstChild) sessionSummaryClose.append(svgIcon('close'));
     const promptTemplatesClose = $('promptTemplatesClose');
@@ -4337,7 +4589,7 @@
       throw error;
     }
     if (!response.ok || !data || data.ok === false) {
-      const error = new Error(data?.error || `HTTP ${response.status}`);
+      const error = new Error(data?.error || data?.code || `HTTP ${response.status}`);
       error.code = data?.code || '';
       error.status = response.status;
       error.payload = data;
@@ -4410,6 +4662,8 @@
       layout.groups?.length || Object.keys(layout.assignments || {}).length || layout.pinned?.length
       || Object.keys(layout.orders || {}).length || Object.keys(layout.pinnedSessions || {}).length
       || Object.keys(layout.sessionNames || {}).length || Object.keys(layout.sessionOriginalTitles || {}).length
+      || Object.keys(layout.sessionTags || {}).length
+      || Object.keys(layout.projectNames || {}).length
       || layout.expandedPinnedSessions?.length || layout.expandedSessionSubagents?.length
       || layout.collapsedProjects?.length || layout.collapsedGroups?.length
     ));
@@ -4441,6 +4695,17 @@
         if (raw === null || raw === '') return undefined;
         const numeric = Number(raw);
         return Number.isFinite(numeric) ? clampZoom(numeric) : undefined;
+      }
+      if (key === 'codeFontSize') {
+        const raw = localStorage.getItem(CODE_FONT_SIZE_STORAGE);
+        if (raw === null || raw === '') return undefined;
+        const numeric = Number(raw);
+        return Number.isFinite(numeric) ? clampCodeFontSize(numeric) : undefined;
+      }
+      if (key === 'keywordHighlight') {
+        const raw = localStorage.getItem(KEYWORD_HIGHLIGHT_STORAGE);
+        if (!raw) return undefined;
+        return normalizeKeywordHighlight(JSON.parse(raw));
       }
       if (key === 'sidebar') {
         const value = localStorage.getItem(SIDEBAR_STORAGE);
@@ -4514,6 +4779,17 @@
   }
 
   function applyRemoteSetting(key, value) {
+    if (key === 'keywordHighlight') {
+      const normalized = normalizeKeywordHighlight(value);
+      const changed = JSON.stringify(normalized) !== JSON.stringify(state.keywordHighlight);
+      if (changed) {
+        state.keywordHighlight = normalized;
+        saveKeywordHighlightLocal();
+        refreshTimelineMarkdown();
+      }
+      updateDisplayControls();
+      return changed;
+    }
     if (key === 'promptTemplates') {
       return applyPromptTemplatesRemote(value);
     }
@@ -4590,9 +4866,9 @@
       if (wantDark !== shownDark) paintTheme(wantDark);
       return previous !== next || wantDark !== shownDark;
     }
-    if (key === 'fontSize' || key === 'zoom') {
-      const next = key === 'fontSize' ? clampFontSize(value) : clampZoom(value);
-      const storage = key === 'fontSize' ? FONT_SIZE_STORAGE : ZOOM_STORAGE;
+    if (key === 'fontSize' || key === 'zoom' || key === 'codeFontSize') {
+      const next = key === 'fontSize' ? clampFontSize(value) : (key === 'codeFontSize' ? clampCodeFontSize(value) : clampZoom(value));
+      const storage = key === 'fontSize' ? FONT_SIZE_STORAGE : (key === 'codeFontSize' ? CODE_FONT_SIZE_STORAGE : ZOOM_STORAGE);
       let changed = false;
       try {
         if (localStorage.getItem(storage) !== String(next)) {
@@ -10124,7 +10400,7 @@
     });
     const text = el('span', 'cx-notes-item-body');
     const head = el('span', 'cx-notes-item-head');
-    head.append(el('span', 'cx-notes-item-name', project.name || '未识别项目'));
+    head.append(el('span', 'cx-notes-item-name', projectDisplayName(project)));
     if (project.key === projectNotesUi.workspace) head.append(el('span', 'cx-notes-item-tag', '当前会话'));
     text.append(head);
     text.append(el('span', 'cx-notes-item-path', project.path || project.key));
@@ -10230,7 +10506,7 @@
       if (group.constraints) lines.push(`约束：${group.constraints}`);
     }
     for (const project of projects) {
-      lines.push('', `项目：${project.name || '未识别项目'}`, `路径：${project.path || project.key}`);
+      lines.push('', `项目：${projectDisplayName(project)}`, `路径：${project.path || project.key}`);
       const note = projectNoteFor(project.key);
       if (note) lines.push(`说明：${note}`);
     }
@@ -10566,22 +10842,129 @@
   }
 
   function updateSummaryEntry() {
-    const button = $('sessionSummaryOpen');
-    if (!button) return;
     const visible = state.pane === 'detail' && Boolean(state.conversation || state.activeConversationId);
-    button.hidden = !visible;
+    for (const id of ['sessionSummaryOpen', 'sessionOutlineOpen']) {
+      const button = $(id);
+      if (button) button.hidden = !visible;
+    }
+  }
+
+  // ---------- 对话大纲：列出每轮用户消息，点击跳转高亮（分页窗口外自动补拉更早） ----------
+  function outlineUserSteps() {
+    const steps = Array.isArray(state.data?.trace?.steps) ? state.data.trace.steps : [];
+    return steps.filter((step) => step.kind === 'user' && messageStepText(step).trim());
+  }
+
+  function outlineSnippet(text) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    return clean.length > 80 ? `${clean.slice(0, 80)}…` : clean;
+  }
+
+  function renderSessionOutlineModal() {
+    const list = $('sessionOutlineList');
+    if (!list) return;
+    const steps = outlineUserSteps();
+    const subtitle = $('sessionOutlineSubtitle');
+    if (subtitle) subtitle.textContent = steps.length ? `共 ${steps.length} 轮` : '';
+    list.textContent = '';
+    if (!steps.length) {
+      list.append(el('p', 'cx-template-empty', '这个会话还没有用户消息。'));
+      return;
+    }
+    steps.forEach((step, index) => {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'cx-outline-row';
+      row.dataset.stepKey = stepNodeKey(step);
+      row.append(el('span', 'cx-outline-index', String(index + 1)));
+      const copy = el('span', 'cx-outline-copy');
+      copy.append(el('span', 'cx-outline-text', outlineSnippet(messageStepText(step))));
+      copy.append(el('span', 'cx-outline-time', clockText(step.at)));
+      row.append(copy);
+      row.addEventListener('click', () => { void jumpToOutlineStep(step); });
+      list.append(row);
+    });
+  }
+
+  function openSessionOutline() {
+    if (!currentTraceConversationId()) {
+      showCenterTip('请先打开一个会话', 'error');
+      return;
+    }
+    const modal = $('sessionOutlineModal');
+    if (!modal) return;
+    renderSessionOutlineModal();
+    modal.hidden = false;
+    void modal.offsetWidth;
+    trackOverlayOpen('sessionOutlineModal', closeSessionOutline);
+  }
+
+  function closeSessionOutline() {
+    const modal = $('sessionOutlineModal');
+    if (!modal || modal.hidden) {
+      trackOverlayClosed('sessionOutlineModal');
+      return;
+    }
+    modal.hidden = true;
+    trackOverlayClosed('sessionOutlineModal');
+  }
+
+  function outlineStepNode(key) {
+    const record = timelineNodes.get(key);
+    if (record?.node?.isConnected) return record.node;
+    const safe = String(key || '').replace(/["\\]/g, '\\$&');
+    return document.querySelector(`#timeline [data-step-key="${safe}"]`);
+  }
+
+  function flashTimelineNode(node) {
+    if (!node) return;
+    // 跳出粘底跟随：否则后续轮询/SSE 渲染会把视图重新拉回底部
+    state.stickBottom = false;
+    try { node.scrollIntoView({block: 'center', behavior: 'smooth'}); } catch { /* ignore */ }
+    node.classList.add('cx-step-flash');
+    setTimeout(() => node.classList.remove('cx-step-flash'), 1600);
+  }
+
+  async function jumpToOutlineStep(step) {
+    const key = stepNodeKey(step);
+    const conversationId = currentTraceConversationId();
+    closeSessionOutline();
+    // 移动端浮层关闭会 history.go(-1) 回退历史条目：浏览器随之恢复该条目的滚动位置，
+    // 等回退稳定后再滚动，避免跳转被滚动恢复覆盖。
+    if (isMobileView()) await new Promise((resolve) => setTimeout(resolve, 300));
+    let node = outlineStepNode(key);
+    if (!node) {
+      // 目标消息在时间线分页窗口之外：自动循环补拉更早内容（最多 8 次）
+      showCenterTip('正在加载更早的消息…', 'info');
+      let guard = 0;
+      while (!node && guard < 8) {
+        const entry = state.caches.conversations.get(conversationId);
+        if (!entry?.window?.hasMore) break;
+        const ok = await loadOlder({auto: false});
+        if (!ok) break;
+        guard += 1;
+        node = outlineStepNode(key);
+      }
+    }
+    if (!node) {
+      showCenterTip('未在当前时间线中找到这条消息，可先点击顶部「加载更早」', 'info');
+      return;
+    }
+    flashTimelineNode(node);
   }
 
   function homeSessionCandidates(data) {
     const map = new Map();
-    const consider = (session, projectName) => {
+    const consider = (session, projectName, projectKey) => {
       if (!session?.id) return;
       const id = String(session.id);
       const updatedAt = Number(session.updatedAt) || 0;
       const name = String(session.projectName || projectName || '').trim();
+      const key = String(session.projectKey || projectKey || '').trim();
       const existing = map.get(id);
       if (existing) {
         if (!existing.projectName && name) existing.projectName = name;
+        if (!existing.projectKey && key) existing.projectKey = key;
         if (session.running) existing.running = true;
         if (updatedAt > existing.updatedAt) existing.updatedAt = updatedAt;
         if (!existing.status && session.status) existing.status = String(session.status);
@@ -10594,13 +10977,14 @@
         running: Boolean(session.running),
         status: String(session.status || ''),
         updatedAt,
-        projectName: name
+        projectName: name,
+        projectKey: key
       });
     };
     for (const project of data?.projects || []) {
-      for (const session of project?.sessions || []) consider(session, project?.name);
+      for (const session of project?.sessions || []) consider(session, project?.name, project?.key);
     }
-    for (const session of data?.active || []) consider(session, '');
+    for (const session of data?.active || []) consider(session, '', session.projectKey);
     return [...map.values()];
   }
 
@@ -10631,8 +11015,10 @@
     const dot = el('span', 'cx-dot');
     dot.dataset.state = sessionDotState(session);
     top.append(dot, el('span', 'cx-home-card-title', title));
+    const tagChip = sessionTagChip(session.id);
+    if (tagChip) top.append(tagChip);
     const meta = el('span', 'cx-home-card-meta', [
-      session.projectName,
+      projectDisplayNameByKey(session.projectKey, session.projectName),
       statusLabel(session.status, session.running),
       relativeText(Math.max(0, nowMs - session.updatedAt))
     ].filter(Boolean).join(' · '));
@@ -10641,7 +11027,8 @@
     const pendingFlags = pendingFlagsRow(session.id, 'cx-home-card-flags');
     if (pendingFlags) button.append(top, meta, pendingFlags, chevron);
     else button.append(top, meta, chevron);
-    button.title = `${title}${session.projectName ? `\n${session.projectName}` : ''}`;
+    const projectName = projectDisplayNameByKey(session.projectKey, session.projectName);
+    button.title = `${title}${projectName ? `\n${projectName}` : ''}`;
     button.addEventListener('click', () => navigateTo(session.id));
     return button;
   }
@@ -10680,8 +11067,8 @@
     const key = JSON.stringify({
       settings,
       expanded: state.homeActiveExpanded,
-      last: last ? [last.id, display(last), last.projectName, last.status, last.running, last.updatedAt, timeText(last), pendingSignature(last.id)] : null,
-      active: active.map((session) => [session.id, display(session), session.projectName, session.status, session.running, session.updatedAt, timeText(session), pendingSignature(session.id)]),
+      last: last ? [last.id, display(last), projectDisplayNameByKey(last.projectKey, last.projectName), last.status, last.running, last.updatedAt, timeText(last), pendingSignature(last.id), sessionTagSignature(last.id)] : null,
+      active: active.map((session) => [session.id, display(session), projectDisplayNameByKey(session.projectKey, session.projectName), session.status, session.running, session.updatedAt, timeText(session), pendingSignature(session.id), sessionTagSignature(session.id)]),
       visible: visible.length
     });
     if (key === state.homeQuickKey) {
@@ -12205,9 +12592,10 @@
     if (!h.open || !list || !status) return;
     const subtitle = $('sessionHistorySubtitle');
     if (subtitle) {
-      if (h.projectName) {
+      const projectName = projectDisplayNameByKey(h.projectKey, h.projectName);
+      if (projectName) {
         const count = h.total || h.sessions.length;
-        subtitle.textContent = `${h.projectName}${count ? ` · ${count} 个会话` : ''}`;
+        subtitle.textContent = `${projectName}${count ? ` · ${count} 个会话` : ''}`;
       } else {
         subtitle.textContent = h.projectPath ? `当前目录：${h.projectPath}` : '';
       }
@@ -12378,7 +12766,7 @@
         h.hasMore = Boolean(result.hasMore) && added > 0;
         h.total = Math.max(Number(result.project?.total) || 0, h.sessions.length);
       }
-      if (result.project?.name) h.projectName = result.project.name;
+      if (result.project?.name) h.projectName = projectDisplayNameByKey(h.projectKey, result.project.name);
       if (result.project?.path) h.projectPath = result.project.path;
       h.loading = false;
       cacheSessionHistory();
@@ -12465,7 +12853,7 @@
     h.underDetail = false;
     state.sessionHistoryReturn = null;
     h.projectKey = project?.key || '';
-    h.projectName = project?.name || '';
+    h.projectName = project ? projectDisplayName(project) : '';
     h.projectPath = project?.path
       || (state.pane === 'home'
         ? String(state.newSessionDraft?.workspace || defaultHomeWorkspace() || '').trim()
@@ -12578,7 +12966,9 @@
       session.id || '',
       entry?.project?.name || '',
       entry?.project?.path || '',
-      session.projectName || ''
+      projectAliasName(entry?.project?.key || entry?.project?.path || ''),
+      session.projectName || '',
+      projectAliasName(session.projectKey || '')
     ].join(' ').toLowerCase();
     return haystack.includes(q);
   }
@@ -12611,7 +13001,9 @@
 
   function renderActiveSessions(data, selectedMain) {
     const activeAll = data.active || [];
-    const active = isSessionFiltering() ? activeAll.filter((s) => sessionMatchesView(s, {project: {name: s.projectName || '', path: ''}})) : activeAll;
+    const active = isSessionFiltering()
+      ? activeAll.filter((s) => sessionMatchesView(s, {project: {name: projectDisplayNameByKey(s.projectKey, s.projectName), path: s.projectKey || ''}}))
+      : activeAll;
     const activeSection = $('activeList')?.closest('.cx-active');
     // 无活跃会话时整栏隐藏，有活跃会话时动态显示
     if (activeSection) activeSection.hidden = !active.length;
@@ -12620,7 +13012,7 @@
     const key = JSON.stringify({
       selectedMain,
       q: state.sessionSearch || '',
-      active: active.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.updatedAt, session.projectName, session.status, pendingSignature(session.id)])
+      active: active.map((session) => [session.id, session.title, sessionDisplayName(session.id, ''), session.updatedAt, projectDisplayNameByKey(session.projectKey, session.projectName), session.status, session.running, pendingSignature(session.id), sessionTagSignature(session.id)])
     });
     if (key === state.activeKey) return;
     state.activeKey = key;
@@ -12635,19 +13027,22 @@
       item.dataset.id = session.id;
       item.dataset.originalTitle = session.title || '';
       const displayTitle = sessionDisplayName(session.id, session.title) || '（无标题）';
+      const projectName = projectDisplayNameByKey(session.projectKey, session.projectName);
       const top = el('span', 'cx-active-top');
       const dot = el('span', 'cx-dot');
       dot.dataset.state = 'running';
       top.append(dot, el('span', 'cx-active-name', displayTitle));
+      const tagChip = sessionTagChip(session.id);
+      if (tagChip) top.append(tagChip);
       const meta = el('span', 'cx-active-meta');
       meta.dataset.updated = String(session.updatedAt || 0);
-      meta.dataset.label = `${session.projectName ? `${session.projectName} · ` : ''}运行中`;
+      meta.dataset.label = `${projectName ? `${projectName} · ` : ''}运行中`;
       meta.textContent = `${meta.dataset.label} · ${relativeText(Math.max(0, nowMs - (session.updatedAt || 0)))}`;
       item.append(top, meta);
       const pendingFlags = pendingFlagsRow(session.id, 'cx-active-flags');
       if (pendingFlags) item.append(pendingFlags);
-      item.title = `${displayTitle}${session.projectName ? `
-${session.projectName}` : ''}`;
+      item.title = `${displayTitle}${projectName ? `
+${projectName}` : ''}`;
       item.addEventListener('click', () => {
         if (Date.now() < swipeUi.suppressClickUntil) return;
         navigateTo(session.id);
@@ -12659,12 +13054,64 @@ ${session.projectName}` : ''}`;
   const PROJECT_LAYOUT_STORAGE = 'bridge-execution-project-layout';
 
   function defaultProjectLayout() {
-    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, sessionNames: {}, sessionOriginalTitles: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: [], projectNotes: {}};
+    return {version: 1, groups: [], assignments: {}, pinned: [], orders: {}, pinnedSessions: {}, sessionNames: {}, sessionOriginalTitles: {}, sessionTags: {}, projectNames: {}, expandedPinnedSessions: [], expandedSessionSubagents: [], collapsedProjects: [], collapsedGroups: [], projectNotes: {}};
   }
 
   function sessionDisplayName(conversationId, fallback = '') {
     const alias = state.projectLayout?.sessionNames?.[String(conversationId || '')];
     return alias || String(fallback || '');
+  }
+
+  // 项目自定义名称（layout.projectNames，按项目 key 即工作区绝对路径存）：
+  // 只影响显示，不改实际路径与注入文本结构。
+  function projectAliasName(projectKey) {
+    const key = String(projectKey || '').trim();
+    if (!key) return '';
+    const alias = state.projectLayout?.projectNames?.[key];
+    return typeof alias === 'string' ? alias : '';
+  }
+
+  function projectDisplayName(project) {
+    const key = project?.key || project?.path || '';
+    return projectAliasName(key) || String(project?.name || '').trim() || '未识别项目';
+  }
+
+  function projectDisplayNameByKey(projectKey, fallback = '') {
+    return projectAliasName(projectKey) || String(fallback || '').trim();
+  }
+
+  // 会话标签 / 颜色（layout.sessionTags）：行内色点 + 小标签，纯视觉标记
+  function sessionTagOf(conversationId) {
+    const id = String(conversationId || '');
+    if (!id) return null;
+    const tag = state.projectLayout?.sessionTags?.[id];
+    if (!tag || typeof tag !== 'object') return null;
+    const label = typeof tag.label === 'string' ? tag.label : '';
+    const color = SESSION_TAG_COLORS.includes(tag.color) ? tag.color : '';
+    if (!label && !color) return null;
+    return {label, color};
+  }
+
+  function sessionTagSignature(conversationId) {
+    const tag = sessionTagOf(conversationId);
+    return tag ? `${tag.color || ''}:${tag.label || ''}` : '';
+  }
+
+  function sessionTagChip(conversationId, className = '') {
+    const tag = sessionTagOf(conversationId);
+    if (!tag) return null;
+    const chip = el('span', `cx-tag-chip${tag.label ? '' : ' is-dot'}${className ? ` ${className}` : ''}`);
+    if (tag.color) {
+      const dot = el('span', 'cx-tag-dot');
+      dot.dataset.color = tag.color;
+      chip.append(dot);
+    }
+    if (tag.label) chip.append(el('span', 'cx-tag-label', tag.label));
+    const bits = [];
+    if (tag.label) bits.push(`标签：${tag.label}`);
+    if (tag.color) bits.push(`颜色：${SESSION_TAG_COLOR_LABELS[tag.color] || tag.color}`);
+    chip.title = bits.join(' · ');
+    return chip;
   }
 
   function normalizeProjectLayout(raw) {
@@ -12744,6 +13191,34 @@ ${session.projectName}` : ''}`;
           const cleanId = String(id || '').trim().slice(0, 200);
           if (!cleanId || typeof title !== 'string') continue;
           layout.sessionOriginalTitles[cleanId] = title.replace(/\s+/g, ' ').trim().slice(0, 200);
+          count += 1;
+        }
+      }
+      // 项目自定义名称：按项目 key 存，名称 60 字内，空名称丢弃（留空恢复默认）
+      if (raw.projectNames && typeof raw.projectNames === 'object' && !Array.isArray(raw.projectNames)) {
+        let count = 0;
+        for (const [key, value] of Object.entries(raw.projectNames)) {
+          if (count >= 300) break;
+          const cleanKey = String(key || '').trim().slice(0, 500);
+          const name = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, 60) : '';
+          if (!cleanKey || !name) continue;
+          layout.projectNames[cleanKey] = name;
+          count += 1;
+        }
+      }
+      // 会话标签/颜色：label 压缩空白并截断 12 字，color 仅接受预设色板；两者皆空丢弃
+      if (raw.sessionTags && typeof raw.sessionTags === 'object' && !Array.isArray(raw.sessionTags)) {
+        let count = 0;
+        for (const [id, value] of Object.entries(raw.sessionTags)) {
+          if (count >= 500) break;
+          if (!id || !value || typeof value !== 'object') continue;
+          const cleanId = String(id).trim().slice(0, 200);
+          const label = typeof value.label === 'string'
+            ? value.label.replace(/\s+/g, ' ').trim().slice(0, SESSION_TAG_LABEL_MAX)
+            : '';
+          const color = SESSION_TAG_COLORS.includes(value.color) ? value.color : '';
+          if (!cleanId || (!label && !color)) continue;
+          layout.sessionTags[cleanId] = {label, color};
           count += 1;
         }
       }
@@ -13127,6 +13602,8 @@ ${session.projectName}` : ''}`;
     if (!projectMenuUi.layer || projectMenuUi.layer.hidden) return;
     projectMenuUi.layer.hidden = true;
     projectMenuUi.panel.textContent = '';
+    const more = $('topMoreOpen');
+    if (more) more.setAttribute('aria-expanded', 'false');
     trackOverlayClosed('projectMenu');
   }
 
@@ -13144,7 +13621,14 @@ ${session.projectName}` : ''}`;
       button.className = `cx-project-menu-item${item.danger ? ' danger' : ''}`;
       button.setAttribute('role', 'menuitem');
       button.disabled = Boolean(item.disabled);
+      if (item.title) button.title = item.title;
+      if (item.icon) {
+        const icon = el('span', 'cx-project-menu-icon');
+        icon.append(svgIcon(item.icon));
+        button.append(icon);
+      }
       button.append(el('span', 'cx-project-menu-label', item.label));
+      if (item.hint) button.append(el('span', 'cx-project-menu-hint', item.hint));
       if (item.checked) button.append(el('span', 'cx-project-menu-check', '✓'));
       if (!button.disabled && !firstEnabled) firstEnabled = button;
       button.addEventListener('click', () => {
@@ -13181,6 +13665,7 @@ ${session.projectName}` : ''}`;
     const entries = sortedProjectEntries(expandedProjectEntries().filter((entry) => (projectGroupIdFor(entry.project.key) || '') === groupId), groupId);
     const index = entries.findIndex((entry) => entry.project.key === project.key);
     const items = [
+      {label: '重命名项目…', action: () => openProjectRenameModal(project)},
       {label: '编辑项目说明…', action: () => openProjectNoteModal(project)},
       {separator: true},
       {label: pinned ? '取消钉住' : '钉住到顶部', action: () => toggleProjectPin(project.key)},
@@ -13215,6 +13700,132 @@ ${session.projectName}` : ''}`;
     ], anchor);
   }
 
+  // ---------- 顶栏「更多」功能菜单：右上角只保留一个三点按钮，点击弹出图标 + 名称列表 ----------
+  function topMenuVoiceInfo() {
+    const status = state.voiceStatus;
+    const knownUnavailable = Boolean(status && (!status.available || status.voiceChat === false));
+    const secure = voiceSecureContext();
+    const context = state.pendingConversation ? null : composerContext();
+    const hasMainComposer = Boolean(context && !context.subagent && !context.draft);
+    const homeComposer = Boolean(context && context.draft && state.pane === 'home');
+    const active = state.voice.callState !== 'idle';
+    const visible = state.voiceButtons.chat === true && (hasMainComposer || homeComposer || active);
+    const usable = secure && !knownUnavailable;
+    const reason = !usable
+      ? (!secure ? '语音对话需要 HTTPS 或本机地址访问（当前页面无法使用麦克风）' : voiceAvailabilityText(status))
+      : '';
+    return {visible, usable, reason, active};
+  }
+
+  function topMenuItems() {
+    const items = [
+      {icon: 'gear', label: '设置', action: () => openDisplaySettings()}
+    ];
+    const wsId = wsConversationId();
+    if (state.pane === 'home' || (state.pane === 'detail' && Boolean(wsId))) {
+      items.push({icon: 'branch', label: '工作区', action: () => wsOpenPanel()});
+    }
+    if (state.pane === 'detail' && Boolean(state.conversation || state.activeConversationId)) {
+      items.push({icon: 'list', label: '对话大纲', action: () => openSessionOutline()});
+      items.push({icon: 'file', label: '会话总结', action: () => openSessionSummary()});
+    }
+    const voice = topMenuVoiceInfo();
+    if (voice.visible) {
+      if (voice.active) {
+        items.push({icon: 'wave', label: '结束语音对话', action: () => stopVoiceCall('user')});
+      } else {
+        items.push({
+          icon: 'wave',
+          label: '语音对话',
+          hint: voice.usable ? '' : '不可用',
+          title: voice.usable ? '开始实时语音对话' : voice.reason,
+          disabled: !voice.usable,
+          action: () => { void toggleVoiceChat(); }
+        });
+      }
+    }
+    items.push({separator: true});
+    items.push({icon: 'clock', label: '历史会话', action: () => openSessionHistory()});
+    return items;
+  }
+
+  function openTopMenu(anchor) {
+    const more = $('topMoreOpen');
+    openSidebarMenu(topMenuItems(), anchor || more);
+    if (more) more.setAttribute('aria-expanded', 'true');
+  }
+
+  // ---------- 项目自定义名称 / 重命名（layout.projectNames，跨端同步） ----------
+  const projectRenameUi = {key: '', defaultName: '', saving: false};
+
+  function openProjectRenameModal(project) {
+    const key = String(project?.key || project?.path || '').trim();
+    if (!key) return;
+    const modal = $('projectRenameModal');
+    if (!modal) return;
+    closeProjectMenu();
+    projectRenameUi.key = key;
+    projectRenameUi.defaultName = String(project?.name || '').trim();
+    projectRenameUi.saving = false;
+    const alias = projectAliasName(key);
+    const input = $('projectRenameInput');
+    if (input) {
+      input.value = alias || projectRenameUi.defaultName;
+      input.disabled = false;
+    }
+    const hint = $('projectRenameHint');
+    if (hint) {
+      hint.textContent = `${alias ? '当前为自定义名称；' : ''}默认名称：${projectRenameUi.defaultName || '未识别项目'} · 路径：${project?.path || key}（留空保存恢复默认）`;
+    }
+    const save = $('projectRenameSave');
+    if (save) { save.disabled = false; save.textContent = '保存'; }
+    const cancel = $('projectRenameCancel');
+    if (cancel) cancel.disabled = false;
+    modal.hidden = false;
+    trackOverlayOpen('projectRenameModal', closeProjectRenameModal);
+    setTimeout(() => {
+      try { input?.focus(); input?.select(); } catch { /* ignore */ }
+    }, 30);
+  }
+
+  function closeProjectRenameModal() {
+    if (projectRenameUi.saving) return;
+    const modal = $('projectRenameModal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    projectRenameUi.key = '';
+    trackOverlayClosed('projectRenameModal');
+  }
+
+  function saveProjectRename() {
+    const key = projectRenameUi.key;
+    if (!key || projectRenameUi.saving) return;
+    const input = $('projectRenameInput');
+    const raw = String(input?.value || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    const defaultName = String(projectRenameUi.defaultName || '').trim();
+    const alias = raw && raw !== defaultName ? raw : '';
+    const layout = state.projectLayout || defaultProjectLayout();
+    if (!layout.projectNames || typeof layout.projectNames !== 'object') layout.projectNames = {};
+    const previous = projectAliasName(key);
+    if (alias) layout.projectNames[key] = alias;
+    else delete layout.projectNames[key];
+    state.projectLayout = layout;
+    closeProjectRenameModal();
+    saveProjectLayout();
+    state.sessionListVersion += 1;
+    state.sessionsKey = '';
+    state.activeKey = '';
+    state.homeQuickKey = '';
+    uiSigs.crumb = '';
+    uiSigs.summary = '';
+    if (state.data) {
+      renderSessions(state.data);
+      if (state.data.trace) renderCrumb(state.data);
+      if (state.pane === 'home') renderHomeSections(state.data);
+    }
+    if (previous !== alias) showCenterTip(alias ? `项目已重命名为「${alias}」` : '已恢复默认项目名称', 'info');
+  }
+
   // ---------- 项目说明编辑弹窗 ----------
   const projectNoteUi = {projectKey: ''};
 
@@ -13226,7 +13837,7 @@ ${session.projectName}` : ''}`;
     closeProjectMenu();
     projectNoteUi.projectKey = key;
     const nameNode = $('projectNoteName');
-    if (nameNode) nameNode.textContent = project.name || '未识别项目';
+    if (nameNode) nameNode.textContent = projectDisplayName(project);
     const pathNode = $('projectNotePath');
     if (pathNode) pathNode.textContent = project.path || '';
     const input = $('projectNoteInput');
@@ -13277,7 +13888,7 @@ ${session.projectName}` : ''}`;
       });
       label.append(
         checkbox,
-        el('span', 'cx-group-project-name', project.name || '未识别项目'),
+        el('span', 'cx-group-project-name', projectDisplayName(project)),
         el('span', 'cx-group-project-path', project.path || '')
       );
       list.append(label);
@@ -13619,7 +14230,7 @@ ${session.projectName}` : ''}`;
           const tail = $('projectDropTail');
           if (tail) tail.hidden = false;
           ghost = el('div', 'cx-project-drag-ghost');
-          ghost.append(svgIcon('folder'), el('span', '', project.name || '未识别项目'));
+          ghost.append(svgIcon('folder'), el('span', '', projectDisplayName(project)));
           document.body.append(ghost);
         }
         moveEvent.preventDefault();
@@ -13801,7 +14412,11 @@ ${session.projectName}` : ''}`;
     item.dataset.originalTitle = session.title || '';
     if (pinned) item.dataset.pinned = '1';
     const displayTitle = sessionDisplayName(session.id, session.title) || '（无标题）';
-    item.title = `${displayTitle}\n${session.id}\n长按可重命名`;
+    const tagInfo = sessionTagOf(session.id);
+    const tagTitle = tagInfo
+      ? `\n标签：${[tagInfo.label, tagInfo.color ? (SESSION_TAG_COLOR_LABELS[tagInfo.color] || tagInfo.color) : ''].filter(Boolean).join(' · ')}`
+      : '';
+    item.title = `${displayTitle}${tagTitle}\n${session.id}\n长按可重命名`;
     const main = document.createElement('button');
     main.type = 'button';
     main.className = 'cx-session-main';
@@ -13809,6 +14424,8 @@ ${session.projectName}` : ''}`;
     const dot = el('span', 'cx-dot');
     dot.dataset.state = sessionDotState(session);
     top.append(dot, el('span', 'cx-session-title', displayTitle));
+    const tagChip = sessionTagChip(session.id);
+    if (tagChip) top.append(tagChip);
     const meta = el('span', 'cx-session-meta');
     meta.dataset.updated = String(session.updatedAt || 0);
     meta.dataset.label = statusLabel(session.status, session.running);
@@ -14022,6 +14639,36 @@ ${session.projectName}` : ''}`;
     return null;
   }
 
+  function renderSessionRenameTagPicks() {
+    const box = $('sessionRenameTagColors');
+    if (!box || box.childElementCount) return;
+    for (const color of SESSION_TAG_COLORS) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'cx-tag-pick';
+      button.dataset.color = color;
+      button.setAttribute('aria-label', SESSION_TAG_COLOR_LABELS[color] || color);
+      button.title = SESSION_TAG_COLOR_LABELS[color] || color;
+      button.setAttribute('aria-pressed', 'false');
+      button.addEventListener('click', () => {
+        const target = state.sessionRename;
+        if (!target) return;
+        target.tagColor = target.tagColor === color ? '' : color;
+        syncSessionRenameTagColors();
+      });
+      box.append(button);
+    }
+  }
+
+  function syncSessionRenameTagColors() {
+    const box = $('sessionRenameTagColors');
+    if (!box) return;
+    const active = state.sessionRename?.tagColor || '';
+    for (const button of box.querySelectorAll('.cx-tag-pick')) {
+      button.setAttribute('aria-pressed', button.dataset.color === active ? 'true' : 'false');
+    }
+  }
+
   function openSessionRename({id, originalTitle = ''} = {}) {
     const conversationId = String(id || '').trim();
     if (!conversationId) return;
@@ -14030,10 +14677,15 @@ ${session.projectName}` : ''}`;
     closeSwipedSessions();
     const original = String(originalTitle || '');
     const alias = state.projectLayout?.sessionNames?.[conversationId] || '';
-    state.sessionRename = {id: conversationId, originalTitle: original};
+    const tag = sessionTagOf(conversationId);
+    state.sessionRename = {id: conversationId, originalTitle: original, tagColor: tag?.color || '', tagLabel: tag?.label || ''};
     state.sessionRenameSaving = false;
     const input = $('sessionRenameInput');
     if (input) input.value = alias || original || '';
+    const tagInput = $('sessionRenameTagLabel');
+    if (tagInput) tagInput.value = tag?.label || '';
+    renderSessionRenameTagPicks();
+    syncSessionRenameTagColors();
     const saveBtn = $('sessionRenameSave');
     if (saveBtn) {
       saveBtn.disabled = false;
@@ -14077,6 +14729,7 @@ ${session.projectName}` : ''}`;
     if (!layout.sessionNames || typeof layout.sessionNames !== 'object') layout.sessionNames = {};
     if (!layout.sessionOriginalTitles || typeof layout.sessionOriginalTitles !== 'object') layout.sessionOriginalTitles = {};
     const previousAlias = layout.sessionNames[id] || '';
+    const previousTag = sessionTagOf(id);
     const hasOriginalTitle = Object.hasOwn(layout.sessionOriginalTitles, id);
     const originalTitle = hasOriginalTitle ? String(layout.sessionOriginalTitles[id] || '') : '';
 
@@ -14116,6 +14769,14 @@ ${session.projectName}` : ''}`;
 
     if (alias) layout.sessionNames[id] = alias;
     else delete layout.sessionNames[id];
+    // 标签与颜色：与重命名一起保存；两者皆空清除该会话标签
+    const tagLabelInput = $('sessionRenameTagLabel');
+    const tagLabel = String(tagLabelInput?.value || '').replace(/\s+/g, ' ').trim().slice(0, SESSION_TAG_LABEL_MAX);
+    const tagColor = SESSION_TAG_COLORS.includes(target.tagColor) ? target.tagColor : '';
+    if (!layout.sessionTags || typeof layout.sessionTags !== 'object') layout.sessionTags = {};
+    if (tagLabel || tagColor) layout.sessionTags[id] = {label: tagLabel, color: tagColor};
+    else delete layout.sessionTags[id];
+    const tagChanged = (previousTag?.label || '') !== tagLabel || (previousTag?.color || '') !== tagColor;
     if (sync && !syncError) {
       if (sync.capture) {
         // 读取原标题失败时不写快照：留待下次保存重试，避免之后“恢复默认”误清标题。
@@ -14152,7 +14813,8 @@ ${session.projectName}` : ''}`;
       setComposerNote(alias ? '会话已重命名并同步到 Grok Build' : '已恢复默认会话名称并同步到 Grok Build');
       return;
     }
-    setComposerNote(alias ? '会话已重命名' : '已恢复默认会话名称');
+    if (alias !== previousAlias) setComposerNote(alias ? '会话已重命名' : '已恢复默认会话名称');
+    else if (tagChanged) setComposerNote(tagLabel || tagColor ? '已保存会话标签' : '已清除会话标签');
   }
 
   function setupSessionLongPress() {
@@ -14296,7 +14958,8 @@ ${session.projectName}` : ''}`;
     handle.type = 'button';
     handle.className = 'cx-project-handle';
     handle.title = '拖动调整顺序或移动到项目组';
-    handle.setAttribute('aria-label', `拖动 ${project.name || '项目'}`);
+    const projectName = projectDisplayName(project);
+    handle.setAttribute('aria-label', `拖动 ${projectName || '项目'}`);
     handle.append(svgIcon('grip'));
     if (!filtering) bindProjectDragHandle(handle, entry);
     else handle.style.display = 'none';
@@ -14309,8 +14972,8 @@ ${session.projectName}` : ''}`;
       summary.append(dot);
     }
     const titleBox = el('span', 'cx-project-title');
-    const name = el('span', 'cx-project-name', project.name || '未识别项目');
-    name.title = `${project.path || project.name || ''}${project.path || project.name ? '\n' : ''}长按编辑项目说明`;
+    const name = el('span', 'cx-project-name', projectName);
+    name.title = `${projectName}${project.path ? `\n${project.path}` : ''}\n长按编辑项目说明 · 项目菜单可重命名`;
     bindNameLongPress(name, details, () => openProjectNoteModal(project));
     titleBox.append(name);
     const projectNote = projectNoteFor(project.key);
@@ -14325,7 +14988,7 @@ ${session.projectName}` : ''}`;
     pin.className = 'cx-project-pin';
     pin.dataset.active = pinned ? '1' : '0';
     pin.title = pinned ? '取消钉住' : '钉住到顶部';
-    pin.setAttribute('aria-label', `${pinned ? '取消钉住' : '钉住'}项目 ${project.name || ''}`.trim());
+    pin.setAttribute('aria-label', `${pinned ? '取消钉住' : '钉住'}项目 ${projectName || ''}`.trim());
     pin.append(svgIcon('pin'));
     pin.addEventListener('click', (event) => {
       event.preventDefault();
@@ -14340,8 +15003,8 @@ ${session.projectName}` : ''}`;
       const add = document.createElement('button');
       add.type = 'button';
       add.className = 'cx-project-add';
-      add.title = `在 ${project.name || project.path} 新建会话`;
-      add.setAttribute('aria-label', `在 ${project.name || project.path} 新建会话`);
+      add.title = `在 ${projectName || project.path} 新建会话`;
+      add.setAttribute('aria-label', `在 ${projectName || project.path} 新建会话`);
       add.append(svgIcon('plus'));
       add.addEventListener('click', (event) => {
         event.preventDefault();
@@ -14354,7 +15017,7 @@ ${session.projectName}` : ''}`;
     menu.type = 'button';
     menu.className = 'cx-project-menu-btn';
     menu.title = '项目操作';
-    menu.setAttribute('aria-label', `${project.name || '项目'} 操作菜单`);
+    menu.setAttribute('aria-label', `${projectName || '项目'} 操作菜单`);
     menu.append(svgIcon('more'));
     menu.addEventListener('click', (event) => {
       event.preventDefault();
@@ -14459,7 +15122,9 @@ ${session.projectName}` : ''}`;
         orders: state.projectLayout?.orders || {},
         pinnedSessions: state.projectLayout?.pinnedSessions || {},
         sessionNames: state.projectLayout?.sessionNames || {},
+        sessionTags: state.projectLayout?.sessionTags || {},
         projectNotes: state.projectLayout?.projectNotes || {},
+        projectNames: state.projectLayout?.projectNames || {},
         collapsedProjects: [...state.collapsedProjects],
         collapsedGroups: [...state.collapsedGroups]
       },
@@ -14624,6 +15289,7 @@ ${session.projectName}` : ''}`;
       title: trace.conversation?.title || '',
       alias: state.projectLayout?.sessionNames?.[trace.conversation?.id] || '',
       ws: trace.conversation?.workspace || '',
+      wsAlias: projectAliasName(String(trace.conversation?.workspace || '').replace(/\\/g, '/').replace(/\/+$/, '')),
       sub: Boolean(trace.conversation?.subagent),
       mode: navForSig?.mode || '',
       current: navForSig?.currentId || '',
@@ -14654,7 +15320,9 @@ ${session.projectName}` : ''}`;
     const wsRaw = String(trace.conversation.workspace || '').replace(/\\/g, '/').replace(/\/+$/, '');
     const wsSegs = wsRaw.split('/').filter(Boolean);
     const wsTail = wsSegs.slice(-2).join(' › ');
-    crumb.append(el('span', 'cx-crumb-path', wsTail ? `${wsTail} · Grok Build（Cursor）` : 'Grok Build（Cursor）'));
+    const wsAlias = projectAliasName(wsRaw);
+    if (wsAlias) crumb.append(el('span', 'cx-crumb-path', `${wsAlias} · Grok Build（Cursor）`));
+    else crumb.append(el('span', 'cx-crumb-path', wsTail ? `${wsTail} · Grok Build（Cursor）` : 'Grok Build（Cursor）'));
     crumb.append(el('span', 'cx-crumb-current', title));
     // 移动端顶栏固定显示一行当前会话标题（主代理与子代理一致），
     // 滚动长会话时始终知道当前查看的会话是什么。
@@ -14971,7 +15639,7 @@ ${session.projectName}` : ''}`;
     if (callIsPending(call)) return {text: '等待结果…', state: 'waiting'};
     const error = callIsError(call);
     const bits = [error ? '失败' : '完成'];
-    if (call.durationMs !== null && call.durationMs !== undefined) bits.push(durationText(call.durationMs));
+    if (Number(call.durationMs) > 0) bits.push(durationText(call.durationMs));
     return {text: bits.join(' · '), state: error ? 'error' : ''};
   }
 
@@ -16095,10 +16763,30 @@ ${session.projectName}` : ''}`;
     viewer.scale = 1;
     viewer.tx = 0;
     viewer.ty = 0;
+    viewer.rotation = 0;
+    viewer.flipX = false;
     viewer.pinch = null;
     viewer.drag = null;
     viewer.swipe = null;
     viewer.tap = null;
+  }
+
+  function viewerIsRotated(viewer) {
+    return (((Number(viewer?.rotation) || 0) % 180) + 180) % 180 !== 0;
+  }
+
+  // 旋转 90°/270° 时视觉宽高对调：把图片布局盒约束到对调后的舞台尺寸，避免宽图被裁切
+  function applyViewerRotationFit(viewer, img) {
+    if (!viewer || !img) return;
+    const stage = $('imageViewerStage');
+    if (!stage) return;
+    if (viewerIsRotated(viewer) && stage.offsetWidth > 0 && stage.offsetHeight > 0) {
+      img.style.maxWidth = `${stage.offsetHeight}px`;
+      img.style.maxHeight = `${stage.offsetWidth}px`;
+    } else {
+      img.style.removeProperty('max-width');
+      img.style.removeProperty('max-height');
+    }
   }
 
   function clampViewerPan() {
@@ -16116,8 +16804,12 @@ ${session.projectName}` : ''}`;
       viewer.ty = 0;
       return;
     }
-    const w = img.offsetWidth || 0;
-    const h = img.offsetHeight || 0;
+    const rawW = img.offsetWidth || 0;
+    const rawH = img.offsetHeight || 0;
+    // 90°/270° 旋转后视觉宽高对调，平移边界按视觉宽高计算
+    const rotated = viewerIsRotated(viewer);
+    const w = rotated ? rawH : rawW;
+    const h = rotated ? rawW : rawH;
     const maxX = Math.max(0, (w * (viewer.scale - 1)) / 2) + 24;
     const maxY = Math.max(0, (h * (viewer.scale - 1)) / 2) + 24;
     viewer.tx = Math.max(-maxX, Math.min(maxX, viewer.tx));
@@ -16128,8 +16820,29 @@ ${session.projectName}` : ''}`;
     const viewer = state.imageViewer;
     const img = $('imageViewerCanvas')?.querySelector('.cx-image-viewer-img');
     if (!viewer || !img) return;
+    applyViewerRotationFit(viewer, img);
     img.classList.toggle('is-dragging', Boolean(viewer.drag));
-    img.style.transform = `translate3d(${Math.round(viewer.tx)}px, ${Math.round(viewer.ty)}px, 0) scale(${viewer.scale})`;
+    const rotation = (((Number(viewer.rotation) || 0) % 360) + 360) % 360;
+    const scaleX = viewer.flipX ? -viewer.scale : viewer.scale;
+    // translate 写在最前：平移向量在屏幕坐标系（不随 rotate 旋转），拖动方向天然正确；
+    // scale 放在 rotate 之前，使「水平翻转」始终相对屏幕水平方向（旋转 90° 后不会变成垂直翻转）。
+    img.style.transform = `translate3d(${Math.round(viewer.tx)}px, ${Math.round(viewer.ty)}px, 0) scale(${scaleX}, ${viewer.scale}) rotate(${rotation}deg)`;
+  }
+
+  function rotateViewer(delta = 90) {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    viewer.rotation = ((((Number(viewer.rotation) || 0) + delta) % 360) + 360) % 360;
+    applyViewerTransform();
+    clampViewerPan();
+    applyViewerTransform();
+  }
+
+  function flipViewer() {
+    const viewer = state.imageViewer;
+    if (!viewer) return;
+    viewer.flipX = !viewer.flipX;
+    applyViewerTransform();
   }
 
   function setViewerZoom(scale) {
@@ -16341,6 +17054,8 @@ ${session.projectName}` : ''}`;
       scale: 1,
       tx: 0,
       ty: 0,
+      rotation: 0,
+      flipX: false,
       pinch: null,
       drag: null,
       swipe: null,
@@ -16370,6 +17085,8 @@ ${session.projectName}` : ''}`;
     if (!overlay) return;
     $('imageViewerClose')?.addEventListener('click', closeImageViewer);
     $('imageViewerDownload')?.addEventListener('click', () => { downloadViewerImage(); });
+    $('imageViewerRotate')?.addEventListener('click', () => { rotateViewer(90); });
+    $('imageViewerFlip')?.addEventListener('click', () => { flipViewer(); });
     $('imageViewerPrev')?.addEventListener('click', () => goToViewerIndex((state.imageViewer?.index ?? 0) - 1));
     $('imageViewerNext')?.addEventListener('click', () => goToViewerIndex((state.imageViewer?.index ?? 0) + 1));
     const stage = $('imageViewerStage');
@@ -16514,6 +17231,7 @@ ${session.projectName}` : ''}`;
   let messageEditStep = null;
   let messageEditConversationId = '';
   let messageEditBusy = false;
+  let messageEditMode = 'edit';
   let messagePress = {timer: 0, node: null, x: 0, y: 0, pointerId: null, key: ''};
   let messageClickSuppressUntil = 0;
 
@@ -16625,6 +17343,19 @@ ${session.projectName}` : ''}`;
           openMessageEdit(step, conversationId);
         }
       });
+    } else {
+      const previousUser = previousUserStepFor(step);
+      actions.push({
+        icon: 'refresh',
+        label: '重新生成回复',
+        note: running || busy ? '聊天空闲时可用' : (!previousUser ? '找不到对应的用户消息' : (!previousUser.turnId ? '此回合没有可用的检查点' : '用相同的用户消息重新执行这一回合')),
+        disabled: running || busy || !previousUser || !previousUser.turnId,
+        run: () => {
+          const conversationId = messageSheetConversationId;
+          closeMessageSheet();
+          openMessageRegenerate(step, conversationId);
+        }
+      });
     }
     actions.push({
       icon: 'branch',
@@ -16719,6 +17450,7 @@ ${session.projectName}` : ''}`;
     if (!modal || modal.hidden) {
       messageEditStep = null;
       messageEditConversationId = '';
+      messageEditMode = 'edit';
       trackOverlayClosed('messageEditModal');
       return;
     }
@@ -16726,7 +17458,28 @@ ${session.projectName}` : ''}`;
     modal.hidden = true;
     messageEditStep = null;
     messageEditConversationId = '';
+    messageEditMode = 'edit';
     trackOverlayClosed('messageEditModal');
+  }
+
+  // 找到某条回复之前最近的一条用户消息（重新生成 = 用同一 user 消息重跑这一回合）
+  function previousUserStepFor(step) {
+    const steps = Array.isArray(state.data?.trace?.steps) ? state.data.trace.steps : [];
+    const index = steps.findIndex((item) => item.kind === step.kind && item.id === step.id);
+    if (index >= 0) {
+      for (let i = index - 1; i >= 0; i -= 1) {
+        if (steps[i].kind === 'user') return steps[i];
+      }
+      return null;
+    }
+    const at = Number(step?.at) || 0;
+    let found = null;
+    for (const item of steps) {
+      if (item.kind !== 'user') continue;
+      if (at && Number(item.at) > at) break;
+      found = item;
+    }
+    return found;
   }
 
   function openMessageEdit(step, conversationId = '') {
@@ -16737,13 +17490,18 @@ ${session.projectName}` : ''}`;
     }
     const modal = $('messageEditModal');
     if (!modal) return;
+    messageEditMode = 'edit';
     messageEditStep = step;
     messageEditConversationId = String(conversationId || currentTraceConversationId()).trim();
     messageEditBusy = false;
+    const title = $('messageEditTitle');
+    if (title) title.textContent = '编辑消息';
     const input = $('messageEditInput');
     if (input) {
       input.value = messageStepText(step);
       input.disabled = false;
+      input.readOnly = false;
+      input.removeAttribute('title');
     }
     const restore = $('messageEditRestoreFiles');
     if (restore) {
@@ -16773,25 +17531,71 @@ ${session.projectName}` : ''}`;
     }, 30);
   }
 
+  // 重新生成回复：沿用同一 user 消息（只读展示），截断该回合之后的历史并重新执行
+  function openMessageRegenerate(roundStep, conversationId = '') {
+    const userStep = previousUserStepFor(roundStep);
+    if (!userStep) {
+      showCenterTip('找不到这条回复对应的用户消息，无法重新生成', 'error');
+      return;
+    }
+    if (!userStep.turnId) {
+      showCenterTip('该回合没有可用的检查点，无法重新生成', 'error');
+      return;
+    }
+    const modal = $('messageEditModal');
+    if (!modal) return;
+    messageEditMode = 'regenerate';
+    messageEditStep = userStep;
+    messageEditConversationId = String(conversationId || currentTraceConversationId()).trim();
+    messageEditBusy = false;
+    const title = $('messageEditTitle');
+    if (title) title.textContent = '重新生成回复';
+    const input = $('messageEditInput');
+    if (input) {
+      input.value = messageStepText(userStep);
+      input.disabled = false;
+      input.readOnly = true;
+      input.title = '重新生成会沿用相同的用户消息';
+    }
+    const restore = $('messageEditRestoreFiles');
+    if (restore) {
+      restore.checked = false;
+      restore.disabled = false;
+    }
+    setMessageEditNote('将截断这条回复及之后的历史，并用相同的用户消息重新执行。');
+    const submit = $('messageEditSubmit');
+    if (submit) {
+      submit.disabled = false;
+      submit.textContent = '重新生成';
+    }
+    const close = $('messageEditClose');
+    if (close && !close.firstChild) close.append(svgIcon('close'));
+    modal.hidden = false;
+    void modal.offsetWidth;
+    syncMessageEditHeight();
+    trackOverlayOpen('messageEditModal', closeMessageEdit);
+  }
+
   async function submitMessageEdit() {
     if (messageEditBusy) return;
     const step = messageEditStep;
     const conversationId = messageEditConversationId;
     if (!step || !conversationId) return;
+    const regenerating = messageEditMode === 'regenerate';
     const text = String($('messageEditInput')?.value || '').trim();
     if (!text) {
-      setMessageEditNote('请输入消息内容', true);
+      setMessageEditNote(regenerating ? '缺少原始用户消息，无法重新生成' : '请输入消息内容', true);
       return;
     }
     messageEditBusy = true;
     const submit = $('messageEditSubmit');
     if (submit) {
       submit.disabled = true;
-      submit.textContent = '重新发送中…';
+      submit.textContent = regenerating ? '重新生成中…' : '重新发送中…';
     }
     const input = $('messageEditInput');
     if (input) input.disabled = true;
-    setMessageEditNote('正在重新发送…');
+    setMessageEditNote(regenerating ? '正在重新生成…' : '正在重新发送…');
     try {
       await apiJson('api/execution/message/edit', {
         method: 'POST',
@@ -16806,13 +17610,13 @@ ${session.projectName}` : ''}`;
       messageEditBusy = false;
       if (input) input.disabled = false;
       closeMessageEdit({immediate: true});
-      showCenterTip('已重新发送', 'info');
+      showCenterTip(regenerating ? '已重新生成' : '已重新发送', 'info');
       refreshNow({overview: true, live: true, trace: true});
     } catch (error) {
       messageEditBusy = false;
       if (submit) {
         submit.disabled = false;
-        submit.textContent = '重新发送';
+        submit.textContent = regenerating ? '重新生成' : '重新发送';
       }
       if (input) input.disabled = false;
       setMessageEditNote(String(error?.message || error), true);
@@ -16964,7 +17768,8 @@ ${session.projectName}` : ''}`;
     }
     if (text) {
       const wrap = el('div', 'cx-user-text');
-      appendPlainWithFileRefs(wrap, text);
+      // 用户自己输入的内容不做提醒词高亮，只高亮助手正文 / 思考
+      appendPlainWithFileRefs(wrap, text, {keywords: false});
       const long = text.length > USER_CLAMP || step.text.truncated;
       if (!long) {
         card.append(wrap);
@@ -17005,7 +17810,7 @@ ${session.projectName}` : ''}`;
     summary.append(el('span', 'cx-thought-label', '思考'));
     const bits = [];
     const ttft = round.llm?.ttftMs;
-    if (ttft !== null && ttft !== undefined) bits.push(durationText(ttft));
+    if (Number(ttft) > 0) bits.push(durationText(ttft));
     bits.push(`${countText(round.thinking?.length || thinking.length || 0)} 字`);
     summary.append(el('span', 'cx-thought-meta', bits.join(' · ')));
     details.append(summary);
@@ -17045,9 +17850,14 @@ ${session.projectName}` : ''}`;
     if (llm?.model) head.append(el('span', 'cx-model-chip', llm.model));
     const meta = [];
     if (llm) {
-      if (llm.durationMs !== null && llm.durationMs !== undefined) meta.push(`耗时 ${durationText(llm.durationMs)}`);
       if (llm.inputTokens || llm.outputTokens) meta.push(`↑ ${tokenText(llm.inputTokens)} ↓ ${tokenText(llm.outputTokens)}`);
     }
+    // 轮次耗时：优先 llm_calls 的真实计时；缺失时（agent-host 回退 / 异常轮次）用轮次起止时间差估算，
+    // 仍没有（updatedAt 与 at 相同或相等）则不显示，避免出现无意义的 0ms。
+    const roundDuration = Number(llm?.durationMs) > 0
+      ? Number(llm.durationMs)
+      : (Number(round.updatedAt) > Number(round.at) ? Number(round.updatedAt) - Number(round.at) : 0);
+    if (roundDuration > 0) meta.unshift(`耗时 ${durationText(roundDuration)}`);
     if (meta.length) head.append(el('span', '', meta.join(' · ')));
     const failed = llm?.status === 'error' || llm?.status === 'cancelled';
     if (round.status === 'pending' || failed) {
@@ -17909,14 +18719,14 @@ ${session.projectName}` : ''}`;
 
   function updateWorkspaceEntry() {
     const button = $('workspaceOpen');
-    if (!button) return;
     const id = wsConversationId();
     const home = state.pane === 'home';
     const visible = home || (state.pane === 'detail' && Boolean(id));
-    button.hidden = !visible;
-    const label = '工作区';
-    button.title = label;
-    button.setAttribute('aria-label', label);
+    if (button) {
+      button.hidden = !visible;
+      button.title = '工作区';
+      button.setAttribute('aria-label', '工作区');
+    }
     const ws = state.workspace;
     if (ws?.open && (!id || (ws.conversationId && ws.conversationId !== id))) closeWorkspacePanel();
   }
@@ -20455,7 +21265,7 @@ ${session.projectName}` : ''}`;
       const added = Number(change?.added) || Math.max(0, Number(args.contentsLines) || 0);
       stats.push({cls: 'add', text: `+${countText(added)}`});
     }
-    const meta = pending ? '写入中…' : (error ? '写入失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : ''));
+    const meta = pending ? '写入中…' : (error ? '写入失败' : (Number(call.durationMs) > 0 ? durationText(call.durationMs) : ''));
     const actions = [];
     if (!pending && !error) {
       if (markdown) {
@@ -20483,7 +21293,7 @@ ${session.projectName}` : ''}`;
           const beforeText = known ? (changeView.before || '') : '';
           openFileViewer({
             path,
-            meta: `${countText(totalLines)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+            meta: `${countText(totalLines)} 行${Number(call.durationMs) > 0 ? ` · ${durationText(call.durationMs)}` : ''}`,
             markdown,
             sourceText: afterText,
             sourceNote: after.truncated ? `文件内容较长：显示前 ${countText(afterText.length)} / 共 ${countText(after.length)} 字符（共 ${countText(totalLines)} 行）` : '',
@@ -20564,7 +21374,7 @@ ${session.projectName}` : ''}`;
     if (added) stats.push({cls: 'add', text: `+${countText(added)}`});
     if (removed) stats.push({cls: 'del', text: `-${countText(removed)}`});
     stats.push({cls: 'muted', text: args.replaceAll ? '全部替换' : '替换'});
-    const meta = pending ? '替换中…' : (error ? '替换失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : ''));
+    const meta = pending ? '替换中…' : (error ? '替换失败' : (Number(call.durationMs) > 0 ? durationText(call.durationMs) : ''));
     const actions = [];
     if (!pending && !error) {
       if (markdown) {
@@ -20589,7 +21399,7 @@ ${session.projectName}` : ''}`;
           const afterText = known ? (changeView.after || '') : (fullFields.newString?.text || '');
           openFileViewer({
             path,
-            meta: `${fullFields.replaceAll ? '全部替换' : '替换'}${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+            meta: `${fullFields.replaceAll ? '全部替换' : '替换'}${Number(call.durationMs) > 0 ? ` · ${durationText(call.durationMs)}` : ''}`,
             markdown,
             sourceText: afterText,
             sourceNote: known ? '' : '未读取到完整文件，源码视图仅显示替换后的新片段',
@@ -20675,7 +21485,7 @@ ${session.projectName}` : ''}`;
     details.append(fileSummary({
       path,
       stats: [],
-      meta: pending ? (waitingApproval ? '等待授权…' : '删除中…') : (error ? '删除失败' : (call.durationMs !== null && call.durationMs !== undefined ? durationText(call.durationMs) : '')),
+      meta: pending ? (waitingApproval ? '等待授权…' : '删除中…') : (error ? '删除失败' : (Number(call.durationMs) > 0 ? durationText(call.durationMs) : '')),
       metaState: pending ? 'waiting' : (error ? 'error' : ''),
       op: 'delete'
     }));
@@ -20722,7 +21532,7 @@ ${session.projectName}` : ''}`;
       } else {
         hints.push(`${countText(lineCount)} 行`);
       }
-      if (call.durationMs !== null && call.durationMs !== undefined) hints.push(durationText(call.durationMs));
+      if (Number(call.durationMs) > 0) hints.push(durationText(call.durationMs));
     }
     const actions = [];
     if (!pending && !error) {
@@ -20745,7 +21555,7 @@ ${session.projectName}` : ''}`;
           const lines = splitLines(resultText);
           openFileViewer({
             path,
-            meta: `${countText(lines.length)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`,
+            meta: `${countText(lines.length)} 行${Number(call.durationMs) > 0 ? ` · ${durationText(call.durationMs)}` : ''}`,
             markdown,
             sourceText: resultText,
             sourceNote: view.result?.truncated ? `内容较长：显示前 ${countText(resultText.length)} / 共 ${countText(view.result.length)} 字符` : '',
@@ -20924,7 +21734,7 @@ ${session.projectName}` : ''}`;
     const status = toolStatusMeta(call);
     const meta = pending ? status.text
       : error ? status.text
-        : `${countText(lineCount)} 行${call.durationMs !== null && call.durationMs !== undefined ? ` · ${durationText(call.durationMs)}` : ''}`;
+        : `${countText(lineCount)} 行${Number(call.durationMs) > 0 ? ` · ${durationText(call.durationMs)}` : ''}`;
     const details = makeFold('cx-card cx-search', key, {open: foldOpen(key, openKeys, firstTime && error), locked: toolCardLocked(pending, error)});
     if (pending) details.dataset.state = 'pending';
     else if (error) details.dataset.state = 'error';
@@ -22576,10 +23386,14 @@ ${session.projectName}` : ''}`;
   // ---------- wiring ----------
   function wire() {
     setupSelectPickers();
-    const workspaceOpenBtn = $('workspaceOpen');
-    if (workspaceOpenBtn) {
-      if (!workspaceOpenBtn.firstChild) workspaceOpenBtn.append(svgIcon('branch'));
-      workspaceOpenBtn.addEventListener('click', wsOpenPanel);
+    const topMoreOpen = $('topMoreOpen');
+    if (topMoreOpen) {
+      if (!topMoreOpen.firstChild) topMoreOpen.append(svgIcon('more'));
+      topMoreOpen.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openTopMenu(topMoreOpen);
+      });
     }
     const wsBackBtn = $('wsBack');
     if (wsBackBtn) {
@@ -22834,7 +23648,6 @@ ${session.projectName}` : ''}`;
     $('composerQuoteClear')?.addEventListener('click', () => clearComposerQuote());
     $('composerFullscreenQuoteClear')?.addEventListener('click', () => clearComposerQuote());
     setupDisplayTips();
-    $('sessionSummaryOpen')?.addEventListener('click', openSessionSummary);
     $('sessionSummaryBackdrop')?.addEventListener('click', closeSessionSummary);
     $('sessionSummaryClose')?.addEventListener('click', closeSessionSummary);
     $('sessionSummaryCopy')?.addEventListener('click', () => { void copySessionSummary(); });
@@ -22844,7 +23657,13 @@ ${session.projectName}` : ''}`;
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') closeSessionSummary();
     });
-    $('sessionHistoryOpen')?.addEventListener('click', openSessionHistory);
+    $('sessionOutlineBackdrop')?.addEventListener('click', closeSessionOutline);
+    $('sessionOutlineClose')?.addEventListener('click', closeSessionOutline);
+    $('sessionOutlineDone')?.addEventListener('click', closeSessionOutline);
+    $('sessionOutlineModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeSessionOutline();
+    });
     $('sessionHistoryBack')?.addEventListener('click', handleSessionHistoryBack);
     $('sessionHistoryRefresh')?.addEventListener('click', refreshSessionHistory);
     const sessionHistorySearch = $('sessionHistorySearch');
@@ -22890,7 +23709,6 @@ ${session.projectName}` : ''}`;
       scheduleJump();
     });
     $('composerVoiceInput')?.addEventListener('click', () => { void toggleVoiceInput(); });
-    $('composerVoiceChat')?.addEventListener('click', () => { void toggleVoiceChat(); });
     $('voiceCallStop')?.addEventListener('click', () => stopVoiceCall());
     $('voiceCallMute')?.addEventListener('click', toggleVoiceCallMute);
     $('voiceCallMode')?.addEventListener('click', () => {
@@ -22939,6 +23757,18 @@ ${session.projectName}` : ''}`;
       zoomRange.addEventListener('input', () => applyDisplayValue('zoom', zoomRange.value));
       zoomRange.addEventListener('change', () => queueSettingSync('zoom', state.zoom));
     }
+    const codeFontRange = $('displayCodeFontSize');
+    if (codeFontRange) {
+      codeFontRange.addEventListener('input', () => applyDisplayValue('codeFontSize', codeFontRange.value));
+      codeFontRange.addEventListener('change', () => queueSettingSync('codeFontSize', state.codeFontSize));
+    }
+    $('displayKeywordEnabled')?.addEventListener('change', (event) => {
+      setKeywordHighlight({...state.keywordHighlight, enabled: event.target?.checked === true}, {sync: true});
+    });
+    $('displayKeywords')?.addEventListener('change', (event) => {
+      setKeywordHighlight({...state.keywordHighlight, keywords: String(event.target?.value || '')}, {sync: true});
+      if (event.target) event.target.value = (state.keywordHighlight?.keywords || []).join(', ');
+    });
     for (const button of document.querySelectorAll('#displayDensity .cx-seg-btn')) {
       button.addEventListener('click', () => setConversationDensity(button.dataset.density, {sync: true}));
     }
@@ -23051,6 +23881,19 @@ ${session.projectName}` : ''}`;
     $('projectGroupModal').addEventListener('keydown', (event) => {
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') closeProjectGroupModal();
+    });
+    $('projectRenameClose')?.addEventListener('click', closeProjectRenameModal);
+    $('projectRenameCancel')?.addEventListener('click', closeProjectRenameModal);
+    $('projectRenameBackdrop')?.addEventListener('click', closeProjectRenameModal);
+    $('projectRenameSave')?.addEventListener('click', saveProjectRename);
+    $('projectRenameInput')?.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); saveProjectRename(); }
+      else if (event.key === 'Escape') { event.preventDefault(); closeProjectRenameModal(); }
+    });
+    $('projectRenameModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') closeProjectRenameModal();
     });
     $('projectNoteClose')?.addEventListener('click', closeProjectNoteModal);
     $('projectNoteCancel')?.addEventListener('click', closeProjectNoteModal);

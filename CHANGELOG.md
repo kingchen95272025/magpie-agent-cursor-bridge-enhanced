@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.89（引擎 0.2.75 不变：远程控制批次 A 展示与交互 + 项目重命名 / 顶栏三点功能菜单 / 语音对话系统代理修复）
+
+- **代码字号独立缩放**（`control/execution-ui-settings.js`、`control/execution-ui.js`、`control/execution.html`、`control/execution.css`）：ui settings 新增 `codeFontSize`（80–160%、5% 步进、跨端同步 + 首屏 localStorage）；`--cx-code-scale` 只作用于代码块（回复代码块 `.cx-md-pre`、文件预览 `.cx-code-body`、`.cx-pre`、`.cx-diff`、终端输出、`.cx-shell-cmd`、`.cx-task-result`、JSON 表格及移动端字号覆盖），与整体字体 / 缩放叠加；设置弹窗新增「代码字号」滑块与说明，「恢复默认」一并重置。
+- **Markdown 代码块语言识别与高亮**（`control/execution-ui.js`、`control/execution.css`）：围栏语言别名归一化后复用已有 `tokenizeCode` tokenizer 高亮（不改变复制文本）；无语言标注时按内容启发式推断（JSON / HTML / PHP / diff / SQL / Shell / 终端 / Python / JS / TS / CSS）；超过 20KB 跳过高亮；代码块右上角显示语言角标（`data-lang` 伪元素），普通文本保持纯文本降级。
+- **提醒词自动高亮**（`control/execution-ui-settings.js`、`control/execution-ui.js`、`control/execution.html`、`control/execution.css`）：ui settings 新增 `keywordHighlight`（`{enabled, keywords}`，默认开启 + 默认词表 error/failed/exception/warning/失败/报错/异常/警告，≤20 词 / 每词 ≤24 字，ASCII 大小写不敏感去重，空词表回退默认）；助手正文与思考中的命中词包 `<mark class="cx-kw">`（error 类红色、warning 类琥珀），行内代码 / 代码块与用户消息不提示；显示设置新增开关与词表编辑，修改后即时重建时间线并跨端同步；`apiJson` 错误兜底显示 `code`。
+- **会话标签 / 颜色**（`control/execution-ui-settings.js`、`control/execution-ui.js`、`control/execution.html`、`control/execution.css`）：`layout.sessionTags`（`{label ≤12 字, color}`，8 色预设色板，跨端同步）；长按会话的重命名弹层新增色板与标签输入（再次点击取消颜色、留空清除），侧栏会话行 / 活跃会话 / 首页快捷卡片显示色点胶囊并纳入渲染签名。
+- **对话大纲**（`control/execution.html`、`control/execution-ui.js`、`control/execution.css`）：顶栏功能菜单「对话大纲」弹层列出每轮用户消息摘要 + 时间，点击跳转并高亮；分页窗口之外自动循环「加载更早」；移动端关闭浮层后等待历史回退的滚动恢复稳定再滚动，并解除粘底跟随防止轮询拉回底部。
+- **回复重新生成**（`control/execution-ui.js`）：助手回合操作面板新增「重新生成回复」，复用同一用户消息（只读确认弹层）与现有 `POST /api/execution/message/edit` 链路重跑该回合（可选还原工作区文件）。
+- **图片预览旋转 / 水平翻转**（`control/execution.html`、`control/execution-ui.js`、`control/execution.css`）：全屏图片查看器新增「旋转 90°」「水平翻转」按钮；90°/270° 时按对调后的舞台尺寸约束布局盒避免裁切、平移边界按视觉宽高计算；`scale` 置于 `rotate` 之前使翻转始终相对屏幕水平方向；切换图片或重开重置。
+- **步骤耗时小补**（`control/execution-ui.js`）：调用耗时只在 >0 时显示（不再出现 0ms）；轮次耗时优先 `llm_calls`，缺失时用 `updatedAt - at` 兜底，两者皆无则不显示。
+- **项目自定义名称 / 重命名**（`control/execution-ui-settings.js`、`control/execution-ui.js`、`control/execution.html`）：`layout.projectNames`（按项目 key 存，≤300 项、≤60 字，跨端同步）；项目菜单新增「重命名项目…」弹层（留空保存恢复默认名称）；侧栏项目行、首页 / 活跃会话卡片、历史会话页、顶栏面包屑、项目说明弹窗与注入文本统一使用自定义名称（不改实际路径）。
+- **顶栏右上角收敛为三点功能菜单**（`control/execution.html`、`control/execution-ui.js`、`control/execution.css`）：移除顶栏分散的功能图标按钮，改为单个「⋯」按钮（`#topMoreOpen`），点击弹出「图标 + 功能名称」列表——设置 / 工作区 / 对话大纲 / 会话总结 / 语音对话（开启且可用时显示，通话中变为结束语音对话）/ 历史会话，按当前页面与状态动态显示；复用侧栏弹出菜单样式并支持图标与提示。
+- **语音对话 502 修复**（`lib/system-proxy.js` 新建、`control/execution-voice.js`、`control/execution-server.js`）：执行服务进程未继承系统代理导致 DoH（cloudflare-dns.com）超时与直连 api.x.ai 被阻断。新增系统代理探测（环境变量 `HTTPS_PROXY`/`ALL_PROXY`/`HTTP_PROXY` → macOS `scutil --proxy` / Windows 注册表 Internet Settings），有代理时 xAI Realtime WebSocket 经 Bun WebSocket `proxy` 选项连接（域名由代理解析，保留 SNI 与 `xai-client-secret.*` 子协议）；无代理时 DoH 双端点（Cloudflare → Google）失败后回退域名直连；失败返回带代理提示的中文错误并写入执行服务日志 `voice call start failed`。
+- **测试与验证**：`npm test` 903 项 / 873 通过 / 30 跳过 / 0 失败；新增代码字号 / 提醒词 / 会话标签 / 项目名称规范化、系统代理解析与语音代理路径单测；Web 真机（隔离服务 13591：代码字号、提醒词开关与词表、代码块语言识别与角标、标签、大纲跳转、重新生成、图片旋转/翻转、项目重命名、三点菜单）与 Android 模拟器 App（三点菜单、项目重命名、大纲跳转、图片旋转/翻转、重新生成、代码字号设置）双端验收；真实配置下语音对话经系统代理成功连接 xAI（2.6 秒建连）。`demo/` 同步，官网与文档版本号更新至 0.3.89。
+
 ## 0.3.88（引擎 0.2.75 不变：项目说明与约束注入、项目组拖动排序、新建会话选择服务端目录、侧栏层次优化 + 配套 Android App 0.2.6）
 
 - **项目与项目组说明 / 约束**（`control/execution-ui-settings.js`、`control/execution-ui.js`、`control/execution.html`、`control/execution.css`）：ui settings `layout` 扩展 `projectNotes`（按项目 key 即工作区绝对路径存，≤200 项、每项 500 字）与 `groups[].note` / `groups[].constraints`（各 ≤1000 字，空字段省略保持旧数据形状）；服务端 normalize 与前端 `normalizeProjectLayout` 同步支持，跨端同步沿用 `layout` 设置。侧栏项目行名称下显示一行项目说明、项目组行显示「说明 · 约束」摘要；**长按项目名称**或项目菜单「编辑项目说明…」、「编辑项目组（名称/说明/约束）…」/ 长按组名打开编辑弹窗（创建项目组时也可填写说明与约束）。

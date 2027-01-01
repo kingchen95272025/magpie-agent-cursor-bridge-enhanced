@@ -5,6 +5,7 @@ import http2 from 'node:http2';
 import {randomUUID} from 'node:crypto';
 import platform, {cursorUserDirFor} from '../lib/platform.js';
 import {powershellExecutable} from '../lib/install.js';
+import {detectSystemProxy, normalizeProxyUrl} from '../lib/system-proxy.js';
 import {sqlite, quoteText} from './database.js';
 import {
   ACCESS_TOKEN_KEY,
@@ -46,6 +47,9 @@ export const VOICE_MAX_AUDIO_CHUNK_BYTES = 256 * 1024;
 export const VOICE_REALTIME_HOST = 'api.x.ai';
 export const VOICE_REALTIME_ALLOWED_PREFIX = 'wss://api.x.ai/';
 export const VOICE_DOH_URL = 'https://cloudflare-dns.com/dns-query?name=api.x.ai&type=A';
+// Secondary DoH endpoint when the primary one is unreachable (direct networks).
+export const VOICE_DOH_FALLBACK_URL = 'https://dns.google/resolve?name=api.x.ai&type=A';
+const VOICE_DOH_URLS = [VOICE_DOH_URL, VOICE_DOH_FALLBACK_URL];
 export const VOICE_TRANSCRIBE_MODEL = 'grok-transcribe';
 export const VOICE_MAX_ACTIVE_CALLS = 2;
 // 有序音频上传：允许浏览器并发发送多个分块（按 RTT 隐藏延迟），服务端按 seq
@@ -486,6 +490,7 @@ export function createExecutionVoice({
   platformName = process.platform,
   voiceSocketFactory = null,
   dohResolver = null,
+  proxyResolver = null,
   sendTask = null,
   voiceTools = null,
   watchWork = null,
@@ -778,7 +783,19 @@ export function createExecutionVoice({
 
   // ---------- Voice Chat relay ----------
 
-  async function resolveRealtimeIps() {
+  // Resolve the outbound HTTP proxy for voice traffic: explicit env vars first,
+  // then the OS system proxy (Clash / Surge / system settings). Returns '' when
+  // none is configured; callers fall back to direct DoH + IP connections.
+  async function resolveVoiceProxy() {
+    try {
+      if (typeof proxyResolver === 'function') return normalizeProxyUrl(await proxyResolver());
+      return await detectSystemProxy({platformName, runCommandImpl});
+    } catch {
+      return '';
+    }
+  }
+
+  async function resolveRealtimeIps({proxy = ''} = {}) {
     if (typeof dohResolver === 'function') return dohResolver();
     const stamp = now();
     if (dohCache && stamp - dohCache.at < DOH_TTL_MS) return dohCache.ips;
@@ -791,33 +808,40 @@ export function createExecutionVoice({
       return override;
     }
     let ips = [];
-    try {
-      const controller = typeof AbortController === 'function' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+    for (const dohUrl of VOICE_DOH_URLS) {
       try {
-        const response = await fetchImpl(VOICE_DOH_URL, {
-          headers: {accept: 'application/dns-json'},
-          ...(controller ? {signal: controller.signal} : {}),
-        });
-        if (response?.ok) ips = parseDohAnswer(await response.json());
-      } finally {
-        if (timer) clearTimeout(timer);
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+        try {
+          const response = await fetchImpl(dohUrl, {
+            headers: {accept: 'application/dns-json'},
+            ...(proxy ? {proxy} : {}),
+            ...(controller ? {signal: controller.signal} : {}),
+          });
+          if (response?.ok) ips = parseDohAnswer(await response.json());
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch {
+        ips = [];
       }
-    } catch {
-      ips = [];
+      if (ips.length) break;
     }
     if (!ips.length) throw voiceError(502, 'dns', '无法解析 api.x.ai（DoH 解析失败），语音对话暂不可用');
     dohCache = {at: stamp, ips};
     return ips;
   }
 
-  function openRealtimeSocket(url, clientSecret) {
+  function openRealtimeSocket(url, clientSecret, {proxy = ''} = {}) {
     const protocol = `xai-client-secret.${clientSecret}`;
     const options = {
       protocols: [protocol],
       headers: {Host: VOICE_REALTIME_HOST},
       tls: {serverName: VOICE_REALTIME_HOST},
     };
+    // Bun's WebSocket 支持 proxy 选项：显式走系统代理（Node 原生 WebSocket 会忽略未知字段，
+    // 通过环境代理的控制由调用方在直连失败后兜底）。
+    if (proxy) options.proxy = proxy;
     if (typeof voiceSocketFactory === 'function') return voiceSocketFactory(url, options);
     const Ctor = globalThis.WebSocket;
     if (typeof Ctor !== 'function') throw voiceError(500, 'websocket_unavailable', '当前运行时缺少 WebSocket');
@@ -1156,15 +1180,34 @@ export function createExecutionVoice({
     if (!clientSecret || !websocketUrl.startsWith(VOICE_REALTIME_ALLOWED_PREFIX)) {
       throw voiceError(502, 'mint_invalid', '语音密钥响应格式异常');
     }
-    const ips = await resolveRealtimeIps();
+    const endpoint = new URL(websocketUrl);
+    endpoint.searchParams.set('model', model);
+    const endpointUrl = endpoint.toString();
+    const proxy = await resolveVoiceProxy();
     let ws = null;
     let lastError = null;
-    for (const ip of ips) {
+    const attempts = [];
+    if (proxy) {
+      // 有代理（环境变量或系统代理）：域名由代理远端解析，TLS SNI 与 Sec-WebSocket-Protocol
+      // 保持 api.x.ai / xai-client-secret.*；不再依赖容易被污染的本地 DNS 与 DoH。
+      attempts.push({url: endpointUrl, proxy});
+    } else {
       try {
-        const url = new URL(websocketUrl);
-        url.searchParams.set('model', model);
-        url.hostname = ip;
-        ws = openRealtimeSocket(url.toString(), clientSecret);
+        const ips = await resolveRealtimeIps();
+        for (const ip of ips) {
+          const url = new URL(endpointUrl);
+          url.hostname = ip;
+          attempts.push({url: url.toString(), proxy: ''});
+        }
+      } catch (error) {
+        lastError = error;
+      }
+      // 直连域名兜底：系统 DNS 正常（海外网络 / TUN fake-IP）时可直接连通。
+      attempts.push({url: endpointUrl, proxy: ''});
+    }
+    for (const attempt of attempts) {
+      try {
+        ws = openRealtimeSocket(attempt.url, clientSecret, {proxy: attempt.proxy});
         await openSocket(ws, CALL_OPEN_TIMEOUT_MS);
         break;
       } catch (error) {
@@ -1174,7 +1217,14 @@ export function createExecutionVoice({
       }
     }
     if (!ws) {
-      throw voiceError(502, 'realtime_unreachable', `无法连接语音服务：${lastError?.message || 'network'}`);
+      const reason = String(lastError?.message || lastError || 'network');
+      let hint = '';
+      if (proxy) {
+        try { hint = `（已尝试代理 ${new URL(proxy).host}）`; } catch { hint = '（已尝试系统代理）'; }
+      } else {
+        hint = '（未检测到系统代理；使用代理软件时请开启系统代理或设置 HTTPS_PROXY）';
+      }
+      throw voiceError(502, 'realtime_unreachable', `无法连接语音服务：${reason}${hint}`);
     }
     const callId = randomUUID();
     const idleSeconds = Number(mint?.idleSeconds) > 0 ? Number(mint.idleSeconds) : 600;
