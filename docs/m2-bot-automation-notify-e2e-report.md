@@ -119,6 +119,6 @@
 
 ## 10. 提交
 
-- 桥接仓 `feat/bot-mode`：`feat(bot-mode): 实施 M2 自动化与通知（桥接/Web）并完成隔离与真实环境双端验收`（M2 后端/前端/设计修订/测试/demo）。
-- App 仓 `feat/bot-mode`：`feat(bot-mode): 实施 M5 四类 Bot 通知与开关`（4 类通知、4 开关、持久化与测试）。
+- 桥接仓 `feat/bot-mode`：`6a23612` `feat(bot-mode): 实施 M2 自动化与通知（桥接/Web）并完成隔离与真实环境双端验收`（M2 后端/前端/设计修订/测试/demo）。
+- App 仓 `feat/bot-mode`：`3e1ab5d` `feat(bot-mode): 实施 M5 四类 Bot 通知与开关`（4 类通知、4 开关、持久化与测试）。
 - `master` / `main` 未动；未构建发布。
