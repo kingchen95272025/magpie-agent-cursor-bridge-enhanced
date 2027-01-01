@@ -5026,6 +5026,8 @@
     if (guidedPromptClose && !guidedPromptClose.firstChild) guidedPromptClose.append(svgIcon('close'));
     const annotateCancel = $('annotateCancel');
     if (annotateCancel && !annotateCancel.firstChild) annotateCancel.append(svgIcon('close'));
+    const annotateTextClose = $('annotateTextClose');
+    if (annotateTextClose && !annotateTextClose.firstChild) annotateTextClose.append(svgIcon('close'));
     const fileViewerHistory = $('fileViewerHistory');
     if (fileViewerHistory && !fileViewerHistory.firstChild) fileViewerHistory.append(svgIcon('history'));
     const fileViewerDownload = $('fileViewerDownload');
@@ -12729,18 +12731,97 @@
     showCenterTip('已按 Issue 预填首条消息，确认后发送', 'info');
   }
 
-  // ---------- 发图前标注（⑨-3）：附件图片全屏 canvas 标注（画笔 / 箭头 / 矩形） ----------
+  // ---------- 发图前标注（⑨-3）：附件图片全屏 canvas 标注（画笔 / 箭头 / 矩形 / 文字） ----------
   const annotateUi = {
     open: false, conversationId: '', item: null,
     canvas: null, ctx: null, image: null, decoded: null,
     width: 0, height: 0, tool: 'pen', color: '#ff3b30', size: 'medium',
-    strokes: [], drawing: null, pointerId: null, busy: false
+    strokes: [], drawing: null, pointerId: null, busy: false,
+    textOpen: false, textAnchor: null, textEditing: null
   };
   const ANNOTATE_SIZE_FACTORS = Object.freeze({small: 0.004, medium: 0.008, large: 0.016});
 
   function annotateStrokeWidth() {
     const base = Math.max(annotateUi.width, annotateUi.height) || 1000;
     return Math.max(2, Math.round(base * (ANNOTATE_SIZE_FACTORS[annotateUi.size] || 0.008)));
+  }
+
+  // 文字字号跟随粗细档位：small / medium / large → 16 / 32 / 64（base=1000 时）
+  function annotateTextFontSize() {
+    return Math.max(16, Math.round(annotateStrokeWidth() * 4));
+  }
+
+  // 文字反差描边色：亮色（白/黄）配深色描边，暗色（红/蓝）配浅色描边，保证任意背景可读
+  function annotateTextOutlineColor(color) {
+    const hex = String(color || '').replace('#', '');
+    if (!/^[0-9a-f]{6}$/i.test(hex)) return 'rgba(0, 0, 0, .78)';
+    const int = parseInt(hex, 16);
+    const r = (int >> 16) & 255;
+    const g = (int >> 8) & 255;
+    const b = int & 255;
+    const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return luminance > 0.6 ? 'rgba(0, 0, 0, .78)' : 'rgba(255, 255, 255, .92)';
+  }
+
+  // 按画布可用宽度逐字折行（中文无空格，字符级贪心即可）；保留手动换行
+  function annotateTextLines(ctx, text, maxWidth) {
+    const lines = [];
+    for (const raw of String(text || '').split(/\r?\n/)) {
+      if (!raw) { lines.push(''); continue; }
+      let line = '';
+      for (const ch of Array.from(raw)) {
+        const next = line + ch;
+        if (line && ctx.measureText(next).width > maxWidth) {
+          lines.push(line);
+          line = ch;
+        } else {
+          line = next;
+        }
+      }
+      lines.push(line);
+    }
+    return lines;
+  }
+
+  // 文字块布局：折行 + 边界回收，绘制与点击命中检测共用同一份几何结果
+  function annotateTextMetrics(ctx, stroke) {
+    const fontSize = stroke.fontSize || Math.max(16, Math.round((stroke.width || 4) * 4));
+    const lineHeight = Math.round(fontSize * 1.3);
+    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif`;
+    const pad = Math.max(6, Math.round(fontSize * 0.3));
+    const maxLineWidth = Math.max(fontSize * 4, annotateUi.width * 0.86);
+    const lines = annotateTextLines(ctx, String(stroke.text || ''), maxLineWidth);
+    let blockWidth = 0;
+    for (const line of lines) blockWidth = Math.max(blockWidth, ctx.measureText(line).width);
+    const blockHeight = lines.length * lineHeight;
+    let x = Number(stroke.x) || 0;
+    let y = Number(stroke.y) || 0;
+    // 文字块超出右/下边界时整体收回到画布内，避免导出时被裁掉
+    if (annotateUi.width && x + blockWidth > annotateUi.width - pad) x = Math.max(pad, annotateUi.width - pad - blockWidth);
+    if (annotateUi.height && y + blockHeight > annotateUi.height - pad) y = Math.max(pad, annotateUi.height - pad - blockHeight);
+    return {fontSize, lineHeight, pad, lines, blockWidth, blockHeight, x, y};
+  }
+
+  // 命中已有文字（最上层优先）：文字工具下点击文字块返回对应 stroke，用于再次编辑
+  function annotateTextHitTest(point) {
+    const ctx = annotateUi.ctx;
+    if (!ctx) return null;
+    ctx.save();
+    try {
+      for (let i = annotateUi.strokes.length - 1; i >= 0; i -= 1) {
+        const stroke = annotateUi.strokes[i];
+        if (!stroke || stroke.type !== 'text' || !String(stroke.text || '').trim()) continue;
+        const layout = annotateTextMetrics(ctx, stroke);
+        const hitPad = Math.max(10, Math.round(layout.fontSize * 0.35));
+        if (point.x >= layout.x - hitPad && point.x <= layout.x + layout.blockWidth + hitPad
+          && point.y >= layout.y - hitPad && point.y <= layout.y + layout.blockHeight + hitPad) {
+          return stroke;
+        }
+      }
+    } finally {
+      ctx.restore();
+    }
+    return null;
   }
 
   function syncAnnotateToolbar() {
@@ -12803,6 +12884,23 @@
       ctx.lineTo(stroke.x2 - head * Math.cos(angle + Math.PI / 7), stroke.y2 - head * Math.sin(angle + Math.PI / 7));
       ctx.closePath();
       ctx.fill();
+    } else if (stroke.type === 'text') {
+      const text = String(stroke.text || '');
+      if (!text.trim()) { ctx.restore(); return; }
+      const layout = annotateTextMetrics(ctx, stroke);
+      ctx.textBaseline = 'top';
+      ctx.textAlign = 'left';
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.lineWidth = Math.max(2, Math.round(layout.fontSize * 0.14));
+      ctx.strokeStyle = annotateTextOutlineColor(stroke.color);
+      ctx.fillStyle = stroke.color || '#ff3b30';
+      for (let i = 0; i < layout.lines.length; i += 1) {
+        if (!layout.lines[i]) continue;
+        const lineY = layout.y + i * layout.lineHeight;
+        ctx.strokeText(layout.lines[i], layout.x, lineY);
+        ctx.fillText(layout.lines[i], layout.x, lineY);
+      }
     }
     ctx.restore();
   }
@@ -12825,10 +12923,17 @@
   }
 
   function annotatePointerDown(event) {
-    if (!annotateUi.open || annotateUi.busy) return;
+    if (!annotateUi.open || annotateUi.busy || annotateUi.textOpen) return;
     if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
-    event.preventDefault();
     const point = annotatePointFromEvent(event);
+    if (annotateUi.tool === 'text') {
+      // 文字工具：点击已有文字进入编辑；点击空白位置作为新文字锚点
+      // preventDefault 阻止 pointerdown 默认动作把焦点从输入框抢走
+      event.preventDefault();
+      openAnnotateTextInput(point, annotateTextHitTest(point));
+      return;
+    }
+    event.preventDefault();
     annotateUi.pointerId = event.pointerId;
     try { annotateUi.canvas.setPointerCapture(event.pointerId); } catch { /* ignore */ }
     const width = annotateStrokeWidth();
@@ -12881,6 +12986,70 @@
     redrawAnnotate();
   }
 
+  function openAnnotateTextInput(point, editStroke = null) {
+    if (!annotateUi.open || annotateUi.busy || annotateUi.textOpen) return;
+    const modal = $('annotateTextModal');
+    const input = $('annotateTextInput');
+    if (!modal || !input) return;
+    annotateUi.textOpen = true;
+    annotateUi.textEditing = editStroke || null;
+    annotateUi.textAnchor = editStroke ? null : {x: point.x, y: point.y};
+    const editing = Boolean(editStroke);
+    input.value = editing ? String(editStroke.text || '') : '';
+    const title = $('annotateTextTitle');
+    if (title) title.textContent = editing ? '编辑文字' : '添加文字';
+    const label = $('annotateTextLabel');
+    if (label) label.textContent = editing ? '编辑文字（清空后保存可删除）' : '标注文字（支持换行）';
+    const confirm = $('annotateTextConfirm');
+    if (confirm) confirm.textContent = editing ? '保存' : '确定';
+    modal.hidden = false;
+    trackOverlayOpen('annotateTextModal', closeAnnotateTextInput);
+    // 同步聚焦保留用户手势，触发移动端软键盘
+    try { input.focus({preventScroll: true}); } catch { input.focus(); }
+    if (editing) { try { input.setSelectionRange(input.value.length, input.value.length); } catch { /* ignore */ } }
+  }
+
+  function closeAnnotateTextInput() {
+    const modal = $('annotateTextModal');
+    if (modal) modal.hidden = true;
+    annotateUi.textOpen = false;
+    annotateUi.textAnchor = null;
+    annotateUi.textEditing = null;
+    trackOverlayClosed('annotateTextModal');
+  }
+
+  function confirmAnnotateTextInput() {
+    if (!annotateUi.open || !annotateUi.textOpen || annotateUi.busy) return;
+    const input = $('annotateTextInput');
+    const text = String(input?.value || '').trim();
+    const editing = annotateUi.textEditing;
+    if (!text) {
+      if (editing) {
+        // 编辑时清空保存 = 删除该文字
+        const index = annotateUi.strokes.indexOf(editing);
+        if (index >= 0) annotateUi.strokes.splice(index, 1);
+        closeAnnotateTextInput();
+        syncAnnotateToolbar();
+        redrawAnnotate();
+        return;
+      }
+      try { input?.focus({preventScroll: true}); } catch { input?.focus?.(); }
+      return;
+    }
+    if (editing) {
+      editing.text = text;  // 原位更新，保留原颜色 / 字号 / 位置
+    } else {
+      const anchor = annotateUi.textAnchor || {x: annotateUi.width / 2, y: annotateUi.height / 2};
+      annotateUi.strokes.push({
+        type: 'text', color: annotateUi.color, width: annotateStrokeWidth(),
+        fontSize: annotateTextFontSize(), x: anchor.x, y: anchor.y, text
+      });
+    }
+    closeAnnotateTextInput();
+    syncAnnotateToolbar();
+    redrawAnnotate();
+  }
+
   async function openImageAnnotate(conversationId, item) {
     if (!item || item.kind !== 'image') return;
     if (item.status === 'preparing' || item.status === 'uploading') return;
@@ -12915,6 +13084,9 @@
       annotateUi.drawing = null;
       annotateUi.pointerId = null;
       annotateUi.busy = false;
+      annotateUi.textOpen = false;
+      annotateUi.textAnchor = null;
+      annotateUi.textEditing = null;
       annotateUi.open = true;
       syncAnnotateToolbar();
       redrawAnnotate();
@@ -12934,12 +13106,16 @@
       trackOverlayClosed('imageAnnotateModal');
       return;
     }
+    if (annotateUi.textOpen) closeAnnotateTextInput();
     overlay.hidden = true;
     document.body.classList.remove('cx-annotate-open');
     annotateUi.open = false;
     annotateUi.drawing = null;
     annotateUi.pointerId = null;
     annotateUi.busy = false;
+    annotateUi.textOpen = false;
+    annotateUi.textAnchor = null;
+    annotateUi.textEditing = null;
     try { annotateUi.decoded?.close?.(); } catch { /* ignore */ }
     annotateUi.decoded = null;
     annotateUi.image = null;
@@ -19979,7 +20155,7 @@ ${projectName}` : ''}`;
     if (item.kind === 'image' && item.status !== 'preparing' && item.status !== 'uploading' && (item.originalFile || item.blob)) {
       const annotate = el('button', 'cx-attachment-annotate', '标注');
       annotate.type = 'button';
-      annotate.title = '标注图片（画笔 / 箭头 / 矩形）';
+      annotate.title = '标注图片（画笔 / 箭头 / 矩形 / 文字）';
       annotate.setAttribute('aria-label', `标注图片 ${item.name || ''}`);
       annotate.addEventListener('click', (event) => {
         event.preventDefault();
@@ -27882,6 +28058,15 @@ ${projectName}` : ''}`;
     $('annotateUndo')?.addEventListener('click', annotateUndo);
     $('annotateClear')?.addEventListener('click', annotateClearAll);
     $('annotateDone')?.addEventListener('click', () => { void finishImageAnnotate(); });
+    $('annotateTextClose')?.addEventListener('click', closeAnnotateTextInput);
+    $('annotateTextCancel')?.addEventListener('click', closeAnnotateTextInput);
+    $('annotateTextBackdrop')?.addEventListener('click', closeAnnotateTextInput);
+    $('annotateTextConfirm')?.addEventListener('click', confirmAnnotateTextInput);
+    $('annotateTextInput')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') { event.preventDefault(); closeAnnotateTextInput(); return; }
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); confirmAnnotateTextInput(); }
+    });
     for (const node of document.querySelectorAll('#annotateColors .cx-annotate-color')) {
       node.addEventListener('click', () => { annotateUi.color = String(node.dataset.color || '#ff3b30'); syncAnnotateToolbar(); });
     }

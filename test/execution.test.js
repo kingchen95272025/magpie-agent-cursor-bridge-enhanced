@@ -6452,14 +6452,17 @@ test('batch B ui wiring: modals, buttons and helpers are present', () => {
   for (const id of [
     'composerSuggestions', 'composerOptimizeMore', 'composerFullscreenOptimizeMore', 'fileViewerDownload',
     'displayFollowUpsEnabled', 'displayCommands', 'sessionRetroModal', 'projectGuideModal',
-    'commandsModal', 'distillModal', 'imageAnnotateModal', 'annotateCanvas'
+    'commandsModal', 'distillModal', 'imageAnnotateModal', 'annotateCanvas',
+    'annotateTextModal', 'annotateTextInput', 'annotateTextLabel'
   ]) {
     assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
   }
+  assert.match(html, /data-tool="text"/, 'execution.html 缺少文字标注工具按钮');
   for (const fn of [
     'openSessionRetro', 'openProjectGuide', 'openDistillModal', 'openCommandsModal',
     'openImageAnnotate', 'finishImageAnnotate', 'exportMessagesToImage', 'downloadViewerFile',
-    'loadWsIssues', 'wsStartIssueSession', 'maybeFetchSuggestions', 'openPromptAdjustMenu', 'saveBlobDownload'
+    'loadWsIssues', 'wsStartIssueSession', 'maybeFetchSuggestions', 'openPromptAdjustMenu', 'saveBlobDownload',
+    'openAnnotateTextInput', 'confirmAnnotateTextInput', 'annotateTextLines', 'annotateTextMetrics', 'annotateTextHitTest'
   ]) {
     assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
   }

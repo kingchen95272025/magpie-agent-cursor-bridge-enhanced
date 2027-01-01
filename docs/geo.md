@@ -19,7 +19,7 @@
 | 关键信息速览 `#facts` | `<dl>` 事实卡：名称、别名、类型、版本、适配版本、平台、前置条件、协议、安装地址、端口、配套 App、仓库、适合谁（含 Cursor 免费 / 自定义模型 / BYOK / 远程控制 / App） | 答案前置（answer-first），供 AI 直接引用 |
 | 按需求找答案 `#use-cases` | 6 张关键词卡：Cursor 免费使用、Cursor 自定义模型、Cursor BYOK、Cursor App（Android）、Cursor 远程控制、Cursor 与 Grok Build，各带 FAQ 锚点 | 直接对应六组搜索词并提供站内跳转 |
 | 常见问题 `#faq` | 16 条用户向问答（是什么、Cursor/Grok Build 更名、免账号、**Cursor 免费**、模型与计费、**Cursor 自定义模型**、平台、与原版区别、**Cursor BYOK**、安全、**Cursor 远程控制**、准备、安装更新卸载、**Cursor App**、插件免费与官方关系、边界） | 覆盖真实提问句式；`FAQPage` JSON-LD 由页面文本生成并保持一致 |
-| 新鲜度 | 页面“最后更新 2027-01-01 · v0.3.93”、JSON-LD `dateModified`、sitemap `lastmod`、`llms.txt` 日期 | 让引擎判断内容时效 |
+| 新鲜度 | 页面“最后更新 2027-01-01 · v0.3.94”、JSON-LD `dateModified`、sitemap `lastmod`、`llms.txt` 日期 | 让引擎判断内容时效 |
 | 版本一致性 | 官网 App 版本为最新 **Cursor Bridge v0.2.6**（含系统通知 / 实况通知说明与签名说明） | 避免引擎引用过期版本 |
 
 ### 1.2 英文落地页 `demo/en.html`（`lang="en"`）

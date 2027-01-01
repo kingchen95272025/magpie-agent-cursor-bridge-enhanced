@@ -244,3 +244,4 @@
 | 命令与技能点击预览：设置 → 命令与技能弹层点行主体展开 / 收起 Markdown 正文（互斥展开，行名后 ▸ / ▾ 指示，行与预览合成卡片）；命令直接用已返回的 content；技能走 GET /api/execution/skill-content?name=&workspace=&conversation=（Agent Host ListSkills 按名称定位 fullPath 只读读取 ≤256KB，禁用 / 未知技能 404，缺名称 400）；技能正文按名称缓存 | ✅ 0.3.93（引擎 0.2.75 不变） |
 | 语音对话 502 修复（Node runtime）：新增 lib/node-websocket.js 零依赖 RFC 6455 客户端（HTTP CONNECT 代理隧道、TLS SNI/ALPN http/1.1、握手校验、mask 帧、分片、ping/pong、close）；Node 下 xAI Realtime 改用它并按每次探测的系统代理建隧道（Bun 保持 proxy 选项），修复代理开启时实际直连 api.x.ai 超时 | ✅ 0.3.93（引擎 0.2.75 不变） |
 | 命令与技能弹层样式修复：作用域标签 align-self: center（不再被拉伸成竖椭圆）；长工作区路径不再挤断分区标题（标题 nowrap、路径右对齐折行）；demo 同步 | ✅ 0.3.93（引擎 0.2.75 不变） |
+| 图片标注支持文字（0.3.94）：发图前标注新增「文字」工具（T）——点画布位置弹出输入层（支持换行），文字使用所选颜色并按亮度自动反差描边，字号跟随粗细档位，超宽自动折行并收回到画布内；文字工具下点击已有文字再次编辑（预填原文原位替换，清空后保存即删除）；文字与画笔 / 箭头 / 矩形共用 strokes（撤销 / 清空 / 导出 PNG 自动包含）；移动端底部弹层 + 返回键栈；demo 同步 | ✅ 0.3.94（引擎 0.2.75 不变） |

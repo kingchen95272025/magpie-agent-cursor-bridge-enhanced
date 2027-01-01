@@ -1326,6 +1326,7 @@
       <button type="button" class="cx-annotate-tool" data-tool="pen" aria-label="画笔" title="画笔">✎</button>
       <button type="button" class="cx-annotate-tool" data-tool="arrow" aria-label="箭头" title="箭头">↗</button>
       <button type="button" class="cx-annotate-tool" data-tool="rect" aria-label="矩形" title="矩形">▭</button>
+      <button type="button" class="cx-annotate-tool" data-tool="text" aria-label="文字" title="文字">T</button>
     </div>
     <button id="annotateUndo" class="cx-annotate-btn" type="button">撤销</button>
     <button id="annotateClear" class="cx-annotate-btn" type="button">清空</button>
@@ -1333,6 +1334,25 @@
   </header>
   <div class="cx-annotate-stage" id="annotateStage">
     <canvas id="annotateCanvas" class="cx-annotate-canvas"></canvas>
+  </div>
+  <div class="cx-modal" id="annotateTextModal" hidden>
+    <div class="cx-modal-backdrop" id="annotateTextBackdrop"></div>
+    <section class="cx-modal-card cx-annotate-text-card" role="dialog" aria-modal="true" aria-labelledby="annotateTextTitle">
+      <header class="cx-modal-head">
+        <span class="cx-modal-title" id="annotateTextTitle">添加文字</span>
+        <button id="annotateTextClose" class="cx-icon-btn" type="button" aria-label="关闭添加文字"></button>
+      </header>
+      <div class="cx-modal-body">
+        <div class="cx-field">
+          <label class="cx-field-label" id="annotateTextLabel" for="annotateTextInput">标注文字（支持换行）</label>
+          <textarea id="annotateTextInput" class="cx-msg-edit-input cx-annotate-text-input" rows="2" placeholder="输入要标注的文字…"></textarea>
+        </div>
+      </div>
+      <footer class="cx-modal-foot">
+        <button id="annotateTextCancel" class="cx-btn" type="button">取消</button>
+        <button id="annotateTextConfirm" class="cx-btn cx-btn-primary" type="button">确定</button>
+      </footer>
+    </section>
   </div>
 </div>
 <div class="cx-modal" id="guidedPromptModal" hidden>

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.94（引擎 0.2.75 不变：图片标注支持文字与再次编辑）
+
+- **图片标注文字工具**（`control/execution.html`、`control/execution-ui.js`、`control/execution.css`）：发图前标注工具栏新增「T 文字」工具（`data-tool="text"`）——选中后点击画布任意位置弹出文字输入弹层（`#annotateTextModal`，复用弹层体系，支持换行），确定后把文字画到点击处。文字按当前颜色填充并按亮度自动加反差描边（亮色配深色描边、暗色配浅色描边，浅 / 深背景都可读）；字号跟随粗细档位（细 / 中 / 粗 → 16 / 32 / 64 @1000px 基准）；超宽按字符自动折行（保留手动换行），超出右 / 下边界时整块收回到画布内；文字作为 `strokes` 中一种笔迹，撤销 / 清空 / 完成导出（`xxx-annotated.png`）自动包含。
+- **文字再次编辑**（`control/execution-ui.js`）：文字工具下点击已有文字（最上层优先，按文字块实际几何命中并带手指友好外扩）重新打开弹层——标题「编辑文字」、预填原文、按钮「保存」，保存后原位替换（保留原颜色 / 字号 / 位置）；清空后保存即删除该文字；点空白处仍为新建。文字块布局（折行 + 边界回收）抽为 `annotateTextMetrics`，绘制与命中检测共用同一份几何结果。
+- **移动端体验**：文字弹层复用底部 Bottom Sheet 样式，输入框 16px 防 iOS 聚焦缩放；`pointerdown` 先 `preventDefault` 再同步聚焦以自动弹出软键盘；弹层注册 overlay 返回栈，系统返回先关文字弹层再关标注层；标注按钮提示文案更新为「标注图片（画笔 / 箭头 / 矩形 / 文字）」。
+- **测试与验证**：`npm test` 937 项 / 907 通过 / 30 跳过 / 0 失败（接线断言补充 `#annotateTextModal` / `#annotateTextInput` / `#annotateTextLabel`、`data-tool="text"`、`annotateTextMetrics` / `annotateTextHitTest` 等）。隔离服务 E2E（桌面 + 移动 390×844）：文字创建与锚点吻合、点击已有文字编辑后像素包围盒原位更新、清空保存删除、空文本确定保留弹层、黄色大字长文本自动折行与边界回收、移动端底部弹层与返回键栈（2→1→0），点完成导出附件 ready。`demo/`、README 与文档版本号更新至 0.3.94。
+
 ## 0.3.93（引擎 0.2.75 不变：命令与技能预览、语音 502 修复、命令弹层样式修复）
 
 - **命令与技能点击预览**（`control/agent-host.js`、`control/execution-server.js`、`control/execution-ui.js`、`control/execution.css`）：设置 →「命令与技能」弹层里点命令 / 技能行主体即可展开 / 收起正文预览（同一时间只展开一项，行名后带 ▸ / ▾ 指示，行与下方预览合成一张卡片）：命令直接用 `/api/execution/commands` 已返回的 `content` 渲染；技能新增 `GET /api/execution/skill-content?name=&workspace=&conversation=`（经 Agent Host `ListSkills` 按名称定位 `fullPath` 读取技能文件，只读 ≤256KB；禁用 / 未知技能 404，缺名称 400）；预览区复用 `renderMarkdown`（frontmatter / 标题 / 列表 / 代码块），技能正文按名称缓存，失败点击重试。
