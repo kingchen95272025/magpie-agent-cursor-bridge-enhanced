@@ -173,7 +173,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 |---|---|---|
 | 首页（`data-group="home"`） | **显示 Bot 区块**（`showBots`，默认开） | 与「上次会话 / 活跃会话 / 活跃会话显示数量」同级开关；仅在 Bot 模式开启时生效 |
 | 功能菜单（`data-group="topMenu"`） | **Bot**（`bot`）、**自动化**（`automation`） | 复用 `displayMenu*` 复选框渲染与 `topMenu` 同步；仅在 Bot 模式开启时出现 |
-| **Bot 模式（新组 `data-group="bot"`）** | **Bot 模式**（`botMode.enabled`，**默认关闭**）、默认模型、默认工作区 | 总开关：**未开启时页面与现有 chat 模式版本完全一致**（无任何 Bot 入口）；开启后出现首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化与 Bot 会话 |
+| **Bot 模式（新组 `data-group="bot"`）** | **Bot 模式**（`botMode.enabled`，**默认关闭**）、默认模型、默认工作区、**Bot 通知** 4 开关（`botNotify`：Bot 自动任务完成 / Bot 自动任务失败 / Bot 等待回答 / Bot 等待授权） | 总开关：**未开启时页面与现有 chat 模式版本完全一致**（无任何 Bot 入口）；开启后出现首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化与 Bot 会话。Bot 通知 4 类型与 App 端通知偏好各自独立配置（App 存本地 `notifications.json`；Web 存 `botNotify` ui 设置，多端同步） |
 
 **模式约定（chat 模式 / Bot 模式）**：现有版本即 **chat 模式**；**Bot 模式是新功能且默认关闭**。「Bot 模式」开关放在设置弹层的「Bot 模式」分组；关闭时不影响任何现有功能（首页、会话、输入卡、功能菜单、通知等行为不变）。设置弹层本身补齐现有全部配置项（外观 / 显示与字号 / 首页 / 功能菜单 / 输入与智能 / 消息与提醒 / 连接），新增配置与现有项同风格。
 
@@ -202,6 +202,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `botMode` | `{ enabled: false }` | **Bot 模式**（名称已按产品口径从「启用 Bot 层」改为「Bot 模式」）；**默认关闭**——关闭时页面与现有 chat 模式完全一致；开启后才出现 Bot 入口与区块 |
+| `botNotify` | `{ autoDone: true, autoFailed: true, ask: true, approval: true }` | **Bot 通知类型**（4 类：Bot 自动任务完成 / 自动任务失败 / 等待回答 / 等待授权）；控制 Web 页内提醒与浏览器通知中的 Bot 类型；App 端在本地 `notifications.json` 有对应的 4 个偏置项，两端各自独立配置（详见 [端到端详细设计](bot-mode-e2e-design.md) §5.11） |
 | `homeSections.showBots` | `true` | 首页 Bot 区块（并入现有 `homeSections` 归一化；仅 Bot 模式开启时生效） |
 | `topMenu` 增 `'bot'` / `'automation'` | 显示 | 并入现有 `topMenu` 归一化与设置弹窗渲染（仅 Bot 模式开启时出现） |
 

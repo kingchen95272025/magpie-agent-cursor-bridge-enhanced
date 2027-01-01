@@ -1205,6 +1205,11 @@
         uiToggleRow('botsEnabled', 'Bot 模式', '开启后出现 Bot 入口：首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化与 Bot 会话；关闭时页面与现有版本完全一致') +
         '<div class="bx-settings-row"><div class="bx-settings-copy"><strong>默认模型</strong></div><span class="bx-code-val">Opus · routing group</span></div>' +
         '<div class="bx-settings-row"><div class="bx-settings-copy"><strong>默认工作区</strong></div><span class="bx-code-val">/demo/workspace/nebula-shop</span></div>' +
+        '<div class="bx-settings-subhead">Bot 通知</div>' +
+        uiToggleRow('botNotifyAutoDone', 'Bot 自动任务完成', '定时 / 一次性 / 事件唤醒的 Bot 运行结束并给出结果') +
+        uiToggleRow('botNotifyAutoFailed', 'Bot 自动任务失败', '自动运行失败、超时或连续失败被自动暂停') +
+        uiToggleRow('botNotifyAsk', 'Bot 等待回答', 'Bot 会话里向你提问，等你决定') +
+        uiToggleRow('botNotifyApproval', 'Bot 等待授权', 'Bot 请求运行命令或修改文件，等你允许') +
         '</div></div>' +
         '<div class="bx-settings-group"><div class="bx-settings-group-title">连接</div><div class="bx-settings-card">' +
         '<button class="bx-settings-linkrow bx-settings-danger" data-act="protoToast" data-text="原型：退出当前连接（现有功能）"><span class="bx-settings-copy"><strong>退出当前连接</strong><span>断开后需要重新输入连接密钥或动态密码登录</span></span><span class="bx-settings-arrow" aria-hidden="true">›</span></button>' +

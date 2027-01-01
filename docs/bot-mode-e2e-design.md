@@ -40,6 +40,7 @@
 4. **待回答 / 工具授权**复用现有 `askDock` / `approvalDock`、通知 feed 与 App 系统通知，不新建第二套待办体系；「待办」整页是前端聚合页。
 5. **全流程 AI 协助**（创建 Bot / 新建自动化 / SOUL 优化 / 记忆整理）复用现有 AI 通道（`lib/ai-assist.js` → Magpie 网关 `chat/completions`）。
 6. **引擎协议改动最小化**：Bot 上下文复用既有 `UserMessage.subagent_system_reminder` 字段进入 `action_context`（引擎已消费，见 §6.1），**不改 Agent Host daemon 可接受的协议面**。
+7. **Bot 通知类型（全流程适配系统消息）**：在现有四类通知之外新增 **4 类 Bot 通知**（`bot_done` / `bot_failed` / `bot_ask` / `bot_approval`），覆盖自动化运行、Bot 待回答、Bot 待授权全流程；Web 设置弹窗「Bot 模式」组与 App 设置页均按类型独立开关（Web 存 ui 设置 `botNotify`，App 存本地 `notifications.json` 增 4 项，默认全开）；仅 Bot 模式开启时生效（详见 §5.11）。
 
 ### 1.3 范围（In / Out）
 
@@ -63,6 +64,7 @@
 │  ├─ control/bot-scheduler.js 调度器：cron/once 触发 + GitHub 事件轮询 + botMode 门控 + 并发/限额           │
 │  ├─ control/bot-events.js    事件源适配（GitHub 轮询、通用 webhook 入口、去重、匹配）                        │
 │  ├─ control/bot-ai.js        AI 协助（复用 lib/ai-assist.js complete；生成/改写/解析）                     │
+│  ├─ control/bot-notify.js    Bot 通知分类（bot_done/bot_failed/bot_ask/bot_approval 注解 feed + botMode 过滤） │
 │  ├─ control/execution-voice.js  语音 send_task → 绑定 Bot 上下文（改造点）                                 │
 │  └─ 现有：execution.js · agent-host.js · execution-ui-settings.js · notifications feed（扩展 botName）     │
 └──────────────┬───────────────────────────────────────────────────────────┬──────────────────────────────┘
@@ -271,7 +273,7 @@
 | PATCH | `/api/execution/bots/automations/:id` | 更新任意字段（含 `active` 开关；改 `trigger` 重算 `nextRunAt`）→ `{ok, automation}` |
 | DELETE | `/api/execution/bots/automations/:id` | 删除规则（保留历史 runs）→ `{ok}` |
 | POST | `/api/execution/bots/automations/:id/run` | 立即运行（忽略 active 与 botMode 门控）→ `{ok, runId}`；若同 Bot 有运行中 run → 409 `bot_busy` |
-| GET | `/api/execution/bots/runs?botId=&automationId=&limit=20&before=` | 运行历史（新→旧）`{ok, runs:[…]}` |
+| GET | `/api/execution/bots/runs?botId=&automationId=&limit=20&before=&since=` | 运行历史（新→旧）`{ok, runs:[…]}`；`since=<ms>` 返回该时间之后的终态 run（Web 页内提醒轮询 Bot 自动运行结果用） |
 | GET | `/api/execution/bots/events?conversationId=&since=` | 会话的唤醒事件（时间线标注）`{ok, events:[{at,label,trigger}]}` |
 | POST | `/api/execution/hooks/:source` | 通用 webhook：`X-Orca-Signature: sha256=<hmac>`（密钥来自 `hooks.json`）；body 视为不可信数据；匹配事件规则后入队唤醒；返回 `202 {ok, accepted:true}` 或 401/404。入口额外限流（如 60 次/分/IP + 全局 300/分） |
 
@@ -282,9 +284,9 @@
 | 接口 | 新增可选字段 |
 |---|---|
 | `GET /api/execution/overview` | 顶层 `bots: {available:true, enabled:boolean, count, pending:{question,approval}}`；`sessions[]`（及活跃项）命中 Bot 映射时增 `botId`、`botName`、`chatId` |
-| `GET /api/execution/notifications` | `pending[]`：`botId?`、`botName?`；`events[]`：`botId?`、`botName?`（均可缺省；旧 App 忽略）；`active[]`：`botName?`（可选） |
-| `GET /api/execution/state` / `GET /api/execution/settings` | 无需改动（`botMode` 是 ui 设置键，随现有 `/api/execution/settings` 读写） |
-| `PUT /api/execution/settings` | 新键 `botMode`（归一化 `{enabled: false}`）；`homeSections` 增 `showBots`；`topMenu` 白名单增 `bot`/`automation` |
+| `GET /api/execution/notifications` | `pending[]`：`botId?`、`botName?`；`events[]`：`type` 取值新增 `bot_done` / `bot_failed`（Bot 自动化运行，附 `botId?`、`botName?`、`automationName?`），手动 Bot 会话运行仍为 `done` / `failed` + `botId/botName`；`active[]`：`botName?`（可选）。均可缺省，旧 App 忽略（详见 §5.11） |
+| `GET /api/execution/state` / `GET /api/execution/settings` | 无需改动（`botMode` / `botNotify` 是 ui 设置键，随现有 `/api/execution/settings` 读写） |
+| `PUT /api/execution/settings` | 新键 `botMode`（归一化 `{enabled: false}`）、`botNotify`（`{autoDone,autoFailed,ask,approval}` 默认全 true）；`homeSections` 增 `showBots`；`topMenu` 白名单增 `bot`/`automation` |
 
 `GET /api/execution/bots` 的 `pending` 统计直接复用现有 watch 待处理计算（`pendingInteractionSummary` 同源），按 Bot 对应会话聚合。
 
@@ -407,6 +409,50 @@
 | 无 Bot（0 个） | 首页 Bot 区块显示引导卡「用一句话描述，AI 帮你创建一个 Bot」；侧栏 Bot 分组只有「＋ 新建 Bot」 |
 | 删除 Bot | 会话保留（映射指向已删 Bot 时按普通会话展示）；自动化随 Bot 删除一并清理（`DELETE /bots/:id?cascade=1`，默认 true 时删除该 Bot 的全部 automations，runs 保留） |
 
+### 5.11 Bot 系统消息通知（类型定义与全流程适配）
+
+**定义**：在现有四类系统通知（`done / failed / approval / question`）之外，新增 **4 类 Bot 通知**，与 Bot 模式生命周期一一对应，Web 与 App 两端共用同一套类型 key：
+
+| 类型 key | 名称（设置页/通知标题） | 触发场景 | feed 判定 | 默认 |
+|---|---|---|---|---|
+| `bot_done` | Bot 自动任务完成 | 自动唤醒（定时 / 一次性 / 事件 / 自动化页「立即运行」）的 Bot 运行 `completed` | `events[].type = "bot_done"`（带 `botId/botName/automationName`） | 开 |
+| `bot_failed` | Bot 自动任务失败 | 自动运行 `failed` / `timeout`（含连续失败被自动暂停，`failure` 注明） | `events[].type = "bot_failed"` | 开 |
+| `bot_ask` | Bot 等待回答 | Bot 会话的 AskQuestion（含子代理冒泡到 Bot 会话） | `pending[]` `kind=ask_question` 且 `botId` 非空 | 开 |
+| `bot_approval` | Bot 等待授权 | Bot 会话的工具授权（exec approval） | `pending[]` `kind=exec_approval` 且 `botId` 非空 | 开 |
+
+**全流程映射**（避免重复 / 漏发）：
+
+| 流程 | 通知类型 | 说明 |
+|---|---|---|
+| 定时 / 一次性 / 事件唤醒运行结束 | `bot_done` / `bot_failed` | run 终态后由 feed 事件带出；`skipped`（Bot 模式关闭 / 暂停 / 忙 / 限额）**不通知** |
+| 自动化页「立即运行」 | `bot_done` / `bot_failed` | 视为自动化运行（`trigger=manual`，`automationId` 非空） |
+| 手动在 Bot 会话发消息（含语音 `send_task`）回合结束 | 现有 `done` / `failed` | 沿用现有开关；文案带 `botName` 前缀（`issue 值班 · Home Chat`） |
+| Bot 会话 AskQuestion | `bot_ask` | 不再按通用 `question` 重复提醒（客户端按 `botId` 分流） |
+| Bot 会话工具授权 | `bot_approval` | 不再按通用 `approval` 重复提醒 |
+| 连续失败自动暂停 | `bot_failed` | `failure` 带「已自动暂停」 |
+| Bot 模式关闭 / 旧桥接 / 管理动作（创建、编辑、删除） | 不通知 | 不打扰现有功能 |
+
+**服务端（桥接层）**：
+- `bot-runner` 在 run 结束时把 agent run 标识（`bridgeRunId`，来自 watch / bridge.db 终态 runId）与 `automationName` 写入 `runs.jsonl`；
+- 新增 `control/bot-notify.js`：按 `botMode` + `bot-sessions.json` + `runs.jsonl` 自动化 run 索引注解现有 feed——
+  - `events[]`：`runId` 命中自动化 run → `type: bot_done|bot_failed` + `botId/botName/automationName`；未命中但会话属 Bot → 保持 `done|failed` + `botId/botName`；
+  - `pending[]`：Bot 会话 → 附 `botId/botName`（类型分流由客户端按 `botId` 做）；
+  - `botMode.enabled=false` → 过滤全部 Bot 项（§5.1）；**通知类型开关不在服务端过滤**（App 本地偏好、Web ui 设置各自过滤，feed 保持无状态全量）。
+- `GET /api/execution/bots/runs` 支持 `since=<ms>` 增量（供 Web 页内提醒轮询 Bot 自动运行终态）。
+
+**App 端**（`cursor-bridge-app`）：
+- `notify_prefs.go`：`NotifyKind` 增 `bot_done / bot_failed / bot_ask / bot_approval`；`notifyKinds` 顺序 = 现有四类 + Bot 四类；`NotifyPrefs` 增 `BotDone/BotFailed/BotAsk/BotApproval`（默认 true，旧 `notifications.json` 缺字段回退默认）；`enabled / set / anyEnabled / validNotifyKind` 同步；`notifyPrefsFilePayload.Types` 天然兼容旧文件。
+- `notify.go`：feed 事件 `switch ev.Type` 增 `bot_done→NotifyBotDone`、`bot_failed→NotifyBotFailed`；pending 分流：`BotID != ""` 时 `exec_approval→NotifyBotApproval`、`ask_question→NotifyBotAsk`；`notifyKindLabel` 增 4 标签（标题：`设备 · Bot 自动任务完成` 等）；body 保持 `botName · 会话名` 前缀（自动完成可附 `issue 值班 · Issue 巡检 已完成`）；`notifyTestBody` 已启用清单含 Bot 类型；关闭某类开关沿用 `closeNotificationsOfKind` 关闭已显示通知；通知 ID / 点击解析 / 去重逻辑按 kind 通用。
+- `list.go` 设置页：通知分组下新增「Bot 通知」4 个开关（`setNotifyPref(NotifyBotDone…)`）+ 说明「仅 Bot 模式开启时会出现」；`ui_test.go` 覆盖。
+- 旧 App（不识别新 kind）：`ev.Type = bot_done/bot_failed` 落入 default 忽略；pending 仍按 kind 映射为 approval/question（只是没有 Bot 分类），不报错。
+
+**Web 端**（`control/`）：
+- ui 设置新键 `botNotify`：`{autoDone:true, autoFailed:true, ask:true, approval:true}`（`EXECUTION_UI_SETTING_KEYS` 增键；`normalizeExecutionUiBotNotify` 归一化；多端同步；恢复默认重置）；设置弹窗「Bot 模式」分组新增小节「**Bot 通知**」4 开关（`displayBotNotifyAutoDone / AutoFailed / Ask / Approval`），与 App 端各自独立配置。
+- 页内提醒（`pageNoticeOnFrame` + 设备级 `pageNoticePrefs` 总闸 sound / vibrate / system）：当前会话为 Bot 会话（overview / live 带 `botId`）时，`ask_question` / `exec_approval` 事件归 `bot_ask` / `bot_approval` 类型，受 `botNotify.ask/approval` 闸控制且不再按通用 ask/approval 重复提醒；自动运行终态由前端约 30s 轮询 `GET /api/execution/bots/runs?since=` 获得，按 `botNotify.autoDone/autoFailed` 触发同样的声音 / 震动 / 浏览器通知 / 标题未读（runId 去重；仅 Bot 模式开启时轮询）。
+- 现有「消息与提醒」组（提示音 / 震动 / 系统通知）仍为设备手段总闸；`botNotify` 是类型闸——两者与门。
+
+**测试**：服务端 `bot-notify` 单测（自动化 run → bot 类型；手动 Bot 会话 → done/failed + botName；pending 标注；botMode 过滤；旧字段不变）；App `notify_test` / `notify_prefs` / `list` 测试（新 kind 映射、开关关闭不弹、测试通知文案、旧偏好文件兼容）；Web `execution-ui-settings` 归一化 + 页内提醒分流 / 闸控用例。
+
 ## 6. Bot 上下文（Reminder）规范
 
 ### 6.1 注入通道（已核实，引擎零协议改动）
@@ -503,24 +549,25 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 |---|---|
 | `control/bot-store.js` | 存储：加载/保存 `bots.json`·`bot-sessions.json`·`automations.json`；`SOUL.md`/`MEMORY.md` 读写；`runs.jsonl`/`events.jsonl` 追加与尾部读；`buildBotReminder()`；`soulSummary()`；id/name/workspace 校验；原子写 + 0600 |
 | `control/bot-cron.js` | cron 解析与 `nextRun`（纯函数） |
-| `control/bot-runner.js` | `wakeBot({bot, chatId?, trigger, automation?, event?})`：懒创建会话 → 组 reminder → `control.sendUserMessage` → watch 终态/超时 → 写 run/event/automation 状态；并发锁；取消 |
+| `control/bot-runner.js` | `wakeBot({bot, chatId?, trigger, automation?, event?})`：懒创建会话 → 组 reminder → `control.sendUserMessage` → watch 终态/超时 → 写 run/event/automation 状态（run 记录含 `bridgeRunId`、`automationName`，供通知分类）；并发锁；取消 |
 | `control/bot-scheduler.js` | tick 循环、门控（`botMode`）、认领/跳过、`scheduleNext`、`runNow`、`rearm`；生命周期钩子（启动/停止） |
 | `control/bot-events.js` | GitHub 轮询、webhook 验签与匹配、去重、游标 `event-state.json`、限流 |
 | `control/bot-ai.js` | 5 个 AI 接口的业务封装（调 `lib/ai-assist.js` `createAiAssist().complete` 或新增具名方法；JSON 强约束解析与校验） |
+| `control/bot-notify.js` | Bot 通知分类（§5.11）：自动化 run 索引（`bridgeRunId → botId/botName/automationName`）→ feed `events[]` 标 `bot_done`/`bot_failed`；`pending[]`/`events[]` 注 `botId/botName`；`botMode` 关闭过滤；不改变既有 `done/failed/approval/question` 语义 |
 | `lib/ai-assist.js`（改） | 新增指令常量与 `complete` 的具名封装（`botGenerate` / `botSoulRewrite` / `botMemories` / `automationParse` / `polishAutomationPrompt`），沿用现有超时/错误码/输出清洗风格 |
 
 **修改（桥接层）**
 
 | 文件 | 改动 |
 |---|---|
-| `control/execution-server.js` | 路由块内新增 `/api/execution/bots/*`（§4）；`/api/execution/hooks/:source`（独立验签块）；`/api/execution/message`、语音 `voiceSendTask` 注入 Bot 上下文（走统一包装）；feed 构建加 `botId/botName` 与 botMode 过滤；overview 加 `bots` 与 `sessions[].botId`；启动/停止调度器与事件轮询；settings PUT 后同步调度器门控 |
+| `control/execution-server.js` | 路由块内新增 `/api/execution/bots/*`（§4）；`/api/execution/hooks/:source`（独立验签块）；`/api/execution/message`、语音 `voiceSendTask` 注入 Bot 上下文（走统一包装）；feed 构建接入 `bot-notify`（`bot_done/bot_failed` 类型 + `botId/botName/automationName` 注解 + botMode 过滤）；overview 加 `bots` 与 `sessions[].botId`；runs 支持 `since`；启动/停止调度器与事件轮询；settings PUT 后同步调度器门控 |
 | `control/agent-host.js` | `sendUserMessage` 增 `botContext`（写 `userMessage.subagentSystemReminder`）；`sendQueuedTurnNow` 保留/重算 reminder；可选：导出注入回调 |
-| `control/execution-ui-settings.js` | `EXECUTION_UI_SETTING_KEYS` 增 `botMode`；`sanitizeExecutionUiSetting` 处理 `botMode`（`normalizeExecutionUiBotMode` → `{enabled:false}`）；`homeSections` 增 `showBots`（默认 true）；`topMenu` 白名单增 `bot`/`automation` |
-| `control/execution.html` | 设置弹窗：「首页」组加 `displayHomeBots`；「功能菜单」组加 bot/automation 两行；新增「Bot 模式」分组（`displayBotMode` + 默认模型/工作区展示）；Bot 整页容器 `#botPage`（整页浮层，含 待办/自动化/向导/创建/渠道/Bot 设置 子视图）；相关 `data-act` 挂点 |
-| `control/execution-ui.js` | `bots` 状态切片（列表/详情/自动化/runs/待办聚合）；入口渲染（首页 Bot 区块插在 `renderHomeSections`、侧栏 Bot 分组插在 `renderSessions` 顶部、`topMenuItems()` 增 Bot/自动化项、summary 卡 Bot 首行）；设置项绑定；整页浮层路由（接入 `trackOverlayOpen` 返回栈）；AI 生成/向导交互；待办聚合页；自动化页；事件时间线合并 |
+| `control/execution-ui-settings.js` | `EXECUTION_UI_SETTING_KEYS` 增 `botMode`、`botNotify`；`sanitizeExecutionUiSetting` 处理 `botMode`（`normalizeExecutionUiBotMode` → `{enabled:false}`）与 `botNotify`（`normalizeExecutionUiBotNotify` → `{autoDone,autoFailed,ask,approval}` 默认全 true）；`homeSections` 增 `showBots`（默认 true）；`topMenu` 白名单增 `bot`/`automation` |
+| `control/execution.html` | 设置弹窗：「首页」组加 `displayHomeBots`；「功能菜单」组加 bot/automation 两行；新增「Bot 模式」分组（`displayBotMode` + 默认模型/工作区展示 + 小节「Bot 通知」`displayBotNotifyAutoDone/AutoFailed/Ask/Approval` 4 开关）；Bot 整页容器 `#botPage`（整页浮层，含 待办/自动化/向导/创建/渠道/Bot 设置 子视图）；相关 `data-act` 挂点 |
+| `control/execution-ui.js` | `bots` 状态切片（列表/详情/自动化/runs/待办聚合）；入口渲染（首页 Bot 区块插在 `renderHomeSections`、侧栏 Bot 分组插在 `renderSessions` 顶部、`topMenuItems()` 增 Bot/自动化项、summary 卡 Bot 首行）；设置项绑定（含 `botNotify` 4 开关）；整页浮层路由（接入 `trackOverlayOpen` 返回栈）；AI 生成/向导交互；待办聚合页；自动化页；事件时间线合并；页内提醒 Bot 类型分流（Bot 会话 ask/approval → `bot_ask/bot_approval`；轮询 runs `since` 触发 `bot_done/bot_failed` 页内提醒，受 `botNotify` 闸控） |
 | `control/execution.css` | 仅新增 Bot 小件（Bot 头像、AI 徽标/结果卡、唤醒胶囊、Bot 分组行、整页浮层版式），其余全部复用 `cx-*`；沿用 `--cx-*` token（原型 `design/bot-layer/app-scenes.css` 中标注为「兼容外壳」的部分为落地参照） |
 | `control/execution-voice.js` | `buildVoiceInstructions` 支持 Bot 会话上下文提示（可选入参 `botName`） |
-| `test/*.test.js` | 新增 `test/bot-store.test.js`、`test/bot-cron.test.js`、`test/bot-runner.test.js`、`test/bot-scheduler.test.js`、`test/bot-events.test.js`、`test/bot-ai.test.js`；`test/execution.test.js`/`execution-notify.test.js` 增补扩展字段与过滤用例 |
+| `test/*.test.js` | 新增 `test/bot-store.test.js`、`test/bot-cron.test.js`、`test/bot-runner.test.js`、`test/bot-scheduler.test.js`、`test/bot-events.test.js`、`test/bot-ai.test.js`、`test/bot-notify.test.js`；`test/execution.test.js`/`execution-notify.test.js` 增补扩展字段、`bot_done/bot_failed` 类型与 botMode 过滤用例；页内提醒分流与 `botNotify` 闸控用例 |
 
 **前端原型对照**（`design/bot-layer/` → `control/` 落地，交互以原型为准）：
 
@@ -548,9 +595,11 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 
 | 文件 | 改动 |
 |---|---|
-| `internal/bridgeclient/types.go` | `NotifyPending`、`NotifyEvent` 增 `BotID`、`BotName`（omitempty）；如需 `NotifyFeed.BotMode` 可忽略（过滤在服务端） |
-| `internal/app/notify.go` | `notifyPendingContent` 增 `botName`（聚合组取组内 item 的 `BotName`，空则回退 `ConversationTitle`）；`notifyEventContent` 用 `ev.BotName`；`notifySessionLabel` 输入改为 `botName ? "botName · conversationTitle" : conversationTitle`；不动标题格式与 ID 规则 |
-| `internal/app/notify_test.go`、`internal/bridgeclient/client_test.go` | 新增带/不带 botName 的解析与文案用例；聚合多 item（同一 Bot）文案 |
+| `internal/bridgeclient/types.go` | `NotifyPending` 增 `BotID`、`BotName`；`NotifyEvent` 增 `BotID`、`BotName`、`AutomationName`（均 `omitempty`）；`NotifyEvent.Type` 注释扩展 `done | failed | bot_done | bot_failed` |
+| `internal/app/notify_prefs.go` | `NotifyKind` 增 `NotifyBotDone("bot_done")`、`NotifyBotFailed("bot_failed")`、`NotifyBotAsk("bot_ask")`、`NotifyBotApproval("bot_approval")`；`notifyKinds` 顺序 = 现有四类 + Bot 四类；`NotifyPrefs` 增 `BotDone/BotFailed/BotAsk/BotApproval`（默认 true，旧 `notifications.json` 缺字段回退默认）；`enabled/set/anyEnabled/validNotifyKind` 同步（点击解析/关闭通知按 kind 通用） |
+| `internal/app/notify.go` | 事件映射：`bot_done→NotifyBotDone`、`bot_failed→NotifyBotFailed`；pending 分流：`BotID != ""` 时 `exec_approval→NotifyBotApproval`、`ask_question→NotifyBotAsk`（非 Bot 项走原映射）；`notifyKindLabel` 增 4 标签；`notifyPendingContent/notifyEventContent` 的 `botName` 前缀规则（§2）；`notifyTestBody` 已启用清单含 Bot 类型 |
+| `internal/app/list.go` | 设置页通知分组下新增「Bot 通知」4 个开关（`setNotifyPref(NotifyBot*)`）+ 说明「仅 Bot 模式开启时会出现」 |
+| `internal/app/notify_test.go`、`notify_prefs` 测试、`internal/bridgeclient/client_test.go`、`ui_test.go` | 新 kind 解析/映射、开关关闭不弹、旧偏好文件兼容、测试通知文案、设置页 4 开关渲染；带/不带 botName 的文案与聚合用例 |
 | 其余 | 不改（WebView 复用网页全部新 UI；等待计数、深链、设置页不变） |
 
 ## 9. 安全与隐私红线
@@ -574,12 +623,13 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 - `bot-runner`（mock `control`）：懒创建 Home Chat（`createSession`+`setSessionTitle`+登记）；发送时传 `botContext`；watch 完成/失败/中断/超时；run/event/automation 状态落盘；同 Bot 并发 409；Bot `paused` skip。
 - `bot-scheduler`：tick 认领与 `nextRunAt` 推进；`botMode` 关闭时 skip 且不发送；错过补跑一次；once 触发后 inactive；立即运行绕过门控；崩溃恢复（读取落盘 nextRun）。
 - `bot-events`：GitHub 事件映射与过滤（repo/contains）、去重、游标推进、失败退避；webhook HMAC 验签通过/拒绝、限流、匹配触发。
-- 通知扩展：`notificationPendingItem/EventFromRun` 携带 `botId/botName`；`botMode` 关闭过滤；旧 feed 字段不变。
+- `bot-notify`（§5.11）：自动化 run（`bridgeRunId` 命中）→ `bot_done/bot_failed` + `botId/botName/automationName`；手动 Bot 会话 run → `done/failed` + `botId/botName`；`skipped` 不产生事件；Bot pending 附 `botId/botName`；`botMode` 关闭过滤；旧 feed 字段与类型不变。
+- 页内提醒 / `botNotify`：设置归一化（缺省/非法/部分键）；Bot 会话 ask/approval 归 `bot_ask/bot_approval`（不重复计通用）；`botNotify` 关闭不响铃/不弹浏览器通知/不计标题未读；`runs?since` 轮询去重。
 - 设置：`normalizeExecutionUiBotMode`（缺省/非法/部分字段）、`homeSections.showBots`、`topMenu` 新 id 白名单；`npm test` 全量回归。
 
 **引擎层**：`server/tests/bot_context.rs`（§8.2）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test --locked -p cursor-server`。
 
-**App 端**：`go test ./...`（bridgeclient 解析新字段、notify 文案带/不带 botName、聚合）。
+**App 端**：`go test ./...`（bridgeclient 解析 `bot_done/bot_failed` 与 `botId/botName/automationName`；notify_prefs 4 个新 kind 默认值 / 旧文件兼容；notify 映射与文案；list 设置页 4 开关；`ui_test.go`）。
 
 ### 10.2 真机 E2E 验收清单（桌面浏览器 + 手机/模拟器）
 
@@ -593,6 +643,7 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 8. **语音**：Bot 会话内语音通话 `send_task` → 落到该 Bot Home Chat 且提醒含 Bot 身份。
 9. **AI 维护**：SOUL 优化预览应用；记忆 AI 整理采纳/忽略落 `MEMORY.md`。
 10. **降级**：旧版服务（模拟 404）入口隐藏；删除 Bot 后会话按普通会话展示；Bot 模式关→开→关全链路无残留。
+11. **Bot 通知类型（§5.11）**：定时/事件唤醒完成 → App 弹出「Bot 自动任务完成」、Web 页内提醒/浏览器通知（Bot 模式开）；失败/超时 → 「Bot 自动任务失败」；Bot 会话提问/授权 → 「Bot 等待回答 / Bot 等待授权」且不再出现通用 question/approval 重复通知；分别关闭 App 设置页与 Web 设置弹窗的 4 个 Bot 通知开关 → 对应类型不再提醒（其余类型与现有四类不受影响）；Bot 模式关闭 → 无任何 Bot 通知。
 
 ## 11. 实施顺序与提交拆分
 
@@ -600,10 +651,10 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 |---|---|---|
 | **M0 存储与 AI（桥接）** | `bot-cron.js`、`bot-store.js`、`bot-ai.js` + `ai-assist` 具名方法 + 单测；`/api/execution/bots` 列表/创建/详情/PATCH/DELETE、chats、memory、ai/* 路由 | — |
 | **M1 会话与上下文（桥接+引擎）** | `sendUserMessage` 注入链路（手动/语音/排队兜底）、`buildBotReminder`；引擎 `bot_context.rs` 契约测试 + 文档；`/api/execution/message` 懒创建 Home Chat；`/events` 接口 | M0 |
-| **M2 自动化与通知（桥接）** | `bot-runner.js`、`bot-scheduler.js`、automations/runs 路由、`botMode` 门控与设置键、通知 feed 扩展与过滤、调度器接入执行服务生命周期 | M1 |
-| **M3 前端（桥接）** | 设置分组 + 首页 Bot 区块 + 侧栏 Bot 分组 + 功能菜单 + Bot 会话 summary/events 胶囊 + 待办/自动化/向导/创建/渠道/Bot 设置整页 + 设置弹窗补齐项（按原型落 `cx-*`） | M0–M2 |
+| **M2 自动化与通知（桥接）** | `bot-runner.js`、`bot-scheduler.js`、automations/runs 路由、`botMode` 门控与设置键、`bot-notify.js`（`bot_done/bot_failed` 类型 + `botId/botName/automationName` 注解 + botMode 过滤）、`botNotify` ui 键、调度器接入执行服务生命周期 | M1 |
+| **M3 前端（桥接）** | 设置分组 + 首页 Bot 区块 + 侧栏 Bot 分组 + 功能菜单 + Bot 会话 summary/events 胶囊 + 待办/自动化/向导/创建/渠道/Bot 设置整页 + 设置弹窗补齐项（含「Bot 通知」4 开关、按原型落 `cx-*`）+ 页内提醒 Bot 类型分流与 `runs?since` 轮询 | M0–M2 |
 | **M4 事件与渠道（桥接）** | `bot-events.js`（GitHub 轮询 + webhook）、hooks 路由、渠道连接（GitHub 探测/回投） | M2 |
-| **M5 App 端** | bridgeclient 类型 + notify 文案 + 测试（可并行，不阻塞 M0–M4） | 通知字段契约（M2 的字段定义即可先行） |
+| **M5 App 端** | bridgeclient 类型（`botId/botName/automationName`、`bot_done/bot_failed`）+ notify_prefs 4 个 Bot kind + notify 映射/文案 + list 设置页「Bot 通知」4 开关 + 测试（可并行，不阻塞 M0–M4） | 通知字段契约（M2 的字段定义即可先行） |
 
 每阶段结束跑相应单测 + 真机走查；分支 `feat/bot-mode` 上按阶段提交（用户明确后再提交/推送）。
 

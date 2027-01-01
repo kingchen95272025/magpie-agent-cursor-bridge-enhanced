@@ -9,6 +9,11 @@
   var UI_DEFAULTS = {
     /* Bot 模式（新）：默认关闭；关闭时页面与现有版本完全一致 */
     botsEnabled: false,
+    /* Bot 通知类型（系统通知/页内提醒分类开关，默认全开；仅 Bot 模式开启时生效） */
+    botNotifyAutoDone: true,
+    botNotifyAutoFailed: true,
+    botNotifyAsk: true,
+    botNotifyApproval: true,
     /* 首页 */
     homeLast: true,
     homeActive: true,
