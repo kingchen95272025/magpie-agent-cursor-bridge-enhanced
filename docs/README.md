@@ -13,6 +13,9 @@
 | **在线体验远程控制**（真实界面 + 虚构演示数据） | [远程控制 · 在线演示](https://kingchen95272025.github.io/magpie-agent-cursor-bridge-enhanced/)（源码：[demo/](../demo/)） |
 | 查看远程控制（公网访问、连接密钥、隧道）实现技术方案 | [远程控制实现技术方案](remote-control-design.md) |
 | 查看远程控制页语音能力（Voice Input / Voice Chat）调研与方案 | [远程控制页语音能力方案](remote-voice-design.md) |
+| 查看 Orca bot 与 Cursor 语音通话的功能对照与复刻可行性方案 | [Orca bot 与语音通话调研](orca-bot-vs-remote-voice.md) |
+| 查看 Bot 层与现有远程控制前端深度兼容的总体设计 | [Bot 层前端深度兼容总体设计](bot-layer-frontend-integration-design.md) |
+| 查看 Bot 模式端到端全流程打通详细设计（三项目：桥接 / 引擎 / App） | [Bot 模式端到端详细设计](bot-mode-e2e-design.md) |
 | 查看消息提醒（系统通知）重设计方案（App 端任务完成 / 审批 / 问答通知） | [消息提醒重设计方案](notifications-design.md) |
 | 查看实况通知（Android Live Updates）调研与实施方案（0.3.85 / App 0.2.5） | [实况通知调研与方案](live-notifications-design.md) |
 | 了解三个项目的关系（桥接层 / 引擎层 / App 端） | [三个项目关系说明](project-layers.md) |
