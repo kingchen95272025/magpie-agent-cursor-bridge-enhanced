@@ -5,7 +5,7 @@ import http from 'node:http';
 import {execFile, spawn} from 'node:child_process';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {read as readBridgeSettings, patch as patchBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile, generateExecutionAccessKey, generateExecutionKeyId, redactSettingsForLog, validExecutionHostname, hostIdentity, EXECUTION_ACCESS_KEY_PATTERN, EXECUTION_ACCESS_KEY_MAX, EXECUTION_ACCESS_NAME_LIMIT, EXECUTION_AUTH_MODES} from '../lib/bridge-settings.js';
+import {read as readBridgeSettings, patch as patchBridgeSettings, defaults as bridgeDefaults, rules as bridgeRules, modes as bridgeModes, subagentModes as bridgeSubagentModes, takeoverModes as bridgeTakeoverModes, httpProtocols as bridgeHttpProtocols, settingsFile, generateExecutionAccessKey, generateExecutionKeyId, redactSettingsForLog, validExecutionHostname, validHtmlPreviewTunnelName, hostIdentity, EXECUTION_ACCESS_KEY_PATTERN, EXECUTION_ACCESS_KEY_MAX, EXECUTION_ACCESS_NAME_LIMIT, EXECUTION_AUTH_MODES} from '../lib/bridge-settings.js';
 import {beginExecutionTotp, cancelExecutionTotp, confirmExecutionTotp, executionTotpStatus, readExecutionTotpStore, removeExecutionTotp} from '../lib/execution-totp.js';
 import {gatewayModels, magpieGatewayBase, chooseConnection} from '../lib/config.js';
 import {atomic, document, restoreProxy} from '../lib/settings.js';
@@ -21,6 +21,7 @@ import {pruneCapacity, capacitySummaryLine} from '../lib/capacity.js';
 import {buildRunReport} from './run-report.js';
 import {readExecutionServiceStatus, setExecutionServiceDesired, findPortPid} from '../lib/execution-service.js';
 import {readExecutionTunnelStatus, setExecutionTunnelDesired, executionTunnelArmed, writeTunnelToken, clearTunnelToken, hasTunnelToken, findCloudflaredExecutable, probeCloudflaredVersion, installCloudflared, requestExecutionUrlNotify} from '../lib/execution-tunnel.js';
+import {readHtmlPreviewTunnelStatus, setHtmlPreviewTunnelDesired, writeHtmlPreviewTunnelToken, clearHtmlPreviewTunnelToken, hasHtmlPreviewTunnelToken} from '../lib/html-preview-tunnel.js';
 import {writeNotifyMailPassword, clearNotifyMailPassword, readNotifyMailPassword, notifyMailProblem, sendTunnelTestMail} from '../lib/mail-notify.js';
 import {cursorStorePaths, readStoreOverview, listWorkspaces, listComposers, readComposer, readSessionSizes, readKvValue, scanCategoryCached, previewComposers, deleteComposers, vacuumStore, storeFreeSpace, cursorRunning, quitCursor, launchCursor, clearStoreCaches, CATEGORIES, OFFICIAL_ACTIONS} from './cursor-store.js';
 import {tailFile, redact, classify, extractAssociations, diagnoseInjection} from './diagnostics.js';
@@ -1815,6 +1816,17 @@ export function createControlServer({
     }
     return status || readExecutionTunnelStatus({root: p.root});
   }
+
+  async function waitForHtmlPreviewTunnel(p, predicate, timeoutMs) {
+    const began = Date.now();
+    let status = null;
+    while (Date.now() - began < timeoutMs) {
+      status = readHtmlPreviewTunnelStatus({root: p.root});
+      if (predicate(status)) return status;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return status || readHtmlPreviewTunnelStatus({root: p.root});
+  }
   let updateCache = {at: 0, data: null};
   // 「检查更新」forces a GitHub lookup, but a held-down button must not burn
   // the unauthenticated 60/hour quota: reuse the last forced answer for a
@@ -2616,6 +2628,134 @@ export function createControlServer({
           log(`execution tunnel test mail failed: ${error?.message || error}`);
           return sendJson(res, 502, {ok: false, error: `发送测试邮件失败：${String(error?.message || error)}`});
         }
+      }
+
+      // Remote HTML preview tunnel (lib/html-preview-tunnel.js): a second
+      // fixed-domain named Cloudflare tunnel pointing at the execution
+      // service's loopback HTML preview server. Same console contract as the
+      // execution tunnel: intent + token file + status; the bridge supervisor
+      // owns the cloudflared child.
+      if (req.method === 'GET' && url.pathname === '/api/html-preview-tunnel') {
+        const p = paths(repoRoot);
+        try {
+          const settings = readBridgeSettings(p.root);
+          const tunnel = readHtmlPreviewTunnelStatus({root: p.root, settings});
+          return sendJson(res, 200, {
+            ...tunnel,
+            cloudflared: await cloudflaredStatusFor(p, settings),
+            install: {...cloudflaredInstall},
+            supervisorRunning: await supervisorProcessAlive(p)
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取远程 HTML 预览隧道状态失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/html-preview-tunnel/start') {
+        const p = paths(repoRoot);
+        try {
+          const settings = readBridgeSettings(p.root);
+          if (!(await supervisorProcessAlive(p))) {
+            return sendJson(res, 409, {ok: false, code: 'supervisor-not-running', supervisorRunning: false, error: '桥接后台服务未运行：请先在控制台顶部点「启动」'});
+          }
+          if (!String(settings.htmlPreviewTunnelName || '').trim()) {
+            return sendJson(res, 400, {ok: false, error: '请填写隧道名（例如 tunnel-html）'});
+          }
+          if (!validHtmlPreviewTunnelName(settings.htmlPreviewTunnelName || '')) {
+            return sendJson(res, 400, {ok: false, error: '隧道名格式无效（字母、数字、连字符、下划线，最长 64 字符）'});
+          }
+          if (!validExecutionHostname(settings.htmlPreviewHostname || '')) {
+            return sendJson(res, 400, {ok: false, error: '请填写有效的固定域名（示例：preview.example.com）'});
+          }
+          if (!hasHtmlPreviewTunnelToken(p.root)) {
+            return sendJson(res, 400, {ok: false, error: '请先保存远程 HTML 预览隧道 Token'});
+          }
+          const binary = findCloudflaredExecutable({root: p.root, settings, environment: process.env, home: p.home});
+          if (!binary.available) {
+            return sendJson(res, 409, {ok: false, code: 'cloudflared-missing', error: '未找到 cloudflared：请先点「安装 cloudflared」'});
+          }
+          // The preview static server runs inside the execution service, so it
+          // must be reachable before the public link can work.
+          const execStatus = await readExecutionServiceStatus({root: p.root, settings});
+          if (!execStatus.running) {
+            setExecutionServiceDesired(p.root, 'on');
+            const began = Date.now();
+            let ready = null;
+            while (Date.now() - began < 12000) {
+              ready = await readExecutionServiceStatus({root: p.root});
+              if (ready.running) break;
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+            if (!ready?.running) {
+              return sendJson(res, 500, {ok: false, code: 'execution-not-running', error: '执行服务尚未启动，无法开启远程 HTML 预览隧道'});
+            }
+          }
+          setHtmlPreviewTunnelDesired(p.root, 'on');
+          overviewCache = {at: 0, data: null, pending: null};
+          const status = await waitForHtmlPreviewTunnel(p, (item) => item.status === 'running' || item.status === 'error', 25000);
+          if (status?.status === 'running') {
+            log(`html preview tunnel started by bridge supervisor (${status.tunnelName})`);
+            return sendJson(res, 200, {...status, ok: true, requested: true});
+          }
+          if (status?.status === 'error') {
+            return sendJson(res, 500, {...status, ok: false, code: 'start-failed', error: status.lastError || '隧道启动失败'});
+          }
+          return sendJson(res, 202, {...(status || {}), ok: true, requested: true, pending: true});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `启动远程 HTML 预览隧道失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/html-preview-tunnel/stop') {
+        const p = paths(repoRoot);
+        try {
+          setHtmlPreviewTunnelDesired(p.root, 'off');
+          overviewCache = {at: 0, data: null, pending: null};
+          const status = await waitForHtmlPreviewTunnel(p, (item) => item.status === 'stopped' || item.status === 'error', 12000);
+          if (status && (status.status === 'running' || status.status === 'starting')) {
+            return sendJson(res, 500, {...status, ok: false, code: 'stop-timeout', error: '桥接后台尚未停止隧道，请稍后再试'});
+          }
+          return sendJson(res, 200, {...(status || {}), ok: true, requested: true});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `停止远程 HTML 预览隧道失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/html-preview-tunnel/restart') {
+        const p = paths(repoRoot);
+        try {
+          if (!(await supervisorProcessAlive(p))) {
+            return sendJson(res, 409, {ok: false, code: 'supervisor-not-running', supervisorRunning: false, error: '桥接后台服务未运行：请先在控制台顶部点「启动」'});
+          }
+          setHtmlPreviewTunnelDesired(p.root, 'off');
+          await waitForHtmlPreviewTunnel(p, (item) => item.status === 'stopped', 10000);
+          setHtmlPreviewTunnelDesired(p.root, 'on');
+          overviewCache = {at: 0, data: null, pending: null};
+          const status = await waitForHtmlPreviewTunnel(p, (item) => item.status === 'running' || item.status === 'error', 25000);
+          if (status?.status === 'running') return sendJson(res, 200, {...status, ok: true, requested: true, restarted: true});
+          if (status?.status === 'error') return sendJson(res, 500, {...status, ok: false, code: 'restart-failed', error: status.lastError || '隧道重启失败'});
+          return sendJson(res, 202, {...(status || {}), ok: true, requested: true, pending: true});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `重启远程 HTML 预览隧道失败：${error.message}`});
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/html-preview-tunnel/token') {
+        const p = paths(repoRoot);
+        let body;
+        try { body = await readBody(req); } catch (error) { return sendJson(res, 400, {ok: false, error: error.message}); }
+        try {
+          writeHtmlPreviewTunnelToken(p.root, body.token);
+          return sendJson(res, 200, {ok: true, tokenSet: true});
+        } catch (error) {
+          return sendJson(res, 400, {ok: false, error: String(error?.message || error)});
+        }
+      }
+
+      if (req.method === 'DELETE' && url.pathname === '/api/html-preview-tunnel/token') {
+        const p = paths(repoRoot);
+        clearHtmlPreviewTunnelToken(p.root);
+        return sendJson(res, 200, {ok: true, tokenSet: false});
       }
 
       if (req.method === 'GET' && url.pathname === '/api/execution-service') {

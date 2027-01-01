@@ -425,6 +425,55 @@
         </details>
       </div>
 
+      <div class="settings-group execution-html-preview-group">
+        <div class="settings-group-head"><span>③ 远程 HTML 预览</span><span class="hint" id="htmlPreviewTunnelState">未开启</span></div>
+        <p class="hint settings-intro">在远程控制页「工作区 → 文件」长按 HTML 文件，会把该文件发布为公网预览链接并在手机系统浏览器打开（预览以文件所在目录为根加载相对资源，24 小时无访问自动失效）。预览服务随执行服务启动，经下方 Cloudflare 固定域名隧道发布。</p>
+        <div class="execution-tunnel-row">
+          <label class="execution-field-inline" for="htmlPreviewTunnelName">隧道名
+            <input id="htmlPreviewTunnelName" type="text" placeholder="tunnel-html" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div class="execution-tunnel-row">
+          <label class="execution-field-inline" for="htmlPreviewHostname">固定域名
+            <input id="htmlPreviewHostname" type="text" placeholder="preview.example.com" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div class="execution-tunnel-row">
+          <label class="execution-field-inline" for="htmlPreviewPort">监听端口
+            <input id="htmlPreviewPort" type="number" min="1024" max="65535" step="1" inputmode="numeric" autocomplete="off" aria-label="远程 HTML 预览监听端口">
+          </label>
+          <span class="hint">固定端口：需与 Cloudflare 隧道的 Public Hostname 回源地址一致</span>
+        </div>
+        <div class="execution-tunnel-row">
+          <label class="execution-field-inline" for="htmlPreviewToken">Token
+            <input id="htmlPreviewToken" type="password" placeholder="cloudflared 命名隧道 Token" autocomplete="off" spellcheck="false">
+          </label>
+          <button type="button" id="htmlPreviewTokenSave" class="ghost">保存 Token</button>
+          <button type="button" id="htmlPreviewTokenClear" class="ghost link" hidden>清除</button>
+          <span class="hint" id="htmlPreviewTokenState"></span>
+        </div>
+        <div class="execution-tunnel-origin">
+          <span class="hint">在 Cloudflare 隧道中为该域名配置的 Public Hostname 回源地址：</span>
+          <code id="htmlPreviewOrigin">—</code>
+          <button type="button" class="execution-copy-btn" data-copy-target="htmlPreviewOrigin">复制</button>
+        </div>
+        <details class="execution-tunnel-help" id="htmlPreviewHelp">
+          <summary>查看配置步骤</summary>
+          <ol>
+            <li>在 Cloudflare Zero Trust 后台创建命名隧道（如 tunnel-html），复制其 Token 填入上方并点「保存 Token」。</li>
+            <li>为该隧道添加 Public Hostname（固定域名），Service 选择 HTTP 并填写上方回源地址（http://127.0.0.1:监听端口）。</li>
+            <li>在上方填写隧道名与固定域名，然后点「开启预览隧道」。</li>
+          </ol>
+        </details>
+        <div class="execution-tunnel-actions">
+          <button type="button" id="htmlPreviewTunnelStart" class="primary">开启预览隧道</button>
+          <button type="button" id="htmlPreviewTunnelStop" class="danger" hidden>停止隧道</button>
+          <button type="button" id="htmlPreviewTunnelRestart" class="ghost" hidden>重启隧道</button>
+          <button type="button" id="htmlPreviewTunnelInstall" class="ghost" hidden>安装 cloudflared</button>
+        </div>
+        <p class="hint execution-tunnel-hint" id="htmlPreviewTunnelHint" hidden></p>
+      </div>
+
       <div class="form-actions">
         <button id="executionSave" class="primary" type="button">保存</button>
         <span id="executionHint" class="hint"></span>

@@ -11,7 +11,7 @@ import {isIP} from 'node:net';
 import {execFile} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import platform, {localNetworkUrls} from '../lib/platform.js';
-import {read as readBridgeSettings, readForEnforcement, hostIdentity, EXECUTION_AUTH_MODES} from '../lib/bridge-settings.js';
+import {read as readBridgeSettings, readForEnforcement, hostIdentity, EXECUTION_AUTH_MODES, HTML_PREVIEW_DEFAULT_PORT, validExecutionHostname, validHtmlPreviewTunnelName} from '../lib/bridge-settings.js';
 import {atomic} from '../lib/settings.js';
 import {readExecutionTotpStore, totpFingerprintFor, verifyExecutionTotp} from '../lib/execution-totp.js';
 import {
@@ -60,6 +60,8 @@ import {
   isInlineTextCandidate,
   createUploadStore
 } from './execution-uploads.js';
+import {createHtmlPreviewService, htmlPreviewPublicUrl} from './html-preview.js';
+import {readHtmlPreviewTunnelState, hasHtmlPreviewTunnelToken} from '../lib/html-preview-tunnel.js';
 import {createGitService} from './execution-git.js';
 import {createAiAssist, promptAdjustInstructions} from '../lib/ai-assist.js';
 import {buildWorkspaceContext, listWorkspaceRuleEntries} from '../lib/ai-context.js';
@@ -1057,6 +1059,9 @@ export function createExecutionServer({
   const statusFile = path.join(root, 'status.json');
   const files = {database, databaseWal: `${database}-wal`, databaseShm: `${database}-shm`};
   const settingsStore = createExecutionUiSettingsStore({root, now});
+  // 远程 HTML 预览静态服务：独立回环端口，由桥接后台托管的 Cloudflare 固定隧道
+  // （lib/html-preview-tunnel.js）发布到公网；按需在首个预览请求时启动。
+  const htmlPreview = createHtmlPreviewService({now, log: (line) => log(line)});
   const control = agentHost || createAgentHostControl({home: homeDir, log});
   // Mirrors sessions created / forked outside the IDE into Cursor's own chat
   // history (composerHeaders + composerData + bubble rows), so the IDE's Chat
@@ -5456,6 +5461,74 @@ export function createExecutionServer({
         }
       }
 
+      // 远程 HTML 预览配置状态：远程控制页进入文件视图时读取，长按 HTML 文件前用它
+      // 判断控制台是否已配好预览隧道（未配好时长按保持静默、不弹任何菜单）。
+      if (req.method === 'GET' && url.pathname === '/api/execution/html-preview') {
+        if (!enforceWorkspaceRate(res, 'read', req, hostHeader, access)) return;
+        try {
+          const settings = readBridgeSettings(root);
+          const configured = settings.htmlPreviewTunnel === 'on'
+            && validHtmlPreviewTunnelName(settings.htmlPreviewTunnelName)
+            && validExecutionHostname(settings.htmlPreviewHostname)
+            && hasHtmlPreviewTunnelToken(root);
+          const state = configured ? (readHtmlPreviewTunnelState(root) || {}) : {};
+          return sendJson(res, 200, {ok: true, configured, ready: configured && state.status === 'running'});
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取远程 HTML 预览状态失败：${error?.message || error}`});
+        }
+      }
+
+      // 远程 HTML 预览：把工作区内的 HTML 文件登记到回环预览服务，返回经桥接后台
+      // 固定隧道发布的公网链接（/p/<随机 slug>/<文件名>，24 小时滑动有效）。
+      // 文件路径由会话工作区解析并限定在工作区内（resolveWorkspaceFile）。
+      if (req.method === 'POST' && url.pathname === '/api/execution/html-preview') {
+        if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
+        let body;
+        try { body = await readJsonBody(req, 4096); } catch (error) { return sendJson(res, 400, {ok: false, code: 'invalid_request', error: String(error?.message || error)}); }
+        const conversation = String(body?.conversation || '').trim();
+        const requested = String(body?.path || '').trim();
+        if (!CONVERSATION_ID.test(conversation)) return sendJson(res, 400, {ok: false, error: '会话 ID 无效'});
+        if (!requested) return sendJson(res, 400, {ok: false, error: '缺少文件路径'});
+        try {
+          const workspace = await resolveConversationWorkspace(conversation);
+          const file = resolveWorkspaceFile(workspace, requested, {homeDir});
+          if (!/\.html?$/i.test(file.real)) return sendJson(res, 400, {ok: false, error: '仅支持远程预览 .html / .htm 文件'});
+          const settings = readBridgeSettings(root);
+          if (settings.htmlPreviewTunnel !== 'on') {
+            return sendJson(res, 409, {ok: false, code: 'html_preview_disabled', error: '远程 HTML 预览未开启：请先在桥接控制台「远程控制 → 远程 HTML 预览」中开启隧道'});
+          }
+          const state = readHtmlPreviewTunnelState(root) || {};
+          if (state.status !== 'running' || !settings.htmlPreviewHostname) {
+            const pending = state.status === 'starting';
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'html_preview_tunnel_not_ready',
+              error: pending ? '远程 HTML 预览隧道正在启动，请稍后重试' : '远程 HTML 预览隧道未运行：请先在桥接控制台「远程控制 → 远程 HTML 预览」中开启隧道'
+            });
+          }
+          const port = Number(settings.htmlPreviewPort) || HTML_PREVIEW_DEFAULT_PORT;
+          try {
+            await htmlPreview.ensureStarted(port);
+          } catch (error) {
+            return sendJson(res, 500, {ok: false, code: 'html_preview_server_failed', error: `预览服务启动失败：${String(error?.message || error)}`});
+          }
+          const entry = htmlPreview.register({filePath: file.real, workspace});
+          const previewUrl = htmlPreviewPublicUrl(settings.htmlPreviewHostname, entry.slug, entry.name);
+          log(`html preview registered: ${file.relative} (slug ${entry.slug.slice(0, 6)}…)`);
+          return sendJson(res, 200, {
+            ok: true,
+            url: previewUrl,
+            slug: entry.slug,
+            name: entry.name,
+            path: file.displayPath,
+            expiresAt: new Date(entry.expiresAt).toISOString()
+          });
+        } catch (error) {
+          const status = Number(error?.statusCode) || 500;
+          return sendJson(res, status, {ok: false, error: `生成远程预览失败：${error?.message || error}`});
+        }
+      }
+
       // 导出文件保存到服务端目录（导出长图 / 导出 Markdown）：用户选择保存路径后写入电脑。
       if (req.method === 'POST' && url.pathname === '/api/execution/export/save') {
         if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
@@ -6884,6 +6957,7 @@ export function createExecutionServer({
     try { closeAllStreams('shutdown'); } catch { /* ignore */ }
     try { keepalive?.stop(); } catch { /* ignore */ }
     try { if (ideSyncTimer) { clearInterval(ideSyncTimer); ideSyncTimer = null; } } catch { /* ignore */ }
+    try { htmlPreview.close?.(); } catch { /* ignore */ }
     return originalClose(callback);
   };
 
@@ -6893,6 +6967,7 @@ export function createExecutionServer({
     try { keepalive?.stop(); } catch { /* ignore */ }
     for (const entry of [...voiceSttSessions.values()]) cleanupVoiceSttSession(entry, {abort: true});
     try { voiceApi.close?.(); } catch { /* ignore */ }
+    try { htmlPreview.close?.(); } catch { /* ignore */ }
     try { control.close?.(); } catch { /* best effort */ }
   });
 

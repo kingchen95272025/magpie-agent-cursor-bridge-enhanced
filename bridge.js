@@ -23,6 +23,7 @@ import {reconcileOrca} from './lib/orca.js';
 import {createRemoteSshManager} from './lib/remote-ssh.js';
 import {createExecutionServiceManager} from './lib/execution-service.js';
 import {createExecutionTunnelManager} from './lib/execution-tunnel.js';
+import {createHtmlPreviewTunnelManager} from './lib/html-preview-tunnel.js';
 import {recordTimelineForMode} from './lib/timeline.js';
 import {version} from './version.js';
 
@@ -470,6 +471,17 @@ if(command==='status') {
     errorLog:message=>console.error(`[bridge] ${message}`),
     manageExit:true
   });
+  // Second named Cloudflare tunnel that publishes the remote HTML preview
+  // service on its own fixed domain (htmlPreviewTunnel=on + token file). Kept
+  // independent from the execution tunnel (its own state/log/token files and
+  // no executionRemoteUrl backfill), stopped with the bridge like the others.
+  const htmlPreviewTunnel=createHtmlPreviewTunnelManager({
+    root,
+    home:homeDir(),
+    log:message=>console.log(`[bridge] ${message}`),
+    errorLog:message=>console.error(`[bridge] ${message}`),
+    manageExit:true
+  });
   // A grok-agents daemon launched without the bridge proxy talks to Cursor's
   // upstream directly and every BYOK model fails. Repair on an idle client
   // (no active generation) by relaunching Grok Build with the proxy env.
@@ -567,7 +579,10 @@ if(command==='status') {
     // executionService/executionTunnel intent stays on and they come back
     // when the connection returns.
     reconcileExecutionService:state=>executionService.reconcile(state.settings,{active:state.active}),
-    reconcileExecutionTunnel:state=>executionTunnel.reconcile(state.settings,{active:state.active}),
+    reconcileExecutionTunnel:state=>{
+      executionTunnel.reconcile(state.settings,{active:state.active});
+      return htmlPreviewTunnel.reconcile(state.settings,{active:state.active});
+    },
     // The engine stays in follow-client mode so switching protocols never
     // restarts it; explicit choices are enforced through Cursor's settings
     // keys (and the relaunched daemon), not through GetServerConfig.
@@ -600,6 +615,7 @@ if(command==='status') {
   } finally {
     await executionService.shutdown();
     await executionTunnel.shutdown();
+    await htmlPreviewTunnel.shutdown();
     remoteSsh.shutdown();
     lockHandle.release();
   }
