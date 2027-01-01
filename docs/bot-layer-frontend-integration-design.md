@@ -80,7 +80,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 ### 2.3 深兼容的三个"不变"
 
 1. **pane 模型不变**：仍然是 `home / list / detail`；Bot 会话走 `detail`，Bot 整页（待办/自动化/设置等）沿用现有「全屏浮层条目」机制（`trackOverlayOpen` 栈），不新增 pane 值。
-2. **会话模型不变**：Bot 的 Home Chat / 多 Chat 是真实会话；`botId / chatKind` 只是会话的**附加元数据**（执行服务侧映射，不改 `bridge.db` 结构、不改 `overview` 既有字段含义）。
+2. **会话模型不变**：Bot 的 Home Chat / 多 Chat 是真实会话；`botId / chatKind` 只是会话的**附加元数据**（执行服务侧映射，不改 `bridge.db` 结构、不改 `overview` 既有字段含义）。**Bot 模式是 chat 模式的叠加层**（详见 §3.1）：开关只控制呈现与触发，不改会话数据归属。
 3. **设置体系不变**：新开关写入现有 `execution-ui-settings.json`（`EXECUTION_UI_SETTING_KEYS` 增键），沿用 `PUT /api/execution/settings` + `settings-changed` 多端同步；沿用「无值回落默认」。
 
 ## 3. 总体架构与信息架构
@@ -114,6 +114,38 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 功能菜单（⋯） | `topMenuItems()` 追加：**Bot**（→ 首页 Bot 区块 / Bot 列表）、**自动化**（→ 自动化整页） | Bot 首页 / 自动化页 |
 | 会话 ⋯ / 设置 | Bot 会话 summary 上的 `⋯`：Bot 设置 / 渠道连接 / 切换 Chat / 暂停；设置弹窗「Bot」组 | Bot 设置、渠道、Chat 切换 |
 
+### 3.1 模式关系：Bot 模式 × chat 模式（联动与依赖）
+
+**结论：Bot 模式是 chat 模式的叠加层（超集），不是并列的第二种产品；存在明确的单向依赖与有限联动。**
+
+**与 Orca 的参照**：Orca 中 bot 的 Chat 就是普通 agent chat——bot 记录的 `chatSessionId` 即 Home Chat（`bots/chats/bot-home-of.js`，`BOT_HOME_NAME = 'Home'`），`chatAgent`、`launch`（模型/选项，复用 `agent-session` 启动目录）、`permissionMode` 与普通 chat 同一套；bot 的多个 Chat 组成 chat tree（Home + side chats，closed 隐藏），自动化与运行都归属到某个 chat（`automationHomeOf`、`runActsFor`）。普通 workspace chat 与 bot chat 共用同一 chat 底座、归属不同；Orca 另有受限的跨归属联动（orchestration handoff/question、workspace chats / session links / handed workspaces），但普通 chat 不会自动变成 bot chat。
+
+**依赖方向（单向）**
+
+| 方向 | 说明 |
+|---|---|
+| **Bot 模式 → 依赖 chat 模式** | Bot 会话就是普通会话（`bridge.db` 会话 + Agent Host `createSession / sendUserMessage / watch` + 引擎 run）；复用现有：时间线/摘要/消息队列/停止、`askDock` / `approvalDock`（AskQuestion 与工具授权）、通知 feed 与页内提醒、全局搜索 / 历史会话 / @ 会话引用 / 导出 / 复盘 / 沉淀 Rule、工作区面板与源代码控制、语音（`send_task` 等）、`lib/ai-assist`、设置弹窗与多端同步。**没有 chat 基座，Bot 模式无法运行** |
+| **chat 模式 → 不依赖 Bot 模式** | `botMode` 默认关闭；关闭或服务端无 Bot 能力时，现有页面与功能零改动（前端不请求 `/api/execution/bots/*`） |
+
+**联动清单（明确有 / 无）**
+
+| 联动 | 结论 |
+|---|---|
+| Bot 会话使用全部既有 chat 能力 | ✅ 有：Bot 会话 = 普通会话 + `bot-sessions` 映射 + reminder；打开即 `pane=detail` 现有详情 |
+| 全局搜索 / 历史会话整页 / @ 会话引用检索到 Bot 会话 | ✅ 有：读取 `bridge.db` 全量会话，不区分归属；命中后按普通会话打开 |
+| Bot 自动化 / 事件 / 语音写入哪个会话 | ✅ 仅写入 Bot 会话（Home Chat 或新建 Chat）；**不会**唤醒或写入普通会话 |
+| 普通会话消息是否注入 Bot reminder | ✅ 仅当 `sessionId` 命中 `bot-sessions` 映射且 Bot 模式开启；普通会话不受影响 |
+| 普通会话 ↔ Bot 会话的转换 / 交接（Orca handoff / workspace chats） | ❌ 本期不做（列入后续，见 [端到端详细设计](bot-mode-e2e-design.md) §1.3 Out） |
+| 在普通会话中 @Bot / 把 Bot 拉进普通会话 | ❌ 本期不做 |
+| Bot 读取普通会话内容 | ⚠️ 仅模型主动调用现有只读工具（`search_conversations` 全局搜索等）；「AI 记忆整理」只读 Bot 自己的会话历史 |
+
+**开关边界（`botMode.enabled` 是「呈现 + 触发」门，不是数据开关）**
+
+- **数据身份不变**：Bot 会话、`bot-sessions.json`、`bots/` 数据与 `bridge.db` 会话全部保留；重新开启即恢复全部行为。
+- **开启**：首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化、Bot 详情头（summary / Chat 切换）等渲染；调度器按计划 / 事件唤醒；Bot 通知类型生效；Bot 会话消息注入 reminder。
+- **关闭**：以上 Bot 入口不渲染；侧栏 Bot 分组隐藏；调度器到点 skip（`skipped` run）、事件不唤醒；通知 feed 过滤 Bot 项；Bot 会话消息不注入 reminder（按普通会话处理）；`/api/execution/bots/*` 仍可访问供管理 / 重新开启。
+- **侧栏归属（定案）**：Bot 会话**始终不进「项目与会话」分组**，只在侧栏「Bot」独立分组展示（位于「活跃会话」之后、「项目与会话」之前，Bot 模式开启时）；Bot 模式关闭时侧栏即现有结构，Bot 会话仍可通过历史会话 / 全局搜索打开（按普通会话展示）。详见 [端到端详细设计](bot-mode-e2e-design.md) §1.4。
+
 ## 4. 融合设计逐项
 
 ### 4.1 入口与导航
@@ -135,7 +167,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | 工具授权 | **现有 `#approvalDock`**：标题「需要授权 · 运行命令：npm test」+ 命令体 + 允许 / 拒绝；允许后 dock 消失、Bot 继续 |
 | 同屏多个待办 | 与现有页面一致：一次只展示一个 dock（待回答优先；处理完自动切到下一个待授权），其余在待办页 / 通知里 |
 | composer | 复用现有输入框与参数胶囊行（模式 / 模型 / 上下文 / 推理 / Fast、上下文圆环）；placeholder「给 <Bot 名> 发消息…」；麦克风（语音输入）与波形（语音对话）沿用现有按钮与开关；在 Bot 会话里发起的语音自动绑定该 Bot |
-| 会话列表 | 会话行带 Bot 徽标（小头像或圆点）；Bot 会话按 Bot 分组显示在 Bot 分组下（不进项目组），或统一进会话列表并带 botId 标记 —— **实施选后者**：列表按 `botId` 排序聚合，`cx-session-row` 加 Bot 小标，不改现有项目分组逻辑 |
+| 会话列表 | Bot 会话**始终不进「项目与会话」分组**（`renderSessions` 按 `bot-sessions` 映射过滤，不参与项目分组与排序）；只在侧栏「Bot」独立分组展示（Bot 模式开启时；位于「活跃会话」之后、「项目与会话」之前，沿用 `.cx-active` 样式）。Bot 模式关闭时 Bot 分组隐藏、侧栏即现有结构；Bot 会话仍可通过历史会话 / 全局搜索打开（按普通会话展示） |
 
 > 关键语义：**Bot 会话的「待回答 / 授权」与普通会话完全同构**（就是现有 `ask_question` / `exec_approval` pending），所以 App 系统通知、页内提醒、AskQuestion 交互、工具授权交互不需要任何新链路——只需要在 pending 上带 `botId`、`botName` 供展示。
 
@@ -210,7 +242,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 
 | 条件 | 行为 |
 |---|---|
-| **Bot 模式关闭（默认）** | 不渲染首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化与 Bot 会话入口；页面与现有 chat 模式版本完全一致，现有功能不受影响 |
+| **Bot 模式关闭（默认）** | 不渲染首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot / 自动化与 Bot 会话入口；**Bot 会话不进项目分组、侧栏即现有结构**（历史会话 / 全局搜索仍可打开，按普通会话展示）；调度器到点 skip（`skipped` run）、事件不唤醒；通知 feed 过滤 Bot 项；Bot 会话消息不注入 reminder（按普通会话处理）；`/api/execution/bots/*` 仍可访问（管理 / 重新开启）；数据全部保留，重新开启恢复；其它现有功能零变化 |
 | 旧桥接（无 `bots` 数据字段 / 接口 404） | 同 Bot 模式关闭：不渲染任何 Bot 入口 |
 | 无 Bot（0 个） | 首页 Bot 区块显示一行引导卡「用一句话描述，AI 帮你创建一个 Bot →」；侧栏 Bot 分组仅显示「＋ 新建 Bot」 |
 | `homeSections.showBots=false` | 首页不显示 Bot 区块（入口仍在侧栏 / 功能菜单） |

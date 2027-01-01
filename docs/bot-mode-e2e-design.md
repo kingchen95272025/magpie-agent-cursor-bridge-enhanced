@@ -26,7 +26,7 @@
 | 术语 | 含义 |
 |---|---|
 | **chat 模式** | 现有产品形态（无任何 Bot 元素）；`botMode.enabled=false` 时，页面 = 现在版本 |
-| **Bot 模式** | 本次开发的新模式；`botMode.enabled=true` 后出现 Bot 入口（首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot/自动化、Bot 会话） |
+| **Bot 模式** | 本次开发的新模式；`botMode.enabled=true` 后出现 Bot 入口（首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot/自动化、Bot 会话）。**是 chat 模式的叠加层（超集），不是并列替代品**（见 §1.4） |
 | **Bot** | 一个有身份（SOUL）、记忆（MEMORY）、工作区/模型配置的常驻代理；其 Chat 是普通 Cursor 会话（`pane=detail`） |
 | **唤醒（wake）** | 让 Bot 在某个 Chat 里执行一轮：手动消息 / 定时 / 一次性 / 事件 / 语音委托 |
 | **Reminder** | 每轮注入给模型的 `<system_reminder>` 上下文（SOUL + 记忆摘要 + 唤醒来源 + 不可信事件块），复用现有引擎 `action_context` 管线 |
@@ -46,7 +46,46 @@
 
 **In（本设计覆盖）**：Bot 存储与 API、Bot 会话创建与消息注入、待办聚合与通知扩展、自动化（定时 / 一次性 / 事件）与调度器、事件源（GitHub 轮询 + 通用 webhook）、渠道（GitHub 回投，最小）、语音绑定、AI 协助接口、前端（control 页面）接入点、App 端通知字段、引擎契约测试、开关与降级、测试验收。
 
-**Out（本批不做）**：全量第三方渠道（Slack / 飞书 / Telegram / Gmail / Calendar）、多 bot 协作 / worker 编排、Bot 分享 / 导入、Cron 秒级精度、Bot 间消息总线、移动端原生 Bot 页面（WebView 复用）。
+**Out（本批不做）**：全量第三方渠道（Slack / 飞书 / Telegram / Gmail / Calendar）、多 bot 协作 / worker 编排、Bot 分享 / 导入、Cron 秒级精度、Bot 间消息总线、移动端原生 Bot 页面（WebView 复用）、**普通会话 ↔ Bot 会话的转换 / 交接（对应 Orca 的 handoff / workspace chats / session links）、在普通会话中 @Bot**（见 §1.4）。
+
+### 1.4 模式关系（chat 模式 × Bot 模式）：联动、依赖与边界
+
+> 与总体设计 §3.1 同口径；本节给出落地层面的规则与判定点。
+
+**定性**：Bot 模式是 chat 模式的**叠加层**——Bot 的 Chat 就是普通 Cursor 会话（和 Orca 一致：Orca 的 bot 记录 `chatSessionId` 即 Home Chat，`chatAgent / launch / permissionMode` 与普通 chat 同一套，自动化与运行都归属到某个 chat）。开启 Bot 模式后 chat 的全部页面与能力保持不变，只增加 Bot 入口与能力；关闭即回到 chat 模式。
+
+**依赖（单向）**：
+
+| 依赖项（Bot 模式 → 全部来自 chat 模式） | 用途 |
+|---|---|
+| Agent Host `createSession / sendUserMessage / watch` + 引擎 run + `bridge.db` | Bot 会话创建、消息发送、运行观测、历史与搜索数据源 |
+| 会话详情（timeline / summary / composer / 队列 / 停止 / 重命名 / 导出 / 复盘 / 沉淀 / 工作区面板 / 源代码控制 / @ 会话引用） | Bot 会话直接复用（`pane=detail`），不新增详情页 |
+| `askDock` / `approvalDock` 与 interactions pending / respond | Bot 待回答与工具授权（同构，零新链路） |
+| `notifications` feed / App 系统通知 / 页内提醒 | Bot 通知四类型的底座（§5.11） |
+| 语音（STT / Realtime / `send_task`）与 `lib/ai-assist` | Bot 语音入口与全流程 AI 协助 |
+| `execution-ui-settings` 多端同步 / 设置弹窗 / 全局搜索 / 历史会话整页 | Bot 设置与检索复用 |
+
+**chat 模式不依赖 Bot 模式**：`botMode` 默认关闭；旧桥接无 Bot 接口时前端按 404 隐藏入口，现有功能与页面零改动。
+
+**联动规则（实现判定点）**：
+
+1. **Bot 会话 = 普通会话 + `bot-sessions` 映射 + reminder**：`overview.sessions[]` 命中映射时附 `botId / botName / chatId`；详情页仅在「Bot 模式开启且 `botId` 命中」时渲染 Bot 头部（summary 首行、Chat 切换、⋯ 菜单），其余渲染与普通会话完全一致。
+2. **侧栏归属（定案）**：Bot 会话**始终不进「项目与会话」分组**（前端按 `botId` 过滤，不参与项目分组与排序）；只在侧栏「Bot」独立分组展示（Bot 模式开启时，位于「活跃会话」之后、「项目与会话」之前）。Bot 模式关闭时 Bot 分组隐藏 → 侧栏即现有结构。
+3. **检索**：历史会话整页 / 全局搜索 / @ 会话引用读取 `bridge.db` 全量会话，Bot 会话可被搜到并打开（开启/关闭模式均如此；打开时按第 1 条决定是否带 Bot 头部）。
+4. **消息路由**：Bot 自动化 / 事件 / 语音只写入 Bot 会话（Home Chat 或新建 Chat）；`/api/execution/message` 仅当 `sessionId` 命中 `bot-sessions` **且 Bot 模式开启** 时注入 reminder（`bot-store.contextForSession` 内做门控）；普通会话永不注入。
+5. **不做**：普通会话 ↔ Bot 会话的转换 / 交接、普通会话中 @Bot / 把 Bot 拉入普通会话、Bot 自动读取普通会话内容（模型可主动调用现有只读工具如 `search_conversations`；AI 记忆整理只读 Bot 会话历史）。
+
+**开关边界（`botMode.enabled` = 呈现 + 触发门，不是数据开关）**：
+
+| 层面 | 开启 | 关闭（默认） |
+|---|---|---|
+| UI 入口/区块 | 首页 Bot 区块、侧栏 Bot 分组、功能菜单 Bot/自动化、Bot 头部渲染 | 全部不渲染；侧栏=现有结构 |
+| 调度/事件 | 按计划/事件唤醒 | 到点 skip（`skipped` run）、事件不唤醒 |
+| 通知 | Bot 四类通知生效 | feed 过滤 Bot 项（无任何 Bot 通知） |
+| Reminder | Bot 会话消息注入 | 不注入（按普通会话处理） |
+| 数据/API | `/api/execution/bots/*` 可用 | 仍可访问（管理/重新开启）；数据全部保留，重新开启全部恢复 |
+
+**测试要点**：侧栏 `botId` 过滤（Bot 会话不出现在项目组）；关闭模式下通过全局搜索/历史打开 Bot 会话（无 Bot 头部）；关闭模式下发消息不注入 reminder（`contextForSession` 返回空）；重开后恢复；普通会话在任何模式下行为不变。
 
 ## 2. 端到端总览架构
 
@@ -321,7 +360,7 @@
 
 1. 前端定位会话：点击 Bot 行/卡片 → 优先 `home[botId]` 会话；不存在时不显示空页，而是**先创建**：`POST /bots/:id/chats {home:true}`（或发送第一条消息时由服务端懒创建）。前端随后正常打开该 `sessionId`（现有 `pane=detail` 流程）。
 2. 发送消息：沿用现有 `POST /api/execution/message {sessionId, text, …}`。
-3. 执行服务在**唯一入口**处解析 Bot 上下文：`botContext = botStore.contextForSession(sessionId, {kind:'manual'})`（若命中 Bot 会话；返回 reminder 文本 §6）；随后调用 `control.sendUserMessage({…, botContext})`。
+3. 执行服务在**唯一入口**处解析 Bot 上下文：`botContext = botStore.contextForSession(sessionId, {kind:'manual'})`（若命中 Bot 会话且 Bot 模式开启；Bot 模式关闭时返回空串、按普通会话处理，见 §1.4/§5.10；返回 reminder 文本 §6）；随后调用 `control.sendUserMessage({…, botContext})`。
 4. `control/agent-host.js::sendUserMessage` 改造：签名新增 `botContext = ''`；构建 `userMessage` 时若 `botContext` 非空 → `userMessage.subagentSystemReminder = [botContext]`（JSON 字段名对应 proto `subagent_system_reminder`，与现有 `voiceCall → sentByVoiceCall` 同一写法）。`request` 其余不变。
 5. daemon 解析并把 `AgentRunRequest` 交给引擎 → `compile/run.rs::action()`（UserMessageAction 分支）把 `subagent_system_reminder` 加入 `action_context` → compiler 进 prompt（模型可见，用户气泡/时间线不出现该文本）。
 6. 运行过程与结果：现有 timeline/SSE/`bridge.db` 不变。**唤醒来源标注**：执行服务在发送前向 `events.jsonl` 写一条 `{sessionId, trigger:'manual'}`（手动消息可不标）；时间线通过 `GET /api/execution/bots/events?conversationId=` 拿事件并按时间戳合并显示（原型中的「定时 · Issue 巡检」小胶囊）。
@@ -403,7 +442,7 @@
 
 | 场景 | 行为 |
 |---|---|
-| `botMode.enabled=false`（用户关闭） | 前端不渲染任何 Bot 入口；调度器到点 skip（写 `skipped` run）；通知 feed 过滤 Bot 项；`/api/execution/bots/*` 仍可访问（供重新开启/管理），其它现有功能零变化 |
+| `botMode.enabled=false`（用户关闭） | 前端不渲染任何 Bot 入口（首页区块/侧栏分组/功能菜单/Bot 头部）；Bot 会话不进项目分组、侧栏=现有结构（历史会话/全局搜索仍可打开，按普通会话展示）；调度器到点 skip（写 `skipped` run）、事件不唤醒；通知 feed 过滤 Bot 项；Bot 会话消息不注入 reminder（`contextForSession` 返回空）；`/api/execution/bots/*` 仍可访问（供重新开启/管理）；数据全部保留，重新开启全部恢复（详见 §1.4） |
 | 旧版执行服务（无 `/api/execution/bots`） | 前端探测 404 → 强制隐藏 Bot 入口并在设置「Bot 模式」组显示「当前版本不支持」；不发任何 Bot 请求 |
 | 旧版 App（无 botName 字段） | 忽略新字段，展示同现有通知 |
 | 无 Bot（0 个） | 首页 Bot 区块显示引导卡「用一句话描述，AI 帮你创建一个 Bot」；侧栏 Bot 分组只有「＋ 新建 Bot」 |
@@ -668,5 +707,5 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 | 4 | 自动化运行 user 文本用短指令 vs 完整 prompt | 采用短指令 + reminder 承载（§5.5 第 5 步），避免会话内重复长文本与 prompt 漂移 |
 | 5 | `botMode` 门控读盘（执行服务读 `execution-ui-settings.json`）与 UI 写入的时效 | 设置 PUT 已在服务端内存/磁盘统一保存；调度器 tick 读取最新设置（含 GET 时的热缓存） |
 | 6 | 多渠道（飞书/Telegram/Slack 等）暂不实现，UI 显示为不可用 | 与原型「渠道连接」页差异点，需在联调 UI 文案标「敬请期待」 |
-| 7 | 会话列表「Bot 分组」与现有项目分组排序的合并 | 侧栏 Bot 分组独立区块（原型方案），不混入项目分组，避免破坏现有排序 |
+| 7 | 会话列表「Bot 分组」与现有项目分组排序的合并 | **已定（§1.4）**：侧栏 Bot 分组独立区块（原型方案），Bot 会话始终不进项目分组，不混入现有排序 |
 | 8 | 队列编辑路径 reminder 丢失 | `sendQueuedTurnNow` 重算；并在 `sendUserMessage` 兜底层统一注入（§6.3 推荐实现） |
