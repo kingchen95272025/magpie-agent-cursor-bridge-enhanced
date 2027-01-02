@@ -15,7 +15,7 @@ import {atomic} from '../lib/settings.js';
 
 export const EXECUTION_UI_SETTINGS_FILE = 'execution-ui-settings.json';
 export const EXECUTION_UI_SETTING_KEYS = Object.freeze([
-  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu'
+  'layout', 'theme', 'sidebar', 'sidebarWidth', 'jumpPosition', 'composerCollapsed', 'newSession', 'conversationModes', 'fontSize', 'zoom', 'codeFontSize', 'keywordHighlight', 'conversationDensity', 'voiceButtons', 'homeSections', 'promptTemplates', 'favorites', 'followUps', 'memories', 'linkPreview', 'ephemeralSessions', 'topMenu', 'botMode', 'botNotify'
 ]);
 // 快捷短语 / 提示词模板：{id, name, text, pinned}，最多 50 条；置顶最多 5 条
 // （置顶的在输入框上方显示为快捷按钮）。单条正文最多 2000 字符。
@@ -27,8 +27,8 @@ const PROMPT_TEMPLATE_TEXT_MAX = 2000;
 // 按 conversationId + stepId 去重，最多 200 条；摘录最多 200 字符。
 export const EXECUTION_UI_FAVORITE_LIMIT = 200;
 const FAVORITE_SNIPPET_MAX = 200;
-// 首页快捷区块：上次会话 / 活跃会话（运行中 + 24 小时内更新）各自可开关，
-// 活跃会话默认展示 3 个，可配置 1–10 个，超出部分由「更多」展开。
+// 首页快捷区块：上次会话 / 活跃会话（运行中 + 24 小时内更新）与 Bot 区块各自可开关，
+// 活跃会话与首页 Bot 默认展示 3 个，可配置 1–10 个，超出部分由「更多」展开。
 export const EXECUTION_UI_HOME_ACTIVE_COUNT_RANGE = Object.freeze({min: 1, max: 10, fallback: 3});
 export const EXECUTION_UI_MODES = Object.freeze(['agent', 'plan', 'debug', 'multitask', 'ask']);
 // 会话详情「对话密度」：精简只留单行摘要，平衡为默认折叠（可展开），详细全部展开。
@@ -289,22 +289,26 @@ export function normalizeExecutionUiVoiceButtons(raw) {
   return {input: source.input === true, chat: source.chat === true};
 }
 
-// 首页快捷区块设置：缺省显示两个区块、活跃会话显示 3 个；数量按 1–10
-// 取整钳制，非数字回退默认值，未知字段丢弃。
-export function normalizeExecutionUiHomeSections(raw) {
-  const source = isPlainObject(raw) ? raw : {};
-  const rawCount = source.activeCount;
+// 首页快捷区块设置：缺省显示两个区块与 Bot 区块；活跃会话与首页 Bot 默认各显示 3 个，
+// 数量按 1–10 取整钳制，非数字回退默认值，未知字段丢弃。
+function normalizeHomeSectionCount(rawCount, range) {
   const numeric = typeof rawCount === 'number' || (typeof rawCount === 'string' && rawCount.trim() !== '')
     ? Number(rawCount)
     : NaN;
-  const range = EXECUTION_UI_HOME_ACTIVE_COUNT_RANGE;
-  const activeCount = Number.isFinite(numeric)
+  return Number.isFinite(numeric)
     ? Math.min(range.max, Math.max(range.min, Math.floor(numeric)))
     : range.fallback;
+}
+
+export function normalizeExecutionUiHomeSections(raw) {
+  const source = isPlainObject(raw) ? raw : {};
+  const range = EXECUTION_UI_HOME_ACTIVE_COUNT_RANGE;
   return {
     showLast: source.showLast !== false,
     showActive: source.showActive !== false,
-    activeCount
+    activeCount: normalizeHomeSectionCount(source.activeCount, range),
+    showBots: source.showBots !== false,
+    botCount: normalizeHomeSectionCount(source.botCount, range)
   };
 }
 
@@ -460,9 +464,10 @@ export function normalizeExecutionUiEphemeralSessions(raw) {
 
 // 顶栏功能菜单显示配置（批次 D 追加）：{hidden: [id]}，默认全部显示。
 // 可配置项见 EXECUTION_UI_TOP_MENU_ITEMS；「设置」「工作区」「历史会话」为必选项始终显示。
+// Bot 模式（M3 剩余）：追加 bot / automation 两项（前端在 Bot 模式关闭时置灰禁用且不出现）。
 export const EXECUTION_UI_TOP_MENU_ITEMS = Object.freeze([
   'search', 'projectGuide', 'outline', 'replay', 'summary', 'retro', 'distill',
-  'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice'
+  'exportImage', 'exportMarkdown', 'copyMarkdown', 'voice', 'bot', 'automation'
 ]);
 
 export function normalizeExecutionUiTopMenu(value) {
@@ -475,6 +480,27 @@ export function normalizeExecutionUiTopMenu(value) {
     hidden.push(id);
   }
   return {hidden};
+}
+
+// Bot 模式开关（Bot 层叠加在 chat 之上，默认关闭）：{enabled}。
+// 兼容布尔值、{enabled}、以及旧键 {botsEnabled}（只认 true）。纳入白名单后，
+// 执行页保存任意其它设置时不会再把 botMode 当作未知键丢弃。
+export function normalizeExecutionUiBotMode(value) {
+  if (typeof value === 'boolean') return {enabled: value};
+  const source = isPlainObject(value) ? value : {};
+  return {enabled: source.enabled === true || source.botsEnabled === true};
+}
+
+// Bot 通知开关（E2E §5.11）：{autoDone, autoFailed, ask, approval}，默认全 true。
+// 只有显式 false 才关闭；非对象（含 null / 数组 / 字符串）整体回默认，未知字段丢弃。
+export function normalizeExecutionUiBotNotify(value) {
+  const source = isPlainObject(value) ? value : {};
+  return {
+    autoDone: source.autoDone !== false,
+    autoFailed: source.autoFailed !== false,
+    ask: source.ask !== false,
+    approval: source.approval !== false
+  };
 }
 
 // Validate + normalize one setting value. Throws an Error with statusCode 400
@@ -544,6 +570,10 @@ export function sanitizeExecutionUiSetting(key, value) {
       return normalizeExecutionUiEphemeralSessions(value);
     case 'topMenu':
       return normalizeExecutionUiTopMenu(value);
+    case 'botMode':
+      return normalizeExecutionUiBotMode(value);
+    case 'botNotify':
+      return normalizeExecutionUiBotNotify(value);
     default:
       throw invalid(`未知设置项：${key || '（空）'}`);
   }

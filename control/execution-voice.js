@@ -250,15 +250,17 @@ export function buildVoiceTools() {
   ];
 }
 
-export function buildVoiceInstructions({title = '', workspace = ''} = {}) {
+export function buildVoiceInstructions({title = '', workspace = '', botName = ''} = {}) {
   const parts = [
     '你是远程控制页面的语音助手，用简洁、适合朗读的中文回答。',
     '用户说话结束后你会收到转写文本，请直接口语化回应。',
   ];
   const trimmedTitle = String(title || '').trim();
   const trimmedWorkspace = String(workspace || '').trim();
+  const trimmedBotName = String(botName || '').trim().slice(0, 64);
   if (trimmedTitle) parts.push(`当前会话标题：${trimmedTitle.slice(0, 120)}。`);
   if (trimmedWorkspace) parts.push(`当前工作区：${trimmedWorkspace.slice(0, 300)}。`);
+  if (trimmedBotName) parts.push(`当前会话属于 Bot「${trimmedBotName}」；send_task 的任务会发到该 Bot 的 Chat。`);
   parts.push('只读问题优先直接查：本会话聊天记录用 recall_text_messages，跨会话或更早通信用 search_conversations，当前变更用 peek_changes，命令/测试/CI 用 peek_runs，协作代理与任务状态用 peek_agents。把这些结果当作自己查看后的发现来回答，不要说出工具名或“peek”这类词。');
   parts.push('需要操作电脑、修改文件、运行命令或查询外部信息时，调用 send_task 把任务发给当前编程会话；任务完成后的结果会作为进展送达，再用一两句口语播报，不要编造尚未返回的进展。');
   parts.push('用户明确道别或要求挂断时，先说完告别语再调用 end_the_call。若刚收到的进展没有新信息可说，可以调用 stay_silent 保持安静。');
@@ -1177,6 +1179,8 @@ export function createExecutionVoice({
     const sessionId = String(body.sessionId || '').trim().slice(0, 160);
     const title = String(body.title || '').trim().slice(0, 120);
     const workspace = String(body.workspace || '').trim().slice(0, 300);
+    const botName = String(body.botName || '').trim().slice(0, 64);
+    const botId = String(body.botId || '').trim().slice(0, 64);
     const mintBody = {surface: 'desk'};
     if (language && language !== 'auto') mintBody.language = language;
     const mint = await engineRpc('MintRealtimeVoiceSecret', mintBody);
@@ -1235,12 +1239,14 @@ export function createExecutionVoice({
     const callId = randomUUID();
     const idleSeconds = Number(mint?.idleSeconds) > 0 ? Number(mint.idleSeconds) : 600;
     const voiceId = requestedVoiceId || String(mint?.voiceId || '');
-    const instructions = buildVoiceInstructions({title, workspace});
+    const instructions = buildVoiceInstructions({title, workspace, botName});
     const tools = buildVoiceTools();
     const call = {
       id: callId,
       sessionId,
       workspace,
+      botId,
+      botName,
       ws,
       listeners: new Set(),
       watchers: new Set(),

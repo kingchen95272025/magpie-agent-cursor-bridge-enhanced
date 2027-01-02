@@ -1520,6 +1520,14 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     updatedAt: Number(row.updated_at_ms) || 0,
     failure: [row.failure_category, row.failure_summary].filter(Boolean).join(': ').trim()
   }));
+  // bridge.db run_id → turnId（cursor_request_id）：live 状态附带给前端的回合标识
+  // （runs 为全量 rawRunRows，不随当前分支过滤；旧库缺列时为空）。
+  const turnIdByRunId = new Map();
+  for (const row of rawRunRows) {
+    const runId = String(row.run_id || '').trim();
+    const turnId = String(row.cursor_request_id || '').trim();
+    if (runId && turnId) turnIdByRunId.set(runId, turnId);
+  }
 
   const llmCalls = llmRows.map((row) => {
     const error = [row.error_kind, row.error_message].filter(Boolean).join(': ').trim();
@@ -1786,21 +1794,25 @@ export async function readExecutionTrace(dbPath, {conversationId} = {}) {
     ? runningCall
     : null;
   let live = {state: 'idle'};
+  const withLiveTurnId = (value) => {
+    const turnId = String(turnIdByRunId.get(String(value?.runId || '')) || '');
+    return turnId ? {...value, turnId} : value;
+  };
   if (liveRunningCall) {
-    live = {state: 'model', label: '模型生成中', model: liveRunningCall.model, callId: liveRunningCall.id, runId: liveRunningCall.runId, startedAt: liveRunningCall.createdAt};
+    live = withLiveTurnId({state: 'model', label: '模型生成中', model: liveRunningCall.model, callId: liveRunningCall.id, runId: liveRunningCall.runId, startedAt: liveRunningCall.createdAt});
   } else {
     for (const round of livePendingRounds) {
       const pending = round.calls.filter((call) => call.status === 'pending');
       if (!pending.length) continue;
-      live = {state: 'tool', label: '等待客户端返回工具结果', names: pending.map((call) => call.name), callIds: pending.map((call) => call.id), runId: round.runId, startedAt: round.at, roundId: round.id};
+      live = withLiveTurnId({state: 'tool', label: '等待客户端返回工具结果', names: pending.map((call) => call.name), callIds: pending.map((call) => call.id), runId: round.runId, startedAt: round.at, roundId: round.id});
       break;
     }
     if (live.state === 'idle' && livePendingRounds.length) {
-      live = {state: 'waiting', label: '等待客户端响应', runId: livePendingRounds[0].runId, startedAt: livePendingRounds[0].updatedAt, roundId: livePendingRounds[0].id};
+      live = withLiveTurnId({state: 'waiting', label: '等待客户端响应', runId: livePendingRounds[0].runId, startedAt: livePendingRounds[0].updatedAt, roundId: livePendingRounds[0].id});
     }
     if (live.state === 'idle') {
       const runningRun = runs.filter((run) => run.status === 'running').sort((a, b) => b.updatedAt - a.updatedAt)[0];
-      if (runningRun) live = {state: 'waiting', label: '等待客户端响应', runId: runningRun.id, startedAt: runningRun.updatedAt};
+      if (runningRun) live = withLiveTurnId({state: 'waiting', label: '等待客户端响应', runId: runningRun.id, startedAt: runningRun.updatedAt});
     }
   }
 
@@ -1959,6 +1971,21 @@ export async function readModelConfigsSignature(dbPath) {
   }
 }
 
+// Live 状态补回合 turnId（runs.cursor_request_id）：供前端页内提醒在 live 转 idle 时
+// 精确匹配自动化 run（bot-runner started 事件记录同一 turnId，避免与 30s 轮询竞态）。
+// 旧库可能没有 cursor_request_id 列：读取失败时静默返回原 live（不附加 turnId）。
+async function attachLiveTurnId(dbPath, quotedConversation, live) {
+  if (!live || live.state === 'idle' || !live.runId) return live;
+  try {
+    const rows = await query(dbPath, `SELECT COALESCE(cursor_request_id, '') AS turn_id FROM runs
+      WHERE conversation_id = ${quotedConversation} AND run_id = ${quoteText(String(live.runId))} LIMIT 1;`);
+    const turnId = String(rows[0]?.turn_id || '').trim();
+    return turnId ? {...live, turnId} : live;
+  } catch {
+    return live;
+  }
+}
+
 // Lightweight live indicator used by /live when no trace cache entry exists
 // (or the cached entry is stale). Mirrors readExecutionTrace's live derivation
 // so both endpoints return the exact same shape.
@@ -1978,14 +2005,14 @@ export async function readExecutionLiveState(dbPath, conversationId) {
   ]);
   const runningCall = runningCalls[runningCalls.length - 1] || null;
   if (runningCall) {
-    return {
+    return attachLiveTurnId(dbPath, q, {
       state: 'model',
       label: '模型生成中',
       model: String(runningCall.display_name || runningCall.model_id || ''),
       callId: String(runningCall.call_id || ''),
       runId: String(runningCall.run_id || ''),
       startedAt: Number(runningCall.created_at_ms) || 0
-    };
+    });
   }
   const rounds = [];
   const byRound = new Map();
@@ -2010,7 +2037,7 @@ export async function readExecutionLiveState(dbPath, conversationId) {
   rounds.sort((a, b) => b.at - a.at || a.roundId.localeCompare(b.roundId));
   for (const round of rounds) {
     if (!round.pending.length) continue;
-    return {
+    return attachLiveTurnId(dbPath, q, {
       state: 'tool',
       label: '等待客户端返回工具结果',
       names: round.pending.map((call) => call.name),
@@ -2018,15 +2045,15 @@ export async function readExecutionLiveState(dbPath, conversationId) {
       runId: round.runId,
       startedAt: round.at,
       roundId: round.roundId
-    };
+    });
   }
   if (rounds.length) {
     const round = rounds[0];
-    return {state: 'waiting', label: '等待客户端响应', runId: round.runId, startedAt: round.updatedAt, roundId: round.roundId};
+    return attachLiveTurnId(dbPath, q, {state: 'waiting', label: '等待客户端响应', runId: round.runId, startedAt: round.updatedAt, roundId: round.roundId});
   }
   const runningRun = runningRuns[0] || null;
   if (runningRun) {
-    return {state: 'waiting', label: '等待客户端响应', runId: String(runningRun.run_id || ''), startedAt: Number(runningRun.updated_at_ms) || 0};
+    return attachLiveTurnId(dbPath, q, {state: 'waiting', label: '等待客户端响应', runId: String(runningRun.run_id || ''), startedAt: Number(runningRun.updated_at_ms) || 0});
   }
   return {state: 'idle'};
 }

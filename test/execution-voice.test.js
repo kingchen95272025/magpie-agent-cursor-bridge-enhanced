@@ -1213,3 +1213,19 @@ test('callStart forwards voice, speed and auto language; callConfigure updates t
   assert.match(second.instructions, /语音助手/);
   voice.close();
 });
+
+test('voice instructions mention the bound Bot and send_task target', async (t) => {
+  assert.match(
+    buildVoiceInstructions({title: '值班', workspace: '/tmp/ws', botName: '值班助手'}),
+    /当前会话属于 Bot「值班助手」；send_task 的任务会发到该 Bot 的 Chat。/
+  );
+  assert.equal(buildVoiceInstructions({botName: '   '}).includes('当前会话属于 Bot'), false);
+  assert.equal(buildVoiceInstructions({}).includes('当前会话属于 Bot'), false);
+
+  const {socket} = await startVoiceRelay(t, {}, {
+    sessionId: 'sess-bot', language: 'zh', title: '值班', workspace: '/tmp/ws', botName: '值班助手'
+  });
+  const update = socket.sent.find((item) => item.type === 'session.update');
+  assert.ok(update, 'callStart 发送 session.update');
+  assert.match(update.session.instructions, /当前会话属于 Bot「值班助手」；send_task 的任务会发到该 Bot 的 Chat。/);
+});

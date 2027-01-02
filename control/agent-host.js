@@ -2210,7 +2210,7 @@ export function createAgentHostControl({
     return {sessionId, socket: sock};
   }
 
-  async function sendUserMessage({sessionId, text, mode = '', modelId = '', parameters = [], skills = [], commands = [], workspace = '', images = [], files = [], extraContext = [], voiceCall = false}) {
+  async function sendUserMessage({sessionId, text, mode = '', modelId = '', parameters = [], skills = [], commands = [], workspace = '', images = [], files = [], extraContext = [], voiceCall = false, botContext = ''}) {
     const sock = requireSocket();
     const content = textOf(text).trim();
     const hasImages = Array.isArray(images) && images.length > 0;
@@ -2221,6 +2221,9 @@ export function createAgentHostControl({
     // 语音对话发起的任务与 Cursor 桌面端一致：UserMessage 带 sentByVoiceCall，
     // 引擎据此注入语音提醒并在本轮结束产出 voice call 话语（见 docs/voice-call 设计）。
     if (voiceCall === true) userMessage.sentByVoiceCall = true;
+    // Bot 模式上下文（SOUL / 记忆 / 唤醒来源等已由桥接层拼成单个字符串）：
+    // 写入官方字段 subagentSystemReminder，引擎并入本轮 action_context（模型可见、用户不可见）。
+    if (typeof botContext === 'string' && botContext.trim()) userMessage.subagentSystemReminder = botContext;
     if (attachments) userMessage.selectedContext = attachments;
     const request = {sessionId, action: {userMessageAction: {userMessage}}};
     let requestedModel = null;
@@ -2309,7 +2312,7 @@ export function createAgentHostControl({
     return {ok: true};
   }
 
-  async function sendQueuedTurnNow({sessionId, turnId, selectedContext = null}) {
+  async function sendQueuedTurnNow({sessionId, turnId, selectedContext = null, botContext = ''}) {
     const sock = requireSocket();
     const id = textOf(sessionId).trim();
     const turn = textOf(turnId).trim();
@@ -2328,6 +2331,8 @@ export function createAgentHostControl({
       messageId: entry.messageId || randomUUID()
     };
     if (context) userMessage.selectedContext = context;
+    // 排队消息立即发送时由调用方补算 Bot 上下文（编辑排队消息时不重算）。
+    if (typeof botContext === 'string' && botContext.trim()) userMessage.subagentSystemReminder = botContext;
     const sent = await rpcCall(sock, 'SendAction', {
       sessionId: id,
       action: {userMessageAction: {userMessage}},
