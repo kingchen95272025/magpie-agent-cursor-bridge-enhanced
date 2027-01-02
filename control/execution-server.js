@@ -5674,7 +5674,7 @@ export function createExecutionServer({
           const before = String(url.searchParams.get('before') || '').trim();
           if (before) options.before = before;
           const result = botMemory.readHistory(dir, options);
-          return reply(200, {ok: true, entries: result.entries, undoableCount: result.undoableCount});
+          return reply(200, {ok: true, entries: result.entries, undoableCount: result.undoableCount, total: result.total});
         }
         if (sub.length === 3 && sub[0] === 'history' && sub[2] === 'undo' && method === 'POST') {
           const result = botMemory.undoHistoryEntry(dir, sub[1]);

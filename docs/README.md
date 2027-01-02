@@ -23,6 +23,7 @@
 | 查看 Bot 模式 M2 自动化与通知（含 App 4 类 Bot 通知）实施与隔离/真实环境真机验收报告 | [M2 自动化与通知真机验收报告](m2-bot-automation-notify-e2e-report.md) |
 | 查看 Bot 模式 M4 事件与渠道 + M3 剩余界面（待办页/向导/渠道/hooks 等）实施与双环境验收报告 | [M4 事件与 M3 剩余界面真机验收报告](m4-events-m3-ui-e2e-report.md) |
 | 查看 Bot 模式 M6 记忆二期（tidy-up 整理/候选记忆/记忆页二期 UI）实施与双环境真机验收报告 | [M6 记忆二期真机验收报告](m6-memory-phase2-e2e-report.md) |
+| 查看 Bot 模式遗留优化批次（ignored 去重、history total、页内提醒 turnId、App 冷启动/自动刷新/整行点击）实施与双端真机验收报告 | [遗留优化批次真机验收报告](opt-backlog-improvements-2027-01-02.md) |
 | 查看 Orca bot 记忆与上下文机制的实机调研（Orca 1.4.271） | [Orca bot 记忆与上下文调研](orca-bot-memory-context.md) |
 | 查看消息提醒（系统通知）重设计方案（App 端任务完成 / 审批 / 问答通知） | [消息提醒重设计方案](notifications-design.md) |
 | 查看实况通知（Android Live Updates）调研与实施方案（0.3.85 / App 0.2.5） | [实况通知调研与方案](live-notifications-design.md) |

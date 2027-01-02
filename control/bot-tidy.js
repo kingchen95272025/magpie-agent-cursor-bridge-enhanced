@@ -61,6 +61,8 @@ export const TIDY_INPUT_ARCHIVE_TAIL_MAX = 6000;
 export const TIDY_INPUT_CHATS_MAX = 10;
 export const TIDY_INPUT_CHAT_MAX = 2000;
 export const TIDY_INPUT_CHATS_TOTAL_MAX = 12000;
+export const TIDY_INPUT_IGNORED_MAX = 20;
+export const TIDY_INPUT_IGNORED_CHARS = 3000;
 export const CANDIDATE_PENDING_MAX = 20;
 export const CANDIDATE_KEEP = 100;
 export const CANDIDATE_IGNORED_DAYS = 30;
@@ -280,7 +282,7 @@ function appendTopicContent(topic, existingContent, exists, lines) {
 // 移出（merge 被并走 + retire）≤25% 事实行（至少允许 1 行）；归档/写入主题 ≤20 行；
 // add ≤6 条（超出裁剪 tooManyAdded）；结果 >200 行 / >16000 字符 → tooLong；
 // 当前 >60 行时结果未变短（newFactCount >= factCount）→ tooLong（目标约 60 行）。
-export function planTidyOps({ops = [], memoryRaw = '', existingTopics = [], today = ''} = {}) {
+export function planTidyOps({ops = [], memoryRaw = '', existingTopics = [], today = '', ignoredTexts = []} = {}) {
   const raw = String(memoryRaw ?? '');
   const lines = splitRawLines(raw);
   const parsed = parseMemory(raw);
@@ -296,6 +298,12 @@ export function planTidyOps({ops = [], memoryRaw = '', existingTopics = [], toda
   for (const entry of parsed.entries) {
     const key = normalizeFactText(entry.text);
     if (key) snapshotKeys.add(key);
+  }
+  // 用户已忽略的候选记忆：add 命中即跳过（ignored），避免 tidy-up 把用户明确忽略的内容重新写入 MEMORY。
+  const ignoredKeys = new Set();
+  for (const item of Array.isArray(ignoredTexts) ? ignoredTexts : []) {
+    const key = normalizeFactText(typeof item === 'string' ? item : '');
+    if (key) ignoredKeys.add(key);
   }
 
   const skipped = [];
@@ -472,7 +480,9 @@ export function planTidyOps({ops = [], memoryRaw = '', existingTopics = [], toda
       const formatted = formatEntry({date, text});
       if (scanSecretLine(formatted)) { skip('secret'); continue; }
       const key = normalizeFactText(text);
-      if (!key || snapshotKeys.has(key) || addKeys.has(key)) { skip('duplicate'); continue; }
+      if (!key) { skip('duplicate'); continue; }
+      if (ignoredKeys.has(key)) { skip('ignored'); continue; }
+      if (snapshotKeys.has(key) || addKeys.has(key)) { skip('duplicate'); continue; }
       if (addLines.length >= TIDY_MAX_ADDS) { skip('tooManyAdded'); continue; }
       addKeys.add(key);
       addLines.push(formatted);
@@ -600,6 +610,36 @@ function cleanCandidateText(value) {
   const sourceAt = text.lastIndexOf(SOURCE_SUFFIX);
   if (sourceAt > 0) text = text.slice(0, sourceAt).trim();
   return text;
+}
+
+// 已忽略候选（新→旧）：仅 status === 'ignored' 且文本非空的记录。
+function normalizeIgnoredCandidates(data) {
+  const list = Array.isArray(data?.candidates) ? data.candidates : [];
+  return list
+    .filter((item) => item && item.status === 'ignored' && typeof item.text === 'string')
+    .map((item) => ({text: cleanCandidateText(item.text), createdAt: Number(item.createdAt) || 0}))
+    .filter((item) => item.text)
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+// 传给 tidy-up 模型/落盘校验的忽略清单：最多 TIDY_INPUT_IGNORED_MAX 条、总长 ≤ TIDY_INPUT_IGNORED_CHARS
+// （不显著挤占 ≤46k 输入预算；AI 侧还会再做一次同样的限长与数据围栏）。
+function buildIgnoredCandidateInput(ignored) {
+  const out = [];
+  let used = 0;
+  for (const item of Array.isArray(ignored) ? ignored : []) {
+    if (out.length >= TIDY_INPUT_IGNORED_MAX) break;
+    const raw = cleanSingleLine(item?.text, CANDIDATE_TEXT_MAX);
+    if (!raw) continue;
+    const sep = out.length ? 1 : 0;
+    const room = TIDY_INPUT_IGNORED_CHARS - used - sep;
+    if (room <= 0) break;
+    const text = raw.length > room ? raw.slice(0, Math.floor(room)).trimEnd() : raw;
+    if (!text) continue;
+    out.push(text);
+    used += sep + text.length;
+  }
+  return out;
 }
 
 function makeCandidateId(at, existing) {
@@ -982,6 +1022,16 @@ export function createBotTidy({
       }
       const chatCount = chatsInput.length;
 
+      // 用户已忽略的候选记忆：附给模型作「不要写入 MEMORY」的数据参考（围栏在 ai-assist 内加），
+      // 同时作为 planTidyOps 的 add 拒绝清单，防止被忽略内容经整理重新落盘。
+      let ignoredCandidates = [];
+      try {
+        ignoredCandidates = normalizeIgnoredCandidates(store.readMemoryCandidates(bot.id));
+      } catch {
+        ignoredCandidates = [];
+      }
+      const ignoredInput = buildIgnoredCandidateInput(ignoredCandidates);
+
       if (stopped) return {status: 'stopped'};
 
       // 2. AI 调用（10 分钟超时；AbortController 兜底）
@@ -1012,6 +1062,7 @@ export function createBotTidy({
             topics: topicsInput,
             archiveTail,
             chats: chatsInput,
+            ignoredCandidates: ignoredInput,
             signal: controller.signal,
             timeoutMs: timeoutLimit,
             maxTokens: TIDY_MAX_TOKENS
@@ -1053,7 +1104,8 @@ export function createBotTidy({
         ops,
         memoryRaw,
         existingTopics: topicsFull.map((topic) => ({name: topic.name, content: topic.content})),
-        today: runDate
+        today: runDate,
+        ignoredTexts: ignoredCandidates.map((item) => item.text)
       });
 
       if (plan.status === 'noop') {
@@ -1319,11 +1371,10 @@ export function createBotTidy({
       const key = normalizeFactText(entry.text);
       if (key) memoryKeys.add(key);
     }
-    const pendingKeys = new Set();
+    const candidateKeys = new Set();
     for (const item of candidates) {
-      if (item?.status !== 'pending') continue;
-      const key = normalizeFactText(item.text);
-      if (key) pendingKeys.add(key);
+      const key = normalizeFactText(item?.text);
+      if (key) candidateKeys.add(key);
     }
     const added = [];
     for (const raw of Array.isArray(incoming) ? incoming : []) {
@@ -1333,8 +1384,10 @@ export function createBotTidy({
       if (!text || text.length > CANDIDATE_TEXT_MAX) continue;
       if (scanSecretLine(text)) continue;
       const key = normalizeFactText(text);
-      if (!key || memoryKeys.has(key) || pendingKeys.has(key)) continue;
-      pendingKeys.add(key);
+      // 与任意已有候选（pending / accepted / ignored）重复即丢弃：
+      // ignored 不再重新进入 pending（用户忽略的决定必须尊重），accepted 也不重复冒出。
+      if (!key || memoryKeys.has(key) || candidateKeys.has(key)) continue;
+      candidateKeys.add(key);
       const record = {
         id: makeCandidateId(nowMs, candidates),
         text,

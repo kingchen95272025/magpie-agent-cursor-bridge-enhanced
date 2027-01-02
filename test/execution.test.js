@@ -20,6 +20,7 @@ import {createExecutionServiceManager, readExecutionServiceState, readExecutionS
 import {
   readExecutionProjects,
   readExecutionProjectSessions,
+  readExecutionLiveState,
   readExecutionTrace,
   readExecutionWorkspace,
   readExecutionState,
@@ -670,6 +671,42 @@ test('execution trace reports running model calls, idle runs and subagent naviga
   assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: 'conv-missing'}), null);
   assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: "x'; DROP TABLE runs; --"}), null);
   assert.equal(await readExecutionTrace(layout.dbPath, {conversationId: ''}), null);
+});
+
+test('execution live state carries turnId from runs.cursor_request_id and tolerates legacy schemas', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath);
+  // 旧库（无 cursor_request_id 列）：不附加 turnId、不抛错（保持既有 live 形状）
+  const legacyLive = await readExecutionLiveState(layout.dbPath, 'conv-run');
+  assert.equal(legacyLive.state, 'tool');
+  assert.equal(Object.hasOwn(legacyLive, 'turnId'), false);
+  const legacyTrace = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-model'});
+  assert.equal(legacyTrace.live.state, 'model');
+  assert.equal(Object.hasOwn(legacyTrace.live, 'turnId'), false);
+
+  // 新库：runs.cursor_request_id → live.turnId（trace 与 /live 形状一致，均附 turnId）
+  sql(layout.dbPath, `ALTER TABLE runs ADD COLUMN cursor_request_id TEXT;
+    ALTER TABLE runs ADD COLUMN base_checkpoint_id INTEGER;
+    ALTER TABLE runs ADD COLUMN head_checkpoint_id INTEGER;
+    UPDATE runs SET cursor_request_id = 'turn-b' WHERE run_id = 'run-b';
+    UPDATE runs SET cursor_request_id = 'turn-m' WHERE run_id = 'run-m';`);
+  const liveTool = await readExecutionLiveState(layout.dbPath, 'conv-run');
+  assert.equal(liveTool.state, 'tool');
+  assert.equal(liveTool.runId, 'run-b');
+  assert.equal(liveTool.turnId, 'turn-b');
+  const traceTool = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-run'});
+  assert.equal(traceTool.live.turnId, 'turn-b');
+  assert.deepEqual(liveTool, traceTool.live);
+
+  const liveModel = await readExecutionLiveState(layout.dbPath, 'conv-model');
+  assert.equal(liveModel.state, 'model');
+  assert.equal(liveModel.runId, 'run-m');
+  assert.equal(liveModel.turnId, 'turn-m');
+  const traceModel = await readExecutionTrace(layout.dbPath, {conversationId: 'conv-model'});
+  assert.equal(traceModel.live.turnId, 'turn-m');
+  assert.deepEqual(liveModel, traceModel.live);
+  const idle = await readExecutionLiveState(layout.dbPath, 'conv-sub');
+  assert.deepEqual(idle, {state: 'idle'});
 });
 
 test('execution trace tolerates legacy llm_calls schemas and missing model_configs', {skip: SKIP}, async (t) => {
@@ -7183,7 +7220,7 @@ test('bot mode M2 wiring: bot page-notice routing and runs since polling', () =>
   assert.match(script, /firePageNotice\(hasApproval \? 'approval' : 'ask', id\);/);
   assert.match(script, /function botConversationInfoFor\(conversationId\)/);
   assert.match(script, /function botSessionInfoFor\(conversationId\)/);
-  assert.match(script, /if \(trigger === 'done'\) \{[\s\S]{0,240}botLiveDoneNotice\(id, botInfo\);/);
+  assert.match(script, /if \(trigger === 'done'\) \{[\s\S]{0,240}botLiveDoneNotice\(id, botInfo, \{turnId: previousTurnId\}\);/);
   // 自动完成/失败轮询：约 30s（后台 60s）、since 初值 now、runId 去重、终态映射、botNotify 闸控
   assert.match(script, /const BOT_RUNS_VISIBLE_MS = 30000;/);
   assert.match(script, /const BOT_RUNS_HIDDEN_MS = 60000;/);
@@ -7197,21 +7234,30 @@ test('bot mode M2 wiring: bot page-notice routing and runs since polling', () =>
   assert.match(script, /function loadBotRunsNotice\(\)/);
   assert.match(script, /function handleBotRunNotices\(runs\)/);
   assert.match(script, /function botNotifyKindForRun\(run\)/);
-  assert.match(script, /function botLiveDoneNotice\(conversationId, botInfo\)/);
-  assert.match(script, /function findRecentBotRunForSession\(botId, sessionId, sinceMs, minFinishedAt = 0, maxFinishedAt = 0, seen = null\)/);
+  assert.match(script, /function botLiveDoneNotice\(conversationId, botInfo, \{turnId = ''\} = \{\}\)/);
+  assert.match(script, /function findRecentBotRunInList\(runs, \{minFinishedAt = 0, maxFinishedAt = 0, seen = null\} = \{\}\)/);
+  assert.match(script, /async function listBotRunsForSession\(botId, sessionId\)/);
+  // live 完成带 turnId：pageNoticeOnFrame 记住上一非 idle 帧的 turnId，并在 idle 时传给 botLiveDoneNotice
+  assert.match(script, /liveTurnId: ''/);
+  assert.match(script, /const nextTurnId = String\(live\?\.turnId \|\| ''\)\.trim\(\);/);
+  assert.match(script, /const previousTurnId = String\(notice\.liveTurnId \|\| ''\);/);
+  assert.match(script, /if \(nextState === 'idle'\) notice\.liveTurnId = '';/);
   // 探测重试覆盖 runs.jsonl 写盘滞后（4 次 / 1.2s 间隔）；不再使用 liveDoneAt 时间抑制（避免漏发/误发）
   assert.match(script, /const BOT_LIVE_DONE_PROBES = 4;/);
   assert.match(script, /const BOT_LIVE_DONE_PROBE_INTERVAL_MS = 1200;/);
   assert.match(script, /const BOT_LIVE_DONE_MATCH_MS = 5000;/);
   assert.match(script, /for \(let attempt = 0; attempt < BOT_LIVE_DONE_PROBES; attempt \+= 1\) \{/);
   assert.match(script, /if \(attempt > 0\) await new Promise\(\(resolve\) => setTimeout\(resolve, BOT_LIVE_DONE_PROBE_INTERVAL_MS\)\);/);
+  // turnId 精确匹配（不排除 seen：命中已 seen 只返回不回落通用 done；命中 running 继续重探）
+  assert.match(script, /const exact = runs\.find\(\(item\) => item && String\(item\.turnId \|\| ''\)\.trim\(\) === liveTurnId\);/);
+  assert.match(script, /if \(exact\) \{[\s\S]{0,300}run = exact;\s*\n\s*break;/);
   // 收紧时间窗（起始前 5s ~ 起始后 5s）并排除已处理（seen）的旧自动化 run，避免吞掉手动回合完成提醒
   assert.match(script, /const minFinishedAt = Math\.max\(0, startedAt - BOT_LIVE_DONE_MATCH_MS\);/);
   assert.match(script, /const maxFinishedAt = startedAt \+ BOT_LIVE_DONE_MATCH_MS;/);
   assert.match(script, /if \(seen && runId && seen\.has\(runId\)\) continue;/);
   assert.match(script, /if \(maxFinishedAt > 0 && finishedAt > maxFinishedAt\) continue;/);
   assert.match(script, /if \(minFinishedAt > 0 && finishedAt < minFinishedAt\) continue;/);
-  assert.match(script, /run = await findRecentBotRunForSession\(\s*botId, id, windowSince, minFinishedAt, maxFinishedAt, polling\.botRuns\?\.seen \|\| null\s*\);/);
+  assert.match(script, /run = findRecentBotRunInList\(runs, \{minFinishedAt, maxFinishedAt, seen: polling\.botRuns\?\.seen \|\| null\}\);/);
   // 命中后：并发处理过的 run 不重复不回落；未处理 run 记 seen 并按 botNotify 闸控发 bot 类型；耗尽回落通用 done
   assert.match(script, /if \(loop && runId && loop\.seen\.has\(runId\)\) return;/);
   assert.match(script, /if \(loop && runId\) loop\.seen\.add\(runId\);/);

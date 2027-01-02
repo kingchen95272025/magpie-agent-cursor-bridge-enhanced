@@ -621,10 +621,12 @@ test('memory：条目增删改查、去重/冲突/上限、归档、主题、历
   assert.equal(history.ok, true);
   assert.ok(history.entries.length > 0 && history.entries.length <= 5);
   assert.ok(history.undoableCount > 0);
+  assert.ok(Number.isInteger(history.total) && history.total >= history.entries.length, '历史响应透出 total');
   const cursor = history.entries[0].id;
   const older = server.json(await server.get(mem(`/history?limit=2&before=${encodeURIComponent(cursor)}`)));
   assert.equal(older.ok, true);
   assert.ok(older.entries.every((entry) => entry.id !== cursor));
+  assert.equal(older.total, history.total, '分页后 total 仍为总条数');
   const badCursor = await server.get(mem('/history?before=h-000000000000'));
   assert.equal(badCursor.status, 404);
   assert.equal(server.json(badCursor).code, 'history_not_found');
@@ -1170,6 +1172,7 @@ test('记忆二期路由：tidy-up / candidates / GET 详情 tidyUp / PATCH 字�
   const historyRes = server.json(await server.get(botMemoryPath(bot.id, '/history')));
   assert.equal(historyRes.entries[0].by.kind, 'ai');
   assert.equal(historyRes.entries[0].by.source, 'AI 提炼');
+  assert.equal(historyRes.total, historyRes.entries.length, '内存二期路由同样透出 total');
   // 重复采纳 → 409 candidate_not_pending；未知候选 → 404 candidate_not_found
   const acceptAgain = await server.post(botMemoryPath(bot.id, '/candidates/c-100-aaaa/accept'), {});
   assert.equal(acceptAgain.status, 409);

@@ -514,6 +514,7 @@ test('立即运行：写 runs/wake 事件、reminder 单次装配、allowWrite�
   const runsBody = server.json(runsRes);
   assert.equal(runsBody.runs.length, 1);
   assert.equal(runsBody.runs[0].runId, runBody.runId);
+  assert.equal(runsBody.runs[0].turnId, 'turn-bot-1', 'runs 路由透出自动化回合 turnId 供前端精确匹配');
   const rulesAfterRun = server.json(await server.get(automationsUrl(bot.id))).automations;
   const ruleAAfter = rulesAfterRun.find((item) => item.id === ruleA.id);
   assert.equal(ruleAAfter.lastRunId, runBody.runId);

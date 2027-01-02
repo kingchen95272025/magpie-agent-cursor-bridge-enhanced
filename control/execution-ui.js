@@ -2669,7 +2669,8 @@
   const BOT_RUNS_VISIBLE_MS = 30000;
   const BOT_RUNS_HIDDEN_MS = 60000;
   // Bot 会话 live 转 idle 后探测自动化 run 终态：覆盖 runner watch 轮询滞后（约 2.5s），
-  // 重探 4 次、间隔 1.2s（0 / 1.2 / 2.4 / 3.6s）；仅认「本次 live 完成」时间窗内且未处理过的 run，
+  // 重探 4 次、间隔 1.2s（0 / 1.2 / 2.4 / 3.6s）；优先按 live.turnId 精确匹配本次自动化 run
+  // （命中即按自动化 run 处理，含已 seen），未命中再走时间窗 [起始前 5s, 起始后 5s] 且排除已处理过的 run，
   // 命中走 bot_done/bot_failed，耗尽才按手动回合走通用 done。
   const BOT_LIVE_DONE_PROBES = 4;
   const BOT_LIVE_DONE_PROBE_INTERVAL_MS = 1200;
@@ -19660,38 +19661,44 @@
     if (shouldRefreshAutomations && automationsPageOpen()) void loadAutomationsPageData({silent: true});
   }
 
-  // Bot 会话在前台结束一轮（live 状态非 idle → idle）时，探测是否有自动化 run 终态：
+  // Bot 会话在前台结束一轮（live 状态非 idle → idle）时，探测本次完成回合对应的自动化 run 终态：
   // runner watch 轮询约 2.5s，runs.jsonl 的 finished 写盘相对 live 转 idle 可能滞后 0–2.5s，
-  // 故按约 1.2s 间隔重探 4 次（0 / 1.2 / 2.4 / 3.6s）。仅认时间窗 [起始前 5s, 起始后 5s] 内且
-  // 未被处理过（不在 polling.botRuns.seen）的自动化 run：命中 → bot_done / bot_failed（受 botNotify 闸控，
-  // 关闭时什么都不发，不回落通用 done）；4 次均无未处理命中 → 按手动回合沿用通用 done（不记录任何时间抑制）。
-  async function findRecentBotRunForSession(botId, sessionId, sinceMs, minFinishedAt = 0, maxFinishedAt = 0, seen = null) {
-    if (!botId || !sessionId) return null;
+  // 故按约 1.2s 间隔重探 4 次（0 / 1.2 / 2.4 / 3.6s）。
+  //   1) 本次 live 运行带 turnId（runs.cursor_request_id）时优先按 turnId 精确匹配自动化 run
+  //      （runs.jsonl started 记录同一 turnId）：命中即按自动化 run 处理——即使已被 30s 轮询
+  //      标为 seen 也不重复、更不回落通用 done；未 seen 则记 seen 并按 botNotify 闸控发
+  //      bot_done / bot_failed；命中但 run 尚未终态则继续重探，耗尽也不回落通用 done（后续轮询补发）。
+  //   2) 未命中 turnId（或无 turnId 的旧服务端）时走时间窗 [起始前 5s, 起始后 5s] 逻辑：
+  //      排除已 seen 的 run（P2：避免旧自动化 run 吞掉随后的手动回合），命中 → 同上；耗尽 → 手动回合通用 done。
+  function findRecentBotRunInList(runs, {minFinishedAt = 0, maxFinishedAt = 0, seen = null} = {}) {
+    let best = null;
+    for (const run of Array.isArray(runs) ? runs : []) {
+      if (!run || !botNotifyKindForRun(run)) continue;
+      const runId = String(run.runId || '').trim();
+      // 已处理过的 run（如先前自动化回合的终态）不算时间窗命中，避免吞掉随后的手动回合完成提醒
+      if (seen && runId && seen.has(runId)) continue;
+      const finishedAt = Number(run.finishedAt) || 0;
+      // 只认「这次刚结束」的自动化 run，避免把历史运行误当成当前回合完成
+      if (minFinishedAt > 0 && finishedAt < minFinishedAt) continue;
+      if (maxFinishedAt > 0 && finishedAt > maxFinishedAt) continue;
+      if (!best || finishedAt > (Number(best.finishedAt) || 0)) best = run;
+    }
+    return best;
+  }
+
+  async function listBotRunsForSession(botId, sessionId) {
+    if (!botId || !sessionId) return [];
     try {
-      const since = Math.max(0, Math.floor(sinceMs));
-      const query = `api/execution/bots/runs?botId=${encodeURIComponent(botId)}&since=${encodeURIComponent(since)}&limit=20`;
+      const query = `api/execution/bots/runs?botId=${encodeURIComponent(botId)}&limit=100`;
       const data = await apiJson(query);
       const runs = Array.isArray(data?.runs) ? data.runs : [];
-      let best = null;
-      for (const run of runs) {
-        if (!run || String(run.sessionId || '').trim() !== sessionId) continue;
-        if (!botNotifyKindForRun(run)) continue;
-        const runId = String(run.runId || '').trim();
-        // 已处理过的 run（如先前自动化回合的终态）不算本次命中，避免吞掉随后的手动回合完成提醒
-        if (seen && runId && seen.has(runId)) continue;
-        const finishedAt = Number(run.finishedAt) || 0;
-        // 只认「这次刚结束」的自动化 run，避免把历史运行误当成当前回合完成
-        if (minFinishedAt > 0 && finishedAt < minFinishedAt) continue;
-        if (maxFinishedAt > 0 && finishedAt > maxFinishedAt) continue;
-        if (!best || finishedAt > (Number(best.finishedAt) || 0)) best = run;
-      }
-      return best;
+      return runs.filter((run) => run && String(run.sessionId || '').trim() === sessionId);
     } catch {
-      return null;
+      return [];
     }
   }
 
-  async function botLiveDoneNotice(conversationId, botInfo) {
+  async function botLiveDoneNotice(conversationId, botInfo, {turnId = ''} = {}) {
     const id = String(conversationId || '').trim();
     if (!id) return;
     if (state.botMode?.enabled !== true) {
@@ -19699,10 +19706,10 @@
       return;
     }
     const startedAt = Date.now();
-    const windowSince = Math.max(0, startedAt - 180000);
     const minFinishedAt = Math.max(0, startedAt - BOT_LIVE_DONE_MATCH_MS);
     const maxFinishedAt = startedAt + BOT_LIVE_DONE_MATCH_MS;
     const botId = String(botInfo?.botId || '');
+    const liveTurnId = String(turnId || '').trim();
     let run = null;
     for (let attempt = 0; attempt < BOT_LIVE_DONE_PROBES; attempt += 1) {
       if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, BOT_LIVE_DONE_PROBE_INTERVAL_MS));
@@ -19712,9 +19719,21 @@
         return;
       }
       if (typeof document === 'undefined' || !document.body || state.awaitingAccess) return;
-      run = await findRecentBotRunForSession(
-        botId, id, windowSince, minFinishedAt, maxFinishedAt, polling.botRuns?.seen || null
-      );
+      const runs = await listBotRunsForSession(botId, id);
+      if (liveTurnId) {
+        // 精确匹配本次完成回合对应的自动化 run（不排除 seen：已处理过则只补齐「不回落通用 done」）
+        const exact = runs.find((item) => item && String(item.turnId || '').trim() === liveTurnId);
+        if (exact) {
+          if (!botNotifyKindForRun(exact)) {
+            // 自动化 run 仍 running（finished 事件未写盘）：继续重探；耗尽不发通用 done（后续轮询补发 bot 类型）
+            if (attempt >= BOT_LIVE_DONE_PROBES - 1) return;
+            continue;
+          }
+          run = exact;
+          break;
+        }
+      }
+      run = findRecentBotRunInList(runs, {minFinishedAt, maxFinishedAt, seen: polling.botRuns?.seen || null});
       if (run) break;
     }
     if (run) {
@@ -25817,7 +25836,7 @@ ${projectName}` : ''}`;
 
   function pageNoticeState() {
     if (!state.pageNoticeState || typeof state.pageNoticeState !== 'object') {
-      state.pageNoticeState = {conversationId: '', liveState: '', seenInteractionIds: new Set(), unread: 0, lastAt: 0};
+      state.pageNoticeState = {conversationId: '', liveState: '', liveTurnId: '', seenInteractionIds: new Set(), unread: 0, lastAt: 0};
     }
     if (!(state.pageNoticeState.seenInteractionIds instanceof Set)) state.pageNoticeState.seenInteractionIds = new Set();
     return state.pageNoticeState;
@@ -26003,11 +26022,13 @@ ${projectName}` : ''}`;
     if (!current || id !== current) return;
     const notice = pageNoticeState();
     const nextState = String(live?.state || 'idle');
+    const nextTurnId = String(live?.turnId || '').trim();
     const list = Array.isArray(interactions) ? interactions : [];
     if (notice.conversationId !== id) {
       // 切会话 / 首次加载：只重建基线，不触发提醒
       notice.conversationId = id;
       notice.liveState = nextState;
+      notice.liveTurnId = nextState === 'idle' ? '' : nextTurnId;
       notice.seenInteractionIds = new Set();
       for (const item of list) {
         const iid = String(item?.interactionId || item?.id || '');
@@ -26017,6 +26038,12 @@ ${projectName}` : ''}`;
     }
     let trigger = '';
     if (notice.liveState && notice.liveState !== 'idle' && nextState === 'idle') trigger = 'done';
+    // 记住本次运行（live 非 idle 帧）的 turnId：idle 帧不带 turnId，必须在转 idle 前保存上一帧的值，
+    // 供 botLiveDoneNotice 精确匹配本次完成回合对应的自动化 run（消除与 30s 轮询的理论竞态）。
+    const previousTurnId = String(notice.liveTurnId || '');
+    if (nextState === 'idle') notice.liveTurnId = '';
+    else if (nextTurnId) notice.liveTurnId = nextTurnId;
+    else if (!notice.liveState || notice.liveState === 'idle') notice.liveTurnId = '';
     notice.liveState = nextState;
     const fresh = [];
     for (const item of list) {
@@ -26034,7 +26061,7 @@ ${projectName}` : ''}`;
       : null);
     if (trigger === 'done') {
       if (botInfo) {
-        void botLiveDoneNotice(id, botInfo);
+        void botLiveDoneNotice(id, botInfo, {turnId: previousTurnId});
       } else {
         firePageNotice('done', id);
       }

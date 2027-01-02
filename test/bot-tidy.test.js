@@ -12,6 +12,8 @@ import {
   CANDIDATE_PENDING_MAX,
   TIDY_FAIL_MAX,
   TIDY_GOAL_LINES,
+  TIDY_INPUT_IGNORED_CHARS,
+  TIDY_INPUT_IGNORED_MAX,
   TIDY_MAX_ADDS,
   TIDY_TIMEOUT_MS,
   TIDY_WINDOW,
@@ -1331,4 +1333,154 @@ test('watchTurn：手动/语音回合终态后触发候选提炼（轮询 getTur
   const noStatus = createBotTidy({store: env.store, ai: env.ai, now: () => env.clock.value, log: () => {}});
   t.after(() => noStatus.stop());
   assert.equal(noStatus.watchTurn({sessionId: home.chat.sessionId, turnId: 'turn-3', sentAt: now}), false);
+});
+
+// ---------------------------------------------------------------------------
+// 遗留优化 A：已忽略候选不再被重新提炼 / tidy-up 不把已忽略内容写回 MEMORY
+// ---------------------------------------------------------------------------
+
+test('候选提炼去重覆盖 pending/accepted/ignored：已忽略候选不会重新进入待确认', async (t) => {
+  const now = localMs(2027, 1, 10, 12, 0);
+  const env = makeEnv(t, {now, tidyOptions: {candidateDebounceMs: 5}});
+  const bot = env.createBot({name: '去重 Bot', memoryAutoCapture: true});
+  const home = await env.store.ensureHome(bot.id);
+  env.setMemory(bot, makeMemory(['- 2027-01-01：已有事实。']));
+
+  // 第一回合：AI 提炼出 Neovim 候选 → pending → 用户忽略
+  env.aiState.extract = async () => ({candidates: [{text: 'owner 决定：不要把 Neovim 配置写入记忆。'}]});
+  await env.tidy.notifyTurnFinished(home.chat.sessionId, {botId: bot.id, transcript: 'Owner:\n决定不记 Neovim。'});
+  await env.tidy.flushCandidates();
+  await env.tidy.waitForIdle();
+  let data = env.store.readMemoryCandidates(bot.id);
+  assert.equal(data.candidates.length, 1);
+  const cid = data.candidates[0].id;
+  assert.equal(env.tidy.ignoreCandidate(bot.id, cid).candidate.status, 'ignored');
+
+  // 后续回合：AI 又提炼出同一内容（大小写/空白/日期前缀/来源后缀变体）→ 被过滤，ignored 不回流 pending
+  env.aiState.extract = async () => ({
+    candidates: [
+      {text: '- 2027-01-10：OWNER 决定：不要把   Neovim 配置写入记忆。 · from: AI 提炼'},
+      {text: '待确认的新事实。'}
+    ]
+  });
+  await env.tidy.notifyTurnFinished(home.chat.sessionId, {botId: bot.id, transcript: 'Owner:\n又聊到 Neovim 和新事实。'});
+  await env.tidy.flushCandidates();
+  await env.tidy.waitForIdle();
+  data = env.store.readMemoryCandidates(bot.id);
+  assert.equal(data.candidates.find((item) => item.id === cid).status, 'ignored');
+  assert.deepEqual(
+    data.candidates.filter((item) => item.status === 'pending').map((item) => item.text),
+    ['待确认的新事实。'],
+    '已忽略候选不会重新进入 pending'
+  );
+
+  // 再后续回合：AI 再次返回已忽略内容 → 仍不新增 pending
+  env.aiState.extract = async () => ({candidates: [{text: 'owner 决定：不要把 Neovim 配置写入记忆。'}]});
+  await env.tidy.notifyTurnFinished(home.chat.sessionId, {botId: bot.id, transcript: 'Owner:\n第三回合。'});
+  await env.tidy.flushCandidates();
+  await env.tidy.waitForIdle();
+  data = env.store.readMemoryCandidates(bot.id);
+  assert.equal(data.candidates.filter((item) => item.status === 'pending').length, 1);
+  assert.equal(data.candidates.filter((item) => item.status === 'ignored').length, 1);
+
+  // accepted 候选（即使不在 MEMORY 中）也不会重新提炼为 pending
+  env.store.writeMemoryCandidates(bot.id, {
+    candidates: [
+      ...env.store.readMemoryCandidates(bot.id).candidates,
+      {
+        id: 'c-1700000000000-acce',
+        text: '已采纳的旧候选。',
+        date: '',
+        reason: '',
+        source: {chatId: 'home', title: 'Home Chat', at: now},
+        createdAt: now - 1000,
+        status: 'accepted'
+      }
+    ],
+    updatedAt: now
+  });
+  env.aiState.extract = async () => ({candidates: [{text: '已采纳的旧候选。'}]});
+  await env.tidy.notifyTurnFinished(home.chat.sessionId, {botId: bot.id, transcript: 'Owner:\n再提旧候选。'});
+  await env.tidy.flushCandidates();
+  await env.tidy.waitForIdle();
+  assert.equal(
+    env.store.readMemoryCandidates(bot.id).candidates.some((item) => item.text === '已采纳的旧候选。' && item.status === 'pending'),
+    false,
+    'accepted 候选不会重新冒泡为 pending'
+  );
+});
+
+test('tidy-up：输入附已忽略候选清单（限长）且 add 已忽略内容被拒绝不落盘', async (t) => {
+  const now = localMs(2027, 1, 10, 12, 0);
+  const env = makeEnv(t, {now});
+  const bot = env.createBot({name: '忽略整理 Bot'});
+  env.setMemory(bot, makeMemory(['- 2027-01-01：事实一。']));
+  const seeded = [];
+  for (let i = 0; i < 25; i += 1) {
+    seeded.push({
+      id: `c-${now - 1000 + i}-${String(i).padStart(4, '0')}`,
+      text: `忽略内容 ${i + 1}：${'N'.repeat(480)}`,
+      date: '',
+      reason: '',
+      source: {chatId: 'home', title: 'Home Chat', at: now - 1000 + i},
+      createdAt: now - 1000 + i,
+      status: 'ignored'
+    });
+  }
+  seeded.push({
+    id: `c-${now}-beef`,
+    text: 'owner 决定：不要把 Neovim 配置写入记忆。',
+    date: '',
+    reason: '',
+    source: {chatId: 'home', title: 'Home Chat', at: now},
+    createdAt: now,
+    status: 'ignored'
+  });
+  seeded.push({
+    id: `c-${now}-pend`,
+    text: '待确认候选不应视为已忽略。',
+    date: '',
+    reason: '',
+    source: {chatId: 'home', title: 'Home Chat', at: now},
+    createdAt: now,
+    status: 'pending'
+  });
+  env.store.writeMemoryCandidates(bot.id, {candidates: seeded, updatedAt: now});
+
+  // 纯函数校验：ignoredTexts 命中 add → skipped ignored、noop（不写任何变更）
+  const raw = makeMemory(['- 2027-01-01：事实一。']);
+  const plan = planTidyOps({
+    ops: [{op: 'add', text: 'owner 决定：不要把 Neovim 配置写入记忆。', date: '2027-01-10'}],
+    memoryRaw: raw,
+    today: '2027-01-10',
+    ignoredTexts: ['owner 决定：不要把 Neovim 配置写入记忆。']
+  });
+  assert.equal(plan.status, 'noop');
+  assert.deepEqual(plan.skipped, [{op: 'add', reason: 'ignored'}]);
+  assert.deepEqual(plan.learned, []);
+
+  env.aiState.tidy = () => ({
+    ops: [
+      {op: 'add', text: 'OWNER 决定：不要把   Neovim 配置写入记忆。', date: '2027-01-10'},
+      {op: 'add', text: 'owner 整理出的新事实。', date: '2027-01-10'}
+    ]
+  });
+  const run = await env.tidy.startManual(bot.id);
+  const result = await run.done;
+  assert.equal(env.aiCalls.tidyUpMemory.length, 1);
+  const input = env.aiCalls.tidyUpMemory[0];
+  assert.ok(Array.isArray(input.ignoredCandidates), 'tidy-up 输入附 ignoredCandidates');
+  assert.ok(input.ignoredCandidates.length > 0 && input.ignoredCandidates.length <= TIDY_INPUT_IGNORED_MAX);
+  assert.ok(input.ignoredCandidates.join('\n').length <= TIDY_INPUT_IGNORED_CHARS);
+  assert.ok(input.ignoredCandidates.includes('owner 决定：不要把 Neovim 配置写入记忆。'), '最新已忽略候选进入清单');
+  assert.equal(input.ignoredCandidates.some((text) => text.includes('待确认候选')), false, 'pending 不在忽略清单');
+  assert.equal(input.ignoredCandidates.some((text) => text.includes('Neovim') && text !== 'owner 决定：不要把 Neovim 配置写入记忆。'), false);
+
+  // 落盘：已忽略内容被跳过（skipped ignored），只有新事实写入 MEMORY
+  assert.equal(result.status, 'ok');
+  assert.deepEqual(result.last.learned, ['- 2027-01-10：owner 整理出的新事实。']);
+  assert.ok(result.last.skipped.some((item) => item.op === 'add' && item.reason === 'ignored'));
+  const after = fs.readFileSync(path.join(env.store.botDir(bot.id), 'MEMORY.md'), 'utf8');
+  assert.equal(after.includes('Neovim'), false, '已忽略内容未被 tidy-up 写回 MEMORY');
+  assert.match(after, /owner 整理出的新事实/);
 });
