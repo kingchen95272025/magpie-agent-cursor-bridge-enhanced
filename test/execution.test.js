@@ -1803,32 +1803,42 @@ test('execution page ships conversation density controls and fold hooks', () => 
 });
 
 test('execution UI settings normalize home sections', (t) => {
-  assert.deepEqual(normalizeExecutionUiHomeSections(undefined), {showLast: true, showActive: true, activeCount: 3, showBots: true});
-  assert.deepEqual(normalizeExecutionUiHomeSections({showLast: false}), {showLast: false, showActive: true, activeCount: 3, showBots: true});
-  assert.deepEqual(normalizeExecutionUiHomeSections({showActive: false, activeCount: 99}), {showLast: true, showActive: false, activeCount: 10, showBots: true});
-  assert.deepEqual(normalizeExecutionUiHomeSections({showBots: false}), {showLast: true, showActive: true, activeCount: 3, showBots: false});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 0}), {showLast: true, showActive: true, activeCount: 1, showBots: true});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: '7'}), {showLast: true, showActive: true, activeCount: 7, showBots: true});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 4.8, showLast: 'yes'}), {showLast: true, showActive: true, activeCount: 4, showBots: true});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 'abc'}), {showLast: true, showActive: true, activeCount: 3, showBots: true});
-  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: true}), {showLast: true, showActive: true, activeCount: 3, showBots: true});
-  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showLast: false, activeCount: 5}), {showLast: false, showActive: true, activeCount: 5, showBots: true});
+  assert.deepEqual(normalizeExecutionUiHomeSections(undefined), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showLast: false}), {showLast: false, showActive: true, activeCount: 3, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showActive: false, activeCount: 99}), {showLast: true, showActive: false, activeCount: 10, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showBots: false}), {showLast: true, showActive: true, activeCount: 3, showBots: false, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 0}), {showLast: true, showActive: true, activeCount: 1, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: '7'}), {showLast: true, showActive: true, activeCount: 7, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 4.8, showLast: 'yes'}), {showLast: true, showActive: true, activeCount: 4, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: 'abc'}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({activeCount: true}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 3});
+  // botCount：默认 3，1–10 取整钳制，非法回退 3；旧配置缺省回退 3
+  assert.deepEqual(normalizeExecutionUiHomeSections({botCount: 5}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 5});
+  assert.deepEqual(normalizeExecutionUiHomeSections({botCount: '7'}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 7});
+  assert.deepEqual(normalizeExecutionUiHomeSections({botCount: 4.8}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 4});
+  assert.deepEqual(normalizeExecutionUiHomeSections({botCount: 0}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 1});
+  assert.deepEqual(normalizeExecutionUiHomeSections({botCount: 99}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 10});
+  assert.deepEqual(normalizeExecutionUiHomeSections({botCount: 'abc'}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({botCount: true}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 3});
+  assert.deepEqual(normalizeExecutionUiHomeSections({showLast: false, activeCount: 5, showBots: true}), {showLast: false, showActive: true, activeCount: 5, showBots: true, botCount: 3});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showLast: false, activeCount: 5}), {showLast: false, showActive: true, activeCount: 5, showBots: true, botCount: 3});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {botCount: 6}), {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 6});
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-home-sections-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));
   const store = createExecutionUiSettingsStore({root, now: () => 1});
   const saved = store.set('homeSections', {showLast: false, showActive: true, activeCount: 5});
   assert.equal(saved.changed, true);
-  assert.deepEqual(saved.settings.homeSections, {showLast: false, showActive: true, activeCount: 5, showBots: true});
+  assert.deepEqual(saved.settings.homeSections, {showLast: false, showActive: true, activeCount: 5, showBots: true, botCount: 3});
   assert.equal(store.set('homeSections', {showLast: false, showActive: true, activeCount: 5}).changed, false);
   const reloaded = createExecutionUiSettingsStore({root});
-  assert.deepEqual(reloaded.snapshot().settings.homeSections, {showLast: false, showActive: true, activeCount: 5, showBots: true});
+  assert.deepEqual(reloaded.snapshot().settings.homeSections, {showLast: false, showActive: true, activeCount: 5, showBots: true, botCount: 3});
   const migrateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-ui-home-sections-migrate-'));
   t.after(() => fs.rmSync(migrateRoot, {recursive: true, force: true}));
   const fresh = createExecutionUiSettingsStore({root: migrateRoot});
   const adopted = fresh.migrate({homeSections: {showLast: true, showActive: false, activeCount: 2}});
   assert.deepEqual(adopted.adopted, ['homeSections']);
-  assert.deepEqual(adopted.settings.homeSections, {showLast: true, showActive: false, activeCount: 2, showBots: true});
+  assert.deepEqual(adopted.settings.homeSections, {showLast: true, showActive: false, activeCount: 2, showBots: true, botCount: 3});
 });
 
 test('execution UI settings normalize prompt templates and favorites', (t) => {
@@ -2089,7 +2099,7 @@ test('execution page ships home quick sections (last + active sessions)', () => 
   assert.match(html, /id="displayHomeActiveLimit"/);
   assert.match(html, /<option value="10">10 个<\/option>/);
   assert.match(script, /const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';/);
-  assert.match(script, /const HOME_SECTIONS_DEFAULT = Object\.freeze\(\{showLast: true, showActive: true, showBots: true, activeCount: 3\}\);/);
+  assert.match(script, /const HOME_SECTIONS_DEFAULT = Object\.freeze\(\{showLast: true, showActive: true, showBots: true, activeCount: 3, botCount: 3\}\);/);
   assert.match(script, /const HOME_ACTIVE_WINDOW_MS = 24 \* 60 \* 60 \* 1000;/);
   assert.match(script, /function normalizeHomeSections/);
   assert.match(script, /function homeSessionCandidates/);
@@ -2109,6 +2119,123 @@ test('execution page ships home quick sections (last + active sessions)', () => 
   assert.match(css, /\.cx-home-card\[data-kind="last"\] \{/);
   assert.match(css, /\.cx-home-more \{/);
   assert.match(css, /#displaySettingsModal \.cx-field\.is-disabled \{ opacity: \.55; \}/);
+});
+
+test('execution page configures and truncates home bot cards with botCount', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  // 设置弹窗：首页 Bot 显示数量（与活跃会话显示数量同风格 1–10，默认 3），位于「显示 Bot 区块」开关下方
+  assert.match(html, /id="displayHomeBotCount"/);
+  assert.match(html, /<label class="cx-field-label" for="displayHomeBotCount">首页 Bot 显示数量<\/label>/);
+  assert.match(html, /<select id="displayHomeBotCount" class="cx-select" aria-label="首页 Bot 显示数量">/);
+  assert.match(html, /id="displayHomeBots"[^>]*checked[\s\S]*?id="displayHomeBotCount"[\s\S]*?<option value="3">3 个<\/option>[\s\S]*?<option value="10">10 个<\/option>/);
+  assert.ok(html.indexOf('id="displayHomeBotCount"') < html.indexOf('id="displayHomeActiveLimit"'), 'Bot 显示数量字段应紧跟 Bot 开关之后');
+  // 配置归一化 / 回显 / 禁用 / 保存同步
+  assert.match(script, /botCount: homeSectionCount\(source\.botCount, HOME_SECTIONS_DEFAULT\.botCount\)/);
+  assert.match(script, /const displayHomeBotCount = \$\('displayHomeBotCount'\);/);
+  assert.match(script, /const botsOff = !botModeOn \|\| state\.homeSections\.showBots === false;/);
+  assert.match(script, /displayHomeBotCount\.disabled = botsOff;/);
+  assert.match(script, /displayHomeBotCount\.closest\('\.cx-field'\)\?\.classList\.toggle\('is-disabled', botsOff\);/);
+  assert.match(script, /setHomeSectionSetting\('botCount', event\.target\?\.value, \{sync: true\}\)/);
+  assert.match(script, /if \(kind === 'activeCount' \|\| kind === 'botCount'\)/);
+  assert.match(script, /function setHomeSectionCount\(kind, value, \{sync = false\} = \{\}\)/);
+  assert.match(script, /next\.botCount !== state\.homeSections\.botCount/);
+  assert.match(script, /queueSettingSync\('homeSections', state\.homeSections\)/);
+  // 首页渲染截断 + 显示更多 / 收起（纯前端状态 homeBotExpanded，不持久化、不重新请求）
+  assert.match(script, /homeBotExpanded: false/);
+  assert.match(script, /botExpanded: state\.homeBotExpanded/);
+  assert.match(script, /function homeBotMoreButton\(total, shownCount, expanded\)/);
+  assert.match(script, /button\.id = expanded \? 'homeBotShowLess' : 'homeBotShowMore';/);
+  assert.match(script, /const total = state\.bots\.length;/);
+  assert.match(script, /const limit = homeSettings\.botCount;/);
+  assert.match(script, /const expanded = state\.homeBotExpanded === true;/);
+  assert.match(script, /const truncated = !expanded && total > limit;/);
+  assert.match(script, /const shown = truncated \? state\.bots\.slice\(0, limit\) : state\.bots;/);
+  assert.match(script, /for \(const bot of shown\) list\.append\(homeBotCard\(bot\)\);/);
+  assert.match(script, /if \(total > limit\) list\.append\(homeBotMoreButton\(total, shown\.length, expanded\)\);/);
+  assert.match(script, /显示更多（还有 \$\{remaining\} 个）/);
+  assert.match(script, /state\.homeBotExpanded = !expanded;/);
+  assert.match(script, /renderHomeBotBlock\(botsOn, settings\);/);
+  // 设置变更 / 远程同步 / 恢复默认 / 离开首页 / 关闭 Bot 模式均重置展开状态
+  assert.match(script, /state\.homeBotExpanded = false;/);
+  // 样式：复用 .cx-home-more 虚线胶囊，Bot 区域不使用左侧强调条
+  assert.match(css, /\.cx-bot-home-more \{ align-self: center; flex-shrink: 0; \}/);
+  assert.doesNotMatch(css, /\.cx-bot-[^{]*\{[^}]*border-left:/);
+});
+
+test('sidebar Bot and sessions sections collapse and the mobile sidebar scrolls as one page', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
+  // 标题行折叠按钮：Bot 与项目与会话各自可折叠；待办 / 管理 / 新建 Bot 保持独立按钮（点在折叠按钮外，不触发折叠）
+  assert.match(html, /id="sidebarBotsToggle"[^>]*aria-expanded="true"[^>]*aria-controls="sidebarBotsList"/);
+  assert.match(html, /id="sidebarSessionsToggle"[^>]*aria-expanded="true"[^>]*aria-controls="sessionList"/);
+  assert.match(html, /id="sidebarBotsChevron"/);
+  assert.match(html, /id="sidebarSessionsChevron"/);
+  const botsToggleEnd = html.indexOf('</button>', html.indexOf('id="sidebarBotsToggle"'));
+  for (const id of ['sidebarBotNeeds', 'sidebarBotManage', 'sidebarBotAdd']) {
+    assert.ok(html.indexOf(`id="${id}"`) > botsToggleEnd, `${id} 应在折叠按钮之外（点击不触发折叠）`);
+  }
+  // 状态、独立持久化 key 与切换逻辑
+  assert.match(script, /const SIDEBAR_BOTS_COLLAPSED_STORAGE = 'cx-sidebar-bots-collapsed-v1';/);
+  assert.match(script, /const SIDEBAR_SESSIONS_COLLAPSED_STORAGE = 'cx-sidebar-sessions-collapsed-v1';/);
+  assert.match(script, /sidebarBotsCollapsed: false,/);
+  assert.match(script, /sidebarSessionsCollapsed: false,/);
+  assert.match(script, /function sidebarBotsSectionVisible/);
+  assert.match(script, /function loadSidebarCollapseLocal/);
+  assert.match(script, /function saveSidebarCollapseLocal/);
+  assert.match(script, /function applySidebarCollapseUi/);
+  assert.match(script, /function setSidebarSectionCollapsed\(kind, collapsed, \{persist = true\} = \{\}\)/);
+  assert.match(script, /function toggleSidebarSection\(kind\)/);
+  assert.match(script, /localStorage\.getItem\(SIDEBAR_BOTS_COLLAPSED_STORAGE\) === '1'/);
+  assert.match(script, /localStorage\.getItem\(SIDEBAR_SESSIONS_COLLAPSED_STORAGE\) === '1'/);
+  assert.match(script, /localStorage\.setItem\(SIDEBAR_BOTS_COLLAPSED_STORAGE, state\.sidebarBotsCollapsed \? '1' : '0'\)/);
+  assert.match(script, /localStorage\.setItem\(SIDEBAR_SESSIONS_COLLAPSED_STORAGE, state\.sidebarSessionsCollapsed \? '1' : '0'\)/);
+  assert.match(script, /botsSection\.classList\.toggle\('is-collapsed', botsCollapsed\)/);
+  assert.match(script, /botsList\.hidden = botsCollapsed;/);
+  assert.match(script, /sessionList\.hidden = sessionsCollapsed;/);
+  assert.match(script, /botsToggle\.setAttribute\('aria-expanded', botsCollapsed \? 'false' : 'true'\)/);
+  assert.match(script, /sessionsToggle\.setAttribute\('aria-expanded', sessionsCollapsed \? 'false' : 'true'\)/);
+  assert.match(script, /for \(const id of \['sidebarBotsChevron', 'sidebarSessionsChevron'\]\)/);
+  assert.match(script, /\$\('sidebarBotsToggle'\)\?\.addEventListener\('click', \(\) => toggleSidebarSection\('bots'\)\);/);
+  assert.match(script, /\$\('sidebarSessionsToggle'\)\?\.addEventListener\('click', \(\) => toggleSidebarSection\('sessions'\)\);/);
+  // 全部收起联动：同时收起 Bot 块、项目与会话块与各项目分组；再点全部展开一并还原
+  assert.match(script, /const hasBots = sidebarBotsSectionVisible\(\);/);
+  assert.match(script, /const sectionsAllCollapsed = state\.sidebarSessionsCollapsed === true\s*\n\s*&& \(!hasBots \|\| state\.sidebarBotsCollapsed === true\);/);
+  assert.match(script, /const allCollapsed = hasItems && projectsAllCollapsed && sectionsAllCollapsed;/);
+  assert.match(script, /state\.sidebarSessionsCollapsed = true;/);
+  assert.match(script, /state\.sidebarSessionsCollapsed = false;/);
+  assert.match(script, /state\.sidebarBotsCollapsed = true;/);
+  assert.match(script, /state\.sidebarBotsCollapsed = false;/);
+  assert.match(script, /if \(hasBots\) state\.sidebarBotsCollapsed = true;/);
+  assert.match(script, /if \(hasBots\) state\.sidebarBotsCollapsed = false;/);
+  assert.match(script, /saveSidebarCollapseLocal\(\);/);
+  assert.match(script, /applySidebarCollapseUi\(\);/);
+  // 搜索时自动展开「项目与会话」区块
+  assert.match(script, /if \(state\.sessionSearch && state\.sidebarSessionsCollapsed\) setSidebarSectionCollapsed\('sessions', false\);/);
+  // 全局滚动配套：列表重建保留侧栏滚动位置；抽屉下拉刷新按侧栏 scrollTop 判断回顶
+  assert.match(script, /const prevSidebarTop = sidebar \? sidebar\.scrollTop : 0;/);
+  assert.match(script, /if \(sidebar\) sidebar\.scrollTop = prevSidebarTop;/);
+  assert.match(script, /Math\.max\(sidebar\?\.scrollTop \|\| 0, list\?\.scrollTop \|\| 0\) <= 0 \? 'list' : ''/);
+  // 折叠样式与滚动容器 CSS
+  assert.match(css, /\.cx-side-section-toggle \{/);
+  assert.match(css, /\.cx-side-section-toggle\[aria-expanded="true"\] \.cx-side-section-chevron \{ transform: rotate\(90deg\); \}/);
+  assert.match(css, /\.cx-side-section-chevron \{/);
+  assert.match(css, /\.cx-side-bots-list\[hidden\], \.cx-session-list\[hidden\], \.cx-session-list\[hidden\] \+ \.cx-side-empty \{ display: none !important; \}/);
+  assert.match(css, /\.cx-side-bots\.is-collapsed \{/);
+  // 防御旧版 App 壳 mygo-safe-override 旧缓存 CSS（作为 <style> 后置覆盖同名旧类规则）：
+  // 移动端全局滚动关键声明统一带 !important，并保留说明注释
+  assert.match(css, /mygo-safe-override/);
+  assert.match(css, /\.cx-app\[data-drawer="shown"\] \.cx-sidebar \{[^}]*overflow-y: auto !important; overflow-x: hidden !important; -webkit-overflow-scrolling: touch !important; overscroll-behavior: contain !important;/);
+  assert.match(css, /\.cx-side-bots-list \{ max-height: none !important; overflow: visible !important; gap: 8px;/);
+  assert.match(css, /\.cx-sidebar \{ border: 0; border-radius: 0; box-shadow: none; background: var\(--bg\); min-height: calc\(100dvh \/ var\(--cx-zoom, 1\)\); overflow-y: auto !important; overflow-x: hidden !important; max-height: none !important; \}/);
+  assert.match(css, /\.cx-side-head \{ position: static !important;/);
+  assert.match(css, /\.cx-active-list \{ flex-direction: column; overflow: visible !important; max-height: none !important;/);
+  assert.match(css, /\.cx-side-section-toggle \{ min-height: 36px; \}/);
+  assert.doesNotMatch(css, /\.cx-side-head \{ position: sticky; top: 0;/);
+  assert.doesNotMatch(css, /\.cx-bot-[^{]*\{[^}]*border-left:/);
+  assert.doesNotMatch(css, /\.cx-side-[^{]*\{[^}]*border-left:/);
 });
 
 test('execution page shows a transient zoom HUD while pinch zooming', () => {
@@ -3964,8 +4091,8 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(executionCss, /#displaySettingsModal\.cx-modal-closing \.cx-modal-card \{ animation: cx-sheet-out/);
   assert.match(script, /modal\.classList\.add\('cx-modal-closing'\)/);
   assert.doesNotMatch(executionCss, /\.cx-app\[data-pane="home"\] \.cx-composer-tools > \.cx-context-ring \{ display: none;/);
-  assert.match(script, /\$\('newSessionOpen'\)\.addEventListener\('click', \(\) => openHome\(\{resetInput: true\}\)\)/);
-  assert.match(script, /openHome\(\{workspace: project\.path, resetInput: true\}\)/);
+  assert.match(script, /\$\('newSessionOpen'\)\.addEventListener\('click', \(\) => openHome\(\{resetInput: true, focusNewSession: true\}\)\)/);
+  assert.match(script, /openHome\(\{workspace: project\.path, resetInput: true, focusNewSession: true\}\)/);
   // 草稿态不属于任何已有会话：URL 与 history 不携带旧会话的 conversation
   assert.match(script, /const target = state\.newSessionDraft \? '' : conversationId;/);
   assert.match(script, /cxConversation: state\.pane === 'detail' && !state\.newSessionDraft \? \(state\.conversation \|\| ''\) : ''/);
@@ -4216,9 +4343,15 @@ test('console keeps an execution entry and settings card while the page stays st
   assert.match(css, /\.cx-app\[data-pane="home"\] \.cx-composer-input \{ min-height: 56px;/);
   assert.match(css, /\.cx-app \.cx-sidebar \{ display: none; \}/);
   assert.match(css, /\.cx-app\[data-drawer="shown"\] \.cx-sidebar \{/);
-  assert.match(css, /width: calc\(100vw \/ var\(--cx-zoom, 1\)\);/);
-  // 满屏抽屉内列表自身纵向滚动（body 已禁滚，定高侧栏不能 overflow: visible）
-  assert.match(css, /\.cx-session-list \{ flex-direction: column; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; max-height: none;/);
+  assert.match(css, /width: calc\(100vw \/ var\(--cx-zoom, 1\)\) !important;/);
+  // 手机侧栏单一滚动容器（全局滑动）：抽屉自身纵向滚动，Bot 块 + 项目与会话块随同一文档流
+  // 一起上下滑动；会话列表不再独立滚动（flex: none / overflow: visible），头部不再 sticky 占位。
+  // 关键声明带 !important，防御旧版 App 壳 mygo-safe-override 旧缓存 CSS 后置覆盖同名旧类规则
+  assert.match(css, /\.cx-app\[data-drawer="shown"\] \.cx-sidebar \{[^}]*display: flex !important; position: fixed !important;[^}]*overflow-y: auto !important; overflow-x: hidden !important;/);
+  assert.match(css, /\.cx-app \.cx-sidebar\.cx-drawer-out \{[^}]*overflow-y: auto !important; overflow-x: hidden !important;/);
+  assert.match(css, /\.cx-session-list \{ flex: none !important; flex-direction: column; min-height: 0 !important; max-height: none !important; overflow: visible !important;/);
+  assert.match(css, /\.cx-side-head \{ position: static !important;/);
+  assert.doesNotMatch(css, /\.cx-side-head \{ position: sticky; top: 0;/);
   assert.match(css, /\.cx-app\[data-drawer="shown"\] \.cx-sidebar-backdrop \{/);
   assert.match(css, /@keyframes cx-drawer-in/);
   assert.match(css, /\.cx-workspace-bar \{ position: relative; max-width: none;/);
@@ -5281,6 +5414,36 @@ test('home draft follows the recent session choices and desktop gets a home butt
   assert.match(js, /enterHomeDraft\(\{workspace: defaultHomeWorkspace\(\), resetInput: true, preferSaved: true\}\)/);
 });
 
+test('new session focus mode hides home bot/last/active blocks until leaving the draft', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+
+  // 三栏（Bot / 上次会话 / 活跃会话）都在 #homeQuick 容器内：新建会话专注态通过首页根节点 class + CSS 整块隐藏
+  assert.ok(html.indexOf('id="homeQuick"') < html.indexOf('id="homeBotBlock"'));
+  assert.ok(html.indexOf('id="homeBotBlock"') < html.indexOf('id="homeLastBlock"'));
+  assert.ok(html.indexOf('id="homeLastBlock"') < html.indexOf('id="homeActiveBlock"'));
+  assert.match(css, /\.cx-home\.cx-home-new-session \.cx-home-quick \{ display: none; \}/);
+
+  // 仅内存态字段（不持久化、不进 SERVER_SETTING_KEYS）：刷新/首次打开首页时默认 false，三栏照常显示
+  assert.match(js, /homeNewSessionFocus: false,/);
+  assert.match(js, /function syncHomeNewSessionFocus\(\) \{\n\s+const view = \$\('homeView'\);/);
+  assert.match(js, /view\.classList\.toggle\('cx-home-new-session', state\.pane === 'home' && state\.homeNewSessionFocus === true\)/);
+  // 离开首页（打开会话 / 进入 Bot Home Chat 等）统一兜底清专注态并同步 class
+  assert.match(js, /if \(state\.pane !== 'home'\) state\.homeNewSessionFocus = false;\n\s+syncHomeNewSessionFocus\(\);/);
+
+  // 入口：侧栏「＋ 新建会话」、项目 + 号（openHome 带 focusNewSession）与 Issue 预填/引导提交（startNewSessionDraft）进入专注态
+  assert.match(js, /\$\('newSessionOpen'\)\.addEventListener\('click', \(\) => openHome\(\{resetInput: true, focusNewSession: true\}\)\)/);
+  assert.match(js, /openHome\(\{workspace: project\.path, resetInput: true, focusNewSession: true\}\)/);
+  assert.match(js, /function openHome\(\{workspace = '', resetInput = true, focusNewSession = false\} = \{\}\) \{\n\s+if \(state\.sessionHistory\.underDetail\) cancelSessionHistoryUnderDetail\(\);\n\s+state\.detailOrigin = '';\n\s+if \(state\.botPendingHome\) clearPendingBotHome\(\);\n\s+state\.homeNewSessionFocus = focusNewSession === true;/);
+  assert.match(js, /function startNewSessionDraft\(\{workspace, mode, modelId, parameters, options, ephemeral = false\}\) \{\n\s+state\.detailOrigin = '';\n\s+state\.pane = 'home';\n\s+\/\/[^\n]*\n\s+state\.homeNewSessionFocus = true;\n\s+applyPane\(\);/);
+
+  // 退出恢复：回到首页（showHomeInternal）/ 清除草稿 / 首条消息发送成功 都会清掉专注态
+  assert.match(js, /state\.homeNewSessionFocus = false;\n\s+state\.pane = 'home';\n\s+if \(sidebarDrawerOpen\(\)\) closeSidebarDrawer\(\);/);
+  assert.match(js, /state\.newSessionDraft = null;\n\s+\/\/[^\n]*\n\s+state\.homeNewSessionFocus = false;\n\s+syncHomeNewSessionFocus\(\);\n\s+if \(state\.composerConversation === draftId\)/);
+  assert.match(js, /state\.newSessionDraft = null;\n\s+\/\/[^\n]*\n\s+state\.homeNewSessionFocus = false;\n\s+syncHomeNewSessionFocus\(\);\n\s+state\.composerConversation = '';/);
+});
+
 test('fork previews show up in the session list right after forking, follow renames and disappear on delete', {skip: SKIP}, async (t) => {
   const layout = fakeRoot(t);
   seedDatabase(layout.dbPath);
@@ -5673,7 +5836,7 @@ test('mobile back returns to the sidebar drawer it came from and loading transit
   assert.match(script, /const reopenDrawer = cameFromDetail && isMobileView\(\) && state\.detailOrigin === 'drawer';/);
   assert.match(script, /if \(reopenDrawer\) openSidebarDrawer\(\);/);
   assert.match(script, /label = detail \? '返回上一页'/);
-  assert.match(script, /openHome\(\{workspace = '', resetInput = true\} = \{\}\) \{\n\s+if \(state\.sessionHistory\.underDetail\) cancelSessionHistoryUnderDetail\(\);\n\s+state\.detailOrigin = '';/);
+  assert.match(script, /openHome\(\{workspace = '', resetInput = true, focusNewSession = false\} = \{\}\) \{\n\s+if \(state\.sessionHistory\.underDetail\) cancelSessionHistoryUnderDetail\(\);\n\s+state\.detailOrigin = '';/);
   // 抽屉退场动画：data-drawer 先清除（状态即时生效），侧栏挂 .cx-drawer-out 播完滑出再移除
   assert.match(script, /sidebar\.classList\.add\('cx-drawer-out'\)/);
   assert.match(script, /const DRAWER_OUT_MS = 240;/);
@@ -6919,7 +7082,7 @@ test('bot mode F1 wiring: settings toggle, home/sidebar entries, create and hub 
   for (const id of [
     'homeBotBlock', 'homeBotAdd', 'homeBotList', 'sidebarBots', 'sidebarBotAdd', 'sidebarBotsList',
     'botHubModal', 'botHubBackdrop', 'botHubClose', 'botHubList', 'botHubAdd', 'botHubDone',
-    'createBotModal', 'createBotBackdrop', 'createBotClose', 'botBriefInput', 'botAiGenerate',
+    'createBotModal', 'createBotClose', 'botBriefInput', 'botAiGenerate',
     'botNameInput', 'botTonePicks', 'botSoulInput', 'botSoulCount', 'botWorkspaceInput',
     'botWorkspaceBrowse', 'botModelSelect', 'botCodeWorkSelect', 'botQuestionsSelect',
     'botCreateError', 'createBotCancel', 'createBotSubmit'
@@ -7295,10 +7458,10 @@ test('bot mode M3 remaining wiring: needs page, showBots/topMenu config, session
   assert.match(html, /id="displayHomeBots"[^>]*checked/);
   assert.match(html, /id="displayMenuBot"[^>]*data-top-menu="bot"/);
   assert.match(html, /id="displayMenuAutomation"[^>]*data-top-menu="automation"/);
-  assert.match(script, /const HOME_SECTIONS_DEFAULT = Object\.freeze\(\{showLast: true, showActive: true, showBots: true, activeCount: 3\}\);/);
+  assert.match(script, /const HOME_SECTIONS_DEFAULT = Object\.freeze\(\{showLast: true, showActive: true, showBots: true, activeCount: 3, botCount: 3\}\);/);
   assert.match(script, /showBots: source\.showBots !== false/);
   assert.match(script, /if \(kind !== 'showLast' && kind !== 'showActive' && kind !== 'showBots'\) return;/);
-  assert.match(script, /renderHomeBotBlock\(botsOn, settings\.showBots !== false\)/);
+  assert.match(script, /renderHomeBotBlock\(botsOn, settings\)/);
   assert.match(script, /const botsVisible = botsOn && settings\.showBots !== false;/);
   assert.match(script, /displayHomeBots\.disabled = !botModeOn;/);
   assert.match(script, /const TOP_MENU_ITEM_IDS = \[[^\]]*'bot', 'automation'\];/);
@@ -7638,4 +7801,544 @@ test('bot mode M6 wiring: memory tidy-up, candidate memories and topic editor', 
   const demoCss = fs.readFileSync(path.join(repoRoot, 'demo/execution.css'), 'utf8');
   assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
   assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
+});
+
+test('workspace panel non-git compat, bot default workspace and init Git wiring', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+
+  // ---- 1) 新建 Bot 第 3 步：默认/自定义工作目录 + 初始化 Git 仓库开关 ----
+  for (const id of [
+    'botWorkspaceModeSeg', 'botWorkspaceModeDefault', 'botWorkspaceModeCustom', 'botWorkspaceDefaultHint',
+    'botWorkspaceCustomField', 'botWorkspaceInput', 'botWorkspaceBrowse', 'botWorkspaceCustomHint',
+    'botInitGit', 'botInitGitHint'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  assert.match(html, /id="botInitGit"[^>]*checked/, '#botInitGit 默认勾选');
+  assert.match(html, /~\/\.cursor-bridge\/bots/, '默认工作目录说明应显示 ~/.cursor-bridge/bots');
+  assert.match(html, /按 Bot 名称自动创建独立子目录/);
+  assert.match(html, /初始化 Git 仓库（默认开启）/);
+  assert.match(html, /可在工作区面板查看更改与提交；已有 Git 仓库的目录会自动跳过；自定义非空目录会纳入现有文件/);
+  assert.match(html, /默认目录/);
+  assert.match(html, /自定义目录/);
+  assert.ok(html.indexOf('id="botWorkspaceModeSeg"') < html.indexOf('id="botModelSelect"'), '工作目录模式应在模型下拉之前');
+  assert.ok(html.indexOf('id="botInitGit"') < html.indexOf('id="botModelSelect"'), '初始化 Git 开关应在模型下拉之前');
+
+  for (const fn of [
+    'renderBotCreateWorkspaceControls', 'setCreateBotWorkspaceMode', 'botGitInitText',
+    'botWorkspaceSourceLabel', 'openBotWorkspaceModal', 'closeBotWorkspaceModal', 'syncBotWorkspaceModal',
+    'saveBotWorkspaceEdit', 'wsInitGitButton', 'wsNotRepoCard', 'wsInitGit', 'wsInitStatusFrom', 'wsInitGitError'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  assert.match(script, /createBotUi\.workspaceMode = 'default'/);
+  assert.match(script, /createBotUi\.initGit = true/);
+  assert.match(script, /const workspaceMode = createBotUi\.workspaceMode === 'custom' \? 'custom' : 'default';/);
+  assert.match(script, /const initGit = createBotUi\.initGit !== false;/);
+  assert.match(script, /initGit: form\.initGit/);
+  assert.match(script, /if \(form\.workspaceMode === 'custom'\) body\.workspace = form\.workspace;/);
+  assert.match(script, /if \(form\.workspaceMode === 'custom' && form\.workspace !== String\(existing\.workspace \|\| ''\)\) patch\.workspace = form\.workspace;/);
+  assert.match(script, /createBotUi\.gitInit = data\?\.gitInit && typeof data\.gitInit === 'object' \? data\.gitInit : null;/);
+  assert.match(script, /if \(wsInput && draftWorkspace && createBotUi\.workspaceMode === 'custom'\) wsInput\.value = draftWorkspace;/);
+  assert.match(script, /createBotUi\.workspaceMode = existing\.workspaceSource === 'default' \? 'default' : 'custom';/);
+  // 完成页文案：已初始化 / 已存在跳过 / 失败不阻断
+  assert.match(script, /已是 Git 仓库（自动跳过初始化）/);
+  assert.match(script, /已初始化 Git 仓库并创建首次提交/);
+  assert.match(script, /已初始化 Git 仓库/);
+  assert.match(script, /未初始化 Git 仓库/);
+  assert.match(script, /可稍后在「工作区」面板重试/);
+  assert.match(script, /addRow\('Git 仓库', gitText\)/);
+  // #botInitGitHint 始终显示（不得按 existing 隐藏），按默认/自定义/已创建情形更新文案
+  assert.match(html, /id="botInitGitHint">默认目录为新目录，创建时会自动初始化 Git 仓库/);
+  assert.match(script, /initGitHint\.hidden = false;/);
+  assert.doesNotMatch(script, /initGitHint\.hidden = !existing/);
+  assert.match(script, /默认目录为新目录，创建时会自动初始化 Git 仓库；初始化失败不会影响 Bot 创建，可稍后在「工作区」面板重试。/);
+  assert.match(script, /自定义目录已有 Git 仓库时会自动跳过；初始化失败不会影响 Bot 创建，可稍后在「工作区」面板重试。/);
+  assert.match(script, /Bot 已创建；如需初始化 Git 仓库，请到「工作区」面板操作。/);
+
+  // ---- 2) Bot 设置页「模型与工作区」：来源标记 + 修改工作目录弹窗 ----
+  for (const id of [
+    'botSetWorkspaceSource', 'botSetWorkspaceEdit', 'botWorkspaceModal', 'botWorkspaceBackdrop', 'botWorkspaceClose',
+    'botWorkspaceEditInput', 'botWorkspaceEditBrowse', 'botWorkspaceEditHint', 'botWorkspaceEditSavedHint',
+    'botWorkspaceEditError', 'botWorkspaceEditCancel', 'botWorkspaceEditDone', 'botWorkspaceEditNewHome', 'botWorkspaceEditSave'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  assert.match(html, /修改工作目录/);
+  assert.match(html, /Bot 改名不会自动搬迁工作目录/);
+  assert.match(html, /新建会话 \/ 新建 Home Chat 将使用新目录（当前会话仍用旧目录）/);
+  assert.match(script, /if \(source === 'default'\) return '默认目录';/);
+  assert.match(script, /if \(source === 'custom'\) return '自定义目录';/);
+  assert.match(script, /source\.dataset\.source = String\(bot\.workspaceSource \|\| ''\) === 'default' \? 'default' : 'custom';/);
+  assert.match(script, /bot\.workspaceSource \|\| ''/);
+  assert.match(script, /api\/execution\/bots\/\$\{encodeURIComponent\(botId\)\}`, \{method: 'PATCH', body: \{workspace\}\}/);
+  assert.match(script, /已更新工作目录；新会话 \/ 新建 Home Chat 后生效（当前会话仍用旧目录）/);
+  assert.match(script, /workspaceSource: nextBot\.workspaceSource \|\| 'custom'/);
+  assert.match(script, /openDirPicker\(\{\s*initial: String\(\$\('botWorkspaceEditInput'\)/);
+  assert.match(script, /\['botAiSoulModal', 'botAiMemoriesModal', 'botTopicModal', 'botMemoryEditModal', 'botDeleteModal', 'botWorkspaceModal'\]/);
+  assert.match(script, /closeBotWorkspaceModal\(\{force: true\}\);/);
+  assert.match(script, /botWorkspaceEditNewHome'\)\?\.addEventListener\('click',[\s\S]{0,200}confirmResetBotHome\(bot\)/);
+  assert.match(script, /setButton\('botSetWorkspaceEdit'|workspaceEditBtn\.disabled = busy\.workspace === true/);
+
+  // ---- 3) 工作区面板非 Git 兼容（#workspacePanel 三态） ----
+  // statusErrorCode 记录与重置
+  assert.match(script, /statusErrorCode: '',/);
+  assert.match(script, /ws\.statusErrorCode = String\(error\?\.code \|\| ''\);/);
+  assert.match(script, /ws\.statusErrorCode = '';/);
+  assert.match(script, /code: ws\.statusErrorCode/);
+  assert.match(script, /if \(error\?\.code === 'not_a_repo'\) return '当前工作区还不是 Git 仓库';/);
+  // 状态卡与初始化按钮
+  assert.match(script, /function wsInitGitButton\(\)/);
+  assert.match(script, /button\.id = 'wsInitGit';/);
+  assert.match(script, /当前工作区还不是 Git 仓库/);
+  assert.match(script, /文件可正常使用；源代码管理与 PR\/CI 检查需要 Git 仓库/);
+  assert.match(script, /'初始化 Git 仓库'/);
+  assert.match(script, /if \(notRepo\) container\.append\(wsNotRepoCard\(\)\);/);
+  assert.match(script, /else if \(ws\.statusError\) container\.append\(wsErrorCard\(ws\.statusError/);
+  // 菜单项禁用与副标题
+  assert.match(script, /const notRepo = ws\.statusErrorCode === 'not_a_repo';/);
+  assert.match(script, /button\.disabled = disabled === true;/);
+  assert.match(script, /button\.classList\.add\('is-disabled'\);/);
+  assert.match(script, /if \(notRepo\) branchDesc = '需先初始化 Git 仓库';/);
+  assert.match(script, /if \(notRepo\) checksDesc = '需 Git 仓库与 GitHub 远端';/);
+  assert.match(script, /disabled: notRepo, onClick: \(\) => workspacePush\('source'\)/);
+  assert.match(script, /disabled: notRepo, onClick: \(\) => workspacePush\('checks'\)/);
+  assert.match(script, /addItem\(\{icon: 'folder', name: '文件',/);
+  // 源代码管理 / 检查项 / PR 的非 git 分支
+  assert.match(script, /if \(ws\.sourceTab === 'pr'\) \{\s*if \(ws\.statusErrorCode === 'not_a_repo'\) \{\s*container\.append\(wsNotRepoCard\(\)\);\s*return;\s*\}/);
+  assert.match(script, /function renderWsChecks\(container\) \{\s*const ws = wsState\(\);\s*if \(ws\.statusErrorCode === 'not_a_repo'\) \{\s*container\.append\(wsNotRepoCard\(\)\);\s*return;\s*\}/);
+  assert.match(script, /async function loadWsPr\(\{fresh = false\} = \{\}\) \{\s*const ws = wsState\(\);\s*if \(ws\.statusErrorCode === 'not_a_repo'\) return;/);
+  // 初始化 API 与 busy 文案 / 成功刷新
+  assert.match(script, /init: '正在初始化 Git 仓库…'/);
+  assert.match(script, /wsFetch\('api\/execution\/git\/init', \{method: 'POST', body: \{conversation: conversationId\}\}\)/);
+  assert.match(script, /showGlobalBusy\(WS_BUSY_LABELS\.init\)/);
+  assert.match(script, /showCenterTip\(result\?\.already === true \? '当前工作区已是 Git 仓库' : '已初始化 Git 仓库', 'info'\)/);
+  assert.match(script, /const nextStatus = wsInitStatusFrom\(result\);/);
+  assert.match(script, /function wsInitStatusFrom\(result\) \{\s*if \(!result \|\| typeof result !== 'object'\) return null;\s*if \(result\.status && typeof result\.status === 'object' && result\.status\.repo\) return result\.status;\s*if \(result\.repo && result\.files\) return result;/);
+  assert.match(script, /if \(error\?\.code === 'git_unavailable'\) return `无法初始化 Git 仓库：\$\{base\}`;/);
+  // unborn「尚无提交」已接入实际渲染：hub 副标题、源代码管理分支行与空态（非死代码）
+  assert.match(script, /if \(status\.repo\.unborn\) branchDesc = `\$\{wsRepoStateLabel\(status\.repo\)\}（暂存并提交第一个更改）`;/);
+  assert.match(script, /const branchLabel = repo\.detached \? '无分支' : \(repo\.unborn \? `\$\{repo\.branch \|\| '新分支'\}（\$\{wsRepoStateLabel\(repo\)\}）` : \(repo\.branch \|\| '无分支'\)\);/);
+  assert.match(script, /const unborn = repo\.unborn === true;/);
+  assert.match(script, /empty\.append\(icon, el\('div', 'cx-sc-empty-title', unborn \? wsRepoStateLabel\(repo\) : '没有更改'\)\);/);
+  assert.match(script, /empty\.append\(el\('div', 'cx-sc-empty-note', '暂存并提交第一个更改'\)\);/);
+  assert.match(script, /case 'unborn': return '尚无提交';/);
+  assert.match(css, /\.cx-sc-empty-note \{ font-size: 13px; line-height: 1\.55; color: var\(--sc-text-2\); text-align: center; \}/);
+
+  // ---- 4) 样式：仅 cx-* 变量、hidden 覆写、禁用态、无左侧强调条 ----
+  for (const cls of [
+    '.cx-ws-notrepo', '.cx-ws-notrepo-icon', '.cx-ws-notrepo-title', '.cx-ws-notrepo-desc', '.cx-ws-notrepo-actions',
+    '.cx-ws-hub-item:disabled', '.cx-bot-ws-mode', '.cx-bot-ws-hint', '.cx-bot-ws-custom', '.cx-bot-initgit',
+    '.cx-bot-ws-row', '.cx-bot-ws-row-main', '.cx-bot-ws-source', '.cx-bot-ws-saved', '.cx-bot-ws-edit-foot'
+  ]) {
+    assert.ok(css.includes(cls), `execution.css 缺少 ${cls} 规则`);
+  }
+  assert.match(css, /#botWorkspaceCustomField\[hidden\], #botWorkspaceDefaultHint\[hidden\], #botWorkspaceCustomHint\[hidden\], #botInitGitHint\[hidden\] \{ display: none !important; \}/);
+  assert.match(css, /\.cx-bot-ws-source\[hidden\] \{ display: none !important; \}/);
+  assert.match(css, /#dirPickerModal \{ z-index: 85; \}/);
+  assert.doesNotMatch(css, /\.cx-ws-notrepo[^{]*\{[^}]*border-left:/, '非 Git 状态卡不得使用左侧强调条');
+  assert.doesNotMatch(css, /\.cx-bot-ws-[^{]*\{[^}]*border-left:/, '工作区设置样式不得使用左侧强调条');
+  // demo 与 control 保持同步
+  const demoScript = fs.readFileSync(path.join(repoRoot, 'demo/execution-ui.js'), 'utf8');
+  const demoCss = fs.readFileSync(path.join(repoRoot, 'demo/execution.css'), 'utf8');
+  assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
+  assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
+});
+
+test('static review fixes: confirm z-index, mobile touch targets, unified Esc fallback, scroll locks and legacy memory fallback', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+
+  // P1-1 确认弹窗置顶：高于同级 cx-modal（70~85）与 msg-sheet/annotate/pwa（145~150），低于 globalBusy(160)
+  assert.match(css, /#confirmModal \{ z-index: 155; \}/);
+  assert.match(css, /\.cx-modal \{ position: fixed; inset: 0; z-index: 70;/);
+  const confirmZ = Number(css.match(/#confirmModal \{ z-index: (\d+); \}/)[1]);
+  assert.ok(confirmZ > 150 && confirmZ < 160, `confirmModal z-index ${confirmZ} 应在 (150, 160)`);
+
+  // P1-4 未定义 CSS 变量清理
+  assert.doesNotMatch(css, /--cx-line-strong/);
+  assert.match(css, /\.cx-more-sessions \{[^}]*border: 1px dashed var\(--line-strong\);/);
+  assert.match(css, /\.cx-home-more \{[^}]*border: 1px dashed var\(--line-strong\);/);
+
+  // P1-2 移动端（≤860px）触控目标 ≥36px（放在末尾媒体块，覆盖基础规则）
+  const mobileBlock = css.slice(css.lastIndexOf('/* ---------- 静态复核修复：移动端触控目标'));
+  assert.ok(mobileBlock.includes('@media (max-width: 860px)'));
+  for (const rule of [
+    '.cx-bot-set-tabs .cx-seg-btn { height: 36px; }',
+    '.cx-bot-mem-action { height: 36px; padding: 0 10px; }',
+    '.cx-bot-manage-link { height: 36px; padding: 0 12px; }',
+    '.cx-side-bots-needs { height: 36px; padding: 0 10px; font-size: 11.5px; }',
+    '.cx-side-bots-add { height: 36px; padding: 0 10px; font-size: 12px; }',
+    '.cx-bot-hub-open { height: 36px; }'
+  ]) {
+    assert.ok(mobileBlock.includes(rule), `移动端触控目标缺少规则: ${rule}`);
+  }
+  assert.match(css, /\.cx-bot-set-tabs \.cx-seg-btn \{[^}]*white-space: nowrap; word-break: keep-all;/);
+
+  // P2-5 安全区 + 缩放换算
+  assert.match(css, /\.cx-bot-create-page \.cx-ws-head \{ padding: calc\(\(10px \+ env\(safe-area-inset-top, 0px\)\) \/ var\(--cx-zoom, 1\)\) 12px 8px; \}/);
+  assert.match(css, /\.cx-bot-wizard-foot \{ padding: 10px 12px calc\(\(10px \+ env\(safe-area-inset-bottom, 0px\)\) \/ var\(--cx-zoom, 1\)\); \}/);
+  assert.match(css, /\.cx-annotate-head \{[^}]*padding: calc\(\(8px \+ env\(safe-area-inset-top, 0px\)\) \/ var\(--cx-zoom, 1\)\) 10px 8px;/);
+  assert.match(css, /\.cx-replay-bar \{[^}]*bottom: calc\(\(18px \+ env\(safe-area-inset-bottom, 0px\)\) \/ var\(--cx-zoom, 1\)\);/);
+
+  // P2-6 滚动锁：body.cx-ws-panel-open / cx-annotate-open 与已打开的 .cx-modal（body:has）
+  assert.match(css, /body\.cx-ws-panel-open, body\.cx-annotate-open \{ overflow: hidden; \}/);
+  assert.match(css, /body:has\(\.cx-modal:not\(\[hidden\]\)\) \{ overflow: hidden; \}/);
+  assert.match(script, /document\.body\.classList\.add\('cx-ws-panel-open'\)/);
+  assert.match(script, /document\.body\.classList\.add\('cx-annotate-open'\)/);
+
+  // P1-3 统一 Esc 兜底：捕获阶段快照（栈顶 + 版本号）+ wire 末尾注册 + 关闭最上层浮层
+  assert.match(script, /let overlayStackVersion = 0;/);
+  assert.match(script, /overlayEscSnapshot = \{id: top \? String\(top\.id\) : '', version: overlayStackVersion, event\};/);
+  assert.match(script, /document\.addEventListener\('keydown', \(event\) => \{\s*if \(event\.key !== 'Escape' \|\| event\.isComposing \|\| event\.keyCode === 229\) return;\s*const top = overlays\[overlays\.length - 1\];/);
+  assert.match(script, /function handleOverlayEscapeFallback\(event\) \{/);
+  assert.match(script, /if \(snap\.version !== overlayStackVersion\) return;/);
+  assert.match(script, /if \(top\.id === 'sessionHistory' && state\.sessionHistory\?\.underDetail\) return;/);
+  assert.match(script, /event\.preventDefault\(\);\s*try \{ top\.close\?\.\(\); \} catch \{ \/\* ignore \*\/ \}/);
+  assert.match(script, /overlays\.push\(\{id, close\}\);\s*overlayStackVersion \+= 1;/);
+  assert.match(script, /overlays\.splice\(index, 1\);\s*overlayStackVersion \+= 1;/);
+  const fallbackReg = script.indexOf("document.addEventListener('keydown', handleOverlayEscapeFallback);");
+  assert.ok(fallbackReg > 0, '缺少统一 Esc 兜底注册');
+  assert.ok(fallbackReg > script.indexOf('function wire()'), '兜底必须在 wire() 内注册');
+  assert.ok(fallbackReg < script.indexOf('\n  }\n\n  // PWA 安装适配'), '兜底应位于 wire() 末尾');
+  assert.ok(fallbackReg > script.lastIndexOf("closeUsagePop();\n    });"), '兜底必须晚于既有文档级 ESC 处理器');
+  // 捕获快照监听在模块初始化阶段（早于 wire 内所有 capture ESC 处理器）
+  assert.ok(script.indexOf('overlayEscSnapshot = {id:') < script.indexOf('function wire()'));
+
+  // wsActionSheet 入栈（移动返回先关动作面板）；Esc 处理不再连带工作区返回
+  assert.match(script, /trackOverlayOpen\('wsActionSheet', closeWsActionSheet\)/);
+  assert.match(script, /if \(!ws\.actionsSheetOpen\) \{ trackOverlayClosed\('wsActionSheet'\); return; \}/);
+  assert.match(script, /ws\.actionsSheetOpen = false;\s*renderWsActionSheet\(\);\s*trackOverlayClosed\('wsActionSheet'\);/);
+  assert.ok(script.includes("trackOverlayClosed('wsActionSheet');\n    trackOverlayClosed('workspacePanel');"));
+  assert.match(script, /ws\.actionsSheetOpen = false;\s*trackOverlayClosed\('wsActionSheet'\);\s*wsClearPreview\(\);/);
+  assert.match(script, /if \(wsNow\.open && wsNow\.actionsSheetOpen\) \{\s*event\.preventDefault\(\);\s*event\.stopImmediatePropagation\(\);\s*closeWsActionSheet\(\);/);
+
+  // 既有文档级 ESC 处理器只处理自身栈顶 / 自身焦点，不误关下层
+  assert.match(script, /if \(event\.defaultPrevented \|\| state\.fileViewer\) return;/);
+  assert.match(script, /if \(event\.target\?\.closest\?\.\('\.cx-modal, \.cx-annotate, \.cx-sc-sheet'\)\) return;/);
+  assert.match(script, /if \(topId !== 'workspacePanel' && !topId\.startsWith\('workspace:'\)\) return;/);
+  assert.match(script, /if \(event\.target\?\.closest\?\.\('\.cx-modal, \.cx-annotate'\)\) return;/);
+  assert.match(script, /if \(!top \|\| top\.id !== 'fileViewer'\) return;/);
+  // 输入框内 Esc：新建会话工作区菜单打开时只关菜单，否则冒泡关闭弹层
+  assert.match(script, /const menu = \$\('newSessionWorkspaceMenu'\);\s*if \(!menu \|\| menu\.hidden\) return;\s*event\.preventDefault\(\);\s*closeWorkspaceMenu\(\);/);
+
+  // P2-8 reconcile 进行中不重复排程 / 再发 history.go
+  assert.match(script, /function scheduleOverlayReconcile\(\) \{\s*if \(overlayReconcileScheduled \|\| overlayReconcilePending\) return;/);
+  assert.match(script, /if \(!isMobileView\(\) \|\| overlayClosingFromHistory \|\| overlayReconcilePending\) return;/);
+
+  // P2-10 Bot 主题编辑器 max-height 除缩放
+  assert.match(css, /\.cx-bot-topic-editor \{ min-height: 200px; max-height: calc\(46vh \/ var\(--cx-zoom, 1\)\); font-size: 12\.5px; line-height: 1\.6; \}/);
+
+  // P2-11 createBotBackdrop 死绑定清理（HTML/CSS/JS 一并移除）
+  assert.doesNotMatch(html, /id="createBotBackdrop"/);
+  assert.doesNotMatch(css, /cx-bot-create-backdrop/);
+  assert.doesNotMatch(script, /createBotBackdrop/);
+
+  // P3-12 el() 动态按钮默认 type=button（显式 type 仍可覆盖）
+  assert.match(script, /if \(tag === 'button'\) node\.type = 'button';/);
+
+  // P3-16 删除弹层可强制关闭；关闭 Bot 管理时不再残留删除弹层
+  assert.match(script, /function closeBotDeleteModal\(\{force = false\} = \{\}\) \{\s*if \(botManageUi\.deleteBot\?\.busy && !force\) return;/);
+  assert.match(script, /closeBotDeleteModal\(\{force: true\}\);/);
+
+  // P3-17 打开另一个 Bot 设置时重置记忆编辑态
+  assert.match(script, /botManageUi\.editMemory = \{entryId: '', text: '', busy: false\};\s*botManageUi\.candidates = \[\];/);
+
+  // P2-7 旧桥接记忆降级：v1 {memory} 无 entries 或 /memory 404 → 全文编辑 + 保存 PUT /memory + 现有 AI 建议
+  for (const id of ['botMemLegacy', 'botMemLegacyText', 'botMemLegacySave', 'botMemAddRow', 'botMemEntriesHint']) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  assert.ok(html.indexOf('id="botMemLegacy"') > html.indexOf('id="botMemAiSuggest"'), '旧版全文编辑块应在 AI 建议之后');
+  assert.ok(html.indexOf('id="botMemLegacy"') < html.indexOf('id="botMemList"'), '旧版全文编辑块应在条目列表之前');
+  assert.match(script, /function botMemoryPayloadIsLegacy\(memory\) \{/);
+  assert.match(script, /function saveBotMemoryLegacy\(\)/);
+  assert.match(script, /api\/execution\/bots\/\$\{encodeURIComponent\(botId\)\}\/memory`, \{method: 'PUT', body: \{memory\}\}\)/);
+  assert.match(script, /function syncBotMemoryLegacyUi\(\)/);
+  assert.match(script, /botManageUi\.historyUnsupported = Boolean\(history\?\.__error\) && isBotMemoryPhase2Unavailable\(history\.__error\);/);
+  assert.match(script, /const hideTabs = legacy \|\| botManageUi\.historyUnsupported === true;/);
+  assert.match(script, /\$\('botMemLegacySave'\)\?\.addEventListener\('click', \(\) => \{ void saveBotMemoryLegacy\(\); \}\);/);
+  assert.match(css, /\.cx-bot-mem-legacy \{/);
+});
+
+test('voice input covers all text inputs: embedded mic badges, target-aware write-back and gating', () => {
+  const pageHtml = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8').replace(/\r\n/g, '\n');
+  const styleSheet = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8').replace(/\r\n/g, '\n');
+  const scriptSource = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8').replace(/\r\n/g, '\n');
+
+  // DOM：全局 dock（麦克风按钮 + 浮动状态条），composer 原麦克风/原面板保持不变
+  assert.match(pageHtml, /id="voiceGlobalDock"[^>]*\bhidden\b/);
+  assert.match(pageHtml, /id="voiceGlobalInput" class="cx-voice-btn cx-voice-global-btn"/);
+  assert.match(pageHtml, /id="voiceGlobalPanel"[^>]*\bhidden\b/);
+  assert.match(pageHtml, /id="voiceGlobalState"/);
+  assert.match(pageHtml, /id="voiceGlobalTime"/);
+  assert.match(pageHtml, /id="voiceGlobalWave"/);
+  assert.match(pageHtml, /id="voiceGlobalCancel"/);
+  assert.match(pageHtml, /id="voiceGlobalPreview" hidden/);
+  assert.match(pageHtml, /id="voiceInputPanel"[^>]*\bhidden\b/);
+  assert.match(pageHtml, /id="composerVoiceInput"/);
+  // 设置文案：从「输入框左侧」改为覆盖输入框与弹窗
+  assert.doesNotMatch(pageHtml, /输入框左侧 · 语音转文字/);
+  assert.match(pageHtml, /输入框与弹窗 · 语音转文字/);
+  // 全局 dock 放在 body 末尾、globalBusy 之前，便于覆盖各弹窗/全屏层
+  assert.ok(pageHtml.indexOf('id="voiceGlobalDock"') > pageHtml.indexOf('id="accessGate"'));
+  assert.ok(pageHtml.indexOf('id="voiceGlobalDock"') < pageHtml.indexOf('id="globalBusy"'));
+  assert.ok(pageHtml.indexOf('id="voiceGlobalDock"') < pageHtml.indexOf('id="toast"'));
+  // 徽标层：#voiceBadgeLayer 位于 voiceGlobalDock 之前（按钮由 JS 按输入框动态创建）
+  assert.match(pageHtml, /id="voiceBadgeLayer"/);
+  assert.ok(pageHtml.indexOf('id="voiceBadgeLayer"') > pageHtml.indexOf('id="accessGate"'));
+  assert.ok(pageHtml.indexOf('id="voiceBadgeLayer"') < pageHtml.indexOf('id="voiceGlobalDock"'));
+
+  // 样式：fixed 悬浮、z-index 160、移动端键盘避让变量与全屏上移、暗黑走变量、隐藏规则
+  assert.match(styleSheet, /\.cx-voice-global-dock \{ position: fixed; right: calc\(16px \/ var\(--cx-zoom, 1\)\); bottom: calc\(\(24px \+ env\(safe-area-inset-bottom, 0px\)\) \/ var\(--cx-zoom, 1\) \+ var\(--cx-vv-bottom, 0px\)\); z-index: 160;/);
+  assert.match(styleSheet, /\.cx-voice-global-dock\[hidden\] \{ display: none !important; \}/);
+  assert.match(styleSheet, /\.cx-voice-global-dock\[data-mode="fullscreen"\] \{ bottom: calc\(\(100px \+ env\(safe-area-inset-bottom, 0px\)\) \/ var\(--cx-zoom, 1\) \+ var\(--cx-vv-bottom, 0px\)\); \}/);
+  assert.match(styleSheet, /\.cx-voice-global-dock\[data-mode="fullscreen"\] \{ bottom: calc\(\(92px \+ env\(safe-area-inset-bottom, 0px\)\) \/ var\(--cx-zoom, 1\) \+ var\(--cx-vv-bottom, 0px\)\); \}/);
+  assert.match(styleSheet, /\.cx-voice-global-btn \{ width: 44px; height: 44px; border: 1px solid var\(--line\); border-radius: 50%; background: var\(--cx-card\);/);
+  assert.match(styleSheet, /\.cx-voice-global-panel \{ width: min\(360px, calc\(100vw \/ var\(--cx-zoom, 1\) - 32px \/ var\(--cx-zoom, 1\)\)\); max-width: none; margin: 0; \}/);
+  assert.match(styleSheet, /\.cx-voice-global-panel\[hidden\] \{ display: none !important; \}/);
+  assert.match(styleSheet, /\.cx-voice-global-dock > \* \{ pointer-events: auto; \}/);
+  // 输入框内嵌徽标：层 fixed + z-index 118 + pointer-events none；圆形 28px 按钮；宿主留白与让位变量
+  assert.match(styleSheet, /\.cx-voice-badge-layer \{ position: fixed; left: 0; top: 0; z-index: 118; pointer-events: none; \}/);
+  assert.match(styleSheet, /\.cx-voice-badge \{ position: fixed; width: 28px; height: 28px; padding: 0; border: 1px solid var\(--line\); border-radius: 50%; background: var\(--cx-card\); color: var\(--cx-muted\);/);
+  assert.match(styleSheet, /\.cx-voice-badge \{ position: fixed;[^}]*pointer-events: auto;/);
+  assert.match(styleSheet, /\.cx-voice-badge::after \{ content: ''; position: absolute; inset: -4px; border-radius: 50%; \}/);
+  assert.match(styleSheet, /\.cx-voice-badge svg \{ width: 15px; height: 15px; \}/);
+  assert.match(styleSheet, /\.cx-voice-badge\[hidden\] \{ display: none !important; \}/);
+  assert.match(styleSheet, /\.cx-voice-badge\.is-disabled \{ opacity: \.42; cursor: default; \}/);
+  assert.match(styleSheet, /\.cx-voice-badge\.is-recording \{ background: color-mix\(in srgb, var\(--red\) 14%, var\(--cx-card\)\);[^}]*color: var\(--red-ink\);/);
+  assert.match(styleSheet, /\.cx-voice-badge\.is-preparing \{ background: var\(--cx-accent-wash\);/);
+  assert.match(styleSheet, /\.cx-voice-badge\.is-transcribing \{ background: var\(--cx-accent-wash\);/);
+  assert.match(styleSheet, /textarea\.cx-voice-badge-host \{ padding-bottom: 34px; \}/);
+  assert.match(styleSheet, /textarea\.cx-voice-badge-host-inline \{ padding-right: 36px; \}/);
+  assert.match(styleSheet, /input\.cx-voice-badge-host \{ padding-right: 36px; \}/);
+  assert.match(styleSheet, /\.cx-workspace-picker input\.cx-voice-badge-host \{ padding-right: var\(--cx-voice-badge-pad, 120px\); \}/);
+  assert.match(styleSheet, /\.cx-side-search input\.cx-voice-badge-host \{ padding-right: var\(--cx-voice-badge-pad, 36px\); \}/);
+  // 状态条与徽标样式复用变量色（暗黑兼容），无左侧强调竖条
+  const globalCssStart = styleSheet.indexOf('.cx-voice-global-dock {');
+  const globalCssEnd = styleSheet.indexOf('/* ---------- 设置弹窗', globalCssStart);
+  const globalCss = styleSheet.slice(globalCssStart, globalCssEnd > 0 ? globalCssEnd : globalCssStart + 2400);
+  assert.doesNotMatch(globalCss, /border-left/);
+  assert.doesNotMatch(globalCss, /😀|🎤|🔴/);
+
+  // 状态字段：inputTarget / inputMode / inputSelection（不破坏原字段）
+  assert.match(scriptSource, /inputTarget: null,\s*\n\s*inputMode: 'composer',\s*\n\s*inputSelection: null,/);
+  // 可编辑谓词：白名单 text/search/url/email/tel/textarea；排除密码、禁读、门禁、数字键盘、一次性验证码、不可见
+  assert.match(scriptSource, /const VOICE_TEXT_INPUT_TYPES = new Set\(\['text', 'search', 'url', 'email', 'tel'\]\);/);
+  assert.match(scriptSource, /function isVoiceEditableTarget\(node\)/);
+  assert.match(scriptSource, /const type = String\(node\.getAttribute\('type'\) \|\| 'text'\)\.trim\(\)\.toLowerCase\(\);/);
+  assert.match(scriptSource, /if \(node\.disabled \|\| node\.readOnly\) return false;/);
+  assert.match(scriptSource, /node\.classList\.contains\('cx-access-input'\)/);
+  assert.match(scriptSource, /node\.closest\('#accessGate'\)/);
+  assert.match(scriptSource, /String\(node\.getAttribute\('inputmode'\) \|\| ''\)\.toLowerCase\(\) === 'numeric'/);
+  assert.match(scriptSource, /String\(node\.getAttribute\('autocomplete'\) \|\| ''\)\.toLowerCase\(\) === 'one-time-code'/);
+  assert.match(scriptSource, /getClientRects\(\)\.length === 0/);
+  assert.match(scriptSource, /function voiceTargetWritable\(target\)/);
+  assert.match(scriptSource, /if \(!target \|\| target\.nodeType !== 1 \|\| !target\.isConnected\) return false;/);
+  assert.match(scriptSource, /if \(target\.disabled \|\| target\.readOnly\) return false;/);
+
+  // 输入模式分支：composer / fullscreen / global
+  assert.match(scriptSource, /function voiceInputModeForTarget\(target\)/);
+  assert.match(scriptSource, /if \(target === \$\('composerInput'\)\) return 'composer';/);
+  assert.match(scriptSource, /if \(target === \$\('composerFullscreenInput'\)\) return 'fullscreen';/);
+  assert.match(scriptSource, /if \(target\.closest && target\.closest\('\.cx-fullscreen'\)\) return 'fullscreen';/);
+  assert.match(scriptSource, /return 'global';/);
+  assert.match(scriptSource, /function voicePanelEls\(mode = state\.voice\.inputMode \|\| 'composer'\)/);
+  assert.match(scriptSource, /panel: \$\('voiceGlobalPanel'\)/);
+  assert.match(scriptSource, /voicePanelEls\(mode === 'composer' \? 'global' : 'composer'\)/);
+  assert.match(scriptSource, /function voiceTargetFor\(\)/);
+  assert.match(scriptSource, /const writeMode = state\.voice\.inputMode \|\| 'composer';/);
+  assert.match(scriptSource, /const writeTarget = voiceTargetFor\(\);/);
+
+  // 写回统一：目标参数化 + 单行换行处理 + maxlength + 选区插入/替换 + input/change 分派
+  assert.match(scriptSource, /function planVoiceInsertion\(target, text\)/);
+  assert.match(scriptSource, /if \(target\.tagName === 'INPUT'\) value = value\.replace\(\/\\s\*\\n\+\\s\*\/g, ' '\);/);
+  assert.match(scriptSource, /const maxLength = Number\(target\.getAttribute\('maxlength'\)\);/);
+  assert.match(scriptSource, /const before = target\.value\.slice\(0, selection\.start\);/);
+  assert.match(scriptSource, /const after = target\.value\.slice\(selection\.end\);/);
+  assert.match(scriptSource, /function insertIntoVoiceTarget\(target, text, \{focus = true, replace = false\} = \{\}\)/);
+  assert.match(scriptSource, /function replaceInVoiceTarget\(target, inserted, replacement\)/);
+  assert.match(scriptSource, /function removeFromVoiceTarget\(target, inserted\)/);
+  assert.match(scriptSource, /dispatchVoiceTargetEvent\(target, 'input'\);/);
+  assert.match(scriptSource, /dispatchVoiceTargetEvent\(target, 'change'\);/);
+  assert.match(scriptSource, /try \{ target\.dispatchEvent\(new Event\(type, \{bubbles: true\}\)\); \} catch/);
+  // 重复 insertComposerText 已合并：仅一个声明，composer 包装保留既有签名
+  assert.equal((scriptSource.match(/function insertComposerText\(/g) || []).length, 1);
+  assert.equal((scriptSource.match(/function replaceComposerText\(/g) || []).length, 1);
+  assert.equal((scriptSource.match(/function removeComposerText\(/g) || []).length, 1);
+  assert.match(scriptSource, /function insertComposerText\(text, \{focus = true\} = \{\}\) \{/);
+  assert.match(scriptSource, /const target = activeComposerInputTarget\(\);/);
+  assert.match(scriptSource, /insertComposerText\(partial, \{focus: false\}\)/);
+  // 最终提交派发 change（仅 change 生效字段：displayKeywords/newSessionWorkspace/botWorkspaceInput）
+  assert.match(scriptSource, /insertIntoVoiceTarget\(writeTarget, text, \{focus: writeMode === 'composer', replace: true\}\);/);
+  assert.match(scriptSource, /dispatchVoiceTargetEvent\(writeTarget, 'change'\);/);
+  assert.match(scriptSource, /replaceInVoiceTarget\(writeTarget, insertedPartial, text\)/);
+  // 不派发 keydown/Enter 以免误提交
+  assert.doesNotMatch(scriptSource, /dispatchEvent\(new KeyboardEvent/);
+
+  // 全局 dock：focusin/focusout 委托、目标跟踪、转写中不切换目标、失焦/断连安全取消
+  assert.match(scriptSource, /function setupGlobalVoiceInput\(\)/);
+  assert.match(scriptSource, /setupGlobalVoiceInput\(\);/);
+  assert.match(scriptSource, /function handleVoiceFocusLeft\(target\)/);
+  assert.match(scriptSource, /function scheduleVoiceFocusSync\(\)/);
+  const setupStart = scriptSource.indexOf('function setupGlobalVoiceInput()');
+  const setupEnd = scriptSource.indexOf('// ---------- 语音输入状态机', setupStart);
+  const setupSource = scriptSource.slice(setupStart, setupEnd);
+  assert.match(setupSource, /const legacyButton = \$\('voiceGlobalInput'\);\s*if \(legacyButton\) legacyButton\.hidden = true;/);
+  assert.doesNotMatch(setupSource, /button\.append\(svgIcon\('mic'\)\)/);
+  assert.match(setupSource, /setupVoiceInputBadges\(\);/);
+  assert.match(setupSource, /cancel\.addEventListener\('click', \(event\) => \{/);
+  assert.match(setupSource, /cancelVoiceInput\(\);/);
+  assert.match(setupSource, /document\.addEventListener\('focusin', \(event\) => \{/);
+  assert.match(setupSource, /if \(!isVoiceEditableTarget\(target\)\) \{/);
+  assert.match(setupSource, /if \(phase === 'transcribing'\) return;/);
+  assert.match(setupSource, /cancelVoiceInput\(\{silent: true\}\);/);
+  assert.match(setupSource, /state\.voice\.inputMode = mode;\s*state\.voice\.inputTarget = target;\s*captureVoiceTargetSelection\(target\);/);
+  assert.match(setupSource, /maybeRefreshVoiceStatus\(\)/);
+  assert.match(setupSource, /document\.addEventListener\('focusout', \(event\) => \{/);
+  assert.match(setupSource, /handleVoiceFocusLeft\(target\)/);
+  assert.match(setupSource, /window\.visualViewport\?\.addEventListener\('resize', updateVoiceViewportInset\)/);
+  assert.match(setupSource, /addEventListener\('resize', updateVoiceViewportInset\)/);
+  assert.match(scriptSource, /if \(\(phase === 'preparing' \|\| phase === 'listening'\) && !voiceTargetWritable\(target\)\) \{/);
+  assert.match(scriptSource, /function captureVoiceTargetSelection\(target\)/);
+  assert.match(scriptSource, /state\.voice\.inputSelection = \{\s*start:/);
+  // composer 长按保留 + 显式切回 composer 目标；全屏输入切全局 dock
+  assert.match(scriptSource, /function setupComposerVoiceLongPress\(input\)/);
+  assert.match(scriptSource, /state\.voice\.inputMode = 'composer';\s*state\.voice\.inputTarget = input;\s*captureVoiceTargetSelection\(input\);/);
+  assert.match(scriptSource, /function prepareComposerVoiceTarget\(\)/);
+  assert.match(scriptSource, /if \(state\.voice\.inputPhase === 'idle' && !state\.voice\.inputBusy\) prepareComposerVoiceTarget\(\);/);
+  assert.match(scriptSource, /function resolveVoiceInputTarget\(\)/);
+  assert.match(scriptSource, /resolveVoiceInputTarget\(\);\s*\/\/ 在用户手势内同步解锁采集 AudioContext/);
+
+  // 输入框内嵌徽标：谓词排除 composer；门控只看 voiceButtons.input（可用性仅禁用不解显示）
+  assert.match(scriptSource, /function setupVoiceInputBadges\(\)/);
+  assert.match(scriptSource, /const VOICE_BADGE_SIZE = 28;/);
+  assert.match(scriptSource, /const VOICE_BADGE_INSET = 6;/);
+  assert.match(scriptSource, /const VOICE_BADGE_INLINE_MAX = 64;/);
+  assert.match(scriptSource, /const voiceBadgeTargets = new Map\(\);/);
+  assert.match(scriptSource, /const voiceBadgeLayouts = new WeakMap\(\);/);
+  assert.match(scriptSource, /function clearVoiceBadgeTarget\(target\) \{\s*if \(!target\) return;\s*if \(target\.classList\) target\.classList\.remove\('cx-voice-badge-host', 'cx-voice-badge-host-inline'\);/);
+  assert.match(scriptSource, /function voiceBadgeGate\(\) \{\s*return state\.voiceButtons\.input === true;\s*\}/);
+  assert.match(scriptSource, /function isVoiceBadgeTarget\(node\) \{\s*if \(!isVoiceEditableTarget\(node\)\) return false;\s*if \(node === \$\('composerInput'\)\) return false;/);
+  assert.match(scriptSource, /if \(getComputedStyle\(node\)\.visibility === 'hidden'\) return false;/);
+  assert.match(scriptSource, /function voiceBadgeStateInfo\(\)/);
+  assert.match(scriptSource, /if \(!secure\) \{\s*return \{\s*usable: false,/);
+  assert.match(scriptSource, /if \(state\.voice\.callState !== 'idle'\) \{\s*return \{usable: false, title: '语音输入：语音对话进行中，暂不能开始语音输入', note: '语音对话进行中，暂不能开始语音输入'\};\s*\}/);
+  assert.match(scriptSource, /const reason = voiceAvailabilityText\(status\);/);
+  assert.match(scriptSource, /usable: false, title: `语音输入（麦克风）：\$\{reason\}`, note: `语音输入不可用：\$\{reason\}`/);
+  assert.match(scriptSource, /return \{usable: true, title: '语音输入（麦克风）', note: ''\};/);
+  assert.match(scriptSource, /function ensureVoiceBadgeLayer\(\)/);
+  assert.match(scriptSource, /function setVoiceBadgeIcon\(button, name\)/);
+  assert.match(scriptSource, /function syncVoiceBadgeButton\(button, target, info\)/);
+  assert.match(scriptSource, /button\.classList\.toggle\('is-disabled', disabled\);/);
+  assert.match(scriptSource, /button\.classList\.toggle\('is-recording', activeHere && phase === 'listening'\);/);
+  assert.match(scriptSource, /button\.classList\.toggle\('is-preparing', activeHere && phase === 'preparing'\);/);
+  assert.match(scriptSource, /button\.classList\.toggle\('is-transcribing', activeHere && phase === 'transcribing'\);/);
+  assert.match(scriptSource, /if \(disabled\) button\.setAttribute\('aria-disabled', 'true'\);/);
+  assert.match(scriptSource, /setVoiceBadgeIcon\(button, activeHere && \(phase === 'preparing' \|\| phase === 'listening'\) \? 'stop' : 'mic'\);/);
+  assert.match(scriptSource, /function voiceBadgeOverlayWidth\(target, rect\)/);
+  assert.match(scriptSource, /if \(childRect\.left >= rect\.right - 2\) continue;/);
+  assert.match(scriptSource, /function keepVoiceBadgeFocus\(event\)/);
+  // 点击徽标：未聚焦时聚焦置末尾 → 以该 target 为目标启动 / 再次点击停止；禁用时 toast 原因
+  assert.match(scriptSource, /function handleVoiceBadgeClick\(target\)/);
+  assert.match(scriptSource, /if \(!info\.usable\) \{\s*if \(info\.note\) showCenterTip\(info\.note, 'error'\);/);
+  assert.match(scriptSource, /if \(document\.activeElement !== target\) \{\s*try \{ target\.focus\(\{preventScroll: true\}\); \}/);
+  assert.match(scriptSource, /try \{ target\.setSelectionRange\(len, len\); \} catch/);
+  assert.match(scriptSource, /state\.voice\.inputMode = voiceInputModeForTarget\(target\);\s*state\.voice\.inputTarget = target;\s*captureVoiceTargetSelection\(target\);\s*updateVoiceGlobalDock\(\);\s*void toggleVoiceInput\(\);/);
+  assert.match(scriptSource, /if \(activeHere && \(phase === 'preparing' \|\| phase === 'listening'\)\) \{\s*\/\/ 再次点击当前徽标：停止并转写（或取消准备）\s*void toggleVoiceInput\(\);\s*return;\s*\}/);
+  // 刷新与定位：只读 rect、缩放换算、右下/右侧定位、host 留白与让位变量、按钮创建与 self-mutation 防护
+  assert.match(scriptSource, /function refreshVoiceBadges\(\)/);
+  const badgeRefreshStart = scriptSource.indexOf('function refreshVoiceBadges()');
+  const badgeRefreshEnd = scriptSource.indexOf('function scheduleVoiceBadgeRefresh()', badgeRefreshStart);
+  const badgeRefresh = scriptSource.slice(badgeRefreshStart, badgeRefreshEnd);
+  assert.match(badgeRefresh, /if \(observer\) observer\.disconnect\(\);/);
+  assert.match(badgeRefresh, /for \(const node of document\.querySelectorAll\('textarea, input'\)\) \{/);
+  assert.match(badgeRefresh, /target\.classList\.add\('cx-voice-badge-host'\);/);
+  assert.match(badgeRefresh, /target\.classList\.remove\('cx-voice-badge-host'\);/);
+  assert.match(badgeRefresh, /target\.classList\.add\('cx-voice-badge-host-inline'\);/);
+  assert.match(badgeRefresh, /const bottomHost = target\.tagName === 'TEXTAREA' && target\.classList\.contains\('cx-voice-badge-host'\);/);
+  assert.match(badgeRefresh, /const baseHeight = rect\.height \/ z - \(bottomHost \? 34 : 0\);/);
+  assert.match(badgeRefresh, /const inline = target\.tagName === 'INPUT' \|\| baseHeight < VOICE_BADGE_INLINE_MAX;/);
+  assert.match(badgeRefresh, /voiceBadgeLayouts\.set\(target, layout\);/);
+  assert.match(badgeRefresh, /clearVoiceBadgeTarget\(target\);/);
+  assert.match(badgeRefresh, /const rect = target\.getBoundingClientRect\(\);/);
+  assert.match(badgeRefresh, /const left = toLayoutPx\(rect\.left\);/);
+  assert.match(badgeRefresh, /const top = toLayoutPx\(rect\.top\);/);
+  assert.match(badgeRefresh, /const right = toLayoutPx\(rect\.right\);/);
+  assert.match(badgeRefresh, /const bottom = toLayoutPx\(rect\.bottom\);/);
+  assert.match(badgeRefresh, /const height = toLayoutPx\(rect\.height\);/);
+  assert.match(badgeRefresh, /if \(inline\) \{/);
+  assert.match(badgeRefresh, /x = right - VOICE_BADGE_SIZE - VOICE_BADGE_INSET;\s*y = bottom - VOICE_BADGE_SIZE - VOICE_BADGE_INSET;/);
+  assert.match(badgeRefresh, /x = right - VOICE_BADGE_SIZE - rightInset;/);
+  assert.match(badgeRefresh, /y = top \+ \(height - VOICE_BADGE_SIZE\) \/ 2;/);
+  assert.match(badgeRefresh, /if \(!inline && y < top \+ 2\) y = top \+ 2;/);
+  assert.match(badgeRefresh, /target\.style\.setProperty\('--cx-voice-badge-pad', `\$\{Math\.ceil\(rightInset \+ VOICE_BADGE_SIZE \+ 8\)\}px`\)/);
+  assert.match(badgeRefresh, /target\.style\.removeProperty\('--cx-voice-badge-pad'\)/);
+  assert.match(badgeRefresh, /button = el\('button', 'cx-voice-badge'\);/);
+  assert.match(badgeRefresh, /button\.append\(svgIcon\('mic'\)\);/);
+  assert.match(badgeRefresh, /button\.addEventListener\('pointerdown', keepVoiceBadgeFocus\);/);
+  assert.match(badgeRefresh, /button\.addEventListener\('mousedown', keepVoiceBadgeFocus\);/);
+  assert.match(badgeRefresh, /button\.addEventListener\('click', \(event\) => \{\s*event\.preventDefault\(\);\s*event\.stopPropagation\(\);\s*handleVoiceBadgeClick\(target\);\s*\}\);/);
+  assert.match(badgeRefresh, /button\.hidden = true;/);
+  assert.match(badgeRefresh, /observer\.observe\(document\.body, \{childList: true, subtree: true, attributes: true, attributeFilter: \['hidden', 'class', 'style'\]\}\);/);
+  assert.match(scriptSource, /function scheduleVoiceBadgeRefresh\(\) \{\s*if \(!voiceBadgeGate\(\) && voiceBadgeTargets\.size === 0\) return;\s*if \(voiceBadgeRaf\) return;/);
+  assert.match(scriptSource, /voiceBadgeRaf = requestAnimationFrame\(run\);/);
+  // 刷新调度：scroll(capture)/resize/visualViewport/focusin/focusout/transitionend/animationend/MutationObserver + 800ms 兜底（hidden 停）
+  const badgeSetupStart = scriptSource.indexOf('function setupVoiceInputBadges()');
+  const badgeSetupEnd = scriptSource.indexOf('function setupGlobalVoiceInput()', badgeSetupStart);
+  const badgeSetup = scriptSource.slice(badgeSetupStart, badgeSetupEnd);
+  assert.match(badgeSetup, /voiceBadgeObserver = new MutationObserver\(scheduleVoiceBadgeRefresh\);/);
+  assert.match(badgeSetup, /window\.addEventListener\('scroll', scheduleVoiceBadgeRefresh, true\);/);
+  assert.match(badgeSetup, /window\.addEventListener\('resize', scheduleVoiceBadgeRefresh\);/);
+  assert.match(badgeSetup, /window\.visualViewport\?\.addEventListener\('resize', scheduleVoiceBadgeRefresh\);/);
+  assert.match(badgeSetup, /window\.visualViewport\?\.addEventListener\('scroll', scheduleVoiceBadgeRefresh\);/);
+  assert.match(badgeSetup, /document\.addEventListener\('focusin', scheduleVoiceBadgeRefresh\);/);
+  assert.match(badgeSetup, /document\.addEventListener\('focusout', scheduleVoiceBadgeRefresh\);/);
+  assert.match(badgeSetup, /document\.addEventListener\('transitionend', onLayoutSettled, true\);/);
+  assert.match(badgeSetup, /document\.addEventListener\('animationend', onLayoutSettled, true\);/);
+  assert.match(badgeSetup, /if \(node && node\.closest && node\.closest\('#voiceBadgeLayer'\)\) return;/);
+  assert.match(badgeSetup, /document\.addEventListener\('visibilitychange', \(\) => \{\s*if \(document\.visibilityState === 'visible'\) scheduleVoiceBadgeRefresh\(\);/);
+  assert.match(badgeSetup, /voiceBadgeTimer = setInterval\(\(\) => \{\s*if \(!voiceBadgeGate\(\) \|\| document\.visibilityState === 'hidden'\) return;\s*scheduleVoiceBadgeRefresh\(\);\s*\}, 800\);/);
+  assert.match(badgeSetup, /if \(voiceBadgeGate\(\)\) maybeRefreshVoiceStatus\(\);/);
+  // 门控：显示只看 voiceButtons.input；旧悬浮按钮永久隐藏；全局 dock 仅作录音中的状态条
+  assert.match(scriptSource, /const legacyDockButton = \$\('voiceGlobalInput'\);\s*if \(legacyDockButton\) legacyDockButton\.hidden = true;/);
+  assert.doesNotMatch(scriptSource, /configure\(\$\('voiceGlobalInput'\)/);
+  assert.match(scriptSource, /updateVoiceGlobalDock\(\);\s*scheduleVoiceBadgeRefresh\(\);/);
+  assert.match(scriptSource, /function updateVoiceGlobalDock\(\)/);
+  assert.match(scriptSource, /const globalMode = mode === 'global' \|\| mode === 'fullscreen';/);
+  assert.match(scriptSource, /const show = globalMode && recording && voiceTargetWritable\(target\);/);
+  assert.match(scriptSource, /dock\.dataset\.mode = mode;/);
+  assert.match(scriptSource, /function updateVoiceViewportInset\(\)/);
+  assert.match(scriptSource, /setProperty\('--cx-vv-bottom', `\$\{inset\}px`\)/);
+  // 全局模式提示统一走 showCenterTip（toast z170 在弹窗之上）
+  assert.match(scriptSource, /function voiceInputNote\(text, kind = 'info'\) \{\s*if \(\(state\.voice\.inputMode \|\| 'composer'\) === 'composer'\) setComposerNote\(text, kind\);\s*else showCenterTip\(text, kind\);\s*\}/);
+  assert.match(scriptSource, /if \(!silent\) voiceInputNote\('已取消语音输入', 'info'\);/);
+
+  // 徽标叠加层过滤：弹窗/整页/查看器/全屏等高层浮层打开时，只显示最上层浮层内输入框的徽标
+  assert.match(scriptSource, /function voiceBadgeOverlayScope\(\)/);
+  // 覆盖型浮层选择器：弹窗/整页工作区/全屏/查看器/弹层/标注/操作面板/picker/项目菜单/语音全屏/侧栏抽屉
+  assert.match(scriptSource, /const VOICE_BADGE_OVERLAY_COVERS = '\.cx-modal, \.cx-ws, \.cx-fullscreen, \.cx-file-viewer, \.cx-image-viewer, \.cx-attach-sheet, \.cx-msg-sheet, \.cx-annotate, \.cx-sc-sheet, \.cx-picker-layer, \.cx-project-menu-layer, \.cx-voice-call\[data-mode="full"\], \.cx-sidebar';/);
+  // 栈条目 id → DOM 容器解析（动态层与历史命名映射，其余直接用 id）
+  assert.match(scriptSource, /function voiceBadgeOverlayElement\(entry\) \{\s*const id = entry && entry\.id != null \? String\(entry\.id\) : '';\s*if \(!id\) return null;\s*if \(id\.startsWith\('workspace:'\)\) return \$\('workspacePanel'\);\s*if \(id === 'sessionHistory'\) return \$\('sessionHistoryPage'\);\s*if \(id === 'voiceCallFull'\) return \$\('voiceCallPanel'\);\s*if \(id === 'sidebarDrawer'\) return document\.querySelector\('\.cx-sidebar'\);\s*if \(id === 'selectPicker'\) return document\.querySelector\('\.cx-picker-layer'\);\s*if \(id === 'projectMenu'\) return document\.querySelector\('\.cx-project-menu-layer'\);\s*return \$\(id\);/);
+  assert.match(scriptSource, /function voiceBadgeOverlayVisible\(node\) \{\s*if \(!node \|\| node\.hidden\) return false;\s*try \{\s*if \(!node\.getClientRects \|\| node\.getClientRects\(\)\.length === 0\) return false;/);
+  // 侧栏仅移动端抽屉展开算覆盖层（桌面常驻侧栏不参与过滤）
+  assert.match(scriptSource, /if \(node\.matches\('\.cx-sidebar'\)\) \{[\s\S]*?isMobileView\(\) && \$\('app'\)\?\.dataset\.drawer === 'shown' && voiceBadgeOverlayVisible\(node\)/);
+  assert.match(scriptSource, /if \(!node\.matches\(VOICE_BADGE_OVERLAY_COVERS\)\) return false;\s*return voiceBadgeOverlayVisible\(node\);/);
+  // 栈顶优先：自顶向下（最内层在后）取首个可见覆盖层；隐藏条目/低层小浮层被跳过
+  assert.match(scriptSource, /for \(let i = overlays\.length - 1; i >= 0; i -= 1\) \{\s*const node = voiceBadgeOverlayElement\(overlays\[i\]\);\s*if \(isVoiceBadgeOverlayCover\(node\)\) return node;\s*\}/);
+  // 退化扫描：可见覆盖容器按计算 z-index 最高、并列取 DOM 靠后者
+  assert.match(scriptSource, /for \(const node of document\.querySelectorAll\(VOICE_BADGE_OVERLAY_COVERS\)\) \{\s*if \(!isVoiceBadgeOverlayCover\(node\)\) continue;\s*let z = 0;\s*try \{ z = Number\.parseInt\(getComputedStyle\(node\)\.zIndex, 10\) \|\| 0; \} catch \{ \/\* ignore \*\/ \}\s*if \(z >= bestZ\) \{ best = node; bestZ = z; \}\s*\}\s*return best;/);
+  // 刷新时按最上层覆盖层过滤目标（浮层内 target 照常保留，浮层外/下层目标隐藏）
+  assert.match(badgeRefresh, /const scope = voiceBadgeOverlayScope\(\);\s*const targets = \[\];\s*for \(const node of document\.querySelectorAll\('textarea, input'\)\) \{\s*if \(!isVoiceBadgeTarget\(node\)\) continue;\s*if \(scope && !scope\.contains\(node\)\) continue;\s*targets\.push\(node\);\s*\}/);
+  // 浮层开/关（含无 DOM 属性变化的 workspace:* 压栈/出栈）触发徽标重算
+  const overlayOpenStart = scriptSource.indexOf('function trackOverlayOpen(id, close)');
+  const overlayClosedStart = scriptSource.indexOf('function trackOverlayClosed(id)', overlayOpenStart);
+  const overlayReconcileStart = scriptSource.indexOf('function scheduleOverlayReconcile()', overlayClosedStart);
+  assert.ok(overlayOpenStart > 0 && overlayClosedStart > overlayOpenStart && overlayReconcileStart > overlayClosedStart);
+  const overlayOpenSource = scriptSource.slice(overlayOpenStart, overlayClosedStart);
+  const overlayCloseSource = scriptSource.slice(overlayClosedStart, overlayReconcileStart);
+  assert.match(overlayOpenSource, /overlays\.push\(\{id, close\}\);\s*overlayStackVersion \+= 1;\s*scheduleVoiceBadgeRefresh\(\);/);
+  assert.match(overlayCloseSource, /overlays\.splice\(index, 1\);\s*overlayStackVersion \+= 1;\s*scheduleVoiceBadgeRefresh\(\);/);
 });

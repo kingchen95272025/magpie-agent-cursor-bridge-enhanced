@@ -65,6 +65,13 @@ function makeConfigDir(t) {
   return dir;
 }
 
+// 默认工作目录根（模拟 <home>/.cursor-bridge/bots；目录本身由 store 创建，测试清理父目录）
+function makeWorkspaceRoot(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-store-default-ws-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  return path.join(fs.realpathSync(dir), 'bots');
+}
+
 function makeFakeControl({withListSessions = false} = {}) {
   const state = {
     seq: 0,
@@ -102,12 +109,14 @@ function makeFakeControl({withListSessions = false} = {}) {
 function makeStore(t, options = {}) {
   const configDir = options.configDir || makeConfigDir(t);
   const workspace = options.workspace || makeWorkspace(t);
+  const workspaceRoot = options.workspaceRoot || makeWorkspaceRoot(t);
   const fake = options.control
     ? {control: options.control, state: options.controlState || {createCalls: [], titleCalls: []}}
     : makeFakeControl({withListSessions: options.withListSessions === true});
   let current = Number.isFinite(options.now) ? Number(options.now) : 1_700_000_000_000;
   const store = createBotStore({
     configDir,
+    workspaceRoot,
     control: fake.control,
     now: () => current,
     ...(options.isBotModeEnabled !== undefined ? {isBotModeEnabled: options.isBotModeEnabled} : {})
@@ -123,6 +132,7 @@ function makeStore(t, options = {}) {
     store,
     configDir,
     workspace,
+    workspaceRoot,
     control: fake.control,
     controlState: fake.state,
     botsFile: path.join(configDir, 'bots.json'),
@@ -219,6 +229,7 @@ test('createBot/getBot/listBots persist registry and initialize bot files', (t) 
   assert.equal(bot.glyph, '值');
   assert.equal(bot.tone, 'b');
   assert.equal(bot.workspace, ctx.workspace);
+  assert.equal(bot.workspaceSource, 'custom');
   assert.equal(bot.modelId, 'model-1');
   assert.deepEqual(bot.parameters, [{id: 'effort', value: 'high'}]);
   assert.equal(bot.codeWork, 'workers');
@@ -295,7 +306,7 @@ test('createBot validates input and tolerates corrupted or legacy registry files
     ['name 超长', () => ctx.store.createBot({name: 'x'.repeat(65), workspace: ctx.workspace})],
     ['soul 非字符串', () => ctx.store.createBot({name: 'a', soul: 123, workspace: ctx.workspace})],
     ['soul 超 4000', () => ctx.store.createBot({name: 'a', soul: 'x'.repeat(SOUL_MAX + 1), workspace: ctx.workspace})],
-    ['缺 workspace', () => ctx.store.createBot({name: 'a'})],
+    ['workspace 非字符串', () => ctx.store.createBot({name: 'a', workspace: 123})],
     ['相对 workspace', () => ctx.store.createBot({name: 'a', workspace: 'relative/dir'})],
     ['不存在 workspace', () => ctx.store.createBot({name: 'a', workspace: path.join(ctx.workspace, 'missing')})],
     ['文件 workspace', () => ctx.store.createBot({name: 'a', workspace: workspaceFile})],
@@ -340,9 +351,104 @@ test('createBot validates input and tolerates corrupted or legacy registry files
   assert.equal(legacy[0].tone, 'a');
   assert.equal(legacy[0].codeWork, 'self');
   assert.equal(legacy[0].questions, 'needs-you');
+  assert.equal(legacy[0].workspaceSource, 'custom');
   const repaired = readJson(ctx.botsFile);
   assert.equal(repaired.version, 1);
   assert.equal(repaired.bots[0].id, 'legacy-1');
+});
+
+test('createBot 缺省/空 workspace 自动生成默认目录（slug、冲突后缀、回退、workspaceSource）', (t) => {
+  const ctx = makeStore(t);
+  const defaultRoot = ctx.workspaceRoot;
+  assert.equal(fs.existsSync(defaultRoot), false);
+
+  // 缺省 workspace → 默认根下按名称 slug 建独立子目录（0755），workspaceSource=default
+  const first = ctx.store.createBot({name: 'issue 值班', soul: 's'});
+  assert.equal(first.workspaceSource, 'default');
+  assert.equal(first.workspace, path.join(defaultRoot, 'issue-值班'));
+  assert.equal(fs.existsSync(first.workspace), true);
+  assert.ok(fs.statSync(first.workspace).isDirectory());
+  assertMode(defaultRoot, 0o755);
+  assertMode(first.workspace, 0o755);
+
+  // 空白 workspace 也按缺省处理
+  const blank = ctx.store.createBot({name: 'issue 值班', soul: 's', workspace: '   '});
+  assert.equal(blank.workspaceSource, 'default');
+  assert.equal(path.basename(blank.workspace), 'issue-值班-2');
+
+  // 大小写不敏感冲突 → 追加 -2/-3；保留中英文数字，空白/符号折叠为 '-'
+  const third = ctx.store.createBot({name: '  Issue_值班!! '});
+  assert.equal(path.basename(third.workspace), 'Issue-值班-3');
+  const folded = ctx.store.createBot({name: 'Release 发布 v2!!! 验证'});
+  assert.equal(path.basename(folded.workspace), 'Release-发布-v2-验证');
+
+  // 空/全非法名称 → 回退 bot-<id前8>
+  const fallback = ctx.store.createBot({name: '!!!@@@###'});
+  assert.equal(path.basename(fallback.workspace), `bot-${fallback.id.slice(0, 8)}`);
+
+  // 超长名称按字符截断 ≤40；冲突追加后缀后总长仍 ≤40
+  const longName = '中文名字很长'.repeat(10);
+  const long = ctx.store.createBot({name: longName});
+  assert.ok(Array.from(path.basename(long.workspace)).length <= 40);
+  const long2 = ctx.store.createBot({name: longName});
+  const long2Name = path.basename(long2.workspace);
+  assert.ok(Array.from(long2Name).length <= 40);
+  assert.notEqual(long2.workspace, long.workspace);
+  assert.ok(long2Name.endsWith('-2'));
+
+  // 根下已有目录（无 bots.json 记录）同样参与冲突检测
+  fs.mkdirSync(path.join(defaultRoot, '占位'));
+  const occupied = ctx.store.createBot({name: '占位'});
+  assert.equal(path.basename(occupied.workspace), '占位-2');
+
+  // bots.json 现有 workspace 冲突（即使目录已不在磁盘）同样避开
+  const ghostPath = path.join(defaultRoot, '幽灵');
+  fs.writeFileSync(ctx.botsFile, JSON.stringify({
+    version: 1,
+    updatedAt: ctx.now(),
+    bots: [...ctx.store.listBots().map((item) => ({...item})), {id: 'ghost-bot', name: '幽灵', workspace: ghostPath}]
+  }));
+  const ghost = ctx.store.createBot({name: '幽灵'});
+  assert.equal(path.basename(ghost.workspace), '幽灵-2');
+
+  // 默认目录创建后固定：改名不搬目录，source 保持 default（只改其它字段不动 source）
+  const renamed = ctx.store.updateBot(first.id, {name: '改名后的值班', soul: 's2'});
+  assert.equal(renamed.bot.workspace, first.workspace);
+  assert.equal(renamed.bot.workspaceSource, 'default');
+  assert.equal(fs.existsSync(first.workspace), true);
+
+  // PATCH 显式 workspace → source 变 custom
+  const movedDir = makeWorkspace(t);
+  const moved = ctx.store.updateBot(first.id, {workspace: movedDir});
+  assert.equal(moved.bot.workspace, movedDir);
+  assert.equal(moved.bot.workspaceSource, 'custom');
+
+  // 显式 workspace → custom；客户端伪造 workspaceSource / initGit 不生效、不落盘
+  const explicit = ctx.store.createBot({
+    name: '显式', workspace: ctx.workspace, workspaceSource: 'default', initGit: false
+  });
+  assert.equal(explicit.workspace, ctx.workspace);
+  assert.equal(explicit.workspaceSource, 'custom');
+  assert.equal(Object.hasOwn(explicit, 'initGit'), false);
+  assert.equal(readJson(ctx.botsFile).bots.some((item) => Object.hasOwn(item, 'initGit')), false);
+  const spoofed = ctx.store.updateBot(explicit.id, {workspaceSource: 'default', initGit: true});
+  assert.equal(spoofed.bot.workspaceSource, 'custom');
+  assert.equal(Object.hasOwn(spoofed.bot, 'initGit'), false);
+
+  // 删除 Bot 不碰 workspace（默认目录与自定义目录均保留）
+  ctx.store.deleteBot(blank.id);
+  assert.equal(fs.existsSync(blank.workspace), true);
+  ctx.store.deleteBot(explicit.id);
+  assert.equal(fs.existsSync(ctx.workspace), true);
+
+  // 旧记录缺 workspaceSource → 视为 custom
+  fs.writeFileSync(ctx.botsFile, JSON.stringify({
+    version: 1,
+    updatedAt: ctx.now(),
+    bots: [{id: 'legacy-src', name: '旧 Bot', workspace: ctx.workspace}]
+  }));
+  const legacy = ctx.store.listBots();
+  assert.equal(legacy[0].workspaceSource, 'custom');
 });
 
 test('updateBot updates fields, writes SOUL, preserves phase-2 fields and does not rebind sessions', async (t) => {

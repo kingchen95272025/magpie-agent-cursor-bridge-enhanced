@@ -13,8 +13,8 @@ import {
 } from '../lib/ai-assist.js';
 
 // Bot 模式 AI 协助业务模块（M1）：入参校验、输入拼装、模型结果的服务端二次校验
-// 与错误码映射。设计文档：docs/bot-memory-context-design.md §7.4（ai/memories v2）
-// 与 §7（错误码）、docs/bot-mode-e2e-design.md §4.3（AI 协助接口）。
+// 与错误码映射。设计文档：docs/bot-mode/bot-memory-context-design.md §7.4（ai/memories v2）
+// 与 §7（错误码）、docs/bot-mode/bot-mode-e2e-design.md §4.3（AI 协助接口）。
 //
 // 模型调用一律委托给 lib/ai-assist.js 的 5 个具名方法：
 //   generateBot / rewriteSoul / suggestMemories / generateAutomation / polishPrompt

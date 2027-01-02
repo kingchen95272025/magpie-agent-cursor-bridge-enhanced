@@ -1,4 +1,4 @@
-// Bot 事件与渠道（M4；设计 docs/bot-mode-e2e-design.md §5.6 / §7.3-7.5 / §8.1）。
+// Bot 事件与渠道（M4；设计 docs/bot-mode/bot-mode-e2e-design.md §5.6 / §7.3-7.5 / §8.1）。
 //
 // 两部分能力：
 //   1) 通用 webhook（hooks）：hooks.json 只存渠道 source 的 {secret, enabled}

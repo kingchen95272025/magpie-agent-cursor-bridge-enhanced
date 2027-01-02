@@ -20,7 +20,7 @@ import {
 import {atomicWriteFile, ensureDirPrivate, summarizeSoul} from './bot-store.js';
 import {CANDIDATE_TIMEOUT_MS, TIDY_MAX_TOKENS, TIDY_TIMEOUT_MS} from '../lib/ai-assist.js';
 
-// Bot 记忆二期（M6）：tidy-up 记忆整理 + 候选记忆提炼（设计 docs/bot-memory-context-design.md
+// Bot 记忆二期（M6）：tidy-up 记忆整理 + 候选记忆提炼（设计 docs/bot-mode/bot-memory-context-design.md
 // §5.5 / §6 / §7.2-7.3）。
 //
 // 职责：
@@ -45,7 +45,7 @@ import {CANDIDATE_TIMEOUT_MS, TIDY_MAX_TOKENS, TIDY_TIMEOUT_MS} from '../lib/ai-
 
 export {CANDIDATE_TIMEOUT_MS, TIDY_MAX_TOKENS, TIDY_TIMEOUT_MS};
 
-// 设计常量（docs/bot-memory-context-design.md §6.1 / §6.4 / §9.1）
+// 设计常量（docs/bot-mode/bot-memory-context-design.md §6.1 / §6.4 / §9.1）
 export const TIDY_WINDOW = Object.freeze({from: 3, until: 8});
 export const TIDY_TICK_MS = 60 * 1000;
 export const TIDY_FAIL_MAX = 10;

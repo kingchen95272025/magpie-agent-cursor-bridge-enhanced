@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 // Bot reminder v2（两层注入 / 会话指纹 / 预算裁剪）。设计文档：
-// docs/bot-memory-context-design.md §3（模板、判定表、预算、围栏）与 §3.2
+// docs/bot-mode/bot-memory-context-design.md §3（模板、判定表、预算、围栏）与 §3.2
 // （context-state.json）。本模块是纯函数 + context-state 读写；文件内容由
 // 调用方注入（不直接读取 SOUL/MEMORY/主题文件），也不依赖 bot-memory。
 

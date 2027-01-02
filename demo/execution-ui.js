@@ -62,7 +62,7 @@
   // 首页快捷区块（上次会话 / 活跃会话）显示开关与活跃会话数量；默认显示两个区块、
   // 活跃会话展示 3 个，可配置 1–10 个，超出部分点「更多」展开。
   const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';
-  const HOME_SECTIONS_DEFAULT = Object.freeze({showLast: true, showActive: true, showBots: true, activeCount: 3});
+  const HOME_SECTIONS_DEFAULT = Object.freeze({showLast: true, showActive: true, showBots: true, activeCount: 3, botCount: 3});
   const HOME_SECTIONS_COUNT_MIN = 1;
   const HOME_SECTIONS_COUNT_MAX = 10;
   // 活跃会话口径：正在运行，或最近 24 小时内更新过。
@@ -758,6 +758,14 @@
       displayHomeBots.disabled = !botModeOn;
       displayHomeBots.closest('.cx-toggle-row')?.classList.toggle('is-disabled', !botModeOn);
     }
+    const displayHomeBotCount = $('displayHomeBotCount');
+    if (displayHomeBotCount) {
+      const count = String(state.homeSections.botCount);
+      if (displayHomeBotCount.value !== count) displayHomeBotCount.value = count;
+      const botsOff = !botModeOn || state.homeSections.showBots === false;
+      displayHomeBotCount.disabled = botsOff;
+      displayHomeBotCount.closest('.cx-field')?.classList.toggle('is-disabled', botsOff);
+    }
     for (const id of ['displayMenuBot', 'displayMenuAutomation']) {
       const input = $(id);
       if (!input) continue;
@@ -1003,6 +1011,7 @@
     if (JSON.stringify(state.homeSections) !== JSON.stringify(HOME_SECTIONS_DEFAULT)) {
       state.homeSections = {...HOME_SECTIONS_DEFAULT};
       state.homeActiveExpanded = false;
+      state.homeBotExpanded = false;
       saveHomeSectionsLocal();
       refreshHomeSections();
       changed = true;
@@ -1183,6 +1192,8 @@
   // ---------- DOM helpers (textContent / DOM nodes only) ----------
   function el(tag, className, text) {
     const node = document.createElement(tag);
+    // 动态生成的按钮一律不提交表单（显式设置 type 的调用方仍可覆盖）
+    if (tag === 'button') node.type = 'button';
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = text;
     return node;
@@ -1997,6 +2008,8 @@
     pane: 'detail',
     detailScroll: 0,
     sidebarVisible: true,
+    sidebarBotsCollapsed: false,
+    sidebarSessionsCollapsed: false,
     sidebarWidth: 294,
     selected: '',
     selectedMain: undefined,
@@ -2100,7 +2113,11 @@
     voiceButtons: loadVoiceButtons(),
     homeSections: loadHomeSections(),
     homeActiveExpanded: false,
+    homeBotExpanded: false,
     homeQuickKey: '',
+    // 新建会话专注模式（仅内存态，不持久化）：点「新建会话」入口进入首页草稿时为 true，
+    // 首页隐藏 Bot / 上次会话 / 活跃会话三栏；离开草稿、打开会话、回到首页或刷新后恢复。
+    homeNewSessionFocus: false,
     promptTemplates: loadPromptTemplates(),
     favorites: loadFavorites(),
     // 消息引用回复：{stepId, kind, text}（截断 ~300 字）；发送成功 / 取消 / 切换会话时清空
@@ -2134,6 +2151,10 @@
       inputSeq: 0,
       inputStream: null,
       capture: null,
+      // 语音输入写回目标（composer 专属入口 / 全屏输入 / 任意文本输入框）
+      inputTarget: null,
+      inputMode: 'composer',
+      inputSelection: null,
       callId: '',
       callState: 'idle',
       callMode: 'half',
@@ -2198,6 +2219,7 @@
       status: null,
       statusLoading: false,
       statusError: '',
+      statusErrorCode: '',
       tree: new Map(),
       expanded: new Set(),
       search: {query: '', results: [], loading: false, error: ''},
@@ -4315,9 +4337,20 @@
     if (homeOpen) homeOpen.hidden = isMobileView() || state.pane !== 'detail';
   }
 
+  // 新建会话专注模式：给首页根节点切 class，CSS 据此隐藏 Bot / 上次会话 / 活跃会话三栏
+  // （#homeQuick 整个容器，含标题、计数、更多按钮与空态）。仅 state.pane === 'home' 时生效。
+  function syncHomeNewSessionFocus() {
+    const view = $('homeView');
+    if (!view) return;
+    view.classList.toggle('cx-home-new-session', state.pane === 'home' && state.homeNewSessionFocus === true);
+  }
+
   function applyPane() {
     const app = $('app');
     if (app) app.dataset.pane = state.pane;
+    // 离开首页即退出新建会话专注态；回到首页时由各入口（新建入口 / 回到首页）重新决定是否隐藏三栏
+    if (state.pane !== 'home') state.homeNewSessionFocus = false;
+    syncHomeNewSessionFocus();
     if (state.pane !== 'home' && homeQuickTimer) {
       clearTimeout(homeQuickTimer);
       homeQuickTimer = null;
@@ -4396,10 +4429,23 @@
   let overlayClosingFromHistory = false;
   let overlayReconcileScheduled = false;
   let overlayReconcilePending = false;
+  let overlayStackVersion = 0;
+  let overlayEscSnapshot = null;
+
+  // 桌面 Esc 兜底：在捕获阶段（任何元素级 / 文档级 ESC 处理器之前）记下按键前的
+  // 栈顶与版本号；wire() 末尾的统一冒泡处理器据此判断这次 Esc 是否已被更专门的
+  // 处理器消费（preventDefault 或改变了浮层栈），未被消费时关闭当前最上层浮层。
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+    const top = overlays[overlays.length - 1];
+    overlayEscSnapshot = {id: top ? String(top.id) : '', version: overlayStackVersion, event};
+  }, true);
 
   function trackOverlayOpen(id, close) {
     if (overlays.some((entry) => entry.id === id)) return;
     overlays.push({id, close});
+    overlayStackVersion += 1;
+    scheduleVoiceBadgeRefresh();
     if (!isMobileView()) return;
     try {
       const base = history.state && typeof history.state === 'object' ? history.state : {};
@@ -4417,6 +4463,8 @@
     const index = overlays.findIndex((entry) => entry.id === id);
     if (index < 0) return;
     overlays.splice(index, 1);
+    overlayStackVersion += 1;
+    scheduleVoiceBadgeRefresh();
     if (!isMobileView() || overlayClosingFromHistory) return;
     scheduleOverlayReconcile();
   }
@@ -4440,11 +4488,11 @@
   }
 
   function scheduleOverlayReconcile() {
-    if (overlayReconcileScheduled) return;
+    if (overlayReconcileScheduled || overlayReconcilePending) return;
     overlayReconcileScheduled = true;
     Promise.resolve().then(() => {
       overlayReconcileScheduled = false;
-      if (!isMobileView() || overlayClosingFromHistory) return;
+      if (!isMobileView() || overlayClosingFromHistory || overlayReconcilePending) return;
       try {
         const histDepth = Math.max(0, Number(history.state?.cxOverlayDepth) || 0);
         if (histDepth > overlays.length) {
@@ -4453,6 +4501,25 @@
         }
       } catch { /* history is optional */ }
     });
+  }
+
+  // 统一 Esc 兜底（在 wire() 末尾注册为 document 冒泡监听，晚于所有专门的 ESC 处理器）：
+  // 仅当更专门的处理器既未 preventDefault 也未改变浮层栈（栈顶 / 版本号与捕获快照
+  // 一致）时，按 overlays 栈顶调用其关闭函数，保证任意焦点下 Esc 都关闭最上层浮层。
+  function handleOverlayEscapeFallback(event) {
+    if (event.key !== 'Escape') return;
+    const snap = overlayEscSnapshot;
+    overlayEscSnapshot = null;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (state.awaitingAccess) return;
+    if (!snap || snap.event !== event) return;
+    if (snap.version !== overlayStackVersion) return;
+    const top = overlays[overlays.length - 1];
+    if (!top || String(top.id) !== snap.id) return;
+    // 移动端历史会话页挂在详情页下方（不可见）时不直接关闭，避免丢失返回目标
+    if (top.id === 'sessionHistory' && state.sessionHistory?.underDetail) return;
+    event.preventDefault();
+    try { top.close?.(); } catch { /* ignore */ }
   }
 
   // ---------- 首页返回守卫与全面屏手势 ----------
@@ -4704,7 +4771,12 @@
     const reopenDrawer = cameFromDetail && isMobileView() && state.detailOrigin === 'drawer';
     if (cameFromDetail) state.detailOrigin = '';
     if (state.pane === 'detail') rememberDetailScroll();
-    if (state.pane !== 'home') state.homeActiveExpanded = false;
+    if (state.pane !== 'home') {
+      state.homeActiveExpanded = false;
+      state.homeBotExpanded = false;
+    }
+    // 「回到首页」（顶栏首页按钮 / 移动端返回首页）不属于新建会话，退出专注态并恢复三栏
+    state.homeNewSessionFocus = false;
     state.pane = 'home';
     if (sidebarDrawerOpen()) closeSidebarDrawer();
     applyPane();
@@ -4889,6 +4961,9 @@
 
   const SIDEBAR_STORAGE = 'bridge-execution-sidebar';
   const SIDEBAR_WIDTH_STORAGE = 'bridge-execution-sidebar-width';
+  // 侧栏分组折叠（Bot 块 / 项目与会话块）：本机偏好，独立 key 持久化，不参与多端同步。
+  const SIDEBAR_BOTS_COLLAPSED_STORAGE = 'cx-sidebar-bots-collapsed-v1';
+  const SIDEBAR_SESSIONS_COLLAPSED_STORAGE = 'cx-sidebar-sessions-collapsed-v1';
   const SIDEBAR_WIDTH_DEFAULT = 294;
   const SIDEBAR_WIDTH_MIN = 260;
   const SIDEBAR_WIDTH_MAX = 560;
@@ -5000,6 +5075,60 @@
     updateCloseListButton();
   }
 
+  function sidebarBotsSectionVisible() {
+    return state.botMode?.enabled === true && state.botsAvailable !== false;
+  }
+
+  function loadSidebarCollapseLocal() {
+    try {
+      state.sidebarBotsCollapsed = localStorage.getItem(SIDEBAR_BOTS_COLLAPSED_STORAGE) === '1';
+      state.sidebarSessionsCollapsed = localStorage.getItem(SIDEBAR_SESSIONS_COLLAPSED_STORAGE) === '1';
+    } catch { /* storage is optional */ }
+  }
+
+  function saveSidebarCollapseLocal() {
+    try {
+      localStorage.setItem(SIDEBAR_BOTS_COLLAPSED_STORAGE, state.sidebarBotsCollapsed ? '1' : '0');
+      localStorage.setItem(SIDEBAR_SESSIONS_COLLAPSED_STORAGE, state.sidebarSessionsCollapsed ? '1' : '0');
+    } catch { /* storage is optional */ }
+  }
+
+  // 侧栏两个区块的折叠态落到 DOM：折叠隐藏列表（标题行保留数量/待办/管理/新建），
+  // 不影响数据轮询与 Bot 列表渲染；「全部收起」按钮随之联动。
+  function applySidebarCollapseUi() {
+    const botsCollapsed = state.sidebarBotsCollapsed === true;
+    const sessionsCollapsed = state.sidebarSessionsCollapsed === true;
+    const botsSection = $('sidebarBots');
+    if (botsSection) botsSection.classList.toggle('is-collapsed', botsCollapsed);
+    const botsToggle = $('sidebarBotsToggle');
+    if (botsToggle) botsToggle.setAttribute('aria-expanded', botsCollapsed ? 'false' : 'true');
+    const botsList = $('sidebarBotsList');
+    if (botsList) botsList.hidden = botsCollapsed;
+    const sessionsToggle = $('sidebarSessionsToggle');
+    if (sessionsToggle) sessionsToggle.setAttribute('aria-expanded', sessionsCollapsed ? 'false' : 'true');
+    const sessionList = $('sessionList');
+    if (sessionList) sessionList.hidden = sessionsCollapsed;
+    updateCollapseAllButton();
+  }
+
+  function setSidebarSectionCollapsed(kind, collapsed, {persist = true} = {}) {
+    const next = collapsed === true;
+    if (kind === 'bots') {
+      if (state.sidebarBotsCollapsed === next) return;
+      state.sidebarBotsCollapsed = next;
+    } else if (kind === 'sessions') {
+      if (state.sidebarSessionsCollapsed === next) return;
+      state.sidebarSessionsCollapsed = next;
+    } else return;
+    if (persist) saveSidebarCollapseLocal();
+    applySidebarCollapseUi();
+  }
+
+  function toggleSidebarSection(kind) {
+    if (kind === 'bots') setSidebarSectionCollapsed('bots', !state.sidebarBotsCollapsed);
+    else if (kind === 'sessions') setSidebarSectionCollapsed('sessions', !state.sidebarSessionsCollapsed);
+  }
+
   function initSidebar() {
     try {
       const saved = localStorage.getItem(SIDEBAR_STORAGE);
@@ -5007,6 +5136,7 @@
       const savedWidth = Number(localStorage.getItem(SIDEBAR_WIDTH_STORAGE));
       if (Number.isFinite(savedWidth) && savedWidth > 0) state.sidebarWidth = savedWidth;
     } catch { /* storage is optional */ }
+    loadSidebarCollapseLocal();
     state.projectLayout = loadProjectLayout();
     state.collapsedProjects = new Set(state.projectLayout.collapsedProjects || []);
     state.collapsedGroups = new Set(state.projectLayout.collapsedGroups || []);
@@ -5014,6 +5144,10 @@
     state.expandedSessionSubagents = new Set(state.projectLayout.expandedSessionSubagents || []);
     const button = $('sidebarToggle');
     if (button && !button.firstChild) button.append(svgIcon('menu'));
+    for (const id of ['sidebarBotsChevron', 'sidebarSessionsChevron']) {
+      const box = $(id);
+      if (box && !box.firstChild) box.append(svgIcon('chevron'));
+    }
     const homeOpenButton = $('homeOpen');
     if (homeOpenButton && !homeOpenButton.firstChild) homeOpenButton.append(svgIcon('home'));
     const close = $('closeList');
@@ -5178,6 +5312,7 @@
     setupSidebarResize();
     applySidebarWidth();
     applySidebar();
+    applySidebarCollapseUi();
   }
 
   function handleSidebarToggle() {
@@ -7863,6 +7998,9 @@
     const inputPhase = state.voice.inputPhase || (state.voice.inputRecording ? 'listening' : 'idle');
     const inputActive = inputPhase === 'preparing' ? 'preparing' : inputPhase === 'listening' ? 'recording' : inputPhase === 'transcribing' ? 'transcribing' : '';
     configure(inputButton, state.voiceButtons.input, available && secure, '语音输入（麦克风）', inputActive);
+    // 旧悬浮麦克风按钮不再作为入口（改为每个文本输入框内嵌徽标），仅保留隐藏节点兼容
+    const legacyDockButton = $('voiceGlobalInput');
+    if (legacyDockButton) legacyDockButton.hidden = true;
     configure(
       chatButton,
       state.voiceButtons.chat,
@@ -7876,6 +8014,8 @@
       const baseTitle = 'Enter 发送，Shift+Enter 换行；输入 / 选择命令或技能，输入 @ 引用文件或文件夹';
       input.title = state.voiceButtons.input === true ? `${baseTitle}；长按输入框语音输入` : baseTitle;
     }
+    updateVoiceGlobalDock();
+    scheduleVoiceBadgeRefresh();
   }
 
   // 长按输入框触发语音输入（语音输入按钮开启时生效；移动端长按不触发文本选择菜单）
@@ -7913,6 +8053,9 @@
         if (!pointerDown) return;
         triggered = true;
         suppressMenuUntil = Date.now() + 900;
+        state.voice.inputMode = 'composer';
+        state.voice.inputTarget = input;
+        captureVoiceTargetSelection(input);
         try { input.blur(); } catch { /* ignore */ }
         void toggleVoiceInput({hold: true}).then(() => {
           // 松开可能早于麦克风授权完成：真正就绪后立即收尾
@@ -8249,37 +8392,140 @@
     };
   }
 
-  function insertComposerText(text, {focus = true} = {}) {
-    const value = String(text || '').trim();
-    if (!value) return false;
-    const input = $('composerInput');
-    if (!input) return false;
-    const start = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
-    const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : input.value.length;
-    const before = input.value.slice(0, start);
-    const after = input.value.slice(end);
-    const spacer = before && !/\s$/.test(before) ? ' ' : '';
-    input.value = `${before}${spacer}${value}${after}`;
-    const position = before.length + spacer.length + value.length;
-    if (focus) {
-      try { input.focus(); input.setSelectionRange(position, position); } catch { /* ignore */ }
+  // ---------- 语音输入写回目标抽象：composer / 全屏输入 / 任意文本输入框 ----------
+  // 可编辑文本控件白名单类型（排除 password、数字、一次性验证码、复选/单选/文件等）
+  const VOICE_TEXT_INPUT_TYPES = new Set(['text', 'search', 'url', 'email', 'tel']);
+
+  function isVoiceEditableTarget(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = node.tagName;
+    if (tag !== 'TEXTAREA' && tag !== 'INPUT') return false;
+    if (tag === 'INPUT') {
+      const type = String(node.getAttribute('type') || 'text').trim().toLowerCase();
+      if (!VOICE_TEXT_INPUT_TYPES.has(type)) return false;
     }
-    try { input.dispatchEvent(new Event('input', {bubbles: true})); } catch { /* ignore */ }
+    if (node.disabled || node.readOnly) return false;
+    if (node.classList && node.classList.contains('cx-access-input')) return false;
+    if (node.closest && node.closest('#accessGate')) return false;
+    // 访问门禁动态码：数字键盘 / 一次性验证码字段不接管
+    if (String(node.getAttribute('inputmode') || '').toLowerCase() === 'numeric') return false;
+    if (String(node.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code') return false;
+    // 离屏只读复制 textarea、未渲染（hidden/display:none）控件不可见
+    if (!node.getClientRects || node.getClientRects().length === 0) return false;
     return true;
   }
 
+  function voiceTargetWritable(target) {
+    if (!target || target.nodeType !== 1 || !target.isConnected) return false;
+    if (target.disabled || target.readOnly) return false;
+    return isVoiceEditableTarget(target);
+  }
+
+  // 目标输入模式：composer 用输入区原麦克风/原面板；全屏输入与其它输入框共用全局悬浮 dock 与浮动状态条
+  function voiceInputModeForTarget(target) {
+    if (!target) return '';
+    if (target === $('composerInput')) return 'composer';
+    if (target === $('composerFullscreenInput')) return 'fullscreen';
+    if (target.closest && target.closest('.cx-fullscreen')) return 'fullscreen';
+    return 'global';
+  }
+
+  function captureVoiceTargetSelection(target) {
+    if (!target || typeof target.value !== 'string') {
+      state.voice.inputSelection = null;
+      return;
+    }
+    const len = target.value.length;
+    const start = typeof target.selectionStart === 'number' ? target.selectionStart : len;
+    const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : start;
+    state.voice.inputSelection = {
+      start: Math.max(0, Math.min(start, len)),
+      end: Math.max(0, Math.min(end, len))
+    };
+  }
+
+  function readTargetSelection(target) {
+    const len = typeof target.value === 'string' ? target.value.length : 0;
+    if (typeof target.selectionStart === 'number' && typeof target.selectionEnd === 'number') {
+      const start = Math.max(0, Math.min(target.selectionStart, len));
+      const end = Math.max(start, Math.min(target.selectionEnd, len));
+      return {start, end};
+    }
+    const snap = state.voice.inputSelection;
+    if (snap && state.voice.inputTarget === target) {
+      const start = Math.max(0, Math.min(Number(snap.start) || 0, len));
+      const end = Math.max(start, Math.min(Number(snap.end) || 0, len));
+      return {start, end};
+    }
+    return {start: len, end: len};
+  }
+
+  // 生成插入方案：单行 input 把换行折成空格、按 maxlength 截断、沿用「前有非空白则加空格」规则
+  function planVoiceInsertion(target, text) {
+    if (!target) return null;
+    let value = String(text || '').trim();
+    if (!value) return null;
+    if (target.tagName === 'INPUT') value = value.replace(/\s*\n+\s*/g, ' ');
+    if (!value) return null;
+    const selection = readTargetSelection(target);
+    const before = target.value.slice(0, selection.start);
+    const after = target.value.slice(selection.end);
+    const spacer = before && !/\s$/.test(before) ? ' ' : '';
+    const maxLength = Number(target.getAttribute('maxlength'));
+    if (Number.isFinite(maxLength) && maxLength > 0) {
+      const room = maxLength - (before.length + spacer.length + after.length);
+      if (room <= 0) return null;
+      if (value.length > room) value = value.slice(0, room);
+    }
+    if (!value) return null;
+    return {value, before, after, spacer, position: before.length + spacer.length + value.length};
+  }
+
+  function normalizeVoiceInsertText(target, text) {
+    return planVoiceInsertion(target, text)?.value || '';
+  }
+
+  function dispatchVoiceTargetEvent(target, type) {
+    if (!target || !target.isConnected) return;
+    try { target.dispatchEvent(new Event(type, {bubbles: true})); } catch { /* ignore */ }
+  }
+
+  // 写入目标：replace=true 表示最终文本提交（额外派发 change，覆盖仅 change 生效的字段）
+  function insertIntoVoiceTarget(target, text, {focus = true, replace = false} = {}) {
+    if (!voiceTargetWritable(target)) return '';
+    const plan = planVoiceInsertion(target, text);
+    if (!plan) return '';
+    target.value = `${plan.before}${plan.spacer}${plan.value}${plan.after}`;
+    if (focus) {
+      try { target.focus(); target.setSelectionRange(plan.position, plan.position); } catch { /* ignore */ }
+    }
+    if (state.voice.inputTarget === target) {
+      state.voice.inputSelection = {start: plan.position, end: plan.position};
+    }
+    dispatchVoiceTargetEvent(target, 'input');
+    if (replace) dispatchVoiceTargetEvent(target, 'change');
+    return plan.value;
+  }
+
   // 语音输入中途插入的中间文本：最终结果到达后原位替换（若用户改过输入框则按内容寻找）
-  function replaceComposerText(inserted, replacement) {
+  function replaceInVoiceTarget(target, inserted, replacement) {
+    if (!voiceTargetWritable(target)) return false;
     const from = String(inserted || '');
-    const to = String(replacement || '').trim();
-    const input = $('composerInput');
-    if (!input || !from) return false;
-    if (!to) return removeComposerText(from);
-    const index = input.value.indexOf(from);
+    let to = String(replacement || '').trim();
+    if (!from) return false;
+    if (!to) return removeFromVoiceTarget(target, from);
+    if (target.tagName === 'INPUT') to = to.replace(/\s*\n+\s*/g, ' ');
+    const index = target.value.indexOf(from);
     if (index < 0) return false;
-    const startSel = typeof input.selectionStart === 'number' ? input.selectionStart : null;
-    const endSel = typeof input.selectionEnd === 'number' ? input.selectionEnd : null;
-    input.value = input.value.slice(0, index) + to + input.value.slice(index + from.length);
+    const maxLength = Number(target.getAttribute('maxlength'));
+    if (Number.isFinite(maxLength) && maxLength > 0) {
+      const over = target.value.length - from.length + to.length - maxLength;
+      if (over > 0) to = to.slice(0, Math.max(0, to.length - over));
+      if (!to) return removeFromVoiceTarget(target, from);
+    }
+    const startSel = typeof target.selectionStart === 'number' ? target.selectionStart : null;
+    const endSel = typeof target.selectionEnd === 'number' ? target.selectionEnd : null;
+    target.value = target.value.slice(0, index) + to + target.value.slice(index + from.length);
     const delta = to.length - from.length;
     const adjust = (pos) => {
       if (pos <= index) return pos;
@@ -8287,39 +8533,615 @@
       return index + to.length;
     };
     if (startSel !== null && endSel !== null) {
-      try { input.setSelectionRange(adjust(startSel), adjust(endSel)); } catch { /* ignore */ }
+      try { target.setSelectionRange(adjust(startSel), adjust(endSel)); } catch { /* ignore */ }
     }
-    try { input.dispatchEvent(new Event('input', {bubbles: true})); } catch { /* ignore */ }
+    dispatchVoiceTargetEvent(target, 'input');
+    dispatchVoiceTargetEvent(target, 'change');
     return true;
   }
 
-  function removeComposerText(inserted) {
+  function removeFromVoiceTarget(target, inserted) {
+    if (!voiceTargetWritable(target)) return false;
     const from = String(inserted || '');
-    const input = $('composerInput');
-    if (!input || !from) return false;
-    const index = input.value.indexOf(from);
+    if (!from) return false;
+    const index = target.value.indexOf(from);
     if (index < 0) return false;
-    const startSel = typeof input.selectionStart === 'number' ? input.selectionStart : null;
-    const endSel = typeof input.selectionEnd === 'number' ? input.selectionEnd : null;
+    const startSel = typeof target.selectionStart === 'number' ? target.selectionStart : null;
+    const endSel = typeof target.selectionEnd === 'number' ? target.selectionEnd : null;
     const endIndex = index + from.length;
     let start = index;
-    if (start > 0 && /\s/.test(input.value[start - 1]) && (endIndex === input.value.length || /\s/.test(input.value[endIndex]))) start -= 1;
-    input.value = input.value.slice(0, start) + input.value.slice(endIndex);
+    if (start > 0 && /\s/.test(target.value[start - 1]) && (endIndex === target.value.length || /\s/.test(target.value[endIndex]))) start -= 1;
+    target.value = target.value.slice(0, start) + target.value.slice(endIndex);
     const removed = endIndex - start;
     const adjust = (pos) => (pos <= start ? pos : pos >= endIndex ? pos - removed : start);
     if (startSel !== null && endSel !== null) {
-      try { input.setSelectionRange(adjust(startSel), adjust(endSel)); } catch { /* ignore */ }
+      try { target.setSelectionRange(adjust(startSel), adjust(endSel)); } catch { /* ignore */ }
     }
-    try { input.dispatchEvent(new Event('input', {bubbles: true})); } catch { /* ignore */ }
+    dispatchVoiceTargetEvent(target, 'input');
     return true;
   }
 
+  // composer 兼容包装：保持既有调用签名（快捷短语/项目说明/斜杠命令仍走 activeComposerInputTarget）
+  function insertComposerText(text, {focus = true} = {}) {
+    const target = activeComposerInputTarget();
+    if (!voiceTargetWritable(target)) return null;
+    const inserted = insertIntoVoiceTarget(target, text, {focus, replace: false});
+    return inserted ? target : null;
+  }
+
+  function replaceComposerText(inserted, replacement) {
+    const target = activeComposerInputTarget();
+    if (!voiceTargetWritable(target)) return false;
+    return replaceInVoiceTarget(target, inserted, replacement);
+  }
+
+  function removeComposerText(inserted) {
+    const target = activeComposerInputTarget();
+    if (!voiceTargetWritable(target)) return false;
+    return removeFromVoiceTarget(target, inserted);
+  }
+
+  // 当前语音输入写回目标（composer 固定回到输入区 textarea；全屏/全局读取跟踪到的输入框）
+  function voiceTargetFor() {
+    const mode = state.voice.inputMode || 'composer';
+    if (mode === 'composer') {
+      const input = $('composerInput');
+      return voiceTargetWritable(input) ? input : null;
+    }
+    const target = state.voice.inputTarget;
+    return voiceTargetWritable(target) ? target : null;
+  }
+
+  function voiceInputNote(text, kind = 'info') {
+    if ((state.voice.inputMode || 'composer') === 'composer') setComposerNote(text, kind);
+    else showCenterTip(text, kind);
+  }
+
+  // 面板元素按模式选择：composer 用 #voiceInputPanel，全屏/全局用悬浮 #voiceGlobalPanel
+  function voicePanelEls(mode = state.voice.inputMode || 'composer') {
+    if (mode === 'composer') {
+      return {
+        panel: $('voiceInputPanel'),
+        state: $('voiceInputState'),
+        time: $('voiceInputTime'),
+        wave: $('voiceInputWave'),
+        cancel: $('voiceInputCancel'),
+        preview: $('voiceInputPreview')
+      };
+    }
+    return {
+      panel: $('voiceGlobalPanel'),
+      state: $('voiceGlobalState'),
+      time: $('voiceGlobalTime'),
+      wave: $('voiceGlobalWave'),
+      cancel: $('voiceGlobalCancel'),
+      preview: $('voiceGlobalPreview')
+    };
+  }
+
+  // 全屏输入（被全屏层 z90 遮挡原面板）：切换全局 dock 并上移避开 footer 按钮
+  function prepareComposerVoiceTarget() {
+    state.voice.inputMode = 'composer';
+    state.voice.inputTarget = $('composerInput');
+    captureVoiceTargetSelection(state.voice.inputTarget);
+    updateVoiceGlobalDock();
+  }
+
+  // 开始录音前对齐当前焦点目标（点击 dock 麦克风时 pointerdown 已 preventDefault，焦点仍在输入框）
+  function resolveVoiceInputTarget() {
+    const active = document.activeElement;
+    if (active && isVoiceEditableTarget(active)) {
+      state.voice.inputMode = voiceInputModeForTarget(active);
+      state.voice.inputTarget = active;
+    } else if (!voiceTargetWritable(state.voice.inputTarget)) {
+      state.voice.inputMode = 'composer';
+      state.voice.inputTarget = $('composerInput');
+    }
+    captureVoiceTargetSelection(state.voice.inputTarget);
+    updateVoiceGlobalDock();
+  }
+
+  // 移动端软键盘遮挡高度（visualViewport）→ CSS 变量，供全局 dock 贴键盘上方
+  function updateVoiceViewportInset() {
+    try {
+      const zoom = displayTotalZoom() || 1;
+      const vv = window.visualViewport;
+      let inset = 0;
+      if (vv && vv.height) {
+        inset = Math.max(0, Math.round((window.innerHeight - (vv.offsetTop + vv.height)) / zoom));
+      }
+      document.documentElement.style.setProperty('--cx-vv-bottom', `${inset}px`);
+    } catch { /* ignore */ }
+  }
+
+  function updateVoiceGlobalDock() {
+    const dock = $('voiceGlobalDock');
+    if (!dock) return;
+    const mode = state.voice.inputMode || 'composer';
+    const phase = state.voice.inputPhase || 'idle';
+    const recording = phase !== 'idle';
+    const target = state.voice.inputTarget;
+    const globalMode = mode === 'global' || mode === 'fullscreen';
+    // 入口已改为输入框内嵌徽标：全局 dock 只在非 composer 模式录音/转写期间显示浮动状态条（#voiceGlobalPanel）
+    const show = globalMode && recording && voiceTargetWritable(target);
+    if (!show) {
+      dock.hidden = true;
+      delete dock.dataset.mode;
+      return;
+    }
+    dock.hidden = false;
+    dock.dataset.mode = mode;
+    updateVoiceViewportInset();
+  }
+
+  function handleVoiceFocusLeft(target) {
+    const phase = state.voice.inputPhase || 'idle';
+    if (phase === 'transcribing') {
+      updateVoiceGlobalDock();
+      return;
+    }
+    if ((phase === 'preparing' || phase === 'listening') && !voiceTargetWritable(target)) {
+      // 目标输入框被移除/隐藏/禁用：安全取消，不写入
+      cancelVoiceInput({silent: true});
+    }
+    updateVoiceGlobalDock();
+  }
+
+  function scheduleVoiceFocusSync() {
+    setTimeout(() => {
+      const active = document.activeElement;
+      if (isVoiceEditableTarget(active)) return;
+      if (active && active.closest && active.closest('#voiceGlobalDock')) return;
+      handleVoiceFocusLeft(state.voice.inputTarget);
+    }, 0);
+  }
+
+  // ---------- 输入框内嵌语音徽标：每个可见可编辑文本输入框右侧/右下角的麦克风入口 ----------
+  // 入口按目标输入框动态维护：固定按钮层 #voiceBadgeLayer（z-index 118）+ 每目标一个按钮（position:fixed），
+  // 位置按目标 getBoundingClientRect() 换算（缩放见 toLayoutPx）；显示只由 voiceButtons.input 开关决定，
+  // 不可用/非安全/语音对话中仍显示但为禁用态（点击提示原因），composer 输入框用输入区原麦克风按钮不显示徽标。
+  const VOICE_BADGE_SIZE = 28;
+  const VOICE_BADGE_INSET = 6;
+  const VOICE_BADGE_INLINE_MAX = 64;
+  const voiceBadgeTargets = new Map();
+  const voiceBadgeLayouts = new WeakMap();
+  let voiceBadgeObserver = null;
+  let voiceBadgeRaf = 0;
+  let voiceBadgeTimer = 0;
+
+  function voiceBadgeGate() {
+    return state.voiceButtons.input === true;
+  }
+
+  // 徽标目标：沿用可编辑文本控件谓词，排除 composer 输入框（用输入区原麦克风按钮）
+  function isVoiceBadgeTarget(node) {
+    if (!isVoiceEditableTarget(node)) return false;
+    if (node === $('composerInput')) return false;
+    if (node.closest && node.closest('#voiceBadgeLayer')) return false;
+    try {
+      if (getComputedStyle(node).visibility === 'hidden') return false;
+    } catch { /* ignore */ }
+    return true;
+  }
+
+  // 徽标可用性：不可用/非安全/语音对话中仅禁用（徽标仍显示），点击时给出原因
+  function voiceBadgeStateInfo() {
+    const status = state.voiceStatus;
+    const secure = voiceSecureContext();
+    const available = Boolean(status && status.available === true);
+    if (!secure) {
+      return {
+        usable: false,
+        title: '语音输入：需通过 HTTPS 或本机地址打开（当前页面无法使用麦克风）',
+        note: '语音输入需要 HTTPS 或本机地址访问（当前页面无法使用麦克风）'
+      };
+    }
+    if (state.voice.callState !== 'idle') {
+      return {usable: false, title: '语音输入：语音对话进行中，暂不能开始语音输入', note: '语音对话进行中，暂不能开始语音输入'};
+    }
+    if (!available) {
+      const reason = voiceAvailabilityText(status);
+      return {usable: false, title: `语音输入（麦克风）：${reason}`, note: `语音输入不可用：${reason}`};
+    }
+    return {usable: true, title: '语音输入（麦克风）', note: ''};
+  }
+
+  function ensureVoiceBadgeLayer() {
+    let layer = $('voiceBadgeLayer');
+    if (!layer) {
+      layer = el('div', 'cx-voice-badge-layer');
+      layer.id = 'voiceBadgeLayer';
+      document.body.append(layer);
+    }
+    return layer;
+  }
+
+  function setVoiceBadgeIcon(button, name) {
+    if (button.dataset.icon === name && button.firstChild) return;
+    button.dataset.icon = name;
+    button.textContent = '';
+    button.append(svgIcon(name));
+  }
+
+  // 徽标状态同步：禁用（仍可点击提示原因）、当前目标录音中切换停止图标与红色脉冲
+  function syncVoiceBadgeButton(button, target, info) {
+    const phase = state.voice.inputPhase || 'idle';
+    const activeHere = phase !== 'idle' && state.voice.inputTarget === target && (state.voice.inputMode || 'composer') !== 'composer';
+    const disabled = !activeHere && !info.usable;
+    button.classList.toggle('is-disabled', disabled);
+    button.classList.toggle('is-recording', activeHere && phase === 'listening');
+    button.classList.toggle('is-preparing', activeHere && phase === 'preparing');
+    button.classList.toggle('is-transcribing', activeHere && phase === 'transcribing');
+    if (disabled) button.setAttribute('aria-disabled', 'true');
+    else button.removeAttribute('aria-disabled');
+    let title = info.title;
+    if (activeHere) {
+      if (phase === 'preparing') title = '正在准备麦克风…（点击取消）';
+      else if (phase === 'listening') title = '正在聆听，点击结束并转写';
+      else if (phase === 'transcribing') title = '正在转写…';
+    }
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    setVoiceBadgeIcon(button, activeHere && (phase === 'preparing' || phase === 'listening') ? 'stop' : 'mic');
+  }
+
+  // 单行输入框右侧若已有悬浮操作按钮（目录浏览 / 侧栏清除等），徽标让到按钮左侧并同步 padding
+  function voiceBadgeOverlayWidth(target, rect) {
+    const parent = target.parentElement;
+    if (!parent) return 0;
+    let minLeft = Infinity;
+    for (const child of parent.children) {
+      if (child === target || child.nodeType !== 1 || child.tagName !== 'BUTTON') continue;
+      if (child.hidden) continue;
+      const childRect = child.getBoundingClientRect();
+      if (childRect.width <= 0 || childRect.height <= 0) continue;
+      if (childRect.bottom <= rect.top + 2 || childRect.top >= rect.bottom - 2) continue;
+      if (childRect.right <= rect.left + rect.width * 0.5) continue;
+      if (childRect.left >= rect.right - 2) continue; // 位于输入框外侧（如 .cx-ws-search 的清除按钮）
+      minLeft = Math.min(minLeft, childRect.left);
+    }
+    if (!Number.isFinite(minLeft)) return 0;
+    return Math.max(0, rect.right - minLeft);
+  }
+
+  function keepVoiceBadgeFocus(event) {
+    // 阻止点击徽标抢焦点 / 收起软键盘
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function handleVoiceBadgeClick(target) {
+    if (!target || !target.isConnected || !isVoiceBadgeTarget(target)) return;
+    if (!voiceBadgeGate()) return;
+    const phase = state.voice.inputPhase || 'idle';
+    const info = voiceBadgeStateInfo();
+    const activeHere = phase !== 'idle' && state.voice.inputTarget === target && (state.voice.inputMode || 'composer') !== 'composer';
+    if (activeHere && (phase === 'preparing' || phase === 'listening')) {
+      // 再次点击当前徽标：停止并转写（或取消准备）
+      void toggleVoiceInput();
+      return;
+    }
+    if (phase === 'transcribing' || state.voice.inputBusy) return;
+    if (!info.usable) {
+      if (info.note) showCenterTip(info.note, 'error');
+      if (voiceSecureContext() && state.voice.callState === 'idle' && (!state.voiceStatus || !state.voiceStatus.available)) void refreshVoiceStatus();
+      return;
+    }
+    if ((phase === 'preparing' || phase === 'listening') && state.voice.inputTarget !== target) {
+      cancelVoiceInput({silent: true});
+    }
+    // 目标未聚焦时先聚焦并把光标置末尾（徽标 pointerdown 已阻止抢焦点，已聚焦时不打断软键盘）
+    if (document.activeElement !== target) {
+      try { target.focus({preventScroll: true}); } catch { try { target.focus(); } catch { /* ignore */ } }
+      const len = typeof target.value === 'string' ? target.value.length : 0;
+      try { target.setSelectionRange(len, len); } catch { /* ignore */ }
+    }
+    state.voice.inputMode = voiceInputModeForTarget(target);
+    state.voice.inputTarget = target;
+    captureVoiceTargetSelection(target);
+    updateVoiceGlobalDock();
+    void toggleVoiceInput();
+  }
+
+  function clearVoiceBadgeTarget(target) {
+    if (!target) return;
+    if (target.classList) target.classList.remove('cx-voice-badge-host', 'cx-voice-badge-host-inline');
+    if (target.style) target.style.removeProperty('--cx-voice-badge-pad');
+    voiceBadgeLayouts.delete(target);
+  }
+
+  // ---------- 徽标叠加层过滤：弹窗/整页/查看器/全屏等高层浮层打开时，只显示该浮层内输入框的徽标 ----------
+  // 徽标层 #voiceBadgeLayer（z-index 118）高于普通弹窗/整页浮层（z 65-90）：若不过滤，被浮层遮住的
+  // 下层输入框（如侧栏搜索 #sessionSearchInput、首页输入框）的徽标会浮在浮层之上，孤立麦克风遮挡弹窗内容。
+  // 规则：取最上层「覆盖型浮层」——仅保留其内部目标（topEl.contains(target)），浮层外/下层目标一律隐藏；
+  // 浮层关闭后恢复显示底层可编辑输入框的徽标；无覆盖型浮层时全部可见目标照常显示。
+  // 覆盖型浮层：遮罩/弹窗/整页/工作区/查看器/全屏/抽屉，以及 z>118 的 picker / 项目菜单层
+  //（后者自身已能视觉盖住徽标，若含输入框仍显示其内部徽标；无输入框时自然全部隐藏）。
+  const VOICE_BADGE_OVERLAY_COVERS = '.cx-modal, .cx-ws, .cx-fullscreen, .cx-file-viewer, .cx-image-viewer, .cx-attach-sheet, .cx-msg-sheet, .cx-annotate, .cx-sc-sheet, .cx-picker-layer, .cx-project-menu-layer, .cx-voice-call[data-mode="full"], .cx-sidebar';
+
+  // 浮层栈条目 id → DOM 容器：多数与元素 id 同名，以下为动态层（picker / 项目菜单）与历史命名映射
+  function voiceBadgeOverlayElement(entry) {
+    const id = entry && entry.id != null ? String(entry.id) : '';
+    if (!id) return null;
+    if (id.startsWith('workspace:')) return $('workspacePanel');
+    if (id === 'sessionHistory') return $('sessionHistoryPage');
+    if (id === 'voiceCallFull') return $('voiceCallPanel');
+    if (id === 'sidebarDrawer') return document.querySelector('.cx-sidebar');
+    if (id === 'selectPicker') return document.querySelector('.cx-picker-layer');
+    if (id === 'projectMenu') return document.querySelector('.cx-project-menu-layer');
+    return $(id);
+  }
+
+  function voiceBadgeOverlayVisible(node) {
+    if (!node || node.hidden) return false;
+    try {
+      if (!node.getClientRects || node.getClientRects().length === 0) return false;
+    } catch { return false; }
+    return true;
+  }
+
+  function isVoiceBadgeOverlayCover(node) {
+    if (!node || node.nodeType !== 1 || !node.isConnected || !node.matches) return false;
+    if (node.matches('.cx-sidebar')) {
+      // 侧栏仅在移动端抽屉展开时算覆盖层；桌面常驻侧栏不参与过滤
+      return Boolean(isMobileView() && $('app')?.dataset.drawer === 'shown' && voiceBadgeOverlayVisible(node));
+    }
+    if (!node.matches(VOICE_BADGE_OVERLAY_COVERS)) return false;
+    return voiceBadgeOverlayVisible(node);
+  }
+
+  // 最上层覆盖型浮层：优先按 overlay 栈自顶向下解析（栈序即打开顺序，最内层在末；隐藏条目如
+  // underDetail 的历史会话页、低层小浮层如 composerUsagePop / newSessionWorkspaceMenu 会被跳过）；
+  // 栈中拿不到时退化扫描 DOM 中可见的覆盖容器，按计算 z-index 最高（并列取 DOM 靠后者，更晚/更内层）选取。
+  function voiceBadgeOverlayScope() {
+    for (let i = overlays.length - 1; i >= 0; i -= 1) {
+      const node = voiceBadgeOverlayElement(overlays[i]);
+      if (isVoiceBadgeOverlayCover(node)) return node;
+    }
+    let best = null;
+    let bestZ = -Infinity;
+    for (const node of document.querySelectorAll(VOICE_BADGE_OVERLAY_COVERS)) {
+      if (!isVoiceBadgeOverlayCover(node)) continue;
+      let z = 0;
+      try { z = Number.parseInt(getComputedStyle(node).zIndex, 10) || 0; } catch { /* ignore */ }
+      if (z >= bestZ) { best = node; bestZ = z; }
+    }
+    return best;
+  }
+
+  function refreshVoiceBadges() {
+    const map = voiceBadgeTargets;
+    const observer = voiceBadgeObserver;
+    if (observer) observer.disconnect();
+    try {
+      if (!voiceBadgeGate()) {
+        for (const [target, button] of [...map]) {
+          clearVoiceBadgeTarget(target);
+          button.remove();
+          map.delete(target);
+        }
+        return;
+      }
+      const layer = ensureVoiceBadgeLayer();
+      const info = voiceBadgeStateInfo();
+      const scope = voiceBadgeOverlayScope();
+      const targets = [];
+      for (const node of document.querySelectorAll('textarea, input')) {
+        if (!isVoiceBadgeTarget(node)) continue;
+        if (scope && !scope.contains(node)) continue;
+        targets.push(node);
+      }
+      const nextSet = new Set(targets);
+      // 清理已移除 / 隐藏 / 排除的目标
+      for (const [target, button] of [...map]) {
+        if (nextSet.has(target)) continue;
+        clearVoiceBadgeTarget(target);
+        button.remove();
+        map.delete(target);
+      }
+      // 布局判定（首次出现时确定并保持稳定，避免自动增长 textarea 中途切换撑高/裁剪）：
+      // 单行 input 与矮 textarea（<64px，如底部提交框 / 队列编辑 / 回答补充框）用右侧内嵌类，
+      // 其余 textarea 用底边留白类（徽标贴右下角）。
+      const z = displayTotalZoom();
+      for (const target of targets) {
+        let layout = voiceBadgeLayouts.get(target);
+        if (!layout) {
+          const rect = target.getBoundingClientRect();
+          const bottomHost = target.tagName === 'TEXTAREA' && target.classList.contains('cx-voice-badge-host');
+          const baseHeight = rect.height / z - (bottomHost ? 34 : 0);
+          const inline = target.tagName === 'INPUT' || baseHeight < VOICE_BADGE_INLINE_MAX;
+          layout = {inline};
+          voiceBadgeLayouts.set(target, layout);
+        }
+        if (layout.inline && target.tagName === 'TEXTAREA') {
+          target.classList.remove('cx-voice-badge-host');
+          target.classList.add('cx-voice-badge-host-inline');
+        } else {
+          target.classList.remove('cx-voice-badge-host-inline');
+          target.classList.add('cx-voice-badge-host');
+        }
+      }
+      // 读取阶段：统一 getBoundingClientRect（只读），避免读写交错触发布局抖动
+      const entries = [];
+      for (const target of targets) {
+        const rect = target.getBoundingClientRect();
+        const layout = voiceBadgeLayouts.get(target);
+        const visible = rect.width >= 44 && rect.height >= 16;
+        const inViewport = visible && rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth;
+        const overlay = inViewport && target.tagName === 'INPUT' ? voiceBadgeOverlayWidth(target, rect) : 0;
+        entries.push({target, rect, inline: Boolean(layout && layout.inline), visible, inViewport, overlay});
+      }
+      // 写入阶段：创建 / 定位 / 同步状态
+      for (const entry of entries) {
+        const {target, rect, inline, visible, inViewport, overlay} = entry;
+        let button = map.get(target);
+        if (!visible) {
+          // 尺寸过小（无法容纳徽标）：视为排除，清理按钮与留白类
+          if (button) {
+            button.remove();
+            map.delete(target);
+          }
+          clearVoiceBadgeTarget(target);
+          continue;
+        }
+        if (!button) {
+          button = el('button', 'cx-voice-badge');
+          button.dataset.cxVoiceBadge = '1';
+          button.append(svgIcon('mic'));
+          button.addEventListener('pointerdown', keepVoiceBadgeFocus);
+          button.addEventListener('mousedown', keepVoiceBadgeFocus);
+          button.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            handleVoiceBadgeClick(target);
+          });
+          layer.append(button);
+          map.set(target, button);
+        }
+        if (!inViewport) {
+          button.hidden = true;
+          continue;
+        }
+        button.hidden = false;
+        syncVoiceBadgeButton(button, target, info);
+        const left = toLayoutPx(rect.left);
+        const top = toLayoutPx(rect.top);
+        const right = toLayoutPx(rect.right);
+        const bottom = toLayoutPx(rect.bottom);
+        const height = toLayoutPx(rect.height);
+        let x;
+        let y;
+        if (inline) {
+          // 单行 input / 矮 textarea：右侧内侧垂直居中；右侧有悬浮按钮时让到按钮左侧
+          const overlayLayout = toLayoutPx(overlay);
+          const rightInset = VOICE_BADGE_INSET + (overlayLayout > 0 ? overlayLayout + 4 : 0);
+          x = right - VOICE_BADGE_SIZE - rightInset;
+          y = top + (height - VOICE_BADGE_SIZE) / 2;
+          if (overlayLayout > 0) target.style.setProperty('--cx-voice-badge-pad', `${Math.ceil(rightInset + VOICE_BADGE_SIZE + 8)}px`);
+          else target.style.removeProperty('--cx-voice-badge-pad');
+        } else {
+          // 多行 textarea：输入框内右下角
+          x = right - VOICE_BADGE_SIZE - VOICE_BADGE_INSET;
+          y = bottom - VOICE_BADGE_SIZE - VOICE_BADGE_INSET;
+          target.style.removeProperty('--cx-voice-badge-pad');
+        }
+        if (x < left + 2) x = left + 2;
+        if (!inline && y < top + 2) y = top + 2;
+        button.style.left = `${Math.round(x)}px`;
+        button.style.top = `${Math.round(y)}px`;
+      }
+    } finally {
+      if (observer && voiceBadgeGate()) {
+        observer.observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class', 'style']});
+      }
+    }
+  }
+
+  function scheduleVoiceBadgeRefresh() {
+    if (!voiceBadgeGate() && voiceBadgeTargets.size === 0) return;
+    if (voiceBadgeRaf) return;
+    const run = () => {
+      voiceBadgeRaf = 0;
+      refreshVoiceBadges();
+    };
+    if (typeof requestAnimationFrame === 'function') voiceBadgeRaf = requestAnimationFrame(run);
+    else voiceBadgeRaf = setTimeout(run, 16);
+  }
+
+  // 徽标刷新调度：事件驱动 + rAF 节流；MutationObserver 捕获弹窗显隐/动态控件；800ms 低频兜底（页面隐藏时停）
+  function setupVoiceInputBadges() {
+    if (!voiceBadgeObserver) {
+      voiceBadgeObserver = new MutationObserver(scheduleVoiceBadgeRefresh);
+      window.addEventListener('scroll', scheduleVoiceBadgeRefresh, true);
+      window.addEventListener('resize', scheduleVoiceBadgeRefresh);
+      window.visualViewport?.addEventListener('resize', scheduleVoiceBadgeRefresh);
+      window.visualViewport?.addEventListener('scroll', scheduleVoiceBadgeRefresh);
+      document.addEventListener('focusin', scheduleVoiceBadgeRefresh);
+      document.addEventListener('focusout', scheduleVoiceBadgeRefresh);
+      const onLayoutSettled = (event) => {
+        const node = event.target instanceof Element ? event.target : null;
+        if (node && node.closest && node.closest('#voiceBadgeLayer')) return;
+        scheduleVoiceBadgeRefresh();
+      };
+      document.addEventListener('transitionend', onLayoutSettled, true);
+      document.addEventListener('animationend', onLayoutSettled, true);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') scheduleVoiceBadgeRefresh();
+      });
+      voiceBadgeTimer = setInterval(() => {
+        if (!voiceBadgeGate() || document.visibilityState === 'hidden') return;
+        scheduleVoiceBadgeRefresh();
+      }, 800);
+    }
+    scheduleVoiceBadgeRefresh();
+    if (voiceBadgeGate()) maybeRefreshVoiceStatus();
+  }
+
+  // 全局语音输入：focusin 委托捕获任意文本控件（含动态创建），focusout 安全取消或刷新状态条
+  function setupGlobalVoiceInput() {
+    // 旧悬浮麦克风按钮不再作为常驻入口（入口改为输入框内嵌徽标），仅保留隐藏节点兼容
+    const legacyButton = $('voiceGlobalInput');
+    if (legacyButton) legacyButton.hidden = true;
+    const cancel = $('voiceGlobalCancel');
+    if (cancel) {
+      const keepFocus = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      };
+      cancel.addEventListener('pointerdown', keepFocus);
+      cancel.addEventListener('mousedown', keepFocus);
+      cancel.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelVoiceInput();
+      });
+    }
+    document.addEventListener('focusin', (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || (target.closest && target.closest('#voiceGlobalDock'))) return;
+      if (!isVoiceEditableTarget(target)) {
+        scheduleVoiceFocusSync();
+        return;
+      }
+      const phase = state.voice.inputPhase || 'idle';
+      if (phase === 'transcribing') return; // 转写中保持原目标，不切换写回对象
+      if ((phase === 'preparing' || phase === 'listening') && state.voice.inputTarget && state.voice.inputTarget !== target) {
+        cancelVoiceInput({silent: true});
+      }
+      const mode = voiceInputModeForTarget(target);
+      state.voice.inputMode = mode;
+      state.voice.inputTarget = target;
+      captureVoiceTargetSelection(target);
+      if (mode !== 'composer' && state.voiceButtons.input === true) maybeRefreshVoiceStatus();
+      applyVoiceButtonsVisibility();
+    });
+    document.addEventListener('focusout', (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || target !== state.voice.inputTarget) return;
+      setTimeout(() => {
+        const active = document.activeElement;
+        if (active && (active === target || (active.closest && active.closest('#voiceGlobalDock')))) return;
+        if (isVoiceEditableTarget(active)) return;
+        handleVoiceFocusLeft(target);
+      }, 0);
+    });
+    document.addEventListener('selectionchange', () => {
+      const target = state.voice.inputTarget;
+      if (target && document.activeElement === target) captureVoiceTargetSelection(target);
+    });
+    addEventListener('resize', updateVoiceViewportInset);
+    window.visualViewport?.addEventListener('resize', updateVoiceViewportInset);
+    window.visualViewport?.addEventListener('scroll', updateVoiceViewportInset);
+    updateVoiceViewportInset();
+    setupVoiceInputBadges();
+  }
+
   // ---------- 语音输入状态机：idle → preparing（准备麦克风）→ listening（可以说话）→ transcribing ----------
-  function ensureVoiceInputWaveBars() {
-    const wave = $('voiceInputWave');
-    if (!wave || wave.children.length === 5) return;
-    wave.textContent = '';
-    for (let index = 0; index < 5; index += 1) wave.append(el('span'));
+  function ensureVoiceInputWaveBars(wave = null) {
+    const node = wave || voicePanelEls().wave;
+    if (!node || node.children.length === 5) return;
+    node.textContent = '';
+    for (let index = 0; index < 5; index += 1) node.append(el('span'));
   }
 
   function stopVoiceInputMeters() {
@@ -8333,9 +9155,10 @@
     stopVoiceInputMeters();
     const tick = () => {
       if (state.voice.inputPhase !== 'listening') return;
-      const time = $('voiceInputTime');
+      const els = voicePanelEls();
+      const time = els.time;
       if (time) time.textContent = formatVoiceDuration(Date.now() - (state.voice.inputStartedAt || Date.now()));
-      const wave = $('voiceInputWave');
+      const wave = els.wave;
       if (!wave) return;
       const now = Date.now();
       const level = Math.max(0.14, state.voice.level || 0);
@@ -8353,7 +9176,7 @@
     const value = String(text || '').trim();
     if (value === state.voice.inputPartial) return;
     state.voice.inputPartial = value;
-    const preview = $('voiceInputPreview');
+    const preview = voicePanelEls().preview;
     if (!preview) return;
     const show = Boolean(value) && state.voice.inputPhase === 'listening';
     preview.textContent = show ? value : '';
@@ -8367,24 +9190,31 @@
       listening: '正在聆听，可以说话了',
       transcribing: '正在转写…'
     };
-    const panel = $('voiceInputPanel');
+    const mode = state.voice.inputMode || 'composer';
+    const activeEls = voicePanelEls(mode);
+    const inactiveEls = voicePanelEls(mode === 'composer' ? 'global' : 'composer');
+    if (inactiveEls.panel) {
+      inactiveEls.panel.hidden = true;
+      delete inactiveEls.panel.dataset.phase;
+    }
+    const panel = activeEls.panel;
     if (panel) {
       panel.hidden = phase === 'idle';
       if (phase !== 'idle') panel.dataset.phase = phase;
       else delete panel.dataset.phase;
     }
-    const stateNode = $('voiceInputState');
+    const stateNode = activeEls.state;
     if (stateNode && labels[phase]) stateNode.textContent = labels[phase];
-    const cancel = $('voiceInputCancel');
+    const cancel = activeEls.cancel;
     if (cancel) cancel.hidden = !(phase === 'preparing' || phase === 'listening');
-    const time = $('voiceInputTime');
+    const time = activeEls.time;
     if (time && phase !== 'listening') time.textContent = '';
-    const wave = $('voiceInputWave');
+    const wave = activeEls.wave;
     if (wave) {
-      ensureVoiceInputWaveBars();
+      ensureVoiceInputWaveBars(wave);
       wave.hidden = phase !== 'listening';
     }
-    const preview = $('voiceInputPreview');
+    const preview = activeEls.preview;
     if (preview) {
       const show = phase === 'listening' && Boolean(state.voice.inputPartial);
       preview.textContent = show ? state.voice.inputPartial : '';
@@ -8529,7 +9359,7 @@
     state.voice.inputBusy = false;
     state.voice.inputPhase = 'idle';
     setVoiceInputPhaseUi();
-    if (!silent) setComposerNote('已取消语音输入', 'info');
+    if (!silent) voiceInputNote('已取消语音输入', 'info');
   }
 
   async function toggleVoiceInput({hold = false} = {}) {
@@ -8539,20 +9369,22 @@
     if (phase === 'transcribing' || state.voice.inputBusy) return;
     if (!state.voiceButtons.input) return;
     if (!voiceSecureContext()) {
-      setComposerNote('语音输入需要 HTTPS 或本机地址访问（当前页面无法使用麦克风）', 'error');
+      voiceInputNote('语音输入需要 HTTPS 或本机地址访问（当前页面无法使用麦克风）', 'error');
       return;
     }
     // 已有缓存状态直接判断；状态未知时后台刷新，不阻塞打开麦克风
     if (state.voiceStatus && !state.voiceStatus.available) {
-      setComposerNote(`语音输入不可用：${voiceAvailabilityText(state.voiceStatus)}`, 'error');
+      voiceInputNote(`语音输入不可用：${voiceAvailabilityText(state.voiceStatus)}`, 'error');
       applyVoiceButtonsVisibility();
       return;
     }
     if (!state.voiceStatus) void refreshVoiceStatus();
     if (state.voice.callState !== 'idle') {
-      setComposerNote('语音对话进行中，暂不能开始语音输入', 'error');
+      voiceInputNote('语音对话进行中，暂不能开始语音输入', 'error');
       return;
     }
+    // 对齐当前焦点输入框与选区快照（composer / 全屏 / 全局）
+    resolveVoiceInputTarget();
     // 在用户手势内同步解锁采集 AudioContext，避免后续 await 后 resume 挂起
     unlockVoiceAudio();
     const seq = (state.voice.inputSeq || 0) + 1;
@@ -8622,7 +9454,7 @@
       state.voice.inputPhase = 'idle';
       state.voice.inputRecording = false;
       setVoiceInputPhaseUi();
-      setComposerNote(`无法开始录音：${String(error?.message || error)}`, 'error');
+      voiceInputNote(`无法开始录音：${String(error?.message || error)}`, 'error');
     }
   }
 
@@ -8631,6 +9463,13 @@
     if (phase === 'preparing') { cancelVoiceInput({silent: true}); return; }
     if (phase !== 'listening' || state.voice.inputBusy) return;
     const seq = state.voice.inputSeq;
+    const writeMode = state.voice.inputMode || 'composer';
+    const writeTarget = voiceTargetFor();
+    if (!writeTarget) {
+      // 目标输入框已失效（移除/隐藏/禁用）：安全取消，不写入
+      cancelVoiceInput({silent: true});
+      return;
+    }
     state.voice.inputPhase = 'transcribing';
     state.voice.inputBusy = true;
     state.voice.inputRecording = false;
@@ -8647,12 +9486,18 @@
     const partial = String(state.voice.inputPartial || '').trim();
     let insertedPartial = '';
     if (partial) {
-      insertedPartial = partial;
       state.voice.inputPartial = '';
-      insertComposerText(partial, {focus: false});
+      if (voiceTargetWritable(writeTarget)) {
+        if (writeMode === 'composer' && writeTarget === $('composerInput')) {
+          const expected = normalizeVoiceInsertText(writeTarget, partial);
+          if (expected && insertComposerText(partial, {focus: false})) insertedPartial = expected;
+        } else {
+          insertedPartial = insertIntoVoiceTarget(writeTarget, partial, {focus: false});
+        }
+      }
     }
     setVoiceInputPhaseUi();
-    if (auto) setComposerNote('已到最长录音时长（60 秒），正在转写…', 'info');
+    if (auto) voiceInputNote('已到最长录音时长（60 秒），正在转写…', 'info');
     const finish = (text) => {
       if (state.voice.inputSeq !== seq) return;
       state.voice.inputBusy = false;
@@ -8660,23 +9505,46 @@
       state.voice.inputRecording = false;
       state.voice.inputPartial = '';
       setVoiceInputPhaseUi();
-      if (text) {
-        if (insertedPartial && insertedPartial !== text) {
-          if (!replaceComposerText(insertedPartial, text)) insertComposerText(text);
-          try { $('composerInput')?.focus(); } catch { /* ignore */ }
-        } else if (!insertedPartial) {
-          insertComposerText(text);
+      if (!text) {
+        if (insertedPartial) {
+          dispatchVoiceTargetEvent(writeTarget, 'change');
+          voiceInputNote('已转写并填入输入框', 'info');
+        } else {
+          voiceInputNote('没有识别到语音内容', 'info');
         }
-        setComposerNote('已转写并填入输入框', 'info');
-      } else if (insertedPartial) {
-        setComposerNote('已转写并填入输入框', 'info');
-      } else {
-        setComposerNote('没有识别到语音内容', 'info');
+        return;
       }
+      if (!voiceTargetWritable(writeTarget)) {
+        // 转写期间目标输入框被移除/禁用/隐藏：安全放弃写入
+        voiceInputNote('目标输入框不可用，未填入转写内容', 'error');
+        return;
+      }
+      if (insertedPartial && insertedPartial !== text) {
+        if (!replaceInVoiceTarget(writeTarget, insertedPartial, text)) {
+          const inserted = insertIntoVoiceTarget(writeTarget, text, {focus: writeMode === 'composer', replace: true});
+          if (!inserted) {
+            voiceInputNote('输入框无法填入转写内容（可能已达长度上限）', 'error');
+            return;
+          }
+        }
+        if (writeMode === 'composer') {
+          try { $('composerInput')?.focus(); } catch { /* ignore */ }
+        }
+      } else if (!insertedPartial) {
+        const inserted = insertIntoVoiceTarget(writeTarget, text, {focus: writeMode === 'composer', replace: true});
+        if (!inserted) {
+          voiceInputNote('输入框无法填入转写内容（可能已达长度上限）', 'error');
+          return;
+        }
+      } else {
+        // 最终文本与已插入的中间文本一致：补发 change 作为最终提交信号
+        dispatchVoiceTargetEvent(writeTarget, 'change');
+      }
+      voiceInputNote('已转写并填入输入框', 'info');
     };
     const fail = (error) => {
       if (state.voice.inputSeq !== seq) return;
-      if (insertedPartial) removeComposerText(insertedPartial);
+      if (insertedPartial) removeFromVoiceTarget(writeTarget, insertedPartial);
       state.voice.inputBusy = false;
       state.voice.inputPhase = 'idle';
       state.voice.inputRecording = false;
@@ -8684,7 +9552,7 @@
       setVoiceInputPhaseUi();
       const reason = String(error?.message || error);
       const friendly = reason === 'Failed to fetch' ? '网络请求失败，请确认执行服务可用' : reason;
-      setComposerNote(`语音转写失败：${friendly}`, 'error');
+      voiceInputNote(`语音转写失败：${friendly}`, 'error');
     };
     try {
       let text = '';
@@ -10221,6 +11089,9 @@
           closeFullscreenInput({sync: false});
         }
         state.newSessionDraft = null;
+        // 首条消息发送成功即退出新建会话专注态（随后进入会话详情）
+        state.homeNewSessionFocus = false;
+        syncHomeNewSessionFocus();
         state.composerConversation = '';
         state.composerConversationRefs = [];
         if (ephemeral && result.conversationId) rememberEphemeralSession(result.conversationId, text.replace(/\s+/g, ' ').slice(0, 60));
@@ -10751,6 +11622,9 @@
     homeDraftOptionsSeq += 1;
     const draftId = NEW_SESSION_DRAFT_ID;
     state.newSessionDraft = null;
+    // 草稿被清除（打开已有会话 / 进入 Bot Home Chat 等）即退出新建会话专注态
+    state.homeNewSessionFocus = false;
+    syncHomeNewSessionFocus();
     if (state.composerConversation === draftId) state.composerConversation = '';
     clearAttachments(draftId);
     state.composerNote = '';
@@ -10793,18 +11667,21 @@
   // 第 6 条之后刚结束的会话可能暂不进入活跃列表，属已知边界。
   let homeQuickTimer = null;
 
+  function homeSectionCount(rawCount, fallback) {
+    const numeric = typeof rawCount === 'number' || (typeof rawCount === 'string' && rawCount.trim() !== '') ? Number(rawCount) : NaN;
+    return Number.isFinite(numeric)
+      ? Math.min(HOME_SECTIONS_COUNT_MAX, Math.max(HOME_SECTIONS_COUNT_MIN, Math.floor(numeric)))
+      : fallback;
+  }
+
   function normalizeHomeSections(value) {
     const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-    const raw = source.activeCount;
-    const numeric = typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '') ? Number(raw) : NaN;
-    const activeCount = Number.isFinite(numeric)
-      ? Math.min(HOME_SECTIONS_COUNT_MAX, Math.max(HOME_SECTIONS_COUNT_MIN, Math.floor(numeric)))
-      : HOME_SECTIONS_DEFAULT.activeCount;
     return {
       showLast: source.showLast !== false,
       showActive: source.showActive !== false,
       showBots: source.showBots !== false,
-      activeCount
+      activeCount: homeSectionCount(source.activeCount, HOME_SECTIONS_DEFAULT.activeCount),
+      botCount: homeSectionCount(source.botCount, HOME_SECTIONS_DEFAULT.botCount)
     };
   }
 
@@ -10825,24 +11702,47 @@
     const changed = next.showLast !== state.homeSections.showLast
       || next.showActive !== state.homeSections.showActive
       || next.showBots !== state.homeSections.showBots
-      || next.activeCount !== state.homeSections.activeCount;
+      || next.activeCount !== state.homeSections.activeCount
+      || next.botCount !== state.homeSections.botCount;
     state.homeSections = next;
     if (changed) {
       state.homeActiveExpanded = false;
+      state.homeBotExpanded = false;
       saveHomeSectionsLocal();
       refreshHomeSections();
     }
     return changed;
   }
 
-  function setHomeSectionSetting(kind, enabled, {sync = false} = {}) {
+  function setHomeSectionSetting(kind, value, {sync = false} = {}) {
+    if (kind === 'activeCount' || kind === 'botCount') {
+      setHomeSectionCount(kind, value, {sync});
+      return;
+    }
     if (kind !== 'showLast' && kind !== 'showActive' && kind !== 'showBots') return;
-    const next = {...state.homeSections, [kind]: enabled === true};
+    const next = {...state.homeSections, [kind]: value === true};
     if (next.showLast === state.homeSections.showLast
       && next.showActive === state.homeSections.showActive
       && next.showBots === state.homeSections.showBots) return;
     state.homeSections = next;
     state.homeActiveExpanded = false;
+    state.homeBotExpanded = false;
+    saveHomeSectionsLocal();
+    updateDisplayControls();
+    refreshHomeSections();
+    if (sync) queueSettingSync('homeSections', state.homeSections);
+    scheduleJump();
+  }
+
+  function setHomeSectionCount(kind, value, {sync = false} = {}) {
+    const next = normalizeHomeSections({...state.homeSections, [kind]: value});
+    if (next[kind] === state.homeSections[kind]) {
+      updateDisplayControls();
+      return;
+    }
+    state.homeSections = next;
+    if (kind === 'activeCount') state.homeActiveExpanded = false;
+    else state.homeBotExpanded = false;
     saveHomeSectionsLocal();
     updateDisplayControls();
     refreshHomeSections();
@@ -10851,18 +11751,7 @@
   }
 
   function setHomeActiveCount(value, {sync = false} = {}) {
-    const next = normalizeHomeSections({...state.homeSections, activeCount: value});
-    if (next.activeCount === state.homeSections.activeCount) {
-      updateDisplayControls();
-      return;
-    }
-    state.homeSections = next;
-    state.homeActiveExpanded = false;
-    saveHomeSectionsLocal();
-    updateDisplayControls();
-    refreshHomeSections();
-    if (sync) queueSettingSync('homeSections', state.homeSections);
-    scheduleJump();
+    setHomeSectionCount('activeCount', value, {sync});
   }
 
   // ---------- 快捷短语 / 提示词模板（ui settings promptTemplates，跨端同步） ----------
@@ -14381,6 +15270,7 @@
     const key = JSON.stringify({
       settings,
       expanded: state.homeActiveExpanded,
+      botExpanded: state.homeBotExpanded,
       bots: botSig,
       last: last ? [last.id, display(last), projectDisplayNameByKey(last.projectKey, last.projectName), last.status, last.running, last.updatedAt, timeText(last), pendingSignature(last.id), sessionTagSignature(last.id)] : null,
       active: active.map((session) => [session.id, display(session), projectDisplayNameByKey(session.projectKey, session.projectName), session.status, session.running, session.updatedAt, timeText(session), pendingSignature(session.id), sessionTagSignature(session.id)]),
@@ -14420,7 +15310,7 @@
         more.append(el('span', '', state.homeActiveExpanded ? '收起' : `展开更多（其余 ${remaining} 个）`), svgIcon('chevronDown'));
       }
     }
-    renderHomeBotBlock(botsOn, settings.showBots !== false);
+    renderHomeBotBlock(botsOn, settings);
     const botsVisible = botsOn && settings.showBots !== false;
     quick.hidden = !last && !active.length && !botsVisible;
     scheduleHomeQuickRefresh();
@@ -14437,7 +15327,7 @@
   let botsRefreshAt = 0;
   let botsLoadSeq = 0;
   let botOpenChatBusy = '';
-  const createBotUi = {aiBusy: false, saving: false, tone: 'a', modelsSeq: 0};
+  const createBotUi = {aiBusy: false, saving: false, tone: 'a', modelsSeq: 0, workspaceMode: 'default', initGit: true, gitInit: null};
   // ---------- M3 剩余界面状态：待办聚合 / 唤醒来源 / Chat 切换 / 渠道连接 / Hooks 管理 ----------
   const BOT_NEEDS_EVENTS_WINDOW_MS = 12 * 60 * 60 * 1000;
   const BOT_NEEDS_POLL_MS = 10000;
@@ -14627,7 +15517,7 @@
     if (state.botMode?.enabled !== true) return;
     const signature = (list) => JSON.stringify((list || []).map((bot) => [
       bot.id, bot.name, bot.glyph, bot.tone, Boolean(bot.paused), String(bot.soulSummary || ''),
-      bot.workspace || '', bot.modelId || '', bot.codeWork || '', bot.questions || ''
+      bot.workspace || '', bot.workspaceSource || '', bot.modelId || '', bot.codeWork || '', bot.questions || ''
     ]));
     const changed = available !== state.botsAvailable || signature(next) !== signature(state.bots);
     state.botsAvailable = available;
@@ -14673,6 +15563,7 @@
       state.botsLoaded = false;
       state.botsAvailable = true;
       state.botsLoading = false;
+      state.homeBotExpanded = false;
       botsLoadSeq += 1;
       if (botHubOpen()) closeBotHub();
       if (automationWizardOpen()) closeAutomationWizard();
@@ -14759,10 +15650,28 @@
     return button;
   }
 
-  function renderHomeBotBlock(botsOn, showBots = true) {
+  function homeBotMoreButton(total, shownCount, expanded) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = expanded ? 'homeBotShowLess' : 'homeBotShowMore';
+    button.className = 'cx-home-more cx-bot-home-more';
+    button.setAttribute('aria-controls', 'homeBotList');
+    button.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    const remaining = Math.max(0, total - shownCount);
+    button.append(el('span', '', expanded ? '收起' : `显示更多（还有 ${remaining} 个）`), svgIcon('chevronDown'));
+    button.addEventListener('click', () => {
+      state.homeBotExpanded = !expanded;
+      renderHomeSections(state.data);
+      scheduleJump();
+    });
+    return button;
+  }
+
+  function renderHomeBotBlock(botsOn, settings = HOME_SECTIONS_DEFAULT) {
     const block = $('homeBotBlock');
     if (!block) return;
-    const visible = botsOn && showBots !== false;
+    const homeSettings = normalizeHomeSections(settings);
+    const visible = botsOn && homeSettings.showBots !== false;
     block.hidden = !visible;
     const list = $('homeBotList');
     const count = $('homeBotCount');
@@ -14794,7 +15703,15 @@
     }
     const summary = botNeedsSummaryCard();
     if (summary) list.append(summary);
-    for (const bot of state.bots) list.append(homeBotCard(bot));
+    // 数量截断：首页只渲染前 botCount 个 Bot 卡片；超出的通过「显示更多 / 收起」
+    // 纯前端切换（临时状态 state.homeBotExpanded，不持久化），不重新请求数据。
+    const total = state.bots.length;
+    const limit = homeSettings.botCount;
+    const expanded = state.homeBotExpanded === true;
+    const truncated = !expanded && total > limit;
+    const shown = truncated ? state.bots.slice(0, limit) : state.bots;
+    for (const bot of shown) list.append(homeBotCard(bot));
+    if (total > limit) list.append(homeBotMoreButton(total, shown.length, expanded));
   }
 
   function sidebarBotRow(bot) {
@@ -14820,7 +15737,8 @@
   function renderSidebarBots() {
     const section = $('sidebarBots');
     if (!section) return;
-    const on = state.botMode?.enabled === true && state.botsAvailable !== false;
+    applySidebarCollapseUi();
+    const on = sidebarBotsSectionVisible();
     const pending = botPendingCounts();
     const sig = JSON.stringify({
       on,
@@ -14918,7 +15836,11 @@
     aiMemories: freshBotAiMemoriesState(),
     topic: null,
     editMemory: {entryId: '', text: '', busy: false},
-    deleteBot: {busy: false}
+    memoryLegacy: false,
+    memoryLegacyText: '',
+    historyUnsupported: false,
+    deleteBot: {busy: false},
+    workspaceEdit: {busy: false, saved: false}
   };
 
   function botHubOpen() {
@@ -14927,7 +15849,7 @@
   }
 
   function botNestedDialogOpen() {
-    return ['botAiSoulModal', 'botAiMemoriesModal', 'botTopicModal', 'botMemoryEditModal', 'botDeleteModal']
+    return ['botAiSoulModal', 'botAiMemoriesModal', 'botTopicModal', 'botMemoryEditModal', 'botDeleteModal', 'botWorkspaceModal']
       .some((id) => { const node = $(id); return Boolean(node && !node.hidden); });
   }
 
@@ -14936,7 +15858,8 @@
     closeBotAiMemoriesModal();
     closeBotTopicModal({force: true});
     closeBotMemoryEditModal({force: true});
-    closeBotDeleteModal();
+    closeBotDeleteModal({force: true});
+    closeBotWorkspaceModal({force: true});
   }
 
   function resetBotManageState() {
@@ -14947,6 +15870,9 @@
     botManageUi.detail = null;
     botManageUi.memory = null;
     botManageUi.memoryError = null;
+    botManageUi.memoryLegacy = false;
+    botManageUi.memoryLegacyText = '';
+    botManageUi.historyUnsupported = false;
     botManageUi.history = [];
     botManageUi.historyError = null;
     botManageUi.historyUndoable = 0;
@@ -14965,6 +15891,7 @@
     botManageUi.topic = null;
     botManageUi.editMemory = {entryId: '', text: '', busy: false};
     botManageUi.deleteBot = {busy: false};
+    botManageUi.workspaceEdit = {busy: false, saved: false};
   }
 
   function renderBotHubList() {
@@ -15135,9 +16062,15 @@
     setButton('botSetOpenHome', busy.openHome === true, '打开中…', '打开 Home Chat');
     setButton('botSetResetHome', busy.resetHome === true, '处理中…', '新建 Home Chat');
     setButton('botSetRefreshContext', busy.refreshContext === true, '刷新中…', '刷新上下文');
+    const workspaceEditBtn = $('botSetWorkspaceEdit');
+    if (workspaceEditBtn) workspaceEditBtn.disabled = busy.workspace === true || !detail;
     setButton('botSetDelete', busy.delete === true, '删除中…', '删除 Bot');
+    const legacySave = $('botMemLegacySave');
+    if (legacySave) legacySave.disabled = busy.legacyMemory === true || !detail;
+    const legacyText = $('botMemLegacyText');
+    if (legacyText) legacyText.disabled = busy.legacyMemory === true;
     const disabledAll = !detail;
-    for (const id of ['botSetNameSave', 'botSetPaused', 'botSetSoulSave', 'botSetSoulAi', 'botMemAiBtn', 'botMemAddBtn', 'botSetOpenHome', 'botSetResetHome', 'botSetRefreshContext', 'botSetDelete']) {
+    for (const id of ['botSetNameSave', 'botSetPaused', 'botSetSoulSave', 'botSetSoulAi', 'botMemAiBtn', 'botMemAddBtn', 'botSetOpenHome', 'botSetResetHome', 'botSetRefreshContext', 'botSetWorkspaceEdit', 'botSetDelete']) {
       const node = $(id);
       if (node && disabledAll && id !== 'botSetNameSave' && id !== 'botSetSoulSave') node.disabled = true;
     }
@@ -15152,9 +16085,13 @@
     botManageUi.detail = null;
     botManageUi.memory = null;
     botManageUi.memoryError = null;
+    botManageUi.memoryLegacy = false;
+    botManageUi.memoryLegacyText = '';
+    botManageUi.historyUnsupported = false;
     botManageUi.history = [];
     botManageUi.historyError = null;
     botManageUi.historyUndoable = 0;
+    botManageUi.editMemory = {entryId: '', text: '', busy: false};
     botManageUi.candidates = [];
     botManageUi.candidatesPending = 0;
     botManageUi.candidatesError = null;
@@ -15166,6 +16103,7 @@
     botManageUi.busy = {};
     botManageUi.aiSoul = freshBotAiSoulState();
     botManageUi.aiMemories = freshBotAiMemoriesState();
+    botManageUi.workspaceEdit = {busy: false, saved: false};
     renderBotHubList();
     renderBotManageView();
     const placeholder = $('botSetPlaceholder');
@@ -15182,13 +16120,23 @@
       ]);
       if (seq !== botManageUi.seq || botManageUi.selectedId !== id) return;
       botManageUi.detail = detail;
-      if (memory && !memory.__error) {
+      const memoryLegacyPayload = botMemoryPayloadIsLegacy(memory);
+      if (memory && !memory.__error && !memoryLegacyPayload) {
         botManageUi.memory = memory;
+        botManageUi.memoryError = null;
+      } else if (memoryLegacyPayload) {
+        botManageUi.memory = null;
         botManageUi.memoryError = null;
       } else {
         botManageUi.memory = null;
         botManageUi.memoryError = memory?.__error || new Error('记忆接口不可用');
       }
+      if (memoryLegacyPayload || (memory?.__error && isBotMemoryPhase2Unavailable(memory.__error))) {
+        // 旧桥接降级：v1 {ok, memory} 无 entries，或 /memory 404 → 全文编辑基础形态
+        botManageUi.memoryLegacy = true;
+        botManageUi.memoryLegacyText = memoryLegacyPayload ? String(memory.memory || '') : String(detail?.memory ?? '');
+      }
+      botManageUi.historyUnsupported = Boolean(history?.__error) && isBotMemoryPhase2Unavailable(history.__error);
       if (history && !history.__error && Array.isArray(history.entries)) {
         botManageUi.history = history.entries;
         botManageUi.historyUndoable = Number(history.undoableCount) || 0;
@@ -15291,7 +16239,9 @@
   }
 
   function renderBotMemorySection() {
-    const tab = botManageUi.tab === 'history' ? 'history' : 'memories';
+    const legacy = botManageUi.memoryLegacy === true;
+    const hideTabs = legacy || botManageUi.historyUnsupported === true;
+    const tab = (!hideTabs && botManageUi.tab === 'history') ? 'history' : 'memories';
     const tabMem = $('botMemTabMemories');
     const tabHist = $('botMemTabHistory');
     if (tabMem) {
@@ -15305,11 +16255,13 @@
     const panelMem = $('botMemPanelMemories');
     const panelHist = $('botMemPanelHistory');
     if (panelMem) panelMem.hidden = tab !== 'memories';
-    if (panelHist) panelHist.hidden = tab !== 'history';
+    if (panelHist) panelHist.hidden = hideTabs || tab !== 'history';
     const stats = $('botMemStats');
     if (stats) {
       const memory = botManageUi.memory;
-      if (memory) {
+      if (legacy) {
+        stats.textContent = '基础版 · 全文编辑';
+      } else if (memory) {
         const entries = Array.isArray(memory.entries) ? memory.entries : [];
         const chars = Number(memory.stats?.chars) || 0;
         const charLimit = Number(memory.stats?.charLimit) || 16000;
@@ -15330,7 +16282,36 @@
     renderBotTidySection();
     renderBotMemoryTopics();
     renderBotMemoryHistory();
+    syncBotMemoryLegacyUi();
     syncBotSettingsBusy();
+  }
+
+  // 旧桥接降级形态：只保留「全文编辑 + AI 建议」，隐藏页签 / 条目 / 主题 / 历史等新能力
+  function syncBotMemoryLegacyUi() {
+    const legacy = botManageUi.memoryLegacy === true;
+    const hideTabs = legacy || botManageUi.historyUnsupported === true;
+    const tabs = $('botMemTabMemories')?.parentElement;
+    if (tabs) tabs.hidden = hideTabs;
+    const box = $('botMemLegacy');
+    if (box) box.hidden = !legacy;
+    const textarea = $('botMemLegacyText');
+    if (textarea && document.activeElement !== textarea) textarea.value = String(botManageUi.memoryLegacyText || '');
+    for (const [id, hide] of [
+      ['botMemList', legacy],
+      ['botMemEntriesHint', legacy],
+      ['botMemAddRow', legacy],
+      ['botMemTopics', legacy]
+    ]) {
+      const node = $(id);
+      if (node) node.hidden = hide;
+    }
+    // 候选记忆 / 自动整理由 phase2 自行控制显隐：旧桥接降级时强制隐藏，其它情况不覆盖
+    if (legacy) {
+      for (const id of ['botMemCandidates', 'botMemTidy']) {
+        const node = $(id);
+        if (node) node.hidden = true;
+      }
+    }
   }
 
   function renderBotMemoryEntries() {
@@ -15446,6 +16427,32 @@
   // ---------- 记忆二期：候选记忆（memoryAutoCapture）与自动整理（tidy-up） ----------
   function isBotMemoryPhase2Unavailable(error) {
     return Number(error?.status) === 404 && (!error?.code || String(error.code) === 'not_found');
+  }
+
+  // 旧桥接降级（前端集成设计 §6）：GET /memory 返回 v1 {ok, memory}（无 entries）或
+  // /memory 新接口 404 时，长期记忆退回「全文编辑 + AI 建议」基础版。
+  function botMemoryPayloadIsLegacy(memory) {
+    return Boolean(memory && !memory.__error && typeof memory.memory === 'string' && !Array.isArray(memory.entries));
+  }
+
+  async function saveBotMemoryLegacy() {
+    const botId = botManageBotId();
+    const textarea = $('botMemLegacyText');
+    if (!botId || !textarea || botManageUi.busy.legacyMemory) return;
+    const memory = String(textarea.value || '');
+    botBusy('legacyMemory', true);
+    try {
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory`, {method: 'PUT', body: {memory}});
+      const saved = typeof data?.memory === 'string' ? data.memory : memory;
+      botManageUi.memoryLegacyText = saved;
+      if (botManageUi.detail) botManageUi.detail.memory = saved;
+      if (document.activeElement !== textarea) textarea.value = saved;
+      showCenterTip('长期记忆已保存', 'info');
+    } catch (error) {
+      showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+    } finally {
+      botBusy('legacyMemory', false);
+    }
   }
 
   function normalizeBotMemoryTidy(raw) {
@@ -16154,6 +17161,13 @@
     }
   }
 
+  function botWorkspaceSourceLabel(bot) {
+    const source = String(bot?.workspaceSource || '');
+    if (source === 'default') return '默认目录';
+    if (source === 'custom') return '自定义目录';
+    return '';
+  }
+
   function renderBotDefaultsSection() {
     const bot = botManageModel();
     if (!bot) return;
@@ -16164,10 +17178,119 @@
       workspace.textContent = String(bot.workspace || '—');
       workspace.title = String(bot.workspace || '');
     }
+    const source = $('botSetWorkspaceSource');
+    if (source) {
+      const label = botWorkspaceSourceLabel(bot);
+      source.textContent = label;
+      source.hidden = !label;
+      source.dataset.source = String(bot.workspaceSource || '') === 'default' ? 'default' : 'custom';
+    }
     const codeWork = $('botSetCodeWork');
     if (codeWork) codeWork.textContent = bot.codeWork === 'workers' ? '派子代理' : '自己写';
     const questions = $('botSetQuestions');
     if (questions) questions.textContent = bot.questions === 'chat' ? '仅 Chat' : '同时进待办';
+    const editBtn = $('botSetWorkspaceEdit');
+    if (editBtn) editBtn.disabled = botManageUi.busy?.workspace === true;
+  }
+
+  // ---------- 修改工作目录（Bot 设置 · 模型与工作区） ----------
+  // 仅支持显式自定义路径：后端 PATCH {workspace} 会把 workspaceSource 置为 custom；
+  // 保存后在新会话 / 新建 Home Chat 生效（当前会话仍用旧目录）；Bot 改名不会搬迁目录。
+  function botWorkspacePathError(value) {
+    if (!value) return '请输入工作目录绝对路径';
+    if (!/^([\\/]|[A-Za-z]:[\\/])/.test(value)) return '工作目录必须是绝对路径';
+    return '';
+  }
+
+  function syncBotWorkspaceModal() {
+    const edit = botManageUi.workspaceEdit || {};
+    const busy = edit.busy === true;
+    const saved = edit.saved === true;
+    const input = $('botWorkspaceEditInput');
+    if (input) input.disabled = busy || saved;
+    const browse = $('botWorkspaceEditBrowse');
+    if (browse) browse.disabled = busy || saved;
+    const cancel = $('botWorkspaceEditCancel');
+    if (cancel) { cancel.hidden = saved; cancel.disabled = busy; }
+    const save = $('botWorkspaceEditSave');
+    if (save) { save.hidden = saved; save.disabled = busy; save.textContent = busy ? '保存中…' : '保存'; }
+    const done = $('botWorkspaceEditDone');
+    if (done) { done.hidden = !saved; done.disabled = busy; }
+    const newHome = $('botWorkspaceEditNewHome');
+    if (newHome) { newHome.hidden = !saved; newHome.disabled = busy; }
+    const savedHint = $('botWorkspaceEditSavedHint');
+    if (savedHint) savedHint.hidden = !saved;
+    const hint = $('botWorkspaceEditHint');
+    if (hint) hint.hidden = saved;
+  }
+
+  function openBotWorkspaceModal() {
+    const bot = botManageModel();
+    if (!bot || botManageUi.busy?.workspace || botManageUi.workspaceEdit?.busy) return;
+    const modal = $('botWorkspaceModal');
+    if (!modal) return;
+    botManageUi.workspaceEdit = {busy: false, saved: false};
+    const input = $('botWorkspaceEditInput');
+    if (input) input.value = String(bot.workspace || '');
+    const error = $('botWorkspaceEditError');
+    if (error) { error.hidden = true; error.textContent = ''; }
+    syncBotWorkspaceModal();
+    modal.hidden = false;
+    trackOverlayOpen('botWorkspaceModal', closeBotWorkspaceModal);
+    setTimeout(() => {
+      try { input?.focus(); } catch { /* ignore */ }
+    }, 30);
+  }
+
+  function closeBotWorkspaceModal({force = false} = {}) {
+    const edit = botManageUi.workspaceEdit || {};
+    if (edit.busy && !force) return;
+    const modal = $('botWorkspaceModal');
+    if (!modal || modal.hidden) return;
+    modal.hidden = true;
+    botManageUi.workspaceEdit = {busy: false, saved: false};
+    trackOverlayClosed('botWorkspaceModal');
+  }
+
+  async function saveBotWorkspaceEdit() {
+    const botId = botManageBotId();
+    const bot = botManageModel();
+    const edit = botManageUi.workspaceEdit || {};
+    if (!botId || !bot || edit.busy || edit.saved) return;
+    const input = $('botWorkspaceEditInput');
+    const workspace = String(input?.value || '').trim();
+    const error = $('botWorkspaceEditError');
+    const showError = (message) => {
+      if (error) { error.hidden = false; error.textContent = message; }
+    };
+    const invalid = botWorkspacePathError(workspace);
+    if (invalid) {
+      showError(invalid);
+      try { input?.focus(); } catch { /* ignore */ }
+      return;
+    }
+    if (error) { error.hidden = true; error.textContent = ''; }
+    botManageUi.workspaceEdit = {busy: true, saved: false};
+    syncBotWorkspaceModal();
+    try {
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}`, {method: 'PATCH', body: {workspace}});
+      const nextBot = data?.bot && typeof data.bot === 'object' ? data.bot : {...bot, workspace, workspaceSource: 'custom'};
+      if (botManageUi.detail) {
+        botManageUi.detail.bot = {...nextBot, workspace: String(nextBot.workspace || workspace), workspaceSource: nextBot.workspaceSource || 'custom'};
+      }
+      if (input) input.value = String(botManageUi.detail?.bot?.workspace || workspace);
+      botManageUi.workspaceEdit = {busy: false, saved: true};
+      syncBotWorkspaceModal();
+      await loadBots();
+      refreshBotSurfaces();
+      renderBotDefaultsSection();
+      renderBotHubList();
+      showCenterTip('已更新工作目录；新会话 / 新建 Home Chat 后生效（当前会话仍用旧目录）', 'info');
+    } catch (err) {
+      botManageUi.workspaceEdit = {busy: false, saved: false};
+      syncBotWorkspaceModal();
+      showError(String(err?.payload?.error || err?.message || err));
+    }
   }
 
   async function reloadBotMemory({history = true, candidates = true} = {}) {
@@ -16184,16 +17307,30 @@
           : Promise.resolve(null)
       ]);
       if (botManageUi.selectedId !== botId) return;
-      if (memory && !memory.__error) {
+      const memoryLegacyPayload = botMemoryPayloadIsLegacy(memory);
+      if (memory && !memory.__error && !memoryLegacyPayload) {
         botManageUi.memory = memory;
         botManageUi.memoryError = null;
+        botManageUi.memoryLegacy = false;
+        botManageUi.memoryLegacyText = '';
       } else if (memory?.__error) {
         botManageUi.memoryError = memory.__error;
+      } else if (memoryLegacyPayload) {
+        botManageUi.memory = null;
+        botManageUi.memoryError = null;
       }
+      if (memoryLegacyPayload) {
+        botManageUi.memoryLegacy = true;
+        botManageUi.memoryLegacyText = String(memory.memory || '');
+      } else if (memory?.__error && isBotMemoryPhase2Unavailable(memory.__error)) {
+        botManageUi.memoryLegacy = true;
+      }
+      if (hist?.__error && isBotMemoryPhase2Unavailable(hist.__error)) botManageUi.historyUnsupported = true;
       if (hist && !hist.__error && Array.isArray(hist.entries)) {
         botManageUi.history = hist.entries;
         botManageUi.historyUndoable = Number(hist.undoableCount) || 0;
         botManageUi.historyError = null;
+        botManageUi.historyUnsupported = false;
       } else if (hist?.__error) {
         botManageUi.historyError = hist.__error;
       }
@@ -16925,7 +18062,8 @@
 
   // ---------- 会话与上下文 / 新建 Home Chat / 刷新上下文 ----------
   function switchBotMemoryTab(tab) {
-    botManageUi.tab = tab === 'history' ? 'history' : 'memories';
+    const hideTabs = botManageUi.memoryLegacy === true || botManageUi.historyUnsupported === true;
+    botManageUi.tab = (!hideTabs && tab === 'history') ? 'history' : 'memories';
     renderBotMemorySection();
     if (botManageUi.tab === 'history') void reloadBotMemory({history: true});
   }
@@ -17033,8 +18171,8 @@
     setTimeout(() => { try { $('botDeleteCancel')?.focus(); } catch { /* ignore */ } }, 30);
   }
 
-  function closeBotDeleteModal() {
-    if (botManageUi.deleteBot.busy) return;
+  function closeBotDeleteModal({force = false} = {}) {
+    if (botManageUi.deleteBot?.busy && !force) return;
     const modal = $('botDeleteModal');
     if (!modal || modal.hidden) return;
     modal.hidden = true;
@@ -17116,6 +18254,7 @@
     if (ai) ai.disabled = saving || createBotUi.aiBusy;
     const soulAi = $('botCreateSoulAi');
     if (soulAi) soulAi.disabled = saving || createBotUi.soulAiBusy === true;
+    renderBotCreateWorkspaceControls();
   }
 
   function freshCreateBotUi() {
@@ -17133,6 +18272,11 @@
     createBotUi.createdBot = null;
     createBotUi.autoBusy = false;
     createBotUi.connectBusy = false;
+    createBotUi.workspaceMode = 'default';
+    createBotUi.initGit = true;
+    createBotUi.gitInit = null;
+    createBotUi.createdInitGit = null;
+    createBotUi.draftWorkspace = '';
   }
 
   function renderBotTonePicks() {
@@ -17209,7 +18353,8 @@
       select.append(loading);
       select.disabled = true;
     }
-    const ws = String(workspace ?? $('botWorkspaceInput')?.value ?? '').trim();
+    const fallbackWs = createBotUi.workspaceMode === 'custom' ? String($('botWorkspaceInput')?.value || '').trim() : '';
+    const ws = String(workspace ?? fallbackWs).trim();
     let options = null;
     try {
       options = await loadOptions({workspace: ws, force: true});
@@ -17224,7 +18369,7 @@
     const aiOn = Boolean(createBotUi.ai);
     if (step === 1) return '描述需求 · AI 帮你生成';
     if (step === 2) return aiOn ? 'AI 已预填 · 可修改' : '基本资料';
-    if (step === 3) return aiOn ? 'AI 建议的工作方式' : '工作区与工作方式';
+    if (step === 3) return aiOn ? 'AI 建议的工作方式' : '工作目录与工作方式';
     return '完成';
   }
 
@@ -17232,6 +18377,8 @@
     const name = String($('botNameInput')?.value || '').trim();
     const soul = String($('botSoulInput')?.value || '');
     const workspace = String($('botWorkspaceInput')?.value || '').trim();
+    const workspaceMode = createBotUi.workspaceMode === 'custom' ? 'custom' : 'default';
+    const initGit = createBotUi.initGit !== false;
     const tone = BOT_TONES.includes(createBotUi.tone) ? createBotUi.tone : 'a';
     const codeWork = String($('botCodeWorkSelect')?.value || 'self') === 'workers' ? 'workers' : 'self';
     const questions = String($('botQuestionsSelect')?.value || 'needs-you') === 'chat' ? 'chat' : 'needs-you';
@@ -17240,7 +18387,78 @@
     const channels = Array.isArray(createBotUi.ai?.draft?.channels)
       ? createBotUi.ai.draft.channels.map((item) => String(item || '').trim()).filter(Boolean)
       : [];
-    return {name, soul, workspace, tone, codeWork, questions, modelId, glyph, channels};
+    return {name, soul, workspace, workspaceMode, initGit, tone, codeWork, questions, modelId, glyph, channels};
+  }
+
+  function botGitInitText(gitInit) {
+    if (!gitInit || typeof gitInit !== 'object') return '';
+    if (gitInit.ok === true) {
+      if (gitInit.already === true) return '已是 Git 仓库（自动跳过初始化）';
+      if (gitInit.initialCommit === false) return '已初始化 Git 仓库（未创建首次提交）';
+      if (gitInit.initialCommit === true) return '已初始化 Git 仓库并创建首次提交';
+      return '已初始化 Git 仓库';
+    }
+    const code = String(gitInit.code || '');
+    if (code === 'git_unavailable') return '未初始化 Git 仓库：未安装或无法执行 git（不影响使用，可稍后在「工作区」面板重试）';
+    const reason = String(gitInit.error || '').trim();
+    return `未初始化 Git 仓库${reason ? `：${reason}` : ''}（不影响使用，可稍后在「工作区」面板重试）`;
+  }
+
+  function renderBotCreateWorkspaceControls() {
+    const custom = createBotUi.workspaceMode === 'custom';
+    const existing = createBotUi.createdBot || null;
+    const lockedDefault = Boolean(existing && existing.workspaceSource === 'custom');
+    const saving = Boolean(createBotUi.saving);
+    for (const [id, mode] of [['botWorkspaceModeDefault', 'default'], ['botWorkspaceModeCustom', 'custom']]) {
+      const button = $(id);
+      if (!button) continue;
+      button.setAttribute('aria-pressed', custom === (mode === 'custom') ? 'true' : 'false');
+      button.disabled = saving || (mode === 'default' && lockedDefault);
+    }
+    const field = $('botWorkspaceCustomField');
+    if (field) field.hidden = !custom;
+    const defaultHint = $('botWorkspaceDefaultHint');
+    if (defaultHint) defaultHint.hidden = custom;
+    const customHint = $('botWorkspaceCustomHint');
+    if (customHint) customHint.hidden = !custom;
+    const input = $('botWorkspaceInput');
+    if (input) input.disabled = saving || !custom;
+    const browse = $('botWorkspaceBrowse');
+    if (browse) browse.disabled = saving || !custom;
+    const initGit = $('botInitGit');
+    if (initGit) {
+      initGit.checked = createBotUi.initGit !== false;
+      initGit.disabled = saving || Boolean(existing);
+    }
+    const initGitHint = $('botInitGitHint');
+    if (initGitHint) {
+      initGitHint.hidden = false;
+      if (existing) {
+        initGitHint.textContent = 'Bot 已创建；如需初始化 Git 仓库，请到「工作区」面板操作。';
+      } else if (custom) {
+        initGitHint.textContent = '自定义目录已有 Git 仓库时会自动跳过；初始化失败不会影响 Bot 创建，可稍后在「工作区」面板重试。';
+      } else {
+        initGitHint.textContent = '默认目录为新目录，创建时会自动初始化 Git 仓库；初始化失败不会影响 Bot 创建，可稍后在「工作区」面板重试。';
+      }
+    }
+  }
+
+  function setCreateBotWorkspaceMode(mode, {focus = false} = {}) {
+    const next = mode === 'custom' ? 'custom' : 'default';
+    if (createBotUi.workspaceMode === next) return;
+    const existing = createBotUi.createdBot || null;
+    if (next === 'default' && existing && existing.workspaceSource === 'custom') return;
+    createBotUi.workspaceMode = next;
+    showBotCreateError('');
+    const input = $('botWorkspaceInput');
+    if (next === 'custom' && input && !String(input.value || '').trim() && createBotUi.draftWorkspace) {
+      input.value = String(createBotUi.draftWorkspace);
+    }
+    renderBotCreateWorkspaceControls();
+    if (focus && next === 'custom') {
+      try { input?.focus(); } catch { /* ignore */ }
+    }
+    void loadBotCreateModels(next === 'custom' ? String(input?.value || '').trim() : '');
   }
 
   function renderBotCreateBriefExamples() {
@@ -17420,7 +18638,13 @@
         };
         addRow('模型', String(created.modelId || '默认'));
         addRow('工作方式', `代码工作：${created.codeWork === 'workers' ? '派子代理' : '自己写'} · 提问：${created.questions === 'chat' ? '仅 Chat' : '同时进待办'}`);
-        if (created.workspace) addRow('工作区', String(created.workspace));
+        if (created.workspace) {
+          const sourceLabel = botWorkspaceSourceLabel(created);
+          addRow('工作区', `${String(created.workspace)}${sourceLabel ? `（${sourceLabel}）` : ''}`);
+        }
+        const gitText = botGitInitText(createBotUi.gitInit);
+        if (gitText) addRow('Git 仓库', gitText);
+        else if (createBotUi.createdInitGit === false) addRow('Git 仓库', '未启用初始化（可稍后在「工作区」面板初始化）');
       }
     }
     const draft = createBotUi.ai?.draft || null;
@@ -17493,6 +18717,7 @@
       renderBotCreateSoulPreview();
     } else if (step === 3) {
       renderBotCreateAiHints();
+      renderBotCreateWorkspaceControls();
     } else if (step === 4) {
       renderBotCreateDone();
     }
@@ -17516,9 +18741,8 @@
     if (codeWork) codeWork.value = 'self';
     const questions = $('botQuestionsSelect');
     if (questions) questions.value = 'needs-you';
-    const workspace = defaultHomeWorkspace() || String(state.data?.projects?.[0]?.path || '').trim();
     const wsInput = $('botWorkspaceInput');
-    if (wsInput) wsInput.value = workspace;
+    if (wsInput) wsInput.value = '';
     const modelSelect = $('botModelSelect');
     if (modelSelect) delete modelSelect.dataset.selectedModel;
     showBotCreateError('');
@@ -17527,7 +18751,8 @@
     modal.hidden = false;
     trackOverlayOpen('createBotModal', closeCreateBotModal);
     renderCreateBotWizard();
-    void loadBotCreateModels(workspace);
+    renderBotCreateWorkspaceControls();
+    void loadBotCreateModels('');
     setTimeout(() => { try { $('botBriefInput')?.focus(); } catch { /* ignore */ } }, 30);
   }
 
@@ -17559,12 +18784,15 @@
     if (questions && (questionsValue === 'needs-you' || questionsValue === 'chat')) questions.value = questionsValue;
     const wsInput = $('botWorkspaceInput');
     const draftWorkspace = typeof draft.workspace === 'string' ? draft.workspace.trim() : '';
-    if (wsInput && draftWorkspace) wsInput.value = draftWorkspace;
+    createBotUi.draftWorkspace = draftWorkspace;
+    // 默认工作目录由服务端按 Bot 名称生成：AI 草稿的 workspace 仅在自定义模式下采用，避免覆盖默认目录策略
+    if (wsInput && draftWorkspace && createBotUi.workspaceMode === 'custom') wsInput.value = draftWorkspace;
     createBotUi.template = '';
     renderBotTonePicks();
     updateBotSoulCount();
     const modelId = typeof draft.modelId === 'string' ? draft.modelId.trim() : '';
-    void loadBotCreateModels(wsInput ? wsInput.value : '', {preferModelId: modelId});
+    const modelWorkspace = createBotUi.workspaceMode === 'custom' ? String(wsInput?.value || '').trim() : '';
+    void loadBotCreateModels(modelWorkspace, {preferModelId: modelId});
   }
 
   async function aiGenerateBotConfig() {
@@ -17642,8 +18870,10 @@
       if (form.soul.length > BOT_SOUL_MAX) return `SOUL 不能超过 ${BOT_SOUL_MAX} 字符`;
     }
     if (step === 3) {
-      if (!form.workspace) return '请填写工作区绝对路径';
-      if (!/^([\\/]|[A-Za-z]:[\\/])/.test(form.workspace)) return '工作区必须是绝对路径';
+      if (form.workspaceMode === 'custom') {
+        if (!form.workspace) return '请填写工作目录绝对路径';
+        if (!/^([\\/]|[A-Za-z]:[\\/])/.test(form.workspace)) return '工作目录必须是绝对路径';
+      }
     }
     return '';
   }
@@ -17659,17 +18889,20 @@
         const body = {
           name: form.name,
           soul: form.soul,
-          workspace: form.workspace,
           tone: form.tone,
           codeWork: form.codeWork,
-          questions: form.questions
+          questions: form.questions,
+          initGit: form.initGit
         };
+        if (form.workspaceMode === 'custom') body.workspace = form.workspace;
         if (form.modelId) body.modelId = form.modelId;
         if (form.glyph) body.glyph = form.glyph;
         if (form.channels.length) body.channels = form.channels;
         const data = await apiJson('api/execution/bots', {method: 'POST', body});
         const bot = data?.bot;
         if (!bot || !bot.id) throw new Error('创建 Bot 失败：未返回 Bot');
+        createBotUi.gitInit = data?.gitInit && typeof data.gitInit === 'object' ? data.gitInit : null;
+        createBotUi.createdInitGit = form.initGit;
         createBotUi.createdBot = {...bot, _savedSoul: form.soul};
         await loadBots();
         return true;
@@ -17679,13 +18912,16 @@
       if (form.tone !== String(existing.tone || 'a')) patch.tone = form.tone;
       if (form.codeWork !== String(existing.codeWork || 'self')) patch.codeWork = form.codeWork;
       if (form.questions !== String(existing.questions || 'needs-you')) patch.questions = form.questions;
-      if (form.workspace !== String(existing.workspace || '')) patch.workspace = form.workspace;
+      // 默认工作目录由服务端生成，PATCH 只提交自定义路径，避免把 workspaceSource 从 default 改掉
+      if (form.workspaceMode === 'custom' && form.workspace !== String(existing.workspace || '')) patch.workspace = form.workspace;
       if (form.modelId && form.modelId !== String(existing.modelId || '')) patch.modelId = form.modelId;
       if (form.soul !== String(existing._savedSoul ?? '')) patch.soul = form.soul;
       if (!Object.keys(patch).length) return true;
       const data = await apiJson(`api/execution/bots/${encodeURIComponent(existing.id)}`, {method: 'PATCH', body: patch});
       const bot = data?.bot || null;
-      createBotUi.createdBot = {...existing, ...(bot || {}), ...patch, _savedSoul: form.soul};
+      const next = {...existing, ...(bot || {}), ...patch, _savedSoul: form.soul};
+      if (patch.workspace) next.workspaceSource = bot?.workspaceSource || 'custom';
+      createBotUi.createdBot = next;
       await loadBots();
       return true;
     } catch (error) {
@@ -17730,6 +18966,13 @@
     if (createBotUi.saving) return;
     const step = Number(createBotUi.step) || 1;
     if (step <= 1) return;
+    if (step === 4 && createBotUi.createdBot) {
+      const existing = createBotUi.createdBot;
+      createBotUi.workspaceMode = existing.workspaceSource === 'default' ? 'default' : 'custom';
+      const input = $('botWorkspaceInput');
+      if (input && existing.workspace) input.value = String(existing.workspace);
+      createBotUi.initGit = false;
+    }
     createBotUi.step = step - 1;
     showBotCreateError('');
     renderCreateBotWizard();
@@ -18242,10 +19485,13 @@
     updateComposer();
   }
 
-  function openHome({workspace = '', resetInput = true} = {}) {
+  // focusNewSession: true 表示由「新建会话」入口进入（侧栏「＋ 新建会话」/ 项目 + 号），
+  // 首页隐藏 Bot / 上次会话 / 活跃会话三栏专注输入；其余调用保持普通首页显示三栏。
+  function openHome({workspace = '', resetInput = true, focusNewSession = false} = {}) {
     if (state.sessionHistory.underDetail) cancelSessionHistoryUnderDetail();
     state.detailOrigin = '';
     if (state.botPendingHome) clearPendingBotHome();
+    state.homeNewSessionFocus = focusNewSession === true;
     const hadDrawer = sidebarDrawerOpen();
     if (hadDrawer) closeSidebarDrawer();
     const wasHome = state.pane === 'home';
@@ -18271,6 +19517,8 @@
   function startNewSessionDraft({workspace, mode, modelId, parameters, options, ephemeral = false}) {
     state.detailOrigin = '';
     state.pane = 'home';
+    // 新建会话入口（Issue 预填 / 引导提交 / 旧弹窗等）统一进入专注态，首页隐藏三栏
+    state.homeNewSessionFocus = true;
     applyPane();
     enterHomeDraft({workspace: String(workspace || '').trim(), resetInput: true, options, mode, modelId, parameters, ephemeral});
     if (state.caches.overview?.data) {
@@ -20973,6 +22221,7 @@
   // ---------- 绑定 M3 剩余界面事件（wire 内调用） ----------
   function wireBotM3Surface() {
     $('displayHomeBots')?.addEventListener('change', (event) => setHomeSectionSetting('showBots', event.target?.checked === true, {sync: true}));
+    $('displayHomeBotCount')?.addEventListener('change', (event) => setHomeSectionSetting('botCount', event.target?.value, {sync: true}));
     $('displayBotHubEntry')?.addEventListener('click', () => {
       closeDisplaySettings({immediate: true});
       openBotHub();
@@ -23795,23 +25044,43 @@ ${projectName}` : ''}`;
     const view = filtering ? filteredProjectEntries(expandedProjectEntries()) : [];
     const projects = filtering ? view.map((entry) => ({key: entry.project.key})) : (state.data?.projects || []);
     const groups = state.projectLayout?.groups || [];
-    const hasItems = filtering ? view.length > 0 : (projects.length > 0 || groups.length > 0);
-    const allCollapsed = hasItems
-      && (filtering
-        ? projects.every((project) => state.filterCollapsedProjects.has(project.key))
-        : (projects.every((project) => state.collapsedProjects.has(project.key))
-          && groups.every((group) => state.collapsedGroups.has(group.id))));
+    const hasProjects = filtering ? view.length > 0 : (projects.length > 0 || groups.length > 0);
+    const hasBots = sidebarBotsSectionVisible();
+    const hasItems = hasProjects || hasBots;
+    const projectsAllCollapsed = !hasProjects || (filtering
+      ? projects.every((project) => state.filterCollapsedProjects.has(project.key))
+      : (projects.every((project) => state.collapsedProjects.has(project.key))
+        && groups.every((group) => state.collapsedGroups.has(group.id))));
+    // 全部收起 = 各项目/分组、项目与会话区块、Bot 区块全部折叠；全部展开则全部还原。
+    const sectionsAllCollapsed = state.sidebarSessionsCollapsed === true
+      && (!hasBots || state.sidebarBotsCollapsed === true);
+    const allCollapsed = hasItems && projectsAllCollapsed && sectionsAllCollapsed;
     button.textContent = allCollapsed ? '全部展开' : '全部收起';
     button.disabled = !hasItems;
-    button.title = allCollapsed ? '展开所有项目与会话分组' : '收起所有项目与会话分组';
+    button.title = allCollapsed ? '展开所有 Bot、项目与会话区块与分组' : '收起所有 Bot、项目与会话区块与分组';
   }
 
   function toggleAllProjects() {
+    const hasBots = sidebarBotsSectionVisible();
     if (isSessionFiltering()) {
       const view = filteredProjectEntries(expandedProjectEntries());
-      const allCollapsed = view.length > 0 && view.every((entry) => state.filterCollapsedProjects.has(entry.project.key));
-      if (allCollapsed) { state.filterCollapsedProjects.clear(); state.filterCollapsedGroups.clear(); }
-      else { view.forEach((entry) => state.filterCollapsedProjects.add(entry.project.key)); state.filterCollapsedGroups.clear(); }
+      const projectsAllCollapsed = view.length > 0 && view.every((entry) => state.filterCollapsedProjects.has(entry.project.key));
+      const sectionsAllCollapsed = state.sidebarSessionsCollapsed === true
+        && (!hasBots || state.sidebarBotsCollapsed === true);
+      const allCollapsed = (!view.length || projectsAllCollapsed) && sectionsAllCollapsed;
+      if (allCollapsed) {
+        state.filterCollapsedProjects.clear();
+        state.filterCollapsedGroups.clear();
+        state.sidebarSessionsCollapsed = false;
+        if (hasBots) state.sidebarBotsCollapsed = false;
+      } else {
+        view.forEach((entry) => state.filterCollapsedProjects.add(entry.project.key));
+        state.filterCollapsedGroups.clear();
+        state.sidebarSessionsCollapsed = true;
+        if (hasBots) state.sidebarBotsCollapsed = true;
+      }
+      saveSidebarCollapseLocal();
+      applySidebarCollapseUi();
       state.sessionsKey = '';
       if (state.data) renderSessions(state.data);
       updateCollapseAllButton();
@@ -23819,18 +25088,27 @@ ${projectName}` : ''}`;
     }
     const projects = state.data?.projects || [];
     const groups = state.projectLayout?.groups || [];
-    const hasItems = projects.length > 0 || groups.length > 0;
-    if (!hasItems) return;
-    const allCollapsed = projects.every((project) => state.collapsedProjects.has(project.key))
-      && groups.every((group) => state.collapsedGroups.has(group.id));
+    const hasProjects = projects.length > 0 || groups.length > 0;
+    if (!hasProjects && !hasBots) return;
+    const projectsAllCollapsed = !hasProjects || (projects.every((project) => state.collapsedProjects.has(project.key))
+      && groups.every((group) => state.collapsedGroups.has(group.id)));
+    const sectionsAllCollapsed = state.sidebarSessionsCollapsed === true
+      && (!hasBots || state.sidebarBotsCollapsed === true);
+    const allCollapsed = projectsAllCollapsed && sectionsAllCollapsed;
     if (allCollapsed) {
       state.collapsedProjects.clear();
       state.collapsedGroups.clear();
+      state.sidebarSessionsCollapsed = false;
+      if (hasBots) state.sidebarBotsCollapsed = false;
     } else {
       for (const project of projects) state.collapsedProjects.add(project.key);
       for (const group of groups) state.collapsedGroups.add(group.id);
       state.expandedPinnedSessions.clear();
+      state.sidebarSessionsCollapsed = true;
+      if (hasBots) state.sidebarBotsCollapsed = true;
     }
+    saveSidebarCollapseLocal();
+    applySidebarCollapseUi();
     bumpProjectLayout();
     updateCollapseAllButton();
   }
@@ -25295,7 +26573,7 @@ ${projectName}` : ''}`;
       add.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        openHome({workspace: project.path, resetInput: true});
+        openHome({workspace: project.path, resetInput: true, focusNewSession: true});
       });
       summary.append(add);
     }
@@ -25433,6 +26711,9 @@ ${projectName}` : ''}`;
     state.sessionsKey = signature;
     const list = $('sessionList');
     const prevTop = list.scrollTop;
+    // 手机端全局滚动：侧栏自身也是滚动容器，重建列表时同样保留其滚动位置。
+    const sidebar = document.querySelector('.cx-sidebar');
+    const prevSidebarTop = sidebar ? sidebar.scrollTop : 0;
     list.removeAttribute('aria-busy');
     list.textContent = '';
     // 首次加载完成后列表项依次入场（只播一次；后续轮询刷新不重复播放）。
@@ -25547,6 +26828,7 @@ ${projectName}` : ''}`;
     }
     if (revealEnter && revealIndex > 0) state.listRevealDone = true;
     list.scrollTop = prevTop;
+    if (sidebar) sidebar.scrollTop = prevSidebarTop;
     updateCollapseAllButton();
   }
 
@@ -27228,22 +28510,6 @@ ${projectName}` : ''}`;
     const overlay = $('composerFullscreen');
     const fullscreenOpen = Boolean(overlay && !overlay.hidden && state.fullscreenMode === 'composer');
     return fullscreenOpen ? $('composerFullscreenInput') : $('composerInput');
-  }
-
-  function insertComposerText(token) {
-    const target = activeComposerInputTarget();
-    if (!target || target.disabled) return null;
-    target.focus();
-    const start = target.selectionStart == null ? target.value.length : target.selectionStart;
-    const end = target.selectionEnd == null ? start : target.selectionEnd;
-    const before = target.value.slice(0, start);
-    const prefix = before && !/\s$/.test(before) ? ' ' : '';
-    const insert = String(token || '');
-    target.value = `${before}${prefix}${insert}${target.value.slice(end)}`;
-    const pos = before.length + prefix.length + insert.length;
-    try { target.setSelectionRange(pos, pos); } catch { /* ignore */ }
-    target.dispatchEvent(new Event('input', {bubbles: true}));
-    return target;
   }
 
   function insertMentionToken() {
@@ -29770,6 +31036,7 @@ ${projectName}` : ''}`;
 
   function wsApiError(error) {
     if (error?.code === 'git_timeout') return `${error.message || '操作超时'}：可能已完成，请刷新查看最新状态`;
+    if (error?.code === 'not_a_repo') return '当前工作区还不是 Git 仓库';
     return String(error?.message || error);
   }
 
@@ -29819,6 +31086,36 @@ ${projectName}` : ''}`;
     return card;
   }
 
+  // 非 Git 仓库友好状态卡：文件保持可用，主操作「初始化 Git 仓库」（POST api/execution/git/init）
+  function wsInitGitButton() {
+    const ws = wsState();
+    const button = el('button', 'cx-ws-btn cx-ws-btn-primary', ws.busy === 'init' ? '正在初始化…' : '初始化 Git 仓库');
+    button.id = 'wsInitGit';
+    button.type = 'button';
+    button.disabled = Boolean(ws.busy);
+    button.addEventListener('click', () => { void wsInitGit(); });
+    return button;
+  }
+
+  function wsNotRepoCard() {
+    const ws = wsState();
+    const card = el('div', 'cx-ws-section cx-ws-notrepo');
+    const iconBox = el('span', 'cx-ws-notrepo-icon');
+    iconBox.append(svgIcon('branch'));
+    card.append(iconBox);
+    card.append(el('div', 'cx-ws-notrepo-title', '当前工作区还不是 Git 仓库'));
+    card.append(el('div', 'cx-ws-notrepo-desc', '文件可正常使用；源代码管理与 PR/CI 检查需要 Git 仓库。初始化后可在这里查看更改、提交与检查项。'));
+    const actions = el('div', 'cx-ws-notrepo-actions');
+    actions.append(wsInitGitButton());
+    const retry = el('button', 'cx-ws-btn', '重试');
+    retry.type = 'button';
+    retry.disabled = Boolean(ws.busy);
+    retry.addEventListener('click', () => refreshWorkspaceStatus({silent: false}));
+    actions.append(retry);
+    card.append(actions);
+    return card;
+  }
+
   function wsOpenPanel() {
     const conversationId = wsConversationId();
     if (!conversationId) {
@@ -29835,6 +31132,7 @@ ${projectName}` : ''}`;
     ws.status = null;
     ws.statusLoading = false;
     ws.statusError = '';
+    ws.statusErrorCode = '';
     ws.tree = new Map();
     ws.expanded = new Set();
     ws.search = {query: '', results: [], loading: false, error: ''};
@@ -29860,6 +31158,7 @@ ${projectName}` : ''}`;
     ws.branchCompareError = '';
     wsCompareKey = '';
     ws.actionsSheetOpen = false;
+    trackOverlayClosed('wsActionSheet');
     wsCommitOptimizeReset();
     ws.commitMessage = wsLoadCommitDraft(conversationId);
     ws.busy = '';
@@ -29891,6 +31190,7 @@ ${projectName}` : ''}`;
     const entries = [...ws.stack].reverse();
     ws.stack = [];
     for (const entry of entries) trackOverlayClosed(entry.token);
+    trackOverlayClosed('wsActionSheet');
     trackOverlayClosed('workspacePanel');
     ws.open = false;
     ws.actionsSheetOpen = false;
@@ -29947,6 +31247,7 @@ ${projectName}` : ''}`;
     const removed = ws.stack.splice(index);
     for (let i = removed.length - 1; i >= 0; i -= 1) trackOverlayClosed(removed[i].token);
     ws.actionsSheetOpen = false;
+    trackOverlayClosed('wsActionSheet');
     wsClearPreview();
     ws.lastSig = '';
     renderWorkspace();
@@ -29984,7 +31285,7 @@ ${projectName}` : ''}`;
     const entry = wsTopEntry();
     if (entry.view === 'hub' || entry.view === 'source') {
       refreshWorkspaceStatus({silent: false});
-      if (entry.view === 'source' && ws.sourceTab === 'pr') loadWsPr();
+      if (entry.view === 'source' && ws.sourceTab === 'pr' && ws.statusErrorCode !== 'not_a_repo') loadWsPr();
     } else if (entry.view === 'files') {
       loadWsTree('');
       refreshWorkspaceStatus({silent: true});
@@ -29995,7 +31296,7 @@ ${projectName}` : ''}`;
     } else if (entry.view === 'branches') {
       loadWsBranches();
     } else if (entry.view === 'checks') {
-      loadWsPr();
+      if (ws.statusErrorCode !== 'not_a_repo') loadWsPr();
     }
   }
 
@@ -30030,11 +31331,13 @@ ${projectName}` : ''}`;
       if (!ws.open || ws.conversationId !== conversationId || seq !== wsStatusSeq) return;
       ws.status = data;
       ws.statusError = '';
+      ws.statusErrorCode = '';
       if (data.workspace) ws.workspace = data.workspace;
       wsPrunePreview(data);
     } catch (error) {
       if (!ws.open || ws.conversationId !== conversationId || seq !== wsStatusSeq) return;
       ws.statusError = wsApiError(error);
+      ws.statusErrorCode = String(error?.code || '');
     } finally {
       if (ws.open && ws.conversationId === conversationId && seq === wsStatusSeq) {
         ws.statusLoading = false;
@@ -30098,6 +31401,7 @@ ${projectName}` : ''}`;
     checkout: '正在切换分支…',
     commit: '正在提交…',
     'commit-push': '正在提交…',
+    init: '正在初始化 Git 仓库…',
     refresh: '正在刷新…'
   };
 
@@ -30132,15 +31436,76 @@ ${projectName}` : ''}`;
     }
   }
 
+  // 初始化 Git 仓库（非 git 工作区）：POST api/execution/git/init {conversation}；
+  // 幂等（已是仓库返回 already 成功）；响应兼容平铺 status 或 {status} 两种形状。
+  function wsInitStatusFrom(result) {
+    if (!result || typeof result !== 'object') return null;
+    if (result.status && typeof result.status === 'object' && result.status.repo) return result.status;
+    if (result.repo && result.files) return result;
+    return null;
+  }
+
+  function wsInitGitError(error) {
+    const base = wsApiError(error);
+    if (error?.code === 'git_unavailable') return `无法初始化 Git 仓库：${base}`;
+    return `初始化 Git 仓库失败：${base}`;
+  }
+
+  async function wsInitGit() {
+    const ws = wsState();
+    if (!ws.open || ws.busy) return;
+    const conversationId = ws.conversationId;
+    ws.busy = 'init';
+    ws.lastSig = '';
+    showGlobalBusy(WS_BUSY_LABELS.init);
+    renderWorkspace();
+    try {
+      const result = await wsFetch('api/execution/git/init', {method: 'POST', body: {conversation: conversationId}});
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      const nextStatus = wsInitStatusFrom(result);
+      if (nextStatus) {
+        ws.status = nextStatus;
+        if (nextStatus.workspace) ws.workspace = nextStatus.workspace;
+      }
+      ws.statusError = '';
+      ws.statusErrorCode = '';
+      ws.branchCompare = null;
+      ws.branchCompareError = '';
+      wsCompareKey = '';
+      ws.pr = null;
+      ws.prError = '';
+      ws.issues = null;
+      ws.issuesError = '';
+      wsClearPreview();
+      ws.busy = '';
+      hideGlobalBusy();
+      showCenterTip(result?.already === true ? '当前工作区已是 Git 仓库' : '已初始化 Git 仓库', 'info');
+      ws.lastSig = '';
+      renderWorkspace();
+      if (nextStatus) {
+        void loadWsBranchCompare();
+      } else {
+        refreshWorkspaceStatus({silent: true});
+      }
+    } catch (error) {
+      if (!ws.open || ws.conversationId !== conversationId) return;
+      ws.busy = '';
+      ws.lastSig = '';
+      hideGlobalBusy();
+      showCenterTip(wsInitGitError(error), 'error');
+      renderWorkspace();
+    }
+  }
+
   function wsViewSignature(entry) {
     const ws = wsState();
     const split = wsIsSplit(entry) ? 's' : 'n';
     const base = `${entry.token}|${entry.view}|${ws.busy}|${split}|`;
     if (entry.view === 'hub') {
-      return base + JSON.stringify({status: ws.status ? {repo: ws.status.repo, totals: ws.status.totals} : null, err: ws.statusError, loading: ws.statusLoading, pr: ws.pr ? {available: ws.pr.available, number: ws.pr.pr?.number || 0, state: ws.pr.pr?.checks?.state || ''} : null});
+      return base + JSON.stringify({status: ws.status ? {repo: ws.status.repo, totals: ws.status.totals} : null, err: ws.statusError, code: ws.statusErrorCode, loading: ws.statusLoading, pr: ws.pr ? {available: ws.pr.available, number: ws.pr.pr?.number || 0, state: ws.pr.pr?.checks?.state || ''} : null});
     }
     if (entry.view === 'source') {
-      return base + `${ws.sourceTab}|${JSON.stringify(ws.status)}|${ws.statusError}|${ws.statusLoading}|${JSON.stringify(ws.branchCompare)}|${ws.branchCompareError}|${ws.prLoading ? 1 : 0}|${ws.pr ? JSON.stringify({a: ws.pr.available, r: ws.pr.reason, n: ws.pr.pr?.number || 0, s: ws.pr.pr?.checks?.state || '', e: ws.pr.message || ''}) : ''}|${ws.preview?.key || ''}`;
+      return base + `${ws.sourceTab}|${JSON.stringify(ws.status)}|${ws.statusError}|${ws.statusErrorCode}|${ws.statusLoading}|${JSON.stringify(ws.branchCompare)}|${ws.branchCompareError}|${ws.prLoading ? 1 : 0}|${ws.pr ? JSON.stringify({a: ws.pr.available, r: ws.pr.reason, n: ws.pr.pr?.number || 0, s: ws.pr.pr?.checks?.state || '', e: ws.pr.message || ''}) : ''}|${ws.preview?.key || ''}`;
     }
     if (entry.view === 'files') {
       const treeState = [...ws.tree.entries()].map(([dir, node]) => [dir, Boolean(node.loading), node.error || '', node.entries.length]);
@@ -30155,7 +31520,7 @@ ${projectName}` : ''}`;
         pv: ws.preview?.key || ''
       });
     }
-    if (entry.view === 'checks') return base + JSON.stringify(ws.pr) + ws.prError + ws.prLoading + JSON.stringify(ws.issues) + ws.issuesError + ws.issuesLoading;
+    if (entry.view === 'checks') return base + JSON.stringify(ws.pr) + ws.prError + ws.prLoading + JSON.stringify(ws.issues) + ws.issuesError + ws.issuesLoading + ws.statusErrorCode;
     if (entry.view === 'commits') return base + JSON.stringify(ws.commits) + ws.commitsError + ws.commitsLoading;
     if (entry.view === 'commit') return base + JSON.stringify(ws.commitDetail) + ws.commitDetailError + ws.commitDetailLoading + (ws.preview?.key || '');
     if (entry.view === 'branches') return base + JSON.stringify(ws.branches) + ws.branchesError + ws.branchesLoading;
@@ -30205,7 +31570,7 @@ ${projectName}` : ''}`;
     }
     const more = $('wsMore');
     if (more) {
-      more.hidden = view !== 'source';
+      more.hidden = view !== 'source' || ws.statusErrorCode === 'not_a_repo';
       more.disabled = Boolean(ws.busy);
     }
   }
@@ -30360,8 +31725,11 @@ ${projectName}` : ''}`;
     else if (entry.view === 'commit') loadWsCommitDetail(entry.params?.sha || '');
     else if (entry.view === 'branches') loadWsBranches();
     else if (entry.view === 'checks') {
-      loadWsPr({fresh: true});
-      loadWsIssues({fresh: true});
+      if (ws.statusErrorCode === 'not_a_repo') refreshWorkspaceStatus({silent: false});
+      else {
+        loadWsPr({fresh: true});
+        loadWsIssues({fresh: true});
+      }
     }
   }
 
@@ -30378,13 +31746,17 @@ ${projectName}` : ''}`;
   function renderWsHub(container) {
     const ws = wsState();
     const status = ws.status;
+    const notRepo = ws.statusErrorCode === 'not_a_repo';
     const metaText = ws.workspace || status?.workspace || '';
     if (metaText) container.append(el('div', 'cx-ws-hub-meta', metaText));
-    if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
+    if (notRepo) container.append(wsNotRepoCard());
+    else if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
     const card = el('div', 'cx-ws-section cx-ws-hub');
-    const addItem = ({icon, name, desc, badge, onClick}) => {
+    const addItem = ({icon, name, desc, badge, onClick, disabled = false}) => {
       const button = el('button', 'cx-ws-hub-item');
       button.type = 'button';
+      button.disabled = disabled === true;
+      if (disabled) button.classList.add('is-disabled');
       const iconBox = el('span', 'cx-ws-hub-icon');
       iconBox.append(svgIcon(icon));
       const copy = el('span', 'cx-ws-hub-copy');
@@ -30394,20 +31766,24 @@ ${projectName}` : ''}`;
       const chev = el('span', 'cx-ws-hub-chevron');
       chev.append(svgIcon('chevron'));
       button.append(chev);
-      button.addEventListener('click', onClick);
+      if (!disabled) button.addEventListener('click', onClick);
       card.append(button);
     };
     const totals = status?.totals;
     const changeCount = totals ? (totals.unstaged + totals.staged + totals.conflicted) : 0;
     let branchDesc = '查看更改与提交';
-    if (status) branchDesc = status.repo.detached ? '无分支' : (status.repo.branch ? `分支 ${status.repo.branch}` : branchDesc);
-    else if (ws.statusLoading) branchDesc = '读取中…';
-    addItem({icon: 'branch', name: '源代码管理', desc: branchDesc, badge: changeCount || '', onClick: () => workspacePush('source')});
+    if (notRepo) branchDesc = '需先初始化 Git 仓库';
+    else if (status) {
+      if (status.repo.unborn) branchDesc = `${wsRepoStateLabel(status.repo)}（暂存并提交第一个更改）`;
+      else branchDesc = status.repo.detached ? '无分支' : (status.repo.branch ? `分支 ${status.repo.branch}` : branchDesc);
+    } else if (ws.statusLoading) branchDesc = '读取中…';
+    addItem({icon: 'branch', name: '源代码管理', desc: branchDesc, badge: changeCount || '', disabled: notRepo, onClick: () => workspacePush('source')});
     addItem({icon: 'folder', name: '文件', desc: wsRepoName(ws.workspace || status?.workspace) || '浏览工作区文件', onClick: () => workspacePush('files')});
     let checksDesc = 'PR 与 CI 检查';
-    if (ws.pr?.available && ws.pr.pr) checksDesc = `#${ws.pr.pr.number} · ${wsChecksLabel(ws.pr.pr.checks?.state)}`;
+    if (notRepo) checksDesc = '需 Git 仓库与 GitHub 远端';
+    else if (ws.pr?.available && ws.pr.pr) checksDesc = `#${ws.pr.pr.number} · ${wsChecksLabel(ws.pr.pr.checks?.state)}`;
     else if (ws.pr && ws.pr.available === false) checksDesc = 'PR 与 CI 检查（需 GitHub CLI）';
-    addItem({icon: 'check', name: '检查项', desc: checksDesc, onClick: () => workspacePush('checks')});
+    addItem({icon: 'check', name: '检查项', desc: checksDesc, disabled: notRepo, onClick: () => workspacePush('checks')});
     container.append(card);
   }
 
@@ -30838,21 +32214,31 @@ ${projectName}` : ''}`;
         wsClearPreview();
         ws.lastSig = '';
         renderWorkspace();
-        if (id === 'pr') loadWsPr();
+        // 首次进入 PR 由 renderWsSource 自动加载；已有数据/错误时显式刷新，避免并发重复请求
+        if (id === 'pr' && (ws.pr || ws.prError)) loadWsPr();
         if (id === 'changes') void loadWsBranchCompare({force: true});
       });
       tabs.append(button);
     }
     container.append(tabs);
     if (ws.sourceTab === 'pr') {
+      if (ws.statusErrorCode === 'not_a_repo') {
+        container.append(wsNotRepoCard());
+        return;
+      }
       const card = el('div', 'cx-ws-section');
       const wrap = el('div', 'cx-ws-prwrap');
       appendWsPrContent(wrap);
       card.append(wrap);
       container.append(card);
+      if (!ws.pr && !ws.prLoading && !ws.prError) loadWsPr();
       return;
     }
     const status = ws.status;
+    if (ws.statusErrorCode === 'not_a_repo') {
+      container.append(wsNotRepoCard());
+      return;
+    }
     if (!status) {
       if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
       else container.append(wsLoadingCard('正在读取更改…'));
@@ -30861,7 +32247,7 @@ ${projectName}` : ''}`;
     const repo = status.repo;
     const operation = status.operation || {};
     if (ws.statusError) container.append(wsErrorCard(ws.statusError, () => refreshWorkspaceStatus({silent: false})));
-    const branchLabel = repo.detached ? '无分支' : (repo.branch || (repo.unborn ? '（尚未提交）' : '无分支'));
+    const branchLabel = repo.detached ? '无分支' : (repo.unborn ? `${repo.branch || '新分支'}（${wsRepoStateLabel(repo)}）` : (repo.branch || '无分支'));
     const statusLine = el('div', 'cx-sc-statusline');
     const branchBtn = el('button', 'cx-sc-branchbtn');
     branchBtn.type = 'button';
@@ -30914,7 +32300,9 @@ ${projectName}` : ''}`;
       const empty = el('div', 'cx-sc-empty');
       const icon = el('span', 'cx-sc-empty-icon');
       icon.append(svgIcon('checkCircle'));
-      empty.append(icon, el('div', 'cx-sc-empty-title', '没有更改'));
+      const unborn = repo.unborn === true;
+      empty.append(icon, el('div', 'cx-sc-empty-title', unborn ? wsRepoStateLabel(repo) : '没有更改'));
+      if (unborn) empty.append(el('div', 'cx-sc-empty-note', '暂存并提交第一个更改'));
       container.append(empty);
       appendWsBranchCompareSection(container);
       return;
@@ -31021,7 +32409,8 @@ ${projectName}` : ''}`;
     ws.lastSig = '';
     hideGlobalBusy();
     renderWorkspace();
-    if (ws.statusError) showCenterTip(ws.statusError, 'error');
+    if (ws.statusErrorCode === 'not_a_repo') showCenterTip('当前工作区还不是 Git 仓库；文件可正常使用', 'info');
+    else if (ws.statusError) showCenterTip(ws.statusError, 'error');
     else showCenterTip('已刷新', 'info');
   }
 
@@ -31059,13 +32448,15 @@ ${projectName}` : ''}`;
     if (!ws.open || wsTopView() !== 'source' || ws.sourceTab !== 'changes') return;
     ws.actionsSheetOpen = true;
     renderWsActionSheet();
+    trackOverlayOpen('wsActionSheet', closeWsActionSheet);
   }
 
   function closeWsActionSheet() {
     const ws = wsState();
-    if (!ws.actionsSheetOpen) return;
+    if (!ws.actionsSheetOpen) { trackOverlayClosed('wsActionSheet'); return; }
     ws.actionsSheetOpen = false;
     renderWsActionSheet();
+    trackOverlayClosed('wsActionSheet');
   }
 
   function wsHistoryEntryButton() {
@@ -32284,6 +33675,8 @@ ${projectName}` : ''}`;
 
   async function loadWsPr({fresh = false} = {}) {
     const ws = wsState();
+    if (ws.statusErrorCode === 'not_a_repo') return;
+    if (ws.prLoading && !fresh) return;
     const conversationId = ws.conversationId;
     ws.prLoading = true;
     ws.prError = '';
@@ -32371,6 +33764,10 @@ ${projectName}` : ''}`;
 
   function renderWsChecks(container) {
     const ws = wsState();
+    if (ws.statusErrorCode === 'not_a_repo') {
+      container.append(wsNotRepoCard());
+      return;
+    }
     const card = el('div', 'cx-ws-section');
     const wrap = el('div', 'cx-ws-prwrap');
     appendWsPrContent(wrap);
@@ -34552,8 +35949,10 @@ ${projectName}` : ''}`;
     if (target && typeof target.closest === 'function'
       && target.closest('.cx-composer, .cx-modal, .cx-attach-sheet, .cx-fullscreen, input, textarea, select')) return '';
     if (drawerOpen) {
+      // 手机端侧栏是单一滚动容器（全局滑动）：回顶判定看侧栏自身 scrollTop，兼容列表节点。
+      const sidebar = document.querySelector('.cx-sidebar');
       const list = document.querySelector('.cx-session-list');
-      return !list || list.scrollTop <= 0 ? 'list' : '';
+      return Math.max(sidebar?.scrollTop || 0, list?.scrollTop || 0) <= 0 ? 'list' : '';
     }
     if (state.pane === 'detail') return scrollView().top() <= 0 ? 'detail' : '';
     // 首页/列表页（抽屉未开）：全局下拉刷新整页；刷新会话列表只在左侧栏抽屉里下拉。
@@ -35179,7 +36578,10 @@ ${projectName}` : ''}`;
       renderHomeSections(state.data);
       scheduleJump();
     });
-    $('composerVoiceInput')?.addEventListener('click', () => { void toggleVoiceInput(); });
+    $('composerVoiceInput')?.addEventListener('click', () => {
+      if (state.voice.inputPhase === 'idle' && !state.voice.inputBusy) prepareComposerVoiceTarget();
+      void toggleVoiceInput();
+    });
     $('voiceCallStop')?.addEventListener('click', () => stopVoiceCall());
     $('voiceCallMute')?.addEventListener('click', toggleVoiceCallMute);
     $('voiceCallMode')?.addEventListener('click', () => {
@@ -35393,6 +36795,7 @@ ${projectName}` : ''}`;
     $('botSetSoul')?.addEventListener('input', updateBotSetSoulCount);
     $('botSetSoulSave')?.addEventListener('click', () => { void saveBotSoul(); });
     $('botSetSoulAi')?.addEventListener('click', openBotAiSoulModal);
+    $('botMemLegacySave')?.addEventListener('click', () => { void saveBotMemoryLegacy(); });
     $('botMemTabMemories')?.addEventListener('click', () => switchBotMemoryTab('memories'));
     $('botMemTabHistory')?.addEventListener('click', () => switchBotMemoryTab('history'));
     $('botMemAddBtn')?.addEventListener('click', () => { void addBotMemory(); });
@@ -35415,6 +36818,7 @@ ${projectName}` : ''}`;
       if (bot) confirmResetBotHome(bot);
     });
     $('botSetRefreshContext')?.addEventListener('click', refreshCurrentBotContext);
+    $('botSetWorkspaceEdit')?.addEventListener('click', openBotWorkspaceModal);
     $('botSetDelete')?.addEventListener('click', openBotDeleteModal);
     $('botAiSoulBackdrop')?.addEventListener('click', closeBotAiSoulModal);
     $('botAiSoulClose')?.addEventListener('click', closeBotAiSoulModal);
@@ -35486,11 +36890,50 @@ ${projectName}` : ''}`;
       if (event.defaultPrevented) return;
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeBotDeleteModal(); }
     });
-    $('createBotBackdrop')?.addEventListener('click', () => closeCreateBotModal());
+    $('botWorkspaceBackdrop')?.addEventListener('click', () => closeBotWorkspaceModal());
+    $('botWorkspaceClose')?.addEventListener('click', () => closeBotWorkspaceModal());
+    $('botWorkspaceEditCancel')?.addEventListener('click', () => closeBotWorkspaceModal());
+    $('botWorkspaceEditDone')?.addEventListener('click', () => closeBotWorkspaceModal({force: true}));
+    $('botWorkspaceEditSave')?.addEventListener('click', () => { void saveBotWorkspaceEdit(); });
+    $('botWorkspaceEditBrowse')?.addEventListener('click', () => {
+      if (botManageUi.workspaceEdit?.busy || botManageUi.workspaceEdit?.saved) return;
+      openDirPicker({
+        initial: String($('botWorkspaceEditInput')?.value || '').trim(),
+        onSelect: (path) => {
+          const input = $('botWorkspaceEditInput');
+          if (input) input.value = path;
+          const error = $('botWorkspaceEditError');
+          if (error) { error.hidden = true; error.textContent = ''; }
+        }
+      });
+    });
+    $('botWorkspaceEditInput')?.addEventListener('input', () => {
+      const error = $('botWorkspaceEditError');
+      if (error) { error.hidden = true; error.textContent = ''; }
+    });
+    $('botWorkspaceEditInput')?.addEventListener('keydown', (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Enter') { event.preventDefault(); void saveBotWorkspaceEdit(); }
+    });
+    $('botWorkspaceEditNewHome')?.addEventListener('click', () => {
+      const bot = botManageModel();
+      if (!bot || botManageUi.workspaceEdit?.busy) return;
+      closeBotWorkspaceModal({force: true});
+      confirmResetBotHome(bot);
+    });
+    $('botWorkspaceModal')?.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeBotWorkspaceModal(); }
+    });
     $('createBotClose')?.addEventListener('click', () => closeCreateBotModal());
     $('createBotCancel')?.addEventListener('click', () => closeCreateBotModal());
     $('createBotSubmit')?.addEventListener('click', () => { void submitCreateBot(); });
     $('botAiGenerate')?.addEventListener('click', () => { void aiGenerateBotConfig(); });
+    $('botWorkspaceModeDefault')?.addEventListener('click', () => setCreateBotWorkspaceMode('default'));
+    $('botWorkspaceModeCustom')?.addEventListener('click', () => setCreateBotWorkspaceMode('custom', {focus: true}));
+    $('botInitGit')?.addEventListener('change', (event) => {
+      createBotUi.initGit = event.target?.checked === true;
+    });
     $('botWorkspaceBrowse')?.addEventListener('click', () => {
       openDirPicker({
         initial: String($('botWorkspaceInput')?.value || '').trim(),
@@ -35586,9 +37029,11 @@ ${projectName}` : ''}`;
       }
     });
 
-    $('newSessionOpen').addEventListener('click', () => openHome({resetInput: true}));
+    $('newSessionOpen').addEventListener('click', () => openHome({resetInput: true, focusNewSession: true}));
     $('newProjectGroup').addEventListener('click', () => openProjectGroupModal({mode: 'create'}));
     $('projectCollapseAll').addEventListener('click', toggleAllProjects);
+    $('sidebarBotsToggle')?.addEventListener('click', () => toggleSidebarSection('bots'));
+    $('sidebarSessionsToggle')?.addEventListener('click', () => toggleSidebarSection('sessions'));
     const searchIcon = $('sideSearchIcon');
     if (searchIcon && !searchIcon.firstChild) searchIcon.append(svgIcon('search'));
     const searchInput = $('sessionSearchInput');
@@ -35597,6 +37042,8 @@ ${projectName}` : ''}`;
         state.sessionSearch = searchInput.value;
         state.filterCollapsedProjects.clear();
         state.filterCollapsedGroups.clear();
+        // 搜索会话时自动展开「项目与会话」区块，避免结果被折叠藏住。
+        if (state.sessionSearch && state.sidebarSessionsCollapsed) setSidebarSectionCollapsed('sessions', false);
         updateSideFilterUi();
         state.sessionsKey = '';
         state.activeKey = '';
@@ -35719,9 +37166,14 @@ ${projectName}` : ''}`;
       if (event.key === 'Escape') closeConfirmDialog();
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       const wsNow = wsState();
-      if (wsNow.open && wsNow.actionsSheetOpen) { event.preventDefault(); closeWsActionSheet(); return; }
+      if (wsNow.open && wsNow.actionsSheetOpen) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        closeWsActionSheet();
+        return;
+      }
       if (projectMenuUi.layer && !projectMenuUi.layer.hidden) closeProjectMenu();
     });
     $('newSessionClose').addEventListener('click', closeNewSession);
@@ -35746,7 +37198,11 @@ ${projectName}` : ''}`;
       }, 130);
     });
     workspaceInput.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') { event.preventDefault(); closeWorkspaceMenu(); }
+      if (event.key !== 'Escape') return;
+      const menu = $('newSessionWorkspaceMenu');
+      if (!menu || menu.hidden) return;
+      event.preventDefault();
+      closeWorkspaceMenu();
     });
     workspaceInput.addEventListener('change', () => {
       state.newSessionWorkspace = workspaceInput.value.trim();
@@ -35852,7 +37308,7 @@ ${projectName}` : ''}`;
       closeUsagePop();
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       closeUsagePop();
     });
     $('newSessionModal').addEventListener('keydown', (event) => {
@@ -35876,6 +37332,7 @@ ${projectName}` : ''}`;
     }, true);
     const composerInput = $('composerInput');
     setupComposerVoiceLongPress(composerInput);
+    setupGlobalVoiceInput();
     const composerWorkspace = $('composerWorkspace');
     if (composerWorkspace) {
       const wsIcon = $('composerWorkspaceIcon');
@@ -36075,7 +37532,7 @@ ${projectName}` : ''}`;
       try { location.href = intent; } catch { /* fallback link is shown in the modal */ }
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       const sheet = $('attachSheet');
       if (sheet && !sheet.hidden) {
         event.preventDefault();
@@ -36155,6 +37612,11 @@ ${projectName}` : ''}`;
     $('fileViewerHistory')?.addEventListener('click', () => { void openFileViewerHistory(); });
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !state.fileViewer) return;
+      if (event.defaultPrevented) return;
+      // 弹层打开在查看器之上（焦点在弹层内）：交给弹层自己的 Esc 处理
+      if (event.target?.closest?.('.cx-modal, .cx-annotate')) return;
+      const top = overlays[overlays.length - 1];
+      if (!top || top.id !== 'fileViewer') return;
       event.preventDefault();
       // 工作区面板在文件查看器之下：Esc 只关闭文件查看器，不连带返回上一级
       event.stopImmediatePropagation();
@@ -36162,15 +37624,21 @@ ${projectName}` : ''}`;
     });
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !state.workspace.open) return;
-      if (state.fileViewer) return;
+      if (event.defaultPrevented || state.fileViewer) return;
+      // 焦点在弹层 / 动作面板内：由弹层自身或统一 Esc 兜底处理
+      if (event.target?.closest?.('.cx-modal, .cx-annotate, .cx-sc-sheet')) return;
+      const top = overlays[overlays.length - 1];
+      const topId = String(top?.id || '');
       const commitOverlay = $('commitFullscreen');
       if (commitOverlay && !commitOverlay.hidden) {
+        if (topId !== 'commitFullscreen') return;
         event.preventDefault();
         closeCommitFullscreen();
         return;
       }
       const confirmModal = $('confirmModal');
       if (confirmModal && !confirmModal.hidden) return;
+      if (topId !== 'workspacePanel' && !topId.startsWith('workspace:')) return;
       event.preventDefault();
       workspaceHeaderBack();
     });
@@ -36221,6 +37689,8 @@ ${projectName}` : ''}`;
       if (mobileNow && mobileViewportWas === false) scheduleArmHomeGuard();
       mobileViewportWas = mobileNow;
     });
+    // 统一 Esc 兜底：必须最后注册（排在所有元素级 / 文档级 ESC 处理器之后）
+    document.addEventListener('keydown', handleOverlayEscapeFallback);
   }
 
   // PWA 安装适配：注册透传型 Service Worker，让 Chromium 内核浏览器（小米浏览器、

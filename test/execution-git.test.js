@@ -733,6 +733,14 @@ test('gh PR view: availability fallbacks, no PR, checks normalization and cachin
   assert.equal(result.available, false);
   assert.equal(result.reason, 'no_github_remote');
 
+  // gh 新措辞 `no git remotes found`（检查项/PR 页面常见）同样映射为 no_github_remote
+  const svcNoRemotes = makeSvc({ghRunner});
+  reply = {code: 1, stdout: '', stderr: 'no git remotes found', failure: ''};
+  result = await svcNoRemotes.pr(repo);
+  assert.equal(result.available, false);
+  assert.equal(result.reason, 'no_github_remote');
+  assert.equal(result.message, '当前仓库没有配置 GitHub 远端');
+
   const svc5 = makeSvc({ghRunner, now: () => clock});
   reply = {
     code: 0,
@@ -818,6 +826,13 @@ test('gh issue list / view: fallbacks, normalization, detail clipping and valida
   const noRemote = makeSvc({ghRunner: async () => ({code: 1, stdout: '', stderr: 'none of the git remotes configured for this repository', failure: ''})});
   result = await noRemote.issues(repo, {fresh: true});
   assert.equal(result.reason, 'no_github_remote');
+
+  // `no git remotes found`（含大小写差异）同样映射为中文 no_github_remote 提示
+  const noRemotesFound = makeSvc({ghRunner: async () => ({code: 1, stdout: '', stderr: 'No git remotes found', failure: ''})});
+  result = await noRemotesFound.issues(repo, {fresh: true});
+  assert.equal(result.available, false);
+  assert.equal(result.reason, 'no_github_remote');
+  assert.equal(result.message, '当前仓库没有配置 GitHub 远端');
 
   const longBody = 'x'.repeat(6500);
   const detailSvc = makeSvc({ghRunner: async () => ({
@@ -1024,4 +1039,205 @@ test('githubRepoFor resolves origin remote to owner/name via git', {skip: SKIP},
   gitIn(repo, ['remote', 'set-url', 'origin', 'https://github.com/Acme/Web.git']);
   assert.equal(await svc.githubRepoFor(repo), 'Acme/Web');
   assert.equal(await svc.githubRepoFor('/nonexistent/path'), '');
+});
+
+// init 相关：隔离 HOME，避免本机全局 git 身份/配置影响兜底断言
+function initSvcWithEnv(t, {globalConfig = ''} = {}) {
+  const home = tempDir(t, 'exec-git-home-');
+  if (globalConfig) fs.writeFileSync(path.join(home, '.gitconfig'), globalConfig);
+  return makeSvc({environment: {...process.env, HOME: home, USERPROFILE: home}});
+}
+
+test('init initializes an empty workspace with main branch, initial commit and identity fallback', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const ws = path.join(root, 'empty');
+  fs.mkdirSync(ws);
+  const svc = initSvcWithEnv(t);
+
+  const result = await svc.init(ws);
+  const realWs = fs.realpathSync(ws);
+  assert.equal(result.ok, true);
+  assert.equal(result.already, false);
+  assert.equal(result.initialCommit, true);
+  assert.equal(result.nested, undefined);
+  assert.equal(result.status.workspace, realWs);
+  assert.equal(result.status.repo.root, realWs);
+  assert.equal(result.status.repo.branch, 'main');
+  assert.equal(result.status.repo.unborn, false);
+  assert.equal(result.status.repo.state, 'unpublished');
+  assert.equal(result.status.totals.staged, 0);
+  assert.equal(result.status.totals.unstaged, 0);
+
+  // 分支 main + 初始提交 + .gitignore + repo 级身份兜底（隔离 HOME 下无全局 user.*）
+  assert.equal(gitIn(ws, ['symbolic-ref', '--short', 'HEAD']), 'main');
+  assert.equal(gitIn(ws, ['rev-list', '--count', 'HEAD']), '1');
+  assert.equal(gitIn(ws, ['log', '-1', '--format=%s']), 'Initial commit');
+  assert.equal(fs.readFileSync(path.join(ws, '.gitignore'), 'utf8'), '.DS_Store\nThumbs.db\n');
+  const localName = gitIn(ws, ['config', '--local', '--get', 'user.name']);
+  const localEmail = gitIn(ws, ['config', '--local', '--get', 'user.email']);
+  assert.ok(localName.length > 0);
+  assert.equal(localEmail, `${localName}@localhost`);
+  assert.equal(gitIn(ws, ['log', '-1', '--format=%an']), localName);
+  assert.equal(gitIn(ws, ['log', '-1', '--format=%ae']), localEmail);
+  const log = await svc.log(ws);
+  assert.equal(log.commits.length, 1);
+  assert.equal(log.commits[0].subject, 'Initial commit');
+
+  // 幂等：再次 init → already:true，不新增提交、不重复动 .gitignore
+  const again = await svc.init(ws);
+  assert.equal(again.ok, true);
+  assert.equal(again.already, true);
+  assert.equal(again.initialCommit, false);
+  assert.equal(again.status.repo.branch, 'main');
+  assert.equal(gitIn(ws, ['rev-list', '--count', 'HEAD']), '1');
+  assert.equal(fs.readFileSync(path.join(ws, '.gitignore'), 'utf8'), '.DS_Store\nThumbs.db\n');
+});
+
+test('init keeps global git identity when configured and does not write repo overrides', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const ws = path.join(root, 'empty-global');
+  fs.mkdirSync(ws);
+  const svc = initSvcWithEnv(t, {
+    globalConfig: '[user]\n\tname = Global User\n\temail = global@example.com\n'
+  });
+  const result = await svc.init(ws);
+  assert.equal(result.initialCommit, true);
+  assert.equal(gitIn(ws, ['config', '--local', '--get', 'user.name'], {allowFailure: true}), '');
+  assert.equal(gitIn(ws, ['config', '--local', '--get', 'user.email'], {allowFailure: true}), '');
+  assert.equal(gitIn(ws, ['log', '-1', '--format=%an|%ae']), 'Global User|global@example.com');
+  assert.equal(fs.existsSync(path.join(ws, '.gitignore')), true);
+});
+
+test('init on a non-empty workspace only initializes without committing (opts override)', {skip: SKIP}, async (t) => {
+  const root = tempDir(t);
+  const ws = path.join(root, 'nonempty');
+  fs.mkdirSync(ws);
+  writeFile(path.join(ws, 'notes.txt'), 'keep me\n');
+  const svc = initSvcWithEnv(t);
+
+  const result = await svc.init(ws);
+  assert.equal(result.ok, true);
+  assert.equal(result.already, false);
+  assert.equal(result.initialCommit, false);
+  assert.equal(result.status.repo.branch, 'main');
+  assert.equal(result.status.repo.unborn, true);
+  assert.equal(result.status.repo.state, 'unborn');
+  assert.equal(result.status.files.unstaged.some((item) => item.path === 'notes.txt' && item.untracked === true), true);
+  // 非空目录不写 .gitignore、不提交
+  assert.equal(fs.existsSync(path.join(ws, '.gitignore')), false);
+  assert.equal(gitIn(ws, ['rev-list', '--count', 'HEAD'], {allowFailure: true}), '');
+  assert.equal(gitIn(ws, ['ls-files']), '');
+
+  // 显式 initialCommit:true 强制初始提交（包含已有文件）
+  const wsForce = path.join(root, 'nonempty-force');
+  fs.mkdirSync(wsForce);
+  writeFile(path.join(wsForce, 'notes.txt'), 'keep me\n');
+  const forced = await svc.init(wsForce, {initialCommit: true});
+  assert.equal(forced.initialCommit, true);
+  assert.equal(forced.status.repo.unborn, false);
+  assert.equal(gitIn(wsForce, ['rev-list', '--count', 'HEAD']), '1');
+  assert.equal(gitIn(wsForce, ['log', '-1', '--format=%s']), 'Initial commit');
+  const tracked = gitIn(wsForce, ['ls-files']).split('\n').sort();
+  assert.deepEqual(tracked, ['.gitignore', 'notes.txt']);
+
+  // 显式 initialCommit:false 时空目录也不提交
+  const wsNoCommit = path.join(root, 'empty-no-commit');
+  fs.mkdirSync(wsNoCommit);
+  const skipped = await svc.init(wsNoCommit, {initialCommit: false});
+  assert.equal(skipped.initialCommit, false);
+  assert.equal(skipped.status.repo.unborn, true);
+  assert.equal(fs.existsSync(path.join(wsNoCommit, '.gitignore')), false);
+});
+
+test('init on an existing repository root is idempotent (committed and unborn)', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const svc = initSvcWithEnv(t);
+  const headBefore = gitIn(repo, ['rev-parse', 'HEAD']);
+  const result = await svc.init(repo);
+  assert.equal(result.ok, true);
+  assert.equal(result.already, true);
+  assert.equal(result.initialCommit, false);
+  assert.equal(result.status.repo.branch, 'main');
+  assert.equal(result.status.repo.root, fs.realpathSync(repo));
+  assert.equal(gitIn(repo, ['rev-parse', 'HEAD']), headBefore);
+  assert.equal(gitIn(repo, ['rev-list', '--count', 'HEAD']), '1');
+  assert.equal(fs.existsSync(path.join(repo, '.gitignore')), false);
+
+  // 已有仓库根但尚未提交（unborn）→ 幂等返回，不自动补提交
+  const root = tempDir(t);
+  const unbornRepo = initRepo(path.join(root, 'unborn'));
+  const unborn = await svc.init(unbornRepo);
+  assert.equal(unborn.already, true);
+  assert.equal(unborn.initialCommit, false);
+  assert.equal(unborn.status.repo.unborn, true);
+  assert.equal(gitIn(unbornRepo, ['rev-list', '--count', 'HEAD'], {allowFailure: true}), '');
+  assert.equal(fs.existsSync(path.join(unbornRepo, '.gitignore')), false);
+});
+
+test('init inside an outer repository creates a nested repository rooted at the workspace', {skip: SKIP}, async (t) => {
+  const {repo} = makeRepo(t);
+  const sub = path.join(repo, 'feature');
+  fs.mkdirSync(sub);
+  writeFile(path.join(sub, 'work.txt'), 'wip\n');
+  const svc = initSvcWithEnv(t);
+  const realSub = fs.realpathSync(sub);
+
+  // 初始化前 status 会把子目录解析到外层仓库根（验证 init 后缓存被清理）
+  const before = await svc.status(sub);
+  assert.equal(before.repo.root, fs.realpathSync(repo));
+  assert.equal(before.workspace, realSub);
+
+  const result = await svc.init(sub);
+  assert.equal(result.ok, true);
+  assert.equal(result.already, false);
+  assert.equal(result.nested, true);
+  assert.equal(result.initialCommit, false);
+  assert.equal(result.status.repo.root, realSub);
+  assert.equal(result.status.workspace, realSub);
+  assert.equal(gitIn(sub, ['rev-parse', '--show-toplevel']), realSub);
+  assert.equal(gitIn(repo, ['rev-parse', '--show-toplevel']), fs.realpathSync(repo));
+  assert.equal(fs.existsSync(path.join(sub, '.git')), true);
+  // 外层仓库 HEAD 不受影响
+  assert.equal(gitIn(repo, ['rev-list', '--count', 'HEAD']), '1');
+  // 之后 status 直接识别嵌套仓库根
+  const after = await svc.status(sub);
+  assert.equal(after.repo.root, realSub);
+
+  // 外层仓库内的空子目录 → 嵌套 init + 初始提交
+  const emptySub = path.join(repo, 'empty-sub');
+  fs.mkdirSync(emptySub);
+  const realEmptySub = fs.realpathSync(emptySub);
+  const nestedEmpty = await svc.init(emptySub);
+  assert.equal(nestedEmpty.nested, true);
+  assert.equal(nestedEmpty.initialCommit, true);
+  assert.equal(nestedEmpty.status.repo.root, realEmptySub);
+  assert.equal(gitIn(emptySub, ['rev-list', '--count', 'HEAD']), '1');
+  assert.equal(gitIn(emptySub, ['log', '-1', '--format=%s']), 'Initial commit');
+});
+
+test('init maps git_unavailable, init failure and invalid workspace errors', async (t) => {
+  const tmp = tempDir(t);
+  const ws = path.join(tmp, 'ws');
+  fs.mkdirSync(ws);
+
+  // git 不可用 → 424 git_unavailable
+  const missing = makeSvc({gitRunner: async () => ({code: null, stdout: '', stderr: '', failure: 'not_found'})});
+  await expectCode(missing.init(ws), 'git_unavailable', 424);
+
+  // init 命令失败（非 not_found）→ 409 git_failed
+  const failing = makeSvc({
+    gitRunner: async (binary, args) => {
+      if (args.includes('rev-parse')) return {code: 128, stdout: '', stderr: 'fatal: not a git repository', failure: ''};
+      return {code: 128, stdout: '', stderr: 'fatal: cannot create .git', failure: ''};
+    }
+  });
+  await expectCode(failing.init(ws), 'git_failed', 409);
+
+  // 空路径 / 不存在 / 文件 → 404 workspace_not_found（不触发 git）
+  const svc = makeSvc();
+  await expectCode(svc.init(''), 'workspace_not_found', 404);
+  await expectCode(svc.init(path.join(tmp, 'missing')), 'workspace_not_found', 404);
+  const file = path.join(tmp, 'file.txt');
+  fs.writeFileSync(file, 'x');
+  await expectCode(svc.init(file), 'workspace_not_found', 404);
 });

@@ -38,7 +38,7 @@
       <button id="shellDeviceList" class="cx-side-device-list" type="button" aria-label="返回设备列表" title="返回设备列表" hidden></button>
       <button id="sidebarDisplaySettings" class="cx-display-toggle cx-side-display-toggle" type="button" aria-label="设置" title="设置"></button>
       <div class="cx-side-head-actions">
-        <button id="projectCollapseAll" class="cx-collapse-all" type="button" title="收起所有项目与会话分组">全部收起</button>
+        <button id="projectCollapseAll" class="cx-collapse-all" type="button" title="收起所有 Bot、项目与会话区块与分组">全部收起</button>
         <label class="cx-follow" title="自动跟随最近活跃的主会话；点选主会话或子代理后暂停跟随"><input id="followToggle" type="checkbox" checked> 跟随活跃</label>
         <button id="closeList" class="cx-close-list" type="button" hidden aria-label="关闭侧栏并返回会话"></button>
       </div>
@@ -60,14 +60,22 @@
     </section>
     <section class="cx-side-bots" id="sidebarBots" aria-label="Bot" hidden>
       <div class="cx-side-bots-head">
-        <span class="cx-side-bots-title">Bot<span class="cx-side-bots-count" id="sidebarBotCount"></span></span>
+        <button id="sidebarBotsToggle" class="cx-side-section-toggle cx-side-bots-toggle" type="button" aria-expanded="true" aria-controls="sidebarBotsList" aria-label="折叠或展开 Bot 列表" title="折叠或展开 Bot 列表">
+          <span class="cx-side-section-chevron" id="sidebarBotsChevron"></span>
+          <span class="cx-side-bots-title">Bot<span class="cx-side-bots-count" id="sidebarBotCount"></span></span>
+        </button>
         <button id="sidebarBotNeeds" class="cx-side-bots-needs" type="button" aria-label="查看 Bot 待办" title="查看 Bot 待办" hidden></button>
         <button id="sidebarBotManage" class="cx-side-bots-add" type="button" aria-label="管理 Bot" title="管理 Bot">管理</button>
         <button id="sidebarBotAdd" class="cx-side-bots-add" type="button" aria-label="新建 Bot" title="新建 Bot">＋ 新建 Bot</button>
       </div>
       <div class="cx-side-bots-list" id="sidebarBotsList"></div>
     </section>
-    <div class="cx-side-section-row"><span class="cx-side-title">项目与会话<span class="cx-side-count" id="sessionCount"></span></span></div>
+    <div class="cx-side-section-row">
+      <button id="sidebarSessionsToggle" class="cx-side-section-toggle cx-side-sessions-toggle" type="button" aria-expanded="true" aria-controls="sessionList" aria-label="折叠或展开项目与会话" title="折叠或展开项目与会话">
+        <span class="cx-side-section-chevron" id="sidebarSessionsChevron"></span>
+        <span class="cx-side-title">项目与会话<span class="cx-side-count" id="sessionCount"></span></span>
+      </button>
+    </div>
     <nav class="cx-session-list" id="sessionList" aria-label="按项目分组的主会话" aria-busy="true">
       <div class="cx-list-skeleton" id="listSkeleton" aria-hidden="true">
         <div class="cx-skeleton-row"><div class="cx-skeleton-avatar"></div><div class="cx-skeleton-col"><div class="cx-skeleton-line"></div><div class="cx-skeleton-line"></div></div></div>
@@ -439,12 +447,19 @@
                     <button id="botMemAiBtn" class="cx-btn cx-bot-set-sm cx-bot-set-ai" type="button">✦ AI 整理</button>
                   </div>
                   <div class="cx-bot-ai-suggest" id="botMemAiSuggest" hidden></div>
+                  <div class="cx-bot-mem-legacy" id="botMemLegacy" hidden>
+                    <textarea id="botMemLegacyText" class="cx-template-textarea" rows="9" placeholder="每行一条长期记忆（- YYYY-MM-DD：内容）" aria-label="长期记忆全文"></textarea>
+                    <div class="cx-bot-set-actions">
+                      <button id="botMemLegacySave" class="cx-btn cx-btn-primary cx-bot-set-sm" type="button">保存长期记忆</button>
+                    </div>
+                    <p class="cx-field-hint cx-bot-set-hint">当前桥接仅支持长期记忆全文编辑（旧版接口）；保存后新会话 / 新回合生效。</p>
+                  </div>
                   <div class="cx-bot-mem-list" id="botMemList"></div>
-                  <div class="cx-bot-mem-add">
+                  <div class="cx-bot-mem-add" id="botMemAddRow">
                     <input id="botMemAddInput" class="cx-select" maxlength="500" placeholder="添加一条记忆（≤500 字符）" autocomplete="off" spellcheck="false" aria-label="添加记忆">
                     <button id="botMemAddBtn" class="cx-btn cx-bot-set-sm" type="button">添加</button>
                   </div>
-                  <p class="cx-field-hint cx-bot-set-hint">新记忆插在最前；注入时按预算取最新条目，重复文本不会再次添加。删除与采纳可在「历史」里撤销。</p>
+                  <p class="cx-field-hint cx-bot-set-hint" id="botMemEntriesHint">新记忆插在最前；注入时按预算取最新条目，重复文本不会再次添加。删除与采纳可在「历史」里撤销。</p>
                   <div class="cx-bot-mem-phase2 cx-bot-cand" id="botMemCandidates" hidden>
                     <div class="cx-bot-cand-head">
                       <span class="cx-bot-cand-title">待确认记忆（候选）</span>
@@ -513,7 +528,15 @@
               <section class="cx-bot-set-card" data-section="defaults">
                 <h4 class="cx-bot-set-title">模型与工作区</h4>
                 <div class="cx-bot-set-row"><span class="cx-bot-set-row-label">默认模型</span><span class="cx-bot-set-row-val" id="botSetModel">—</span></div>
-                <div class="cx-bot-set-row"><span class="cx-bot-set-row-label">工作区</span><span class="cx-bot-set-row-val cx-bot-set-path" id="botSetWorkspace">—</span></div>
+                <div class="cx-bot-set-row cx-bot-ws-row">
+                  <div class="cx-bot-set-row-main cx-bot-ws-row-main">
+                    <span class="cx-bot-set-row-label">工作区</span>
+                    <span class="cx-bot-ws-source" id="botSetWorkspaceSource" hidden></span>
+                    <span class="cx-bot-set-row-val cx-bot-set-path" id="botSetWorkspace">—</span>
+                  </div>
+                  <button id="botSetWorkspaceEdit" class="cx-btn cx-bot-set-sm" type="button">修改工作目录</button>
+                </div>
+                <p class="cx-field-hint cx-bot-set-hint">修改工作目录后，新建会话 / 新建 Home Chat 将使用新目录（当前会话仍用旧目录）；Bot 改名不会自动搬迁工作目录。</p>
                 <div class="cx-bot-set-row"><span class="cx-bot-set-row-label">工作方式</span><span class="cx-bot-set-row-val" id="botSetCodeWork">—</span></div>
                 <div class="cx-bot-set-row"><span class="cx-bot-set-row-label">提问位置</span><span class="cx-bot-set-row-val" id="botSetQuestions">—</span></div>
               </section>
@@ -540,7 +563,6 @@
   </section>
 </div>
 <div class="cx-ws cx-bot-create-page" id="createBotModal" hidden>
-  <div class="cx-bot-create-backdrop" id="createBotBackdrop" hidden></div>
   <header class="cx-ws-head cx-bot-wizard-top">
     <button id="createBotClose" class="cx-icon-btn cx-ws-back" type="button" aria-label="关闭新建 Bot" title="返回"></button>
     <div class="cx-ws-titlewrap">
@@ -598,13 +620,26 @@
       </section>
       <section class="cx-bot-wizard-panel" id="createBotStep3" data-step="3" hidden>
         <div class="cx-field">
-          <label class="cx-field-label" for="botWorkspaceInput">工作区 *</label>
-          <div class="cx-workspace-picker">
+          <span class="cx-field-label">工作目录 *</span>
+          <div class="cx-seg cx-seg-2 cx-bot-ws-mode" id="botWorkspaceModeSeg" role="group" aria-label="工作目录模式">
+            <button id="botWorkspaceModeDefault" class="cx-seg-btn" type="button" data-workspace-mode="default" aria-pressed="true">默认目录（推荐）</button>
+            <button id="botWorkspaceModeCustom" class="cx-seg-btn" type="button" data-workspace-mode="custom" aria-pressed="false">自定义目录</button>
+          </div>
+          <p class="cx-field-hint cx-bot-ws-hint" id="botWorkspaceDefaultHint">由服务端在 ~/.cursor-bridge/bots 下按 Bot 名称自动创建独立子目录，无需填写路径</p>
+          <div class="cx-workspace-picker cx-bot-ws-custom" id="botWorkspaceCustomField" hidden>
             <input id="botWorkspaceInput" class="cx-select" placeholder="输入绝对路径，或点浏览选择目录" autocomplete="off" spellcheck="false">
             <button id="botWorkspaceBrowse" class="cx-picker-browse" type="button" aria-label="浏览服务端目录" title="浏览服务端目录">浏览</button>
           </div>
-          <p class="cx-field-hint">Bot 的会话默认在这个工作区创建，必须是服务端电脑上存在的绝对路径</p>
+          <p class="cx-field-hint cx-bot-ws-hint" id="botWorkspaceCustomHint" hidden>必须是服务端电脑上已存在的绝对路径；非空目录会纳入现有文件</p>
         </div>
+        <label class="cx-toggle-row cx-bot-initgit" for="botInitGit">
+          <span class="cx-toggle-copy">
+            <strong>初始化 Git 仓库（默认开启）</strong>
+            <span>可在工作区面板查看更改与提交；已有 Git 仓库的目录会自动跳过；自定义非空目录会纳入现有文件。</span>
+          </span>
+          <input id="botInitGit" class="cx-switch" type="checkbox" checked aria-label="初始化 Git 仓库">
+        </label>
+        <p class="cx-field-hint cx-bot-ws-hint" id="botInitGitHint">默认目录为新目录，创建时会自动初始化 Git 仓库；初始化失败不会影响 Bot 创建，可稍后在「工作区」面板重试。</p>
         <div class="cx-field-grid cx-field-grid-3">
           <div class="cx-field">
             <label class="cx-field-label" for="botModelSelect">默认模型</label>
@@ -933,6 +968,34 @@
     </footer>
   </section>
 </div>
+<div class="cx-modal cx-bot-nested-modal" id="botWorkspaceModal" hidden>
+  <div class="cx-modal-backdrop" id="botWorkspaceBackdrop"></div>
+  <section class="cx-modal-card cx-bot-dialog-card" role="dialog" aria-modal="true" aria-labelledby="botWorkspaceTitle">
+    <header class="cx-modal-head">
+      <span class="cx-modal-title" id="botWorkspaceTitle">修改工作目录</span>
+      <button id="botWorkspaceClose" class="cx-icon-btn" type="button" aria-label="关闭修改工作目录"></button>
+    </header>
+    <div class="cx-modal-body">
+      <p class="cx-bot-dialog-lead">为 Bot 设置自定义工作目录（服务端电脑上的绝对路径）。保存后，新建会话 / 新建 Home Chat 将使用新目录；当前会话仍用旧目录。</p>
+      <div class="cx-field">
+        <label class="cx-field-label" for="botWorkspaceEditInput">工作目录 *</label>
+        <div class="cx-workspace-picker">
+          <input id="botWorkspaceEditInput" class="cx-select" placeholder="输入绝对路径，或点浏览选择目录" autocomplete="off" spellcheck="false">
+          <button id="botWorkspaceEditBrowse" class="cx-picker-browse" type="button" aria-label="浏览服务端目录" title="浏览服务端目录">浏览</button>
+        </div>
+        <p class="cx-field-hint cx-bot-set-hint" id="botWorkspaceEditHint">目录必须已在服务端电脑上存在；保存后工作目录来源将标记为「自定义目录」；Bot 改名不会自动搬迁工作目录。</p>
+      </div>
+      <p class="cx-bot-ws-saved" id="botWorkspaceEditSavedHint" hidden>已保存新工作目录：新建会话 / 新建 Home Chat 后生效（当前会话仍用旧目录）。点「新建 Home Chat」立即在新目录开始对话。</p>
+      <p class="cx-field-error" id="botWorkspaceEditError" hidden></p>
+    </div>
+    <footer class="cx-modal-foot cx-bot-ws-edit-foot">
+      <button id="botWorkspaceEditCancel" class="cx-btn" type="button">取消</button>
+      <button id="botWorkspaceEditDone" class="cx-btn" type="button" hidden>完成</button>
+      <button id="botWorkspaceEditNewHome" class="cx-btn cx-btn-primary" type="button" hidden>新建 Home Chat</button>
+      <button id="botWorkspaceEditSave" class="cx-btn cx-btn-primary" type="button">保存</button>
+    </footer>
+  </section>
+</div>
 <div class="cx-ws cx-automation-page" id="automationPage" hidden>
   <header class="cx-ws-head">
     <button id="automationBack" class="cx-icon-btn cx-ws-back" type="button" aria-label="关闭自动化" title="返回"></button>
@@ -1245,6 +1308,22 @@
             <input id="displayHomeBots" class="cx-switch" type="checkbox" aria-label="显示 Bot 区块" checked>
           </label>
           <div class="cx-field">
+            <label class="cx-field-label" for="displayHomeBotCount">首页 Bot 显示数量</label>
+            <select id="displayHomeBotCount" class="cx-select" aria-label="首页 Bot 显示数量">
+              <option value="1">1 个</option>
+              <option value="2">2 个</option>
+              <option value="3">3 个</option>
+              <option value="4">4 个</option>
+              <option value="5">5 个</option>
+              <option value="6">6 个</option>
+              <option value="7">7 个</option>
+              <option value="8">8 个</option>
+              <option value="9">9 个</option>
+              <option value="10">10 个</option>
+            </select>
+            <p class="cx-field-hint">超出数量的 Bot 可通过「显示更多」展开查看</p>
+          </div>
+          <div class="cx-field">
             <label class="cx-field-label" for="displayHomeActiveLimit">活跃会话显示数量</label>
             <select id="displayHomeActiveLimit" class="cx-select" aria-label="活跃会话显示数量">
               <option value="1">1 个</option>
@@ -1330,7 +1409,7 @@
           <div class="cx-field">
             <span class="cx-field-label">语音按钮</span>
             <label class="cx-toggle-row" for="displayVoiceInput">
-              <span class="cx-toggle-copy"><strong>显示语音输入按钮</strong><span>输入框左侧 · 语音转文字</span></span>
+              <span class="cx-toggle-copy"><strong>显示语音输入按钮</strong><span>输入框与弹窗 · 语音转文字</span></span>
               <input id="displayVoiceInput" class="cx-switch" type="checkbox" aria-label="显示语音输入按钮">
             </label>
             <label class="cx-toggle-row" for="displayVoiceChat">
@@ -2226,6 +2305,21 @@
   </section>
 </div>
 <div class="cx-pull-hint" id="pullHint" hidden role="status" aria-live="polite"></div>
+<!-- 全局语音输入：每个可编辑文本输入框内嵌麦克风徽标（按钮由 JS 动态维护）；#voiceGlobalDock 仅保留录音中的浮动状态条 -->
+<div class="cx-voice-badge-layer" id="voiceBadgeLayer"></div>
+<div class="cx-voice-global-dock" id="voiceGlobalDock" hidden>
+  <button id="voiceGlobalInput" class="cx-voice-btn cx-voice-global-btn" type="button" aria-label="语音输入" title="语音输入" hidden></button>
+  <div class="cx-voice-input cx-voice-global-panel" id="voiceGlobalPanel" data-phase="preparing" hidden>
+    <div class="cx-voice-input-row">
+      <span class="cx-voice-input-dot" aria-hidden="true"></span>
+      <span class="cx-voice-input-state" id="voiceGlobalState">正在准备麦克风…</span>
+      <span class="cx-voice-input-time" id="voiceGlobalTime"></span>
+      <span class="cx-voice-input-wave" id="voiceGlobalWave" aria-hidden="true"></span>
+      <button id="voiceGlobalCancel" class="cx-voice-input-cancel" type="button" aria-label="取消语音输入">取消</button>
+    </div>
+    <div class="cx-voice-input-preview" id="voiceGlobalPreview" hidden></div>
+  </div>
+</div>
 <div class="cx-global-busy" id="globalBusy" hidden role="status" aria-live="polite" aria-busy="true">
   <div class="cx-global-busy-card">
     <span class="cx-spinner" aria-hidden="true"></span>

@@ -125,14 +125,14 @@ test('saving botNotify persists partial switches and normalizes malformed values
 });
 
 test('homeSections.showBots defaults on and stays compatible with legacy values', () => {
-  const defaults = {showLast: true, showActive: true, activeCount: 3, showBots: true};
+  const defaults = {showLast: true, showActive: true, activeCount: 3, showBots: true, botCount: 3};
   assert.deepEqual(sanitizeExecutionUiSetting('homeSections', undefined), defaults);
-  // 旧配置（不含 showBots）归一化后补齐默认 true，行为不变
+  // 旧配置（不含 showBots / botCount）归一化后补齐默认 true / 3，行为不变
   assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showLast: false, activeCount: 5}), {
-    showLast: false, showActive: true, activeCount: 5, showBots: true
+    showLast: false, showActive: true, activeCount: 5, showBots: true, botCount: 3
   });
   assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showBots: false, extra: true}), {
-    showLast: true, showActive: true, activeCount: 3, showBots: false
+    showLast: true, showActive: true, activeCount: 3, showBots: false, botCount: 3
   });
   // 非布尔值按默认 true 处理
   assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showBots: 'no'}), defaults);
@@ -142,14 +142,46 @@ test('homeSections.showBots defaults on and stays compatible with legacy values'
   const store = createExecutionUiSettingsStore({root, now: () => 3000});
   const saved = store.set('homeSections', {showLast: false, showActive: true, activeCount: 2, showBots: false});
   assert.equal(saved.changed, true);
-  assert.deepEqual(saved.settings.homeSections, {showLast: false, showActive: true, activeCount: 2, showBots: false});
+  assert.deepEqual(saved.settings.homeSections, {showLast: false, showActive: true, activeCount: 2, showBots: false, botCount: 3});
   assert.deepEqual(createExecutionUiSettingsStore({root}).snapshot().settings.homeSections, {
-    showLast: false, showActive: true, activeCount: 2, showBots: false
+    showLast: false, showActive: true, activeCount: 2, showBots: false, botCount: 3
   });
   const legacy = createExecutionUiSettingsStore({root: tmpRoot('ui-homesections-legacy-')});
   const migrated = legacy.migrate({homeSections: {showLast: true, showActive: true, activeCount: 3}});
   assert.equal(migrated.changed, true);
   assert.deepEqual(legacy.snapshot().settings.homeSections, defaults);
+});
+
+test('homeSections.botCount defaults to 3, clamps to 1-10 and round-trips through the store', () => {
+  const base = {showLast: true, showActive: true, activeCount: 3, showBots: true};
+  assert.equal(sanitizeExecutionUiSetting('homeSections', undefined).botCount, 3);
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {botCount: 5}), {...base, botCount: 5});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {botCount: '7'}), {...base, botCount: 7});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {botCount: 4.8}), {...base, botCount: 4});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {botCount: 0}), {...base, botCount: 1});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {botCount: 99}), {...base, botCount: 10});
+  // 非数字 / 布尔值回退默认 3
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {botCount: 'abc'}), {...base, botCount: 3});
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {botCount: true}), {...base, botCount: 3});
+  // 旧配置不含 botCount：回退默认 3
+  assert.deepEqual(sanitizeExecutionUiSetting('homeSections', {showLast: false, activeCount: 5, showBots: true}), {
+    showLast: false, showActive: true, activeCount: 5, showBots: true, botCount: 3
+  });
+
+  const root = tmpRoot('ui-home-botcount-');
+  const store = createExecutionUiSettingsStore({root, now: () => 5000});
+  const saved = store.set('homeSections', {botCount: 6});
+  assert.equal(saved.changed, true);
+  assert.deepEqual(saved.settings.homeSections, {...base, botCount: 6});
+  assert.deepEqual(createExecutionUiSettingsStore({root}).snapshot().settings.homeSections, {...base, botCount: 6});
+  assert.equal(store.set('homeSections', {botCount: 6}).changed, false);
+
+  const legacy = createExecutionUiSettingsStore({root: tmpRoot('ui-home-botcount-legacy-')});
+  const migrated = legacy.migrate({homeSections: {showLast: false, showActive: true, activeCount: 5, showBots: true}});
+  assert.equal(migrated.changed, true);
+  assert.deepEqual(legacy.snapshot().settings.homeSections, {
+    showLast: false, showActive: true, activeCount: 5, showBots: true, botCount: 3
+  });
 });
 
 test('topMenu whitelist includes bot and automation while rejecting unknown ids', () => {

@@ -20,6 +20,8 @@ const SQLITE = platform.current.sqlite3();
 const SKIP = SQLITE ? false : '需要 sqlite3 可执行文件';
 const EXECUTION_SERVER_SOURCE = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
 const TOKEN_HEADER_NAME = /const TOKEN_HEADER = '([^']+)'/.exec(EXECUTION_SERVER_SOURCE)[1];
+let hasGit = true;
+try { execFileSync('git', ['--version'], {stdio: 'ignore'}); } catch { hasGit = false; }
 
 const BASE = 1800000000000;
 const T = (offset) => BASE + offset;
@@ -92,6 +94,32 @@ function tempWorkspace(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cursor-bridge-bot-ws-'));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
   return fs.realpathSync(dir);
+}
+
+// 测试内直接调用 git（初始化“已是仓库/外层仓库”等前置场景）
+function gitOut(dir, args, {allowFailure = false} = {}) {
+  try {
+    return execFileSync('git', ['-C', dir, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {...process.env, GIT_TERMINAL_PROMPT: '0'}
+    }).trim();
+  } catch (error) {
+    if (allowFailure) return '';
+    throw error;
+  }
+}
+
+function seedGitRepo(dir, {message = 'base'} = {}) {
+  fs.mkdirSync(dir, {recursive: true});
+  gitOut(dir, ['init', '-q', '-b', 'main']);
+  gitOut(dir, ['config', 'user.name', 'T']);
+  gitOut(dir, ['config', 'user.email', 't@t.io']);
+  gitOut(dir, ['config', 'commit.gpgsign', 'false']);
+  fs.writeFileSync(path.join(dir, 'base.txt'), 'base\n');
+  gitOut(dir, ['add', '-A']);
+  gitOut(dir, ['commit', '-q', '--no-verify', '-m', message]);
+  return dir;
 }
 
 function request(port, {method = 'GET', path: pathname = '/', headers = {}, body} = {}) {
@@ -174,7 +202,7 @@ function makeAi() {
   return {ai, calls};
 }
 
-async function startServer(t, {layout, control, ai, workspaceRateLimits} = {}) {
+async function startServer(t, {layout, control, ai, workspaceRateLimits, gitRunner} = {}) {
   const started = await createExecutionServer({
     home: layout.home,
     port: 0,
@@ -183,7 +211,8 @@ async function startServer(t, {layout, control, ai, workspaceRateLimits} = {}) {
     agentHost: control,
     ai: ai || makeAi().ai,
     newSessionWaitMs: 0,
-    ...(workspaceRateLimits ? {workspaceRateLimits} : {})
+    ...(workspaceRateLimits ? {workspaceRateLimits} : {}),
+    ...(gitRunner ? {gitRunner} : {})
   });
   t.after(() => new Promise((resolve) => started.server.close(resolve)));
   const headers = {[TOKEN_HEADER_NAME]: started.token, 'content-type': 'application/json'};
@@ -1189,4 +1218,331 @@ test('记忆二期路由：tidy-up / candidates / GET 详情 tidyUp / PATCH 字�
   // 鉴权：未携带令牌访问新路由被拒
   const unauth = await request(server.port, {method: 'GET', path: botMemoryPath(bot.id, '/candidates')});
   assert.equal(unauth.status, 403);
+});
+
+// ---------------------------------------------------------------------------
+// Bot 默认工作目录 + Git 初始化 + 工作区面板非 Git 兼容（POST /api/execution/git/init）
+// ---------------------------------------------------------------------------
+
+const SKIP_GIT = SKIP || (hasGit ? false : '需要 git 可执行文件');
+
+test('bots 默认工作目录：缺省 workspace 自动生成、workspaceSource、initGit 开关与校验', async (t) => {
+  const layout = fakeRoot(t);
+  const {control} = makeControl();
+  const server = await startServer(t, {layout, control});
+  const homeReal = fs.realpathSync(layout.home);
+  const workspaceRoot = path.join(homeReal, '.cursor-bridge', 'bots');
+
+  // 缺省 workspace → 默认目录（中文名保留、空白折叠为 '-'）+ workspaceSource default + gitInit
+  const res = await server.post('/api/execution/bots', {name: '中文 值班', soul: 's'});
+  assert.equal(res.status, 200, res.body);
+  const body = server.json(res);
+  assert.equal(body.ok, true);
+  assert.equal(body.bot.workspace, path.join(workspaceRoot, '中文-值班'));
+  assert.equal(body.bot.workspaceSource, 'default');
+  assert.equal(fs.existsSync(body.bot.workspace), true);
+  assert.ok(fs.statSync(body.bot.workspace).isDirectory());
+  // 默认 initGit 开：有 git 时 .git + 初始提交；无 git 时容错为 gitInit.ok=false 且不阻断创建
+  if (hasGit) {
+    assert.deepEqual(body.gitInit, {ok: true, already: false, initialCommit: true});
+    assert.equal(fs.existsSync(path.join(body.bot.workspace, '.git')), true);
+    assert.equal(gitOut(body.bot.workspace, ['rev-list', '--count', 'HEAD']), '1');
+    assert.equal(gitOut(body.bot.workspace, ['log', '-1', '--format=%s']), 'Initial commit');
+  } else {
+    assert.equal(body.gitInit.ok, false);
+    assert.equal(body.gitInit.code, 'git_unavailable');
+    assert.equal(fs.existsSync(path.join(body.bot.workspace, '.git')), false);
+  }
+  // initGit 是请求控制项：不写入 bots.json / Bot 对象
+  assert.equal(Object.hasOwn(body.bot, 'initGit'), false);
+  const registry = readJsonFile(path.join(layout.root, 'bots.json'));
+  assert.equal(registry.bots.some((item) => Object.hasOwn(item, 'initGit')), false);
+
+  // 列表/详情返回 workspaceSource
+  const list = server.json(await server.get('/api/execution/bots'));
+  assert.equal(list.bots.find((item) => item.id === body.bot.id).workspaceSource, 'default');
+  const detail = server.json(await server.get(`/api/execution/bots/${body.bot.id}`));
+  assert.equal(detail.bot.workspaceSource, 'default');
+
+  // 同名再次创建 → -2；initGit:false 不执行 git 初始化、不返回 gitInit、不建 .git
+  const secondRes = await server.post('/api/execution/bots', {name: '中文 值班', soul: 's', initGit: false});
+  assert.equal(secondRes.status, 200, secondRes.body);
+  const second = server.json(secondRes);
+  assert.equal(path.basename(second.bot.workspace), '中文-值班-2');
+  assert.equal(second.bot.workspaceSource, 'default');
+  assert.equal(Object.hasOwn(second, 'gitInit'), false);
+  assert.equal(fs.existsSync(path.join(second.bot.workspace, '.git')), false);
+  assert.equal(fs.existsSync(path.join(second.bot.workspace, '.gitignore')), false);
+
+  // 显式 workspace → workspaceSource custom；PATCH 改 workspace 亦为 custom；改名不搬默认目录
+  const customWs = tempWorkspace(t);
+  const explicitRes = await server.post('/api/execution/bots', {name: '显式', soul: 's', workspace: customWs, initGit: false});
+  assert.equal(explicitRes.status, 200, explicitRes.body);
+  const explicit = server.json(explicitRes);
+  assert.equal(explicit.bot.workspace, customWs);
+  assert.equal(explicit.bot.workspaceSource, 'custom');
+  const otherWs = tempWorkspace(t);
+  const patched = server.json(await server.patch(`/api/execution/bots/${body.bot.id}`, {workspace: otherWs}));
+  assert.equal(patched.bot.workspace, otherWs);
+  assert.equal(patched.bot.workspaceSource, 'custom');
+  const renamed = server.json(await server.patch(`/api/execution/bots/${second.bot.id}`, {name: '改名'}));
+  assert.equal(renamed.bot.workspace, second.bot.workspace);
+  assert.equal(renamed.bot.workspaceSource, 'default');
+
+  // 非法 initGit → 400 invalid_request，且不创建 Bot
+  const beforeCount = server.json(await server.get('/api/execution/bots')).bots.length;
+  for (const bad of ['yes', null, 1, {}, []]) {
+    const badRes = await server.post('/api/execution/bots', {name: '坏开关', soul: 's', initGit: bad});
+    assert.equal(badRes.status, 400, `${JSON.stringify(bad)} ${badRes.body}`);
+    assert.equal(server.json(badRes).code, 'invalid_request');
+    assert.match(server.json(badRes).error, /initGit/);
+  }
+  assert.equal(server.json(await server.get('/api/execution/bots')).bots.length, beforeCount);
+});
+
+test('POST /bots initGit：自定义非空不提交、空目录初始提交、已在仓库与嵌套仓库', {skip: SKIP_GIT}, async (t) => {
+  const layout = fakeRoot(t);
+  const {control} = makeControl();
+  const server = await startServer(t, {layout, control});
+
+  // 非空自定义目录 → 仅 init，不自动提交
+  const nonEmpty = tempWorkspace(t);
+  fs.writeFileSync(path.join(nonEmpty, 'notes.txt'), 'keep\n');
+  const nonEmptyRes = await server.post('/api/execution/bots', {name: '非空', soul: 's', workspace: nonEmpty});
+  assert.equal(nonEmptyRes.status, 200, nonEmptyRes.body);
+  const nonEmptyBody = server.json(nonEmptyRes);
+  assert.equal(nonEmptyBody.bot.workspace, nonEmpty);
+  assert.equal(nonEmptyBody.bot.workspaceSource, 'custom');
+  assert.deepEqual(nonEmptyBody.gitInit, {ok: true, already: false, initialCommit: false});
+  assert.equal(fs.existsSync(path.join(nonEmpty, '.git')), true);
+  assert.equal(gitOut(nonEmpty, ['rev-list', '--count', 'HEAD'], {allowFailure: true}), '');
+  assert.equal(fs.existsSync(path.join(nonEmpty, '.gitignore')), false);
+  assert.equal(gitOut(nonEmpty, ['symbolic-ref', '--short', 'HEAD']), 'main');
+
+  // 空自定义目录 → init + 初始提交（.gitignore + repo 级身份兜底）
+  const emptyDir = tempWorkspace(t);
+  const emptyRes = await server.post('/api/execution/bots', {name: '空目录', soul: 's', workspace: emptyDir});
+  assert.equal(emptyRes.status, 200, emptyRes.body);
+  const emptyBody = server.json(emptyRes);
+  assert.deepEqual(emptyBody.gitInit, {ok: true, already: false, initialCommit: true});
+  assert.equal(gitOut(emptyDir, ['rev-list', '--count', 'HEAD']), '1');
+  assert.equal(gitOut(emptyDir, ['log', '-1', '--format=%s']), 'Initial commit');
+  assert.equal(fs.readFileSync(path.join(emptyDir, '.gitignore'), 'utf8'), '.DS_Store\nThumbs.db\n');
+  // 身份兜底：无论来自全局配置还是 repo 级兜底，提交都必须有作者身份
+  assert.ok(gitOut(emptyDir, ['config', '--get', 'user.name']).length > 0);
+  assert.ok(gitOut(emptyDir, ['log', '-1', '--format=%an']).length > 0);
+  assert.ok(gitOut(emptyDir, ['log', '-1', '--format=%ae']).includes('@'));
+
+  // 已是 Git 仓库根 → 跳过（already:true），不新增提交、不写 .gitignore
+  const repo = seedGitRepo(path.join(tempWorkspace(t), 'repo'));
+  const headBefore = gitOut(repo, ['rev-parse', 'HEAD']);
+  const alreadyRes = await server.post('/api/execution/bots', {name: '已有仓库', soul: 's', workspace: repo});
+  assert.equal(alreadyRes.status, 200, alreadyRes.body);
+  const alreadyBody = server.json(alreadyRes);
+  assert.deepEqual(alreadyBody.gitInit, {ok: true, already: true, initialCommit: false});
+  assert.equal(gitOut(repo, ['rev-parse', 'HEAD']), headBefore);
+  assert.equal(gitOut(repo, ['rev-list', '--count', 'HEAD']), '1');
+  assert.equal(fs.existsSync(path.join(repo, '.gitignore')), false);
+
+  // 外层仓库子目录（非空）→ 在当前目录建独立嵌套仓库，不提交
+  const outer = seedGitRepo(path.join(tempWorkspace(t), 'outer'));
+  const sub = path.join(outer, 'sub');
+  fs.mkdirSync(sub);
+  fs.writeFileSync(path.join(sub, 'w.txt'), 'w\n');
+  const nestedRes = await server.post('/api/execution/bots', {name: '嵌套', soul: 's', workspace: sub});
+  assert.equal(nestedRes.status, 200, nestedRes.body);
+  const nestedBody = server.json(nestedRes);
+  assert.deepEqual(nestedBody.gitInit, {ok: true, already: false, initialCommit: false, nested: true});
+  assert.equal(gitOut(sub, ['rev-parse', '--show-toplevel']), fs.realpathSync(sub));
+  assert.equal(gitOut(outer, ['rev-parse', '--show-toplevel']), fs.realpathSync(outer));
+});
+
+test('POST /bots：git 初始化失败不阻断 Bot 创建（git_unavailable）', async (t) => {
+  const layout = fakeRoot(t);
+  const {control} = makeControl();
+  const gitRunner = async () => ({code: null, stdout: '', stderr: '', failure: 'not_found'});
+  const server = await startServer(t, {layout, control, gitRunner});
+  const ws = tempWorkspace(t);
+  const res = await server.post('/api/execution/bots', {name: '无 git', soul: 's', workspace: ws});
+  assert.equal(res.status, 200, res.body);
+  const body = server.json(res);
+  assert.equal(body.ok, true);
+  assert.equal(body.bot.workspace, ws);
+  assert.equal(body.gitInit.ok, false);
+  assert.equal(body.gitInit.code, 'git_unavailable');
+  assert.match(body.gitInit.error, /git/);
+  assert.equal(Object.hasOwn(body.bot, 'initGit'), false);
+  assert.equal(fs.existsSync(path.join(ws, '.git')), false);
+  // Bot 已成功创建并可读取
+  const detail = await server.get(`/api/execution/bots/${body.bot.id}`);
+  assert.equal(detail.status, 200);
+  assert.equal(server.json(detail).bot.id, body.bot.id);
+});
+
+test('POST /api/execution/git/init：鉴权、参数、会话工作区与 git 不可用错误', async (t) => {
+  const layout = fakeRoot(t);
+  seedDatabase(layout.dbPath, [
+    {id: 'conv-giterr-empty', workspace: tempWorkspace(t)},
+    {id: 'conv-giterr-missing', workspace: path.join(os.tmpdir(), `cursor-bridge-gone-${process.pid}-${Date.now()}`)}
+  ]);
+  const {control} = makeControl();
+  const gitRunner = async () => ({code: null, stdout: '', stderr: '', failure: 'not_found'});
+  const server = await startServer(t, {layout, control, gitRunner});
+
+  // 鉴权
+  const unauth = await request(server.port, {
+    method: 'POST', path: '/api/execution/git/init',
+    headers: {'content-type': 'application/json'}, body: JSON.stringify({conversation: 'conv-giterr-empty'})
+  });
+  assert.equal(unauth.status, 403);
+  // 非 JSON → 415
+  const noType = await request(server.port, {
+    method: 'POST', path: '/api/execution/git/init',
+    headers: {[TOKEN_HEADER_NAME]: server.token}, body: JSON.stringify({conversation: 'conv-giterr-empty'})
+  });
+  assert.equal(noType.status, 415);
+  assert.equal(server.json(noType).code, 'unsupported_media_type');
+  // 非 JSON Content-Type（text/plain）→ 仍走 415 路径
+  const plainType = await request(server.port, {
+    method: 'POST', path: '/api/execution/git/init',
+    headers: {[TOKEN_HEADER_NAME]: server.token, 'content-type': 'text/plain'},
+    body: JSON.stringify({conversation: 'conv-giterr-empty'})
+  });
+  assert.equal(plainType.status, 415);
+  assert.equal(server.json(plainType).code, 'unsupported_media_type');
+  // 声明 application/json 但 body 非法 / 非对象 JSON → 400 invalid_request（而非 500）
+  const badJson = await request(server.port, {
+    method: 'POST', path: '/api/execution/git/init',
+    headers: {[TOKEN_HEADER_NAME]: server.token, 'content-type': 'application/json'},
+    body: '{"conversation": '
+  });
+  assert.equal(badJson.status, 400);
+  assert.equal(server.json(badJson).ok, false);
+  assert.equal(server.json(badJson).code, 'invalid_request');
+  const arrayJson = await request(server.port, {
+    method: 'POST', path: '/api/execution/git/init',
+    headers: {[TOKEN_HEADER_NAME]: server.token, 'content-type': 'application/json'},
+    body: '[]'
+  });
+  assert.equal(arrayJson.status, 400);
+  assert.equal(server.json(arrayJson).code, 'invalid_request');
+  // 共享的 readWorkspaceJsonBody 修复同样覆盖其它工作区写路由（如 stage）
+  const badStage = await request(server.port, {
+    method: 'POST', path: '/api/execution/git/stage',
+    headers: {[TOKEN_HEADER_NAME]: server.token, 'content-type': 'application/json'},
+    body: '{bad'
+  });
+  assert.equal(badStage.status, 400);
+  assert.equal(server.json(badStage).code, 'invalid_request');
+  // 会话 ID 无效 → 400
+  const badId = await server.post('/api/execution/git/init', {conversation: 'bad id'});
+  assert.equal(badId.status, 400);
+  assert.equal(server.json(badId).code, 'invalid_request');
+  // 会话不存在 / 工作区已不存在 → 404 workspace_not_found
+  const missingConv = await server.post('/api/execution/git/init', {conversation: 'conv-giterr-unknown'});
+  assert.equal(missingConv.status, 404);
+  assert.equal(server.json(missingConv).code, 'workspace_not_found');
+  const missingWs = await server.post('/api/execution/git/init', {conversation: 'conv-giterr-missing'});
+  assert.equal(missingWs.status, 404);
+  assert.equal(server.json(missingWs).code, 'workspace_not_found');
+  // git 不可用 → 424 git_unavailable
+  const unavailable = await server.post('/api/execution/git/init', {conversation: 'conv-giterr-empty'});
+  assert.equal(unavailable.status, 424);
+  assert.equal(server.json(unavailable).code, 'git_unavailable');
+});
+
+test('POST /api/execution/git/init：空目录初始提交、非空仅 init、幂等、嵌套仓库与普通会话通用', {skip: SKIP_GIT}, async (t) => {
+  const layout = fakeRoot(t);
+  const emptyWs = tempWorkspace(t);
+  const nonEmptyWs = tempWorkspace(t);
+  fs.writeFileSync(path.join(nonEmptyWs, 'existing.txt'), 'x\n');
+  const outer = seedGitRepo(path.join(tempWorkspace(t), 'outer'));
+  const sub = path.join(outer, 'sub');
+  fs.mkdirSync(sub);
+  fs.writeFileSync(path.join(sub, 'w.txt'), 'w\n');
+  const alreadyRepo = seedGitRepo(path.join(tempWorkspace(t), 'repo'));
+  seedDatabase(layout.dbPath, [
+    {id: 'conv-init-empty', workspace: emptyWs},
+    {id: 'conv-init-nonempty', workspace: nonEmptyWs},
+    {id: 'conv-init-nested', workspace: sub},
+    {id: 'conv-init-already', workspace: alreadyRepo}
+  ]);
+  const {control} = makeControl();
+  const server = await startServer(t, {layout, control});
+
+  // 初始化前 GET status 对非 git 工作区返回 409 not_a_repo（而非 workspace 不存在）
+  const before = await server.get('/api/execution/git/status?conversation=conv-init-empty');
+  assert.equal(before.status, 409);
+  assert.equal(server.json(before).code, 'not_a_repo');
+
+  // 空目录：init + 初始提交 + 与 status 同形的 status 字段可直接回写面板
+  const emptyRes = await server.post('/api/execution/git/init', {conversation: 'conv-init-empty'});
+  assert.equal(emptyRes.status, 200, emptyRes.body);
+  const emptyBody = server.json(emptyRes);
+  assert.equal(emptyBody.ok, true);
+  assert.equal(emptyBody.already, false);
+  assert.equal(emptyBody.initialCommit, true);
+  assert.deepEqual(emptyBody.gitInit, {ok: true, already: false, initialCommit: true});
+  assert.equal(emptyBody.status.workspace, emptyWs);
+  assert.equal(emptyBody.status.repo.root, emptyWs);
+  assert.equal(emptyBody.status.repo.branch, 'main');
+  assert.equal(emptyBody.status.repo.unborn, false);
+  assert.equal(emptyBody.status.totals.staged, 0);
+  assert.equal(emptyBody.status.totals.unstaged, 0);
+  assert.equal(gitOut(emptyWs, ['rev-list', '--count', 'HEAD']), '1');
+  assert.equal(gitOut(emptyWs, ['log', '-1', '--format=%s']), 'Initial commit');
+  assert.equal(fs.readFileSync(path.join(emptyWs, '.gitignore'), 'utf8'), '.DS_Store\nThumbs.db\n');
+  // 初始化后原 status 路由恢复可用
+  const afterStatus = await server.get('/api/execution/git/status?conversation=conv-init-empty');
+  assert.equal(afterStatus.status, 200, afterStatus.body);
+  assert.equal(server.json(afterStatus).repo.branch, 'main');
+
+  // 幂等：二次调用 already:true、不新增提交
+  const again = server.json(await server.post('/api/execution/git/init', {conversation: 'conv-init-empty'}));
+  assert.equal(again.already, true);
+  assert.equal(again.initialCommit, false);
+  assert.deepEqual(again.gitInit, {ok: true, already: true, initialCommit: false});
+  assert.equal(gitOut(emptyWs, ['rev-list', '--count', 'HEAD']), '1');
+
+  // 非空目录：仅 init，不自动提交；status.repo.unborn=true 且已有文件可见
+  const nonEmptyRes = await server.post('/api/execution/git/init', {conversation: 'conv-init-nonempty'});
+  assert.equal(nonEmptyRes.status, 200, nonEmptyRes.body);
+  const nonEmptyBody = server.json(nonEmptyRes);
+  assert.equal(nonEmptyBody.already, false);
+  assert.equal(nonEmptyBody.initialCommit, false);
+  assert.equal(nonEmptyBody.status.repo.branch, 'main');
+  assert.equal(nonEmptyBody.status.repo.unborn, true);
+  assert.equal(nonEmptyBody.status.files.unstaged.some((item) => item.path === 'existing.txt' && item.untracked === true), true);
+  assert.equal(gitOut(nonEmptyWs, ['rev-list', '--count', 'HEAD'], {allowFailure: true}), '');
+  assert.equal(fs.existsSync(path.join(nonEmptyWs, '.gitignore')), false);
+
+  // 外层仓库子目录：嵌套初始化，workspace 成为仓库根（先 GET status 触发外层缓存再 init）
+  const beforeNested = await server.get('/api/execution/git/status?conversation=conv-init-nested');
+  assert.equal(beforeNested.status, 200, beforeNested.body);
+  assert.equal(server.json(beforeNested).repo.root, fs.realpathSync(outer));
+  const nestedRes = await server.post('/api/execution/git/init', {conversation: 'conv-init-nested'});
+  assert.equal(nestedRes.status, 200, nestedRes.body);
+  const nestedBody = server.json(nestedRes);
+  assert.equal(nestedBody.already, false);
+  assert.equal(nestedBody.initialCommit, false);
+  assert.equal(nestedBody.nested, true);
+  assert.equal(nestedBody.gitInit.nested, true);
+  assert.equal(nestedBody.status.repo.root, fs.realpathSync(sub));
+  assert.equal(nestedBody.status.workspace, fs.realpathSync(sub));
+  assert.equal(gitOut(sub, ['rev-parse', '--show-toplevel']), fs.realpathSync(sub));
+  assert.equal(gitOut(outer, ['rev-parse', '--show-toplevel']), fs.realpathSync(outer));
+  const afterNested = await server.get('/api/execution/git/status?conversation=conv-init-nested');
+  assert.equal(server.json(afterNested).repo.root, fs.realpathSync(sub));
+
+  // 已是仓库根：幂等成功，不新增提交
+  const headBefore = gitOut(alreadyRepo, ['rev-parse', 'HEAD']);
+  const alreadyRes = await server.post('/api/execution/git/init', {conversation: 'conv-init-already'});
+  assert.equal(alreadyRes.status, 200, alreadyRes.body);
+  const alreadyBody = server.json(alreadyRes);
+  assert.equal(alreadyBody.already, true);
+  assert.equal(alreadyBody.initialCommit, false);
+  assert.deepEqual(alreadyBody.gitInit, {ok: true, already: true, initialCommit: false});
+  assert.equal(alreadyBody.status.repo.root, fs.realpathSync(alreadyRepo));
+  assert.equal(gitOut(alreadyRepo, ['rev-parse', 'HEAD']), headBefore);
+  assert.equal(gitOut(alreadyRepo, ['rev-list', '--count', 'HEAD']), '1');
 });

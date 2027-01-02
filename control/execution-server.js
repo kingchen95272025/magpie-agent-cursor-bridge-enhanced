@@ -65,7 +65,7 @@ import {readHtmlPreviewTunnelState, hasHtmlPreviewTunnelToken} from '../lib/html
 import {createGitService} from './execution-git.js';
 import {createAiAssist, promptAdjustInstructions} from '../lib/ai-assist.js';
 import {buildWorkspaceContext, listWorkspaceRuleEntries} from '../lib/ai-context.js';
-import {createBotStore, BotStoreError, BOT_SESSIONS_FILE_NAME, BOTS_FILE_NAME} from './bot-store.js';
+import {createBotStore, BotStoreError, BOT_SESSIONS_FILE_NAME, BOTS_FILE_NAME, botWorkspaceRootFor} from './bot-store.js';
 import {createBotAi, toHttpError} from './bot-ai.js';
 import {createBotRunner} from './bot-runner.js';
 import {createBotScheduler} from './bot-scheduler.js';
@@ -1085,8 +1085,13 @@ export function createExecutionServer({
   const control = agentHost || createAgentHostControl({home: homeDir, log});
   // Bot 模式存储（M0/M1）：bots.json / bot-sessions.json / bots/<id>/ 与上下文装配。
   // configDir 与 settingsStore 同为 root（execution-ui-settings.json 所在目录），
-  // 测试通过注入 home 使用临时目录。
-  const botStore = createBotStore({configDir: root, control, now});
+  // 测试通过注入 home 使用临时目录；默认工作目录固定落在 <home>/.cursor-bridge/bots。
+  const botStore = createBotStore({
+    configDir: root,
+    workspaceRoot: botWorkspaceRootFor(homeDir),
+    control,
+    now
+  });
   // 记忆整理/候选（M6）：独立后台任务（不属 bot-scheduler、不产生 runs run、不占并发槽）；
   // 在 aiAssist 创建后（下方）初始化，这里先声明供 runner 回合终态回调引用。
   let botTidy = null;
@@ -4201,7 +4206,12 @@ export function createExecutionServer({
   async function readWorkspaceJsonBody(req) {
     const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
     if (contentType !== 'application/json') throw workspaceRouteError('请求格式无效：需要 application/json', 415, 'unsupported_media_type');
-    return readJsonBody(req);
+    try {
+      return await readJsonBody(req);
+    } catch (error) {
+      // readJsonBody 抛普通 Error（非法 JSON / 非对象 JSON / 过大）→ 统一 400 invalid_request，避免落到 500
+      throw workspaceRouteError(String(error?.message || '请求格式无效'), 400, 'invalid_request');
+    }
   }
 
   // 导出文件保存（长图 / Markdown）：文件名白名单（无路径分隔符），扩展名按类型强制；
@@ -4471,7 +4481,7 @@ export function createExecutionServer({
 
   // ---------------------------------------------------------------------------
   // Bot 模式（M0/M1）：上下文注入包装、会话注解、/api/execution/bots/* 路由
-  // 设计：docs/bot-memory-context-design.md §3/§4/§7、docs/bot-mode-e2e-design.md §4.2/§4.3/§4.5
+  // 设计：docs/bot-mode/bot-memory-context-design.md §3/§4/§7、docs/bot-mode/bot-mode-e2e-design.md §4.2/§4.3/§4.5
   // ---------------------------------------------------------------------------
   const BOT_JSON_LIMIT = 256 * 1024;
   // 错误对象上的附加字段随 {ok:false, code, error} 一起返回（设计 §7.3：currentHash /
@@ -5346,9 +5356,33 @@ export function createExecutionServer({
         if (!allow('write')) return true;
         const parsed = await readBody();
         if (!parsed.ok) return reply(400, {ok: false, code: 'invalid_request', error: parsed.message});
+        // 请求控制项 initGit（缺省 true）不写入 Bot 记录；仅接受 boolean / 省略
+        const rawBody = parsed.body;
+        let initGit = true;
+        let input = rawBody;
+        if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody) && Object.hasOwn(rawBody, 'initGit')) {
+          if (typeof rawBody.initGit !== 'boolean') {
+            return reply(400, {ok: false, code: 'invalid_request', error: 'initGit 必须是布尔值'});
+          }
+          initGit = rawBody.initGit;
+          const {initGit: _initGit, ...rest} = rawBody;
+          input = rest;
+        }
         try {
-          const bot = botStore.createBot(parsed.body);
-          return reply(200, {ok: true, bot});
+          const bot = botStore.createBot(input);
+          // 创建后按开关初始化 Git：失败/跳过不阻断 Bot 创建，结果放在 gitInit
+          let gitInit = null;
+          if (initGit) {
+            try {
+              const result = await git.init(bot.workspace);
+              const {status: _status, ...meta} = result;
+              gitInit = meta;
+            } catch (error) {
+              gitInit = {ok: false, code: String(error?.code || 'git_failed'), error: String(error?.message || error)};
+              log(`bot git init failed bot=${bot.id} code=${gitInit.code}`);
+            }
+          }
+          return reply(200, {ok: true, bot, ...(gitInit ? {gitInit} : {})});
         } catch (error) {
           return replyError(error);
         }
@@ -7254,6 +7288,26 @@ export function createExecutionServer({
           return sendJson(res, 200, {ok: true, ...result});
         } catch (error) {
           return sendGitRouteError(res, error);
+        }
+      }
+
+      // 工作区面板非 Git 兼容：为会话工作区初始化 Git 仓库（幂等；只作用于会话解析出的 workspace，
+      // Bot 会话与普通会话通用；不接受客户端路径）。
+      if (req.method === 'POST' && url.pathname === '/api/execution/git/init') {
+        if (!enforceWorkspaceRate(res, 'write', req, hostHeader, access)) return;
+        let body;
+        try { body = await readWorkspaceJsonBody(req); } catch (error) { return sendGitRouteError(res, error); }
+        const conversation = String(body.conversation || '').trim();
+        let workspace = '';
+        try {
+          workspace = await resolveGitWorkspace(conversation);
+          const result = await git.init(workspace);
+          const {status, ...meta} = result;
+          log(`workspace git init ok conversation=${conversation} already=${meta.already ? 1 : 0} initialCommit=${meta.initialCommit ? 1 : 0}`);
+          return sendJson(res, 200, {...meta, gitInit: meta, status});
+        } catch (error) {
+          log(`workspace git init failed conversation=${conversation} code=${error?.code || ''}`);
+          return sendGitRouteError(res, error, workspace);
         }
       }
 

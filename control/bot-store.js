@@ -64,6 +64,14 @@ export const HOME_CHAT_TITLE = 'Home Chat';
 export const DEFAULT_CHAT_TITLE = '新 Chat';
 export const BOT_ID_PATTERN = /^[a-z0-9-]+$/;
 export const BOT_NAME_MAX = 64;
+// 默认工作目录（未显式指定 workspace 时）：<home>/.cursor-bridge/bots/<Bot 名 slug>。
+export const BOT_WORKSPACE_PARENT_DIR = '.cursor-bridge';
+export const BOT_WORKSPACE_SLUG_MAX = 40;
+export const WORKSPACE_SOURCE_VALUES = Object.freeze(['default', 'custom']);
+
+export function botWorkspaceRootFor(home = os.homedir()) {
+  return path.join(home, BOT_WORKSPACE_PARENT_DIR, BOTS_DIR_NAME);
+}
 export const SOUL_MAX = 4000;
 export const SOUL_SUMMARY_MAX = 120;
 export const TONE_VALUES = Object.freeze(['a', 'b', 'c', 'd']);
@@ -94,6 +102,8 @@ const RESERVED_BOT_FIELDS = new Set([
   'glyph',
   'tone',
   'workspace',
+  'workspaceSource',
+  'initGit',
   'modelId',
   'parameters',
   'codeWork',
@@ -422,6 +432,8 @@ function normalizeBotRecord(raw) {
   bot.glyph = typeof raw.glyph === 'string' && raw.glyph.trim() ? raw.glyph.trim() : deriveGlyph(name);
   bot.tone = TONE_SET.has(raw.tone) ? raw.tone : 'a';
   bot.workspace = typeof raw.workspace === 'string' ? raw.workspace : '';
+  // 缺省（旧记录）视为 custom；仅服务端生成默认目录时写 default。
+  bot.workspaceSource = raw.workspaceSource === 'default' ? 'default' : 'custom';
   bot.modelId = typeof raw.modelId === 'string' ? raw.modelId : '';
   bot.parameters = Array.isArray(raw.parameters) ? raw.parameters : [];
   bot.codeWork = CODE_WORK_SET.has(raw.codeWork) ? raw.codeWork : 'self';
@@ -675,6 +687,7 @@ function compareRunsNewestFirst(a, b) {
 
 export function createBotStore({
   configDir,
+  workspaceRoot,
   control,
   now = () => Date.now(),
   isBotModeEnabled,
@@ -687,6 +700,11 @@ export function createBotStore({
     ? path.resolve(configDir.trim())
     : path.resolve(magpieConfigDirFor(os.homedir()));
   const botsRootDir = path.join(rootDir, BOTS_DIR_NAME);
+  // Bot 默认工作目录根（与 configDir 下的 Bot 私有数据目录 bots/<id>/ 独立）；
+  // 执行服务传入 <home>/.cursor-bridge/bots，测试可注入临时目录。
+  const defaultWorkspaceRoot = typeof workspaceRoot === 'string' && workspaceRoot.trim()
+    ? path.resolve(workspaceRoot.trim())
+    : path.resolve(botWorkspaceRootFor(os.homedir()));
   const botsFile = path.join(rootDir, BOTS_FILE_NAME);
   const sessionsFile = path.join(rootDir, BOT_SESSIONS_FILE_NAME);
   const automationsFile = path.join(rootDir, AUTOMATIONS_FILE_NAME);
@@ -1429,11 +1447,87 @@ export function createBotStore({
     return payload;
   }
 
+  // ---- 默认工作目录（未显式指定 workspace 时）----
+
+  // Bot 名称 → 子目录名：保留 Unicode 字母/数字（含中文），空白/符号折叠为 '-'，
+  // 去掉首尾 '-'，按字符（码点）截断 ≤40；空/全非法回退 bot-<id前8>。
+  function workspaceSlugFor(name, id) {
+    let slug = '';
+    let pendingDash = false;
+    for (const ch of String(name ?? '')) {
+      if (/[\p{L}\p{N}]/u.test(ch)) {
+        if (pendingDash && slug) slug += '-';
+        pendingDash = false;
+        slug += ch;
+      } else {
+        pendingDash = true;
+      }
+    }
+    const trimmed = Array.from(slug).slice(0, BOT_WORKSPACE_SLUG_MAX).join('').replace(/^-+|-+$/g, '');
+    return trimmed || `bot-${String(id || '').slice(0, 8)}`;
+  }
+
+  // 在默认根下创建独立子目录（0755）：与已有目录 / bots.json 现有 workspace 冲突
+  // （大小写不敏感）时依次追加 -2、-3…，并保证总长 ≤40；返回 realpath。
+  function createDefaultWorkspace(name, id, existingWorkspaces = []) {
+    let root = defaultWorkspaceRoot;
+    let rootCreated = false;
+    try {
+      try { rootCreated = !fs.existsSync(root); } catch { rootCreated = false; }
+      fs.mkdirSync(root, {recursive: true, mode: 0o755});
+      root = fs.realpathSync(root);
+    } catch (error) {
+      throw new BotStoreError(500, 'workspace_create_failed', `创建默认工作目录失败：${error?.message || error}`);
+    }
+    if (rootCreated) {
+      try { fs.chmodSync(root, 0o755); } catch { /* Windows 忽略 */ }
+    }
+    const takenNames = new Set();
+    try {
+      for (const entry of fs.readdirSync(root)) takenNames.add(entry.toLowerCase());
+    } catch { /* 目录读取失败按空处理，交给 mkdir 兜底 */ }
+    const takenPaths = new Set();
+    for (const item of existingWorkspaces) {
+      const raw = typeof item === 'string' ? item.trim() : '';
+      if (!raw) continue;
+      let real = raw;
+      try { real = fs.realpathSync(raw); } catch { real = path.resolve(raw); }
+      takenPaths.add(real.toLowerCase());
+    }
+    const taken = (candidate) => takenNames.has(candidate.toLowerCase())
+      || takenPaths.has(path.join(root, candidate).toLowerCase());
+    const base = workspaceSlugFor(name, id);
+    let candidate = '';
+    for (let n = 1; n <= 1000; n += 1) {
+      const suffix = n === 1 ? '' : `-${n}`;
+      const room = Math.max(1, BOT_WORKSPACE_SLUG_MAX - suffix.length);
+      let stem = Array.from(base).slice(0, room).join('').replace(/-+$/g, '');
+      if (!stem) stem = base;
+      const next = `${stem}${suffix}`;
+      if (!taken(next)) {
+        candidate = next;
+        break;
+      }
+    }
+    if (!candidate) throw new BotStoreError(500, 'workspace_create_failed', '无法生成默认工作目录名称');
+    const dir = path.join(root, candidate);
+    try {
+      fs.mkdirSync(dir, {mode: 0o755});
+      try { fs.chmodSync(dir, 0o755); } catch { /* Windows 忽略 */ }
+    } catch (error) {
+      throw new BotStoreError(500, 'workspace_create_failed', `创建默认工作目录失败：${error?.message || error}`);
+    }
+    try { return fs.realpathSync(dir); } catch { return dir; }
+  }
+
   function createBot(input) {
     if (!isPlainObject(input)) throw invalid('请求体必须是对象');
     const name = normalizeName(input.name);
     const soul = normalizeSoul(input.soul === undefined || input.soul === null ? '' : input.soul);
-    const workspace = normalizeWorkspace(input.workspace);
+    // workspace 缺省/空 → 服务端生成默认目录；显式传入 → 保持原校验（绝对路径/存在/目录）
+    const workspaceEmpty = input.workspace === undefined || input.workspace === null
+      || (typeof input.workspace === 'string' && !input.workspace.trim());
+    const explicitWorkspace = workspaceEmpty ? '' : normalizeWorkspace(input.workspace);
     const codeWork = normalizeEnum(input.codeWork, CODE_WORK_SET, 'self', 'codeWork');
     const questions = normalizeEnum(input.questions, QUESTIONS_SET, 'needs-you', 'questions');
     const tone = normalizeEnum(input.tone, TONE_SET, 'a', 'tone');
@@ -1459,6 +1553,10 @@ export function createBotStore({
     const data = readBotsFile();
     let id = randomUUID();
     while (data.bots.some((bot) => bot.id === id)) id = randomUUID();
+    // 默认目录按 Bot 名生成（创建后固定，改名不搬目录）；冲突检测覆盖根下已有目录与现有 Bot workspace
+    const workspaceSource = explicitWorkspace ? 'custom' : 'default';
+    const workspace = explicitWorkspace
+      || createDefaultWorkspace(name, id, data.bots.map((bot) => bot.workspace));
     const stamp = clock();
     const bot = {
       ...extras,
@@ -1467,6 +1565,7 @@ export function createBotStore({
       glyph,
       tone,
       workspace,
+      workspaceSource,
       modelId,
       parameters,
       codeWork,
@@ -1506,7 +1605,11 @@ export function createBotStore({
     let soul;
     if (Object.hasOwn(patch, 'name')) next.name = normalizeName(patch.name);
     if (Object.hasOwn(patch, 'soul')) soul = normalizeSoul(patch.soul);
-    if (Object.hasOwn(patch, 'workspace')) next.workspace = normalizeWorkspace(patch.workspace);
+    if (Object.hasOwn(patch, 'workspace')) {
+      next.workspace = normalizeWorkspace(patch.workspace);
+      // 显式改 workspace 一律视为自定义目录（只改其它字段时保持原 workspaceSource）
+      next.workspaceSource = 'custom';
+    }
     if (Object.hasOwn(patch, 'modelId')) next.modelId = normalizeOptionalString(patch.modelId, 'modelId');
     if (Object.hasOwn(patch, 'parameters')) next.parameters = normalizeParameters(patch.parameters);
     if (Object.hasOwn(patch, 'codeWork')) next.codeWork = normalizeEnum(patch.codeWork, CODE_WORK_SET, 'self', 'codeWork');

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {findExecutable} from '../lib/platform.js';
@@ -40,10 +41,15 @@ export const GIT_MAX_PATHS = 200;
 export const GIT_UNTRACKED_STATS_FILES = 30;
 export const GIT_UNTRACKED_STATS_BYTES = 128 * 1024;
 export const GIT_MAX_PROCS = 4;
+const INITIAL_GITIGNORE = '.DS_Store\nThumbs.db\n';
+const INITIAL_COMMIT_MESSAGE = 'Initial commit';
 
 const GIT_BIN_CANDIDATES = ['/usr/bin/git', '/opt/homebrew/bin/git', '/usr/local/bin/git', 'git'];
 const GH_BIN_CANDIDATES = ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', 'gh'];
 const UNMERGED_PORCELAIN = /^[UAD]{2}$/;
+// gh 未配置远端时的英文提示（不同子命令/版本措辞不同：`no git remotes found`、
+// `none of the git remotes ...` 等）统一映射为 no_github_remote。
+const GH_NO_REMOTE_PATTERN = /none of the git remotes|no git remotes?\b|not a github repository|could not resolve to a repository|no github remote|remote.*not.*github/;
 
 export function gitError(message, statusCode = 400, code = 'invalid_request') {
   const error = new Error(message);
@@ -1450,6 +1456,110 @@ export function createGitService({
     });
   }
 
+  // ---------- repo init（非 Git 工作区兼容 / Bot 默认工作目录）----------
+
+  // 空目录判定：`git init` 后忽略 .git（重试残留），其余条目为空才算空工作区。
+  function isWorkspaceEmpty(workspaceReal) {
+    try {
+      return fs.readdirSync(workspaceReal).filter((name) => name !== '.git').length === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  // 全局/系统未配置 user.name / user.email 时写 repo 级兜底（<os 用户名> / <用户名>@localhost）。
+  async function ensureInitialIdentity(workspaceReal) {
+    const nameRes = await gitExec(workspaceReal, ['config', '--get', 'user.name'], {timeout: 5000});
+    const emailRes = await gitExec(workspaceReal, ['config', '--get', 'user.email'], {timeout: 5000});
+    let username = '';
+    try {
+      username = String(os.userInfo().username || '').trim();
+    } catch {
+      username = '';
+    }
+    const fallbackName = username || 'user';
+    if (nameRes.code !== 0 || !String(nameRes.stdout || '').trim()) {
+      await gitRun(workspaceReal, ['config', '--local', 'user.name', fallbackName], {timeout: 5000});
+    }
+    if (emailRes.code !== 0 || !String(emailRes.stdout || '').trim()) {
+      await gitRun(workspaceReal, ['config', '--local', 'user.email', `${fallbackName}@localhost`], {timeout: 5000});
+    }
+  }
+
+  async function ensureInitialCommit(workspaceReal) {
+    await ensureInitialIdentity(workspaceReal);
+    const ignorePath = path.join(workspaceReal, '.gitignore');
+    if (!fs.existsSync(ignorePath)) {
+      try {
+        fs.writeFileSync(ignorePath, INITIAL_GITIGNORE, {encoding: 'utf8', mode: 0o644});
+      } catch {
+        throw gitError('无法写入 .gitignore', 500, 'git_failed');
+      }
+    }
+    await gitRun(workspaceReal, ['add', '-A'], {timeout: GIT_COMMIT_TIMEOUT_MS});
+    // 空目录（或文件全被忽略）也确保产生初始提交；-c commit.gpgsign=false 防全局开启签名导致失败
+    await gitRun(workspaceReal, [
+      '-c', 'commit.gpgsign=false',
+      'commit', '--no-verify', '--allow-empty', '--message', INITIAL_COMMIT_MESSAGE
+    ], {timeout: GIT_COMMIT_TIMEOUT_MS});
+  }
+
+  // 初始化工作区为 Git 仓库（幂等；只作用于服务端解析出的会话 workspace / Bot 工作区）：
+  // - 已是仓库根 → already:true，不重复 init/提交；
+  // - 位于外层仓库子目录 → 在当前目录建独立嵌套仓库（nested:true），workspace 成为仓库根；
+  // - 空工作区（忽略 .git）→ init + 初始提交；非空 → 仅 init 不自动提交；
+  // - initialCommit 显式传入布尔值时覆盖空/非空自动判定。
+  async function init(workspace, {initialCommit} = {}) {
+    const raw = String(workspace || '').trim();
+    if (!raw) throw gitError('未找到会话工作区', 404, 'workspace_not_found');
+    let workspaceReal;
+    try {
+      workspaceReal = fs.realpathSync(raw);
+      if (!fs.statSync(workspaceReal).isDirectory()) throw new Error('not a directory');
+    } catch {
+      throw gitError('工作区目录不存在', 404, 'workspace_not_found');
+    }
+    return runWrite({repoRoot: workspaceReal}, {}, async () => {
+      // 非 Git 目录 rev-parse 返回非 0 不抛错；git 缺失/无法执行由 gitExec 抛 424。
+      const topRes = await gitExec(workspaceReal, ['rev-parse', '--show-toplevel'], {timeout: 5000});
+      let already = false;
+      let nested = false;
+      let outerRoot = '';
+      if (topRes.code === 0 && String(topRes.stdout || '').trim()) {
+        const toplevel = String(topRes.stdout).trim();
+        if (sameDir(toplevel, workspaceReal)) {
+          already = true;
+        } else {
+          nested = true;
+          outerRoot = canonicalPath(toplevel);
+        }
+      }
+      // 嵌套初始化前 workspace 可能被解析/缓存为外层仓库；统一清掉旧缓存
+      repoCache.delete(workspaceReal);
+      invalidateRepoCaches(workspaceReal);
+      if (outerRoot) invalidateRepoCaches(outerRoot);
+      if (already) {
+        const repo = await resolveRepo(workspaceReal);
+        return {ok: true, already: true, initialCommit: false, status: await statusForRepo(repo)};
+      }
+      const initRes = await gitExec(workspaceReal, ['init', '-b', 'main'], {timeout: GIT_LOCAL_TIMEOUT_MS});
+      if (initRes.failure === 'max_buffer') throw gitError('git 输出过大', 413, 'output_too_large');
+      if (initRes.code !== 0) throw mapGitFailure(['init'], initRes);
+      const shouldCommit = initialCommit === true
+        || (initialCommit !== false && isWorkspaceEmpty(workspaceReal));
+      let committed = false;
+      if (shouldCommit) {
+        await ensureInitialCommit(workspaceReal);
+        committed = true;
+      }
+      invalidateRepoCaches(workspaceReal);
+      const repo = await resolveRepo(workspaceReal);
+      const result = {ok: true, already: false, initialCommit: committed, status: await statusForRepo(repo)};
+      if (nested) result.nested = true;
+      return result;
+    });
+  }
+
   async function resolveRemote(repo, branch) {
     const cfg = await gitExec(repo.repoRoot, ['config', '--get', `branch.${branch}.remote`], {timeout: 5000});
     if (cfg.code === 0) {
@@ -1704,7 +1814,7 @@ export function createGitService({
       if (/auth login|not logged into|bad credentials|http 401|gh_token|authentication|unauthorized/.test(text)) {
         return {available: false, reason: 'gh_unauthenticated', message: 'GitHub CLI 未登录，请在电脑上执行 gh auth login', pr: null};
       }
-      if (/none of the git remotes|not a github repository|could not resolve to a repository|no github remote|remote.*not.*github/.test(text)) {
+      if (GH_NO_REMOTE_PATTERN.test(text)) {
         return {available: false, reason: 'no_github_remote', message: '当前仓库没有配置 GitHub 远端', pr: null};
       }
       const line = stderr.split('\n').map((item) => item.trim()).find(Boolean) || '';
@@ -1780,7 +1890,7 @@ export function createGitService({
     if (/auth login|not logged into|bad credentials|http 401|gh_token|authentication|unauthorized/.test(text)) {
       return {available: false, reason: 'gh_unauthenticated', message: 'GitHub CLI 未登录，请在电脑上执行 gh auth login'};
     }
-    if (/none of the git remotes|not a github repository|could not resolve to a repository|no github remote|remote.*not.*github/.test(text)) {
+    if (GH_NO_REMOTE_PATTERN.test(text)) {
       return {available: false, reason: 'no_github_remote', message: '当前仓库没有配置 GitHub 远端'};
     }
     const line = stderr.split('\n').map((item) => item.trim()).find(Boolean) || '';
@@ -1941,6 +2051,7 @@ export function createGitService({
 
   return {
     resolveRepo,
+    init,
     status,
     diff,
     stagedDiff,
