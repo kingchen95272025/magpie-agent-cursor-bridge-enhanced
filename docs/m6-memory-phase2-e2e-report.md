@@ -101,5 +101,5 @@
 
 ## 9. 提交
 
-- 桥接仓 `feat/bot-mode`：M6_SHA `feat(bot-mode): 实施 M6 记忆二期（tidy-up/候选记忆）并完成双环境真机验收`。
+- 桥接仓 `feat/bot-mode`：`ab2b316` `feat(bot-mode): 实施 M6 记忆二期（tidy-up/候选记忆）并完成双环境真机验收`。
 - App 仓无改动；`master` 未动；未构建发布。
