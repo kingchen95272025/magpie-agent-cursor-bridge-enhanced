@@ -7,11 +7,14 @@ import {
   AUTOMATIONS_FILE_NAME,
   BOT_DIR_ENTRIES_ORDER,
   BotStoreError,
+  CANDIDATES_FILE_NAME,
   CODE_WORK_VALUES,
   DEFAULT_CHAT_TITLE,
+  DEFAULT_MEMORY_TIDY,
   EVENTS_FILE_NAME,
   HOME_CHAT_TITLE,
   KEEP_FILES_ON_DELETE,
+  MEMORY_TIDY_EVERY_VALUES,
   QUESTIONS_VALUES,
   RUNS_FILE_NAME,
   SOUL_MAX,
@@ -21,6 +24,8 @@ import {
   createBotStore,
   deriveGlyph,
   foldRuns,
+  normalizeMemoryTidySetting,
+  normalizeTidyState,
   summarizeSoul
 } from '../control/bot-store.js';
 import {nextRun as cronNextRun} from '../control/bot-cron.js';
@@ -1658,4 +1663,130 @@ test('countExecutedAutoRunsSince and countRuleRunsSince apply the limit口径', 
   assert.equal(ctx.store.countExecutedAutoRunsSince(bot.id, BASE_NOW + 15), 2); // r-3(+20), r-fail(+50)
   assert.equal(ctx.store.countRuleRunsSince(eventAuto.id, BASE_NOW - 1000), 1); // r-3
   assert.equal(ctx.store.countRuleRunsSince(auto.id, BASE_NOW - 1000), 3); // r-1, r-2, r-fail（r-old 在 2 天前不计，manual 属 auto.id 但靠 trigger 过滤不参与此 helper）
+});
+
+// ---------------------------------------------------------------------------
+// 二期字段（M6）：memoryTidy / memoryAutoCapture / tidyUp 与候选文件读写
+// ---------------------------------------------------------------------------
+
+test('memoryTidy / memoryAutoCapture 默认值、校验与更新；tidyUp 服务端写回', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  // 缺省归一化：memoryTidy on:true/every night/at 03:00；memoryAutoCapture 默认关
+  assert.deepEqual(DEFAULT_MEMORY_TIDY, {on: true, every: 'night', at: '03:00'});
+  assert.deepEqual(bot.memoryTidy, {on: true, every: 'night', at: '03:00'});
+  assert.equal(bot.memoryAutoCapture, false);
+  assert.deepEqual(bot.tidyUp, {
+    last: null,
+    failureCount: 0,
+    turnedOff: false,
+    slot: '',
+    lastSuccessAt: 0,
+    lastDay: '',
+    fp: '',
+    turnedOffAt: 0,
+    lastSkip: null
+  });
+  // 读取旧记录（缺二期字段）按默认值归一化
+  const legacy = normalizeMemoryTidySetting(undefined);
+  assert.deepEqual(legacy, {on: true, every: 'night', at: '03:00'});
+  assert.deepEqual(normalizeMemoryTidySetting({on: 'yes', every: 'month', at: '25:00'}), {on: true, every: 'night', at: '03:00'});
+  assert.deepEqual(MEMORY_TIDY_EVERY_VALUES, ['night', 'week']);
+
+  // PATCH 校验：非法字段 → 400 invalid_request
+  for (const patch of [
+    {memoryTidy: 'oops'},
+    {memoryTidy: {on: 'yes'}},
+    {memoryTidy: {every: 'month'}},
+    {memoryTidy: {at: '25:00'}},
+    {memoryAutoCapture: 'true'}
+  ]) {
+    expectError(() => ctx.store.updateBot(bot.id, patch), 400, 'invalid_request');
+  }
+  // 部分字段合并校验
+  const updated = ctx.store.updateBot(bot.id, {
+    memoryTidy: {every: 'week', at: '04:30'},
+    memoryAutoCapture: true
+  });
+  assert.deepEqual(updated.bot.memoryTidy, {on: true, every: 'week', at: '04:30'});
+  assert.equal(updated.bot.memoryAutoCapture, true);
+  // PATCH 不允许直接写 tidyUp（服务端维护）
+  const withTidyPatch = ctx.store.updateBot(bot.id, {tidyUp: {turnedOff: true, failureCount: 99}});
+  assert.equal(withTidyPatch.bot.tidyUp.turnedOff, false);
+  assert.equal(withTidyPatch.bot.tidyUp.failureCount, 0);
+
+  // updateBotTidyState：写回 tidyUp 与 memoryTidy，不改变 updatedAt
+  const beforeUpdatedAt = ctx.store.getBot(bot.id).updatedAt;
+  ctx.advance(5000);
+  const last = {at: ctx.now(), tookMs: 12, chats: 1, status: 'ok', learned: [], replaced: [], filed: [], moved: 0, merged: 0, skipped: []};
+  const stateful = ctx.store.updateBotTidyState(bot.id, (current) => ({
+    tidyUp: {last, slot: '2027-01-10', failureCount: 3, fp: 'abc', lastSkip: {at: 1, reason: 'idle'}},
+    memoryTidy: {...current.memoryTidy, on: false}
+  }));
+  assert.equal(stateful.updatedAt, beforeUpdatedAt);
+  assert.equal(stateful.memoryTidy.on, false);
+  assert.equal(stateful.memoryTidy.every, 'week');
+  assert.deepEqual(stateful.tidyUp.last, last);
+  assert.equal(stateful.tidyUp.slot, '2027-01-10');
+  assert.equal(stateful.tidyUp.failureCount, 3);
+  assert.equal(stateful.tidyUp.fp, 'abc');
+  assert.deepEqual(stateful.tidyUp.lastSkip, {at: 1, reason: 'idle'});
+  // 自动关闭后重新开启 on:true → 清 turnedOff 与 failureCount
+  ctx.store.updateBotTidyState(bot.id, () => ({tidyUp: {turnedOff: true, turnedOffAt: ctx.now(), failureCount: 10}}));
+  const reenabled = ctx.store.updateBot(bot.id, {memoryTidy: {on: true}});
+  assert.equal(reenabled.bot.tidyUp.turnedOff, false);
+  assert.equal(reenabled.bot.tidyUp.failureCount, 0);
+  assert.equal(reenabled.bot.tidyUp.turnedOffAt, 0);
+  assert.equal(reenabled.bot.memoryTidy.on, true);
+  assert.equal(reenabled.bot.memoryTidy.every, 'week');
+  // normalizeTidyState 容错
+  assert.equal(normalizeTidyState({failureCount: -5, last: 'bad'}).failureCount, 0);
+  assert.equal(normalizeTidyState(null).last, null);
+  // 不存在的 Bot → 404
+  expectError(() => ctx.store.updateBotTidyState('missing', () => ({})), 404, 'bot_not_found');
+
+  // createBot 校验非法二期字段
+  expectError(() => createTestBot(ctx, {memoryTidy: {every: 'year'}}), 400, 'invalid_request');
+  expectError(() => createTestBot(ctx, {memoryAutoCapture: 1}), 400, 'invalid_request');
+});
+
+test('memory-candidates.json 读写（0600 原子写、容错）与 keepFiles 删除级联', (t) => {
+  const ctx = makeStore(t);
+  const bot = createTestBot(ctx);
+  const dir = ctx.store.botDir(bot.id);
+
+  // 缺失/损坏 → 空列表
+  assert.deepEqual(ctx.store.readMemoryCandidates(bot.id), {version: 1, updatedAt: 0, candidates: []});
+  fs.writeFileSync(path.join(dir, CANDIDATES_FILE_NAME), '{broken');
+  assert.deepEqual(ctx.store.readMemoryCandidates(bot.id).candidates, []);
+
+  const saved = ctx.store.writeMemoryCandidates(bot.id, {
+    updatedAt: ctx.now(),
+    candidates: [
+      {id: 'c-1-abcd', text: '候选一', date: '2027-01-01', reason: 'r', source: {chatId: 'home', title: 'Home Chat', at: 1}, createdAt: 1, status: 'pending'},
+      {id: 'c-2-beef', text: '候选二', status: 'ignored'},
+      {bad: true}
+    ]
+  });
+  assert.equal(saved.version, 1);
+  assert.equal(saved.updatedAt, ctx.now());
+  assert.equal(saved.candidates.length, 2);
+  const file = path.join(dir, CANDIDATES_FILE_NAME);
+  assert.deepEqual(readJson(file), saved);
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  }
+  assert.deepEqual(ctx.store.readMemoryCandidates(bot.id), saved);
+  assert.equal(noTempFiles(ctx.configDir), true);
+
+  // 删除 Bot：默认删除整个目录（含候选文件）
+  const deleted = ctx.store.deleteBot(bot.id);
+  assert.equal(fs.existsSync(dir), false);
+  assert.ok(deleted.removedFiles.includes(CANDIDATES_FILE_NAME));
+  // keepFiles：候选文件不保留（保留 SOUL/MEMORY/memory）
+  const bot2 = createTestBot(ctx);
+  ctx.store.writeMemoryCandidates(bot2.id, {candidates: [], updatedAt: ctx.now()});
+  const kept = ctx.store.deleteBot(bot2.id, {keepFiles: true});
+  assert.ok(kept.removedFiles.includes(CANDIDATES_FILE_NAME));
+  assert.equal(fs.existsSync(path.join(ctx.store.botDir(bot2.id), CANDIDATES_FILE_NAME)), false);
 });

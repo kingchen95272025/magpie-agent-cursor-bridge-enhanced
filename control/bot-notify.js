@@ -17,6 +17,8 @@
 //
 // 本模块不做任何 IO，也不读取磁盘，所有数据由调用方传入，便于单测与 execution-server 集成。
 
+import {BOT_TIDY_EVENT_PREFIX, TIDY_FAIL_MAX} from './bot-tidy.js';
+
 export const BOT_NOTIFY_TYPES = Object.freeze({
   done: 'bot_done',
   failed: 'bot_failed',
@@ -338,6 +340,35 @@ export function annotateBotFeed({
         automationName: info.automationName
       };
       if (run.trigger) event.trigger = run.trigger;
+      existingIds.add(eventId);
+      seenEventIds.add(eventId);
+      outEvents.push(event);
+    }
+    // tidy-up 连续失败 10 次自动关闭（M6，设计 §6.1）：由 Bot 记录状态确定性合成一条
+    // bot_failed（id tidyup:<botId>:<at>，跨窗口稳定、同一 feed 只出一条；仅一次）。
+    for (const bot of botMap.values()) {
+      const tidy = bot?.tidyUp;
+      if (!tidy || tidy.turnedOff !== true) continue;
+      const failureCount = Number(tidy.failureCount) || 0;
+      const failAt = Number(tidy.turnedOffAt) || Number(tidy.last?.at) || 0;
+      if (!failAt || failureCount < TIDY_FAIL_MAX) continue;
+      if (failAt <= windowSince - overlapMs || failAt > windowUntil) continue;
+      const eventId = `${BOT_TIDY_EVENT_PREFIX}${bot.id}:${failAt}`;
+      if (existingIds.has(eventId)) continue;
+      const info = botInfoFor(bot.id);
+      const event = {
+        id: eventId,
+        type: BOT_NOTIFY_TYPES.failed,
+        runId: '',
+        conversationId: '',
+        title: '',
+        projectName: '',
+        at: failAt,
+        failure: `记忆整理连续失败 ${failureCount} 次，已自动关闭`,
+        botId: bot.id,
+        botName: info?.botName || String(bot.name || ''),
+        automationName: '记忆整理'
+      };
       existingIds.add(eventId);
       seenEventIds.add(eventId);
       outEvents.push(event);

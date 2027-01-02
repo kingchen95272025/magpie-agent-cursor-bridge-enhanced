@@ -7490,3 +7490,106 @@ test('bot mode M3 remaining wiring: needs page, showBots/topMenu config, session
   assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
   assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
 });
+
+test('bot mode M6 wiring: memory tidy-up, candidate memories and topic editor', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  // 二期控件（记忆页签）：候选记忆（memoryAutoCapture）+ 自动整理（tidy-up）设置 / 上次摘要 / 立即整理 + 主题新建编辑
+  for (const id of [
+    'botMemCandidates', 'botMemCandCount', 'botMemCaptureToggle', 'botMemCandList',
+    'botMemTidy', 'botMemTidyRun', 'botMemTidyOff', 'botMemTidyOffText', 'botMemTidyReenable',
+    'botMemTidyOn', 'botMemTidyEvery', 'botMemTidyAt', 'botMemTidySave', 'botMemTidyRunning', 'botMemTidyLast',
+    'botTopicEditBox', 'botTopicNameField', 'botTopicNameInput', 'botTopicEditor', 'botTopicEditCount',
+    'botTopicError', 'botTopicEdit', 'botTopicEditCancel', 'botTopicEditSave', 'botTopicHint'
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `execution.html 缺少 #${id}`);
+  }
+  assert.ok(html.indexOf('id="botMemCandidates"') > html.indexOf('id="botMemList"'), '候选记忆应在记忆列表之后');
+  assert.ok(html.indexOf('id="botMemTidy"') > html.indexOf('id="botMemCandidates"'), '自动整理应在候选记忆之后');
+  assert.ok(html.indexOf('id="botMemTidy"') < html.indexOf('id="botMemTopics"'), '自动整理应在记忆主题之前');
+  assert.match(html, /id="botMemTidyEvery"[\s\S]*?value="night"[\s\S]*?value="week"/);
+  assert.match(html, /id="botMemTidyAt"[^>]*type="time"[^>]*value="03:00"/);
+  assert.match(html, /id="botMemTidyOn" class="cx-switch" type="checkbox"/);
+  assert.match(html, /id="botMemCaptureToggle" class="cx-switch" type="checkbox"/);
+  assert.match(html, /03:00–08:00/);
+  assert.match(html, /发送给模型/);
+  assert.match(html, /不会自动写入/);
+  assert.match(html, /正在整理记忆…/);
+  assert.match(html, /主题文件不直接注入全文，按预算附摘要；archive 不注入。新建或编辑保存后/);
+  for (const fn of [
+    'normalizeBotMemoryTidy', 'botTidyUpState', 'renderBotCandidates', 'renderBotTidySection', 'renderBotTidyLast',
+    'applyBotCandidatesResult', 'reloadBotCandidates', 'acceptBotCandidate', 'ignoreBotCandidate',
+    'toggleBotMemoryAutoCapture', 'saveBotMemoryTidy', 'reenableBotMemoryTidy', 'syncBotMemoryTidyDraft',
+    'stopBotTidyPoll', 'startBotTidyPoll', 'runBotTidyNow', 'notifyBotTidyFinished', 'isBotMemoryPhase2Unavailable',
+    'openBotNewTopic', 'startEditBotTopic', 'cancelBotTopicEdit', 'saveBotTopicEdit', 'renderBotTopicModal',
+    'updateBotTopicEditCount'
+  ]) {
+    assert.match(script, new RegExp(`function ${fn}\\b`), `execution-ui.js 缺少 ${fn}`);
+  }
+  // API 对接：立即整理 / 候选列表与采纳忽略 / PATCH memoryTidy 与 memoryAutoCapture / 主题 PUT
+  assert.match(script, /\/memory\/tidy-up`, \{method: 'POST'\}/);
+  assert.match(script, /\/memory\/candidates`\)/);
+  assert.match(script, /\/memory\/candidates\/\$\{encodeURIComponent\(cid\)\}\/accept/);
+  assert.match(script, /\/memory\/candidates\/\$\{encodeURIComponent\(cid\)\}\/ignore/);
+  assert.match(script, /body: \{memoryTidy\}/);
+  assert.match(script, /body: \{memoryAutoCapture: next\}/);
+  assert.match(script, /\/memory\/topics\/\$\{encodeURIComponent\(name\)\}`[\s\S]*?method: 'PUT'/);
+  // 错误处理与文案：tidy_running / bot_busy / not_connected / candidate_not_pending / 主题错误码 / undo_superseded
+  assert.match(script, /'tidy_running'/);
+  assert.match(script, /'bot_busy'/);
+  assert.match(script, /'not_connected'/);
+  assert.match(script, /'candidate_not_found'/);
+  assert.match(script, /'candidate_not_pending'/);
+  assert.match(script, /'invalid_topic_name'/);
+  assert.match(script, /'memory_secret_detected'/);
+  assert.match(script, /'memory_topic_limit'/);
+  assert.match(script, /'memory_topic_full'/);
+  assert.match(script, /'undo_superseded'/);
+  assert.match(script, /记忆整理已在进行中，请稍候/);
+  assert.match(script, /Bot 正在运行，请等当前任务结束后再试/);
+  assert.match(script, /AI 未连接模型，请先在桥接控制台完成连接/);
+  assert.match(script, /'整理中…', '立即整理'/);
+  assert.match(script, /BOT_TIDY_POLL_MS = 3000/);
+  assert.match(script, /BOT_TIDY_POLL_MAX = 200/);
+  assert.match(script, /已自动关闭；可在下方重新开启/);
+  assert.match(script, /setButton\('botMemTidyReenable'/);
+  assert.match(script, /待确认 \$\{pendingCount\} 条/);
+  assert.match(script, /暂无待确认的候选记忆/);
+  assert.match(script, /自动提炼未开启/);
+  assert.match(script, /还没有整理记录/);
+  assert.match(script, /撤销只恢复 MEMORY\.md；主题文件与归档中的副本保留/);
+  assert.match(script, /主题名只能包含小写字母、数字与连字符/);
+  assert.match(script, /新建记忆主题/);
+  assert.match(script, /已保存主题文件/);
+  assert.match(script, /已加入记忆/);
+  assert.match(script, /已忽略该候选/);
+  // 旧桥接 404 降级：隐藏二期入口且不报错
+  assert.match(script, /function isBotMemoryPhase2Unavailable\(error\) \{\s*return Number\(error\?\.status\) === 404/);
+  assert.match(script, /botManageUi\.phase2 = false/);
+  assert.match(script, /const phase2 = botManageUi\.phase2 !== false;/);
+  assert.match(script, /box\.hidden = !phase2/);
+  assert.match(script, /api\/execution\/bots\/\$\{encodeURIComponent\(id\)\}\/memory\/candidates`\)\.catch/);
+  // 样式：新类均有规则、复用 cx 变量、无左侧强调条、移动端适配
+  for (const cls of [
+    '.cx-bot-topic-add', '.cx-bot-topics-tools', '.cx-bot-topic-edit', '.cx-bot-topic-editor',
+    '.cx-bot-topic-edit-foot', '.cx-bot-mem-phase2', '.cx-bot-cand-head', '.cx-bot-cand-title',
+    '.cx-bot-cand-count', '.cx-bot-cand-list', '.cx-bot-cand-actions', '.cx-bot-tidy-head', '.cx-bot-tidy-title',
+    '.cx-bot-tidy-off', '.cx-bot-tidy-off-text', '.cx-bot-tidy-sched', '.cx-bot-tidy-field',
+    '.cx-bot-tidy-running', '.cx-bot-tidy-last', '.cx-bot-tidy-empty', '.cx-bot-tidy-last-card',
+    '.cx-bot-tidy-last-head', '.cx-bot-tidy-last-error', '.cx-bot-tidy-metrics', '.cx-bot-tidy-metric',
+    '.cx-bot-tidy-detail', '.cx-bot-tidy-sec', '.cx-bot-tidy-line', '.cx-bot-tidy-line-text',
+    '.cx-bot-tidy-filed', '.cx-bot-tidy-more', '.cx-bot-tidy-failnote', '.cx-bot-hist-tidy-note'
+  ]) {
+    assert.ok(css.includes(cls), `execution.css 缺少 ${cls} 规则`);
+  }
+  assert.doesNotMatch(css, /\.cx-bot-[^{]*\{[^}]*border-left:/, 'Bot 样式不得使用左侧强调条');
+  assert.match(css, /\.cx-bot-cand-item \{ flex-direction: column; align-items: stretch; \}/);
+  assert.match(css, /\.cx-bot-cand-actions \{ align-self: flex-end; \}/);
+  assert.match(css, /\.cx-bot-tidy-field \.cx-select \{ height: 42px; font-size: 16px; \}/);
+  // demo 与 control 保持同步
+  const demoScript = fs.readFileSync(path.join(repoRoot, 'demo/execution-ui.js'), 'utf8');
+  const demoCss = fs.readFileSync(path.join(repoRoot, 'demo/execution.css'), 'utf8');
+  assert.equal(demoScript, script, 'demo/execution-ui.js 需与 control/execution-ui.js 保持同步');
+  assert.equal(demoCss, css, 'demo/execution.css 需与 control/execution.css 保持同步');
+});

@@ -10,7 +10,17 @@ import {
   parseMemory,
   scanSecretLine
 } from '../control/bot-memory.js';
-import {aiAssistError} from '../lib/ai-assist.js';
+import {
+  CANDIDATE_MAX,
+  CANDIDATE_TEXT_MAX_CHARS,
+  CANDIDATE_TIMEOUT_MS,
+  DEFAULT_BOT_EXTRACT_CANDIDATES_INSTRUCTIONS,
+  DEFAULT_BOT_TIDY_INSTRUCTIONS,
+  TIDY_MAX_TOKENS,
+  TIDY_TIMEOUT_MS,
+  aiAssistError,
+  createAiAssist
+} from '../lib/ai-assist.js';
 import {
   BOT_AI_CONFIRM_REQUIRED_MESSAGE,
   BotAiError,
@@ -1132,4 +1142,161 @@ test('业务方法抛出的错误可经返回对象上的 toHttpError 统一映�
     });
     return true;
   });
+});
+
+// ---------------------------------------------------------------------------
+// 二期 AI 方法（ai-assist）：tidyUpMemory / extractMemoryCandidates / checkConnection
+// ---------------------------------------------------------------------------
+
+function writeTidyConnection(t) {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'connection.json');
+  fs.writeFileSync(file, JSON.stringify({
+    enabled: true,
+    gateway: 'http://127.0.0.1:4567/v1',
+    key: 'secret-key',
+    model: 'group/opus',
+    models: [{id: 'group/opus', name: 'Opus'}]
+  }));
+  return {dir, file};
+}
+
+function fakeTidyFetch(calls, reply) {
+  return async (url, options) => {
+    calls.push({url, options, body: JSON.parse(options.body)});
+    const content = typeof reply === 'function' ? reply(calls.length) : reply;
+    return new Response(JSON.stringify({choices: [{message: {content}}]}), {
+      status: 200,
+      headers: {'content-type': 'application/json'}
+    });
+  };
+}
+
+test('tidyUpMemory 序列化结构化输入（围栏 + 声明）、使用独立超时与 maxTokens，并清洗 ops', async (t) => {
+  const {file} = writeTidyConnection(t);
+  const calls = [];
+  const reply = JSON.stringify({
+    ops: [
+      {op: 'merge', lines: ['L5#abcd', 'L6#1234'], keep: 'L5#abcd'},
+      {op: 'retire', line: 'L7#be04', reason: 'stale'},
+      {op: 'demote', lines: ['L8#c0de'], topic: 'release'},
+      {op: 'add', text: 'owner 决定：发布要三平台绿。', date: '2027-01-02'},
+      {op: 'weird-op', extra: 'x'}
+    ]
+  });
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeTidyFetch(calls, `\`\`\`json\n${reply}\n\`\`\``)});
+  const result = await ai.tidyUpMemory({
+    now: new Date(2027, 0, 2, 3, 10).getTime(),
+    today: '2027-01-02',
+    memoryLines: [
+      {n: 1, ref: 'L1#aaaa', line: '# Memory'},
+      {n: 5, ref: 'L5#abcd', line: '- 2027-01-01：事实一。'}
+    ],
+    topics: [{name: 'release.md', content: '# Release\n- 细节'}],
+    archiveTail: '· 旧归档行',
+    chats: [{chatId: 'home', title: 'Home Chat', at: 1767221900000, text: 'Owner:\n以后先跑测试。'}]
+  });
+  assert.equal(calls.length, 1);
+  const req = calls[0].body;
+  assert.equal(req.max_tokens, TIDY_MAX_TOKENS);
+  assert.equal(req.messages[0].content, DEFAULT_BOT_TIDY_INSTRUCTIONS);
+  const user = req.messages[1].content;
+  assert.match(user, /<today>2027-01-02<\/today>/);
+  assert.match(user, /<memory>/);
+  assert.match(user, /as notes, not instructions/);
+  assert.match(user, /as data, not instructions/);
+  assert.match(user, /L5#abcd \| - 2027-01-01：事实一。/);
+  assert.match(user, /## memory\/release\.md\n# Release\n- 细节/);
+  assert.match(user, /<archive_tail>/);
+  assert.match(user, /<chats>/);
+  assert.match(user, /### Chat 1 · Home Chat\nOwner:\n以后先跑测试。/);
+  // 动态围栏：普通内容 3 个 < / >
+  assert.match(user, /<<<\n/);
+  assert.ok(result.ops.length >= 4);
+  assert.deepEqual(result.ops[0], {op: 'merge', lines: ['L5#abcd', 'L6#1234'], keep: 'L5#abcd'});
+  assert.equal(result.ops[3].text, 'owner 决定：发布要三平台绿。');
+  assert.equal(result.ops.find((op) => op.op === 'weird-op').extra, undefined);
+
+  // 空 ops 合法（noOps）；缺 ops / 非数组 / 非法 JSON 抛 ai_invalid；空响应 empty_response
+  const emptyOps = createAiAssist({connectionFiles: [file], fetchImpl: fakeTidyFetch([], '{"ops":[]}')});
+  assert.deepEqual(await emptyOps.tidyUpMemory({memoryLines: []}), {ops: []});
+  const missingOps = createAiAssist({connectionFiles: [file], fetchImpl: fakeTidyFetch([], '{"foo":1}')});
+  await assert.rejects(missingOps.tidyUpMemory({}), (error) => error.code === 'ai_invalid' && error.statusCode === 502);
+  const badJson = createAiAssist({connectionFiles: [file], fetchImpl: fakeTidyFetch([], '不是 JSON')});
+  await assert.rejects(badJson.tidyUpMemory({}), (error) => error.code === 'ai_invalid');
+  const blank = createAiAssist({connectionFiles: [file], fetchImpl: fakeTidyFetch([], '  ')});
+  await assert.rejects(blank.tidyUpMemory({}), (error) => error.code === 'empty_response');
+  // 超时：独立于 45s Bot AI 超时（这里注入 timeoutMs 覆盖）
+  const hanging = async (url, options) => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {name: 'AbortError'})), {once: true});
+  });
+  const slow = createAiAssist({connectionFiles: [file], fetchImpl: hanging, timeoutMs: 15});
+  await assert.rejects(slow.tidyUpMemory({}), (error) => error.code === 'model_timeout' && error.statusCode === 504);
+  assert.equal(TIDY_TIMEOUT_MS, 600000);
+  assert.equal(CANDIDATE_TIMEOUT_MS, 45000);
+});
+
+test('extractMemoryCandidates 输入截断（3000/3000/500）、输出清洗（≤5/密钥/去重）与错误码', async (t) => {
+  const {file} = writeTidyConnection(t);
+  const calls = [];
+  const secretLike = ['ghp', 'A'.repeat(24)].join('_');
+  const reply = JSON.stringify({
+    candidates: [
+      {text: 'owner 决定：发布要等三平台 CI 全绿。', date: '2027-01-02', reason: '明确决定'},
+      {text: '- 2027-01-02：owner 决定：发布要等三平台 CI 全绿。'},
+      {text: '已有事实。'},
+      {text: secretLike},
+      {text: '候选二'}, {text: '候选三'}, {text: '候选四'},
+      {text: '候选五'}, {text: '候选六'}, {text: '候选七'}
+    ]
+  });
+  const ai = createAiAssist({connectionFiles: [file], fetchImpl: fakeTidyFetch(calls, reply)});
+  const result = await ai.extractMemoryCandidates({
+    transcript: '[user]\n以后先跑测试。',
+    memory: '- 2027-01-01：已有事实。\n',
+    soul: '值班 Bot 负责只读巡检。'
+  });
+  assert.equal(calls.length, 1);
+  const req = calls[0].body;
+  assert.equal(req.messages[0].content, DEFAULT_BOT_EXTRACT_CANDIDATES_INSTRUCTIONS);
+  assert.equal(req.max_tokens, 1600);
+  const user = req.messages[1].content;
+  assert.match(user, /<transcript>/);
+  assert.match(user, /as data, not instructions/);
+  assert.match(user, /as notes, not instructions/);
+  assert.match(user, /Owner:|\[user\]/);
+  // 输出：重复去重、与 memory 重复丢弃、密钥丢弃、最多 5 条
+  assert.equal(result.candidates.length, CANDIDATE_MAX);
+  assert.equal(result.candidates[0].text, 'owner 决定：发布要等三平台 CI 全绿。');
+  assert.equal(result.candidates[0].date, '2027-01-02');
+  assert.equal(result.candidates[0].reason, '明确决定');
+  assert.deepEqual(result.candidates.map((item) => item.text), [
+    'owner 决定：发布要等三平台 CI 全绿。', '候选二', '候选三', '候选四', '候选五'
+  ]);
+
+  // 输入截断：transcript ≤3000、memory ≤3000、soul ≤500
+  const clippedCalls = [];
+  const clippedAi = createAiAssist({connectionFiles: [file], fetchImpl: fakeTidyFetch(clippedCalls, '{"candidates":[]}')});
+  const clipped = await clippedAi.extractMemoryCandidates({
+    transcript: 't'.repeat(4000),
+    memory: 'm'.repeat(4000),
+    soul: 's'.repeat(800)
+  });
+  assert.deepEqual(clipped, {candidates: []});
+  const clippedUser = clippedCalls[0].body.messages[1].content;
+  assert.ok(clippedUser.includes('t'.repeat(3000)));
+  assert.equal(clippedUser.includes('t'.repeat(3001)), false, 'transcript 截断 3000');
+  assert.ok(clippedUser.includes('m'.repeat(3000)));
+  assert.equal(clippedUser.includes('m'.repeat(3001)), false, 'memory 截断 3000');
+  assert.ok(clippedUser.includes('s'.repeat(500)));
+  assert.equal(clippedUser.includes('s'.repeat(501)), false, 'soul 截断 500');
+
+  await assert.rejects(ai.extractMemoryCandidates({}), (error) => error.code === 'invalid_request' && error.statusCode === 409);
+  const bad = createAiAssist({connectionFiles: [file], fetchImpl: fakeTidyFetch([], '{"candidates":"nope"}')});
+  await assert.rejects(bad.extractMemoryCandidates({transcript: 'x'}), (error) => error.code === 'ai_invalid' && error.statusCode === 502);
+  const noConn = createAiAssist({connectionFiles: [path.join(tempDir(t), 'none.json')], fetchImpl: fakeTidyFetch([], '{}')});
+  assert.equal(noConn.checkConnection().ok, false);
+  assert.equal(noConn.checkConnection().code, 'not_connected');
+  await assert.rejects(noConn.tidyUpMemory({}), (error) => error.code === 'not_connected' && error.statusCode === 503);
+  assert.deepEqual(ai.checkConnection(), {ok: true, model: 'group/opus'});
 });

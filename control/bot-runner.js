@@ -193,6 +193,7 @@ export function createBotRunner({
   readHomeSummary = null,
   resolveModel = null,
   resolveContextWindow = null,
+  onRunFinished = null,
   now = () => Date.now(),
   log = () => {},
   timeoutMs = BOT_RUN_TIMEOUT_MS,
@@ -619,7 +620,7 @@ export function createBotRunner({
     }
     const startedAt = ctx.reservation?.startedAt || stamp;
     log(`[bot] run=${runId} automation=${automation.id} bot=${bot.id} trigger=${triggerField} status=${status}${record.reason ? ` reason=${record.reason}` : ''} took=${Math.max(0, stamp - startedAt)}ms`);
-    return {
+    const result = {
       ok: status === 'completed',
       status,
       runId,
@@ -628,10 +629,22 @@ export function createBotRunner({
       automationName: automation.name,
       sessionId: ctx.reservation?.sessionId || '',
       turnId: ctx.reservation?.turnId || '',
+      trigger: triggerField,
+      finishedAt: stamp,
       summary,
       error,
       ...(record.reason ? {reason: record.reason} : {})
     };
+    // 回合终态回调（M6：候选记忆提炼入队；仅自动触发路径，skipped 不进 finishRun）
+    if (typeof onRunFinished === 'function') {
+      try {
+        const outcome = onRunFinished(result);
+        if (outcome && typeof outcome.catch === 'function') outcome.catch(() => {});
+      } catch {
+        // 回调失败不影响 run 结果
+      }
+    }
+    return result;
   }
 
   // 启动一次 run：门控 + 占位 + （后台）执行。返回 {runId, done} 或 skipped 结果。

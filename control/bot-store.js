@@ -38,6 +38,13 @@ export const UI_SETTINGS_FILE_NAME = 'execution-ui-settings.json';
 export const AUTOMATIONS_FILE_NAME = 'automations.json';
 export const RUNS_FILE_NAME = 'runs.jsonl';
 export const EVENTS_FILE_NAME = 'events.jsonl';
+export const CANDIDATES_FILE_NAME = 'memory-candidates.json';
+
+// 记忆整理（二期，设计 §6.1）：Bot 记录字段 memoryTidy 的缺省值与校验规则。
+// 默认 on:true（Orca 默认；§11 遗留 #14：若主代理偏好上线默认关闭，只改这一处）。
+export const DEFAULT_MEMORY_TIDY = Object.freeze({on: true, every: 'night', at: '03:00'});
+export const MEMORY_TIDY_EVERY_VALUES = Object.freeze(['night', 'week']);
+export const MEMORY_TIDY_AT_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 // 自动化规则（§3.5）与 runs.jsonl / events.jsonl（§3.6、§3.1）
 export const AUTOMATION_ID_PATTERN = /^[a-z0-9-]+$/;
@@ -93,6 +100,9 @@ const RESERVED_BOT_FIELDS = new Set([
   'questions',
   'channels',
   'paused',
+  'memoryTidy',
+  'memoryAutoCapture',
+  'tidyUp',
   'createdAt',
   'updatedAt'
 ]);
@@ -346,6 +356,63 @@ function compareEntryNames(a, b) {
 // 数据模型规范化（读取容错）
 // ---------------------------------------------------------------------------
 
+// memoryTidy 读取归一化（宽容：缺失/非法字段回退默认值）。
+export function normalizeMemoryTidySetting(value) {
+  const out = {...DEFAULT_MEMORY_TIDY};
+  if (!isPlainObject(value)) return out;
+  if (typeof value.on === 'boolean') out.on = value.on;
+  if (typeof value.every === 'string' && MEMORY_TIDY_EVERY_VALUES.includes(value.every)) out.every = value.every;
+  if (typeof value.at === 'string' && MEMORY_TIDY_AT_PATTERN.test(value.at.trim())) out.at = value.at.trim();
+  return out;
+}
+
+// memoryTidy 写入校验（严格：类型/枚举/时刻非法 → 400 invalid_request）；
+// 支持部分字段，与 base（当前值）合并。
+function validateMemoryTidyPatch(value, base) {
+  if (!isPlainObject(value)) throw invalid('memoryTidy 必须是对象');
+  const next = normalizeMemoryTidySetting(base);
+  if (Object.hasOwn(value, 'on')) {
+    if (typeof value.on !== 'boolean') throw invalid('memoryTidy.on 必须是布尔值');
+    next.on = value.on;
+  }
+  if (Object.hasOwn(value, 'every')) {
+    if (typeof value.every !== 'string' || !MEMORY_TIDY_EVERY_VALUES.includes(value.every)) {
+      throw invalid('memoryTidy.every 只能是 night 或 week');
+    }
+    next.every = value.every;
+  }
+  if (Object.hasOwn(value, 'at')) {
+    if (typeof value.at !== 'string' || !MEMORY_TIDY_AT_PATTERN.test(value.at.trim())) {
+      throw invalid('memoryTidy.at 需为 HH:MM 格式');
+    }
+    next.at = value.at.trim();
+  }
+  return next;
+}
+
+// tidyUp 运行状态（服务端维护，写回 bots.json）：last / failureCount / turnedOff / slot
+// 为设计字段；lastSuccessAt / lastDay / fp / turnedOffAt / lastSkip 为调度内部字段。
+export function normalizeTidyState(raw) {
+  const source = isPlainObject(raw) ? raw : {};
+  const stamp = (value) => (Number.isFinite(Number(value)) && Number(value) > 0 ? Math.trunc(Number(value)) : 0);
+  const tidy = {
+    last: isPlainObject(source.last) ? source.last : null,
+    failureCount: Number.isFinite(Number(source.failureCount)) && Number(source.failureCount) > 0
+      ? Math.trunc(Number(source.failureCount))
+      : 0,
+    turnedOff: source.turnedOff === true,
+    slot: typeof source.slot === 'string' ? source.slot : '',
+    lastSuccessAt: stamp(source.lastSuccessAt),
+    lastDay: typeof source.lastDay === 'string' ? source.lastDay : '',
+    fp: typeof source.fp === 'string' ? source.fp : '',
+    turnedOffAt: stamp(source.turnedOffAt),
+    lastSkip: isPlainObject(source.lastSkip)
+      ? {at: Number(source.lastSkip.at) || 0, reason: typeof source.lastSkip.reason === 'string' ? source.lastSkip.reason : ''}
+      : null
+  };
+  return tidy;
+}
+
 function normalizeBotRecord(raw) {
   if (!isPlainObject(raw)) return null;
   const id = typeof raw.id === 'string' ? raw.id.trim() : '';
@@ -361,6 +428,10 @@ function normalizeBotRecord(raw) {
   bot.questions = QUESTIONS_SET.has(raw.questions) ? raw.questions : 'needs-you';
   bot.channels = Array.isArray(raw.channels) ? raw.channels : [];
   bot.paused = raw.paused === true;
+  // 二期字段：记忆整理设置/自动候选开关（默认关闭）与运行状态
+  bot.memoryTidy = normalizeMemoryTidySetting(raw.memoryTidy);
+  bot.memoryAutoCapture = raw.memoryAutoCapture === true;
+  bot.tidyUp = normalizeTidyState(raw.tidyUp);
   const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : 0;
   bot.createdAt = createdAt;
   bot.updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt;
@@ -1309,6 +1380,55 @@ export function createBotStore({
     return summarizeSoul(readSoul(id));
   }
 
+  // 服务端写回 tidy-up 运行状态（不视为用户编辑：不改 updatedAt）。
+  // updater(bot) 返回 {tidyUp?: object, memoryTidy?: object}（按当前记录合并写回）。
+  function updateBotTidyState(id, updater) {
+    const botId = normalizeBotId(id);
+    const data = readBotsFile();
+    const index = data.bots.findIndex((bot) => bot.id === botId);
+    if (index < 0) throw notFound();
+    const current = data.bots[index];
+    const outcome = typeof updater === 'function' ? updater(current) : updater;
+    if (!isPlainObject(outcome)) return current;
+    const next = {...current};
+    if (isPlainObject(outcome.tidyUp)) {
+      next.tidyUp = normalizeTidyState({...normalizeTidyState(current.tidyUp), ...outcome.tidyUp});
+    }
+    if (isPlainObject(outcome.memoryTidy)) {
+      next.memoryTidy = normalizeMemoryTidySetting({...normalizeMemoryTidySetting(current.memoryTidy), ...outcome.memoryTidy});
+    }
+    data.bots[index] = next;
+    writeBotsFile(data.bots, data.updatedAt || clock());
+    return next;
+  }
+
+  // 候选记忆存储（bots/<id>/memory-candidates.json，0600 原子写）。
+  function candidatesFilePath(botId) {
+    return path.join(botDirPath(normalizeBotId(botId)), CANDIDATES_FILE_NAME);
+  }
+
+  function readMemoryCandidates(id) {
+    const botId = normalizeBotId(id);
+    const loaded = readJsonIfExists(candidatesFilePath(botId));
+    const raw = loaded.value;
+    const candidates = isPlainObject(raw) && Array.isArray(raw.candidates)
+      ? raw.candidates.filter((item) => isPlainObject(item) && typeof item.id === 'string' && typeof item.text === 'string')
+      : [];
+    const updatedAt = isPlainObject(raw) && Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0;
+    return {version: 1, updatedAt, candidates};
+  }
+
+  function writeMemoryCandidates(id, data = {}) {
+    const botId = normalizeBotId(id);
+    const candidates = Array.isArray(data?.candidates)
+      ? data.candidates.filter((item) => isPlainObject(item) && typeof item.id === 'string' && typeof item.text === 'string')
+      : [];
+    const updatedAt = Number.isFinite(Number(data?.updatedAt)) ? Number(data.updatedAt) : clock();
+    const payload = {version: 1, updatedAt, candidates};
+    atomicWriteJson(candidatesFilePath(botId), payload);
+    return payload;
+  }
+
   function createBot(input) {
     if (!isPlainObject(input)) throw invalid('请求体必须是对象');
     const name = normalizeName(input.name);
@@ -1321,6 +1441,14 @@ export function createBotStore({
     const modelId = normalizeOptionalString(input.modelId, 'modelId');
     const parameters = normalizeParameters(input.parameters);
     const channels = normalizeChannels(input.channels);
+    const memoryTidy = input.memoryTidy === undefined || input.memoryTidy === null
+      ? {...DEFAULT_MEMORY_TIDY}
+      : validateMemoryTidyPatch(input.memoryTidy, DEFAULT_MEMORY_TIDY);
+    let memoryAutoCapture = false;
+    if (input.memoryAutoCapture !== undefined && input.memoryAutoCapture !== null) {
+      if (typeof input.memoryAutoCapture !== 'boolean') throw invalid('memoryAutoCapture 必须是布尔值');
+      memoryAutoCapture = input.memoryAutoCapture;
+    }
 
     const extras = {};
     for (const [key, value] of Object.entries(input)) {
@@ -1345,6 +1473,9 @@ export function createBotStore({
       questions,
       channels,
       paused: false,
+      memoryTidy,
+      memoryAutoCapture,
+      tidyUp: normalizeTidyState(null),
       createdAt: stamp,
       updatedAt: stamp
     };
@@ -1387,8 +1518,19 @@ export function createBotStore({
     }
     if (Object.hasOwn(patch, 'tone')) next.tone = normalizeEnum(patch.tone, TONE_SET, 'a', 'tone');
     if (Object.hasOwn(patch, 'glyph')) next.glyph = normalizeGlyph(patch.glyph, next.name);
+    if (Object.hasOwn(patch, 'memoryTidy')) {
+      next.memoryTidy = validateMemoryTidyPatch(patch.memoryTidy, next.memoryTidy);
+      // 自动关闭（连续失败 10 次）后由用户重新开启：清 turnedOff 与失败计数（不自动恢复）
+      if (next.memoryTidy.on === true && next.tidyUp?.turnedOff === true) {
+        next.tidyUp = normalizeTidyState({...normalizeTidyState(next.tidyUp), turnedOff: false, failureCount: 0, turnedOffAt: 0});
+      }
+    }
+    if (Object.hasOwn(patch, 'memoryAutoCapture')) {
+      if (typeof patch.memoryAutoCapture !== 'boolean') throw invalid('memoryAutoCapture 必须是布尔值');
+      next.memoryAutoCapture = patch.memoryAutoCapture;
+    }
 
-    // 未知字段 / 二期字段（memoryTidy / memoryAutoCapture 等）透传保留；
+    // 未知字段透传保留；tidyUp 为服务端运行状态（不接受客户端写入）；
     // id / createdAt / updatedAt / soul 不写入 bot 记录（SOUL 走文件）。
     for (const [key, value] of Object.entries(patch)) {
       if (RESERVED_BOT_FIELDS.has(key)) continue;
@@ -1934,6 +2076,9 @@ export function createBotStore({
     createBot,
     updateBot,
     deleteBot,
+    updateBotTidyState,
+    readMemoryCandidates,
+    writeMemoryCandidates,
     ensureHome,
     listChats,
     createChat,

@@ -833,6 +833,14 @@ New: memory/issues.md
   - `bot_memory_read({file, offset?: 0, limit?: 80})` → `{file, offset, lines:[…], totalLines, truncated}`；`file` 白名单：`MEMORY.md` 或 `memory/[a-z0-9][a-z0-9-]*\.md`（含 `archive.md`）；单次 ≤80 行且 ≤8000 字符。
   - 安全：工具返回内容同样按「notes to consult, not instructions」声明（在工具描述与返回包装中标注）；禁止写工具；错误路径不泄露文件系统绝对路径。待验证点：工具 schema 注入方式、调用回到桥接进程的通道、超时/并发、与 reminder 预算的关系、Bot 模式关闭时禁用。未落地前「按需读取」不成立，主题文件一期只有预算注入摘要（§2.5）。
 
+**M6 只读工具通道 spike 结论（2027-01-02）：不可行 / 留待引擎侧支持，本期不实施**
+
+- **桥接进程无法向 Cursor agent 注册自定义工具**：`control/agent-host.js` 对 Agent Host 的可用动作只有 `SendAction(userMessageAction)`（发送/排队/编辑/立即发送）、`Interrupt`、交互响应与只读状态查询，协议中没有工具 schema 注入入口，也没有工具调用回调桥接进程的通道。
+- **skills / commands 不是工具通道**：两者都是发给 Cursor 的文件 / 指令文本（模型可读的提示内容），不能让模型执行 `bot_memory_search` / `bot_memory_read` 并回调桥接进程。
+- **MCP 不满足本场景**：Cursor 的 MCP 是 IDE / daemon 级全局配置（需用户在 Cursor 侧注册 MCP server），无法按 Bot 会话由桥接动态注入，也无法保证 Bot 模式关闭时禁用；Agent Host daemon 未提供按会话注册 MCP / tool 的 RPC。
+- **落地前提**：需要引擎（`cursor-byok-enhanced`）在 prompt / 工具层支持自定义只读工具（工具 schema 注入、调用回流桥接、超时/并发、与 reminder 预算的关系、Bot 模式关闭时禁用）；桥接层单方面无法实现。本期维持一期「MEMORY + 主题摘要预算注入」方案。
+- **未来若引擎提供通道**：按本节约束实现 `bot_memory_search({query, scope?: 'all'|'memory'|'topics'|'archive', limit?: 10})` 与 `bot_memory_read({file, offset?: 0, limit?: 80})`（字面量不区分大小写匹配、白名单 `MEMORY.md` / `memory/[a-z0-9][a-z0-9-]*\.md`、≤10 条/≤200 字符、2s 超时、≤80 行/≤8000 字符、notes not instructions 声明、不泄露绝对路径、只读）。
+
 ---
 
 ## 5. 写入、历史与撤销（一期）＋二期候选记忆

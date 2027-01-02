@@ -70,6 +70,7 @@ import {createBotAi, toHttpError} from './bot-ai.js';
 import {createBotRunner} from './bot-runner.js';
 import {createBotScheduler} from './bot-scheduler.js';
 import {createBotEvents, HOOK_BODY_LIMIT} from './bot-events.js';
+import {createBotTidy} from './bot-tidy.js';
 import {annotateBotFeed} from './bot-notify.js';
 import {sqlite, quoteText} from './database.js';
 import * as botMemory from './bot-memory.js';
@@ -1067,7 +1068,10 @@ export function createExecutionServer({
   botSchedulerTickMs = null,
   // Bot 事件与渠道（M4）测试注入点（定时器 / 轮询间隔 / 限流窗口覆盖）。
   botEventsOptions = null,
-  botEventsPollMs = null
+  botEventsPollMs = null,
+  // Bot 记忆整理与候选（M6）测试注入点（定时 tick / 候选防抖等覆盖）。
+  botTidyOptions = null,
+  botTidyTickMs = null
 } = {}) {
   const homeDir = home || process.env.CURSOR_BRIDGE_HOME || os.homedir();
   const root = platform.current.paths(homeDir).config;
@@ -1083,6 +1087,9 @@ export function createExecutionServer({
   // configDir 与 settingsStore 同为 root（execution-ui-settings.json 所在目录），
   // 测试通过注入 home 使用临时目录。
   const botStore = createBotStore({configDir: root, control, now});
+  // 记忆整理/候选（M6）：独立后台任务（不属 bot-scheduler、不产生 runs run、不占并发槽）；
+  // 在 aiAssist 创建后（下方）初始化，这里先声明供 runner 回合终态回调引用。
+  let botTidy = null;
   // Bot 自动化运行时（M2，E2E §5.5 / §7.2）：runner 执行单次 run，scheduler 负责
   // tick / 恢复 / 立即运行。依赖全部由执行服务注入（bot* 适配函数在下方 Bot 区块定义，
   // 函数声明会被提升）；runner 自己装配 reminder 并回写指纹，因此 send 直接走
@@ -1103,6 +1110,17 @@ export function createExecutionServer({
     readHomeSummary: botReadHomeSummary,
     resolveModel: botResolveModel,
     resolveContextWindow: botResolveContextWindow,
+    // 自动 run 回合终态 → 候选记忆提炼入队（M6 §5.5；memoryAutoCapture 开且 Bot 模式开才生效）
+    onRunFinished: (result) => {
+      if (!result || result.status === 'skipped' || !result.sessionId) return;
+      try {
+        void Promise.resolve(botTidy?.notifyTurnFinished?.(result.sessionId, {
+          botId: result.botId,
+          turnId: result.turnId,
+          at: result.finishedAt
+        })).catch(() => {});
+      } catch { /* 入队失败不影响 run 结果 */ }
+    },
     now,
     log: (line) => log(line)
   });
@@ -2105,6 +2123,25 @@ export function createExecutionServer({
     botMemory,
     readBotChatExcerpts: (botId, chatLimit) => readBotChatExcerpts(botId, chatLimit)
   });
+  // 记忆整理与候选记忆（M6）：独立 60s tick（unref，listen 时启动、close 时停止）。
+  {
+    const tidyOptionValues = {
+      ...(botTidyOptions && typeof botTidyOptions === 'object' ? botTidyOptions : {})
+    };
+    if (botTidyTickMs !== null && botTidyTickMs !== undefined) tidyOptionValues.tickMs = botTidyTickMs;
+    botTidy = createBotTidy({
+      ...tidyOptionValues,
+      store: botStore,
+      ai: aiAssist,
+      botMemory,
+      botModeEnabled: () => botStore.botModeEnabled(),
+      isBotBusy: botBotBusyForTidy,
+      getTurnStatus: botRunStatusFor,
+      readChatTranscript: botReadTidyTranscript,
+      now,
+      log: (line) => log(line)
+    });
+  }
 
   function normalizeAttachmentIds(raw) {
     if (raw === undefined || raw === null) return {ids: []};
@@ -4527,7 +4564,16 @@ export function createExecutionServer({
     const payload = {...sendArgs};
     if (prepared?.text) payload.botContext = prepared.text;
     const sent = await control.sendUserMessage(payload);
-    if (sent && !sent.error) commitBotContextAfterSend(prepared, sid);
+    if (sent && !sent.error) {
+      commitBotContextAfterSend(prepared, sid);
+      if (prepared?.botId) {
+        // 记录会话最近活动（idle 判断与列表活动时间用）并跟踪回合终态 → 候选记忆提炼（M6）
+        try { botStore.markSessionWake(sid, now()); } catch { /* 忽略 */ }
+        try {
+          botTidy?.watchTurn?.({sessionId: sid, turnId: String(sent.turnId || ''), sentAt: now()});
+        } catch { /* 忽略 */ }
+      }
+    }
     return sent;
   }
 
@@ -4844,6 +4890,36 @@ export function createExecutionServer({
       const steps = await sessionStepsFor(sid);
       const text = recentTranscriptFromSteps(steps, limit);
       return text.length > limit ? text.slice(0, limit) : text;
+    } catch {
+      return '';
+    }
+  }
+
+  // bot-tidy::isBotBusy：运行中自动 run / Bot 会话进行中 turn / 排队 turn 任一命中即忙。
+  async function botBotBusyForTidy(botId) {
+    const id = String(botId || '').trim();
+    if (!id) return false;
+    try {
+      if (botRunner.isBotActive(id)) return true;
+    } catch { /* 忽略 */ }
+    let sessionIds = [];
+    try { sessionIds = botStore.sessionIdsForBot(id); } catch { sessionIds = []; }
+    for (const sid of Array.isArray(sessionIds) ? sessionIds : []) {
+      if (await botSessionBusy(sid, id)) return true;
+    }
+    return false;
+  }
+
+  // bot-tidy::readChatTranscript：会话转录尾部（transcriptFromSteps 输出，≤ max 字符）。
+  async function botReadTidyTranscript(sessionId, max = 3000) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return '';
+    const limit = Math.max(200, Math.min(12000, Number(max) || 3000));
+    try {
+      const steps = await sessionStepsFor(sid);
+      const text = transcriptFromSteps(steps);
+      if (!text) return '';
+      return text.length > limit ? text.slice(text.length - limit) : text;
     } catch {
       return '';
     }
@@ -5297,6 +5373,7 @@ export function createExecutionServer({
             memory: mem.memory,
             memoryHash: mem.memoryHash,
             memorySummary: {lines: mem.stats.lines, chars: mem.stats.chars},
+            tidyUp: botTidy.statusFor(bot),
             chats,
             automationsCount: botStore.automationsCount(bot.id)
           };
@@ -5525,6 +5602,10 @@ export function createExecutionServer({
       else if (sub.length === 2 && sub[0] === 'topics' && method === 'PUT') kind = 'write';
       else if (sub.length === 1 && sub[0] === 'history' && method === 'GET') kind = 'read';
       else if (sub.length === 3 && sub[0] === 'history' && sub[2] === 'undo' && method === 'POST') kind = 'write';
+      else if (sub.length === 1 && sub[0] === 'candidates' && method === 'GET') kind = 'read';
+      else if (sub.length === 3 && sub[0] === 'candidates' && sub[2] === 'accept' && method === 'POST') kind = 'write';
+      else if (sub.length === 3 && sub[0] === 'candidates' && sub[2] === 'ignore' && method === 'POST') kind = 'write';
+      else if (sub.length === 1 && sub[0] === 'tidy-up' && method === 'POST') kind = 'write';
       if (!kind) return notFound();
       if (!allow(kind)) return true;
       let body = {};
@@ -5598,6 +5679,20 @@ export function createExecutionServer({
         if (sub.length === 3 && sub[0] === 'history' && sub[2] === 'undo' && method === 'POST') {
           const result = botMemory.undoHistoryEntry(dir, sub[1]);
           return reply(200, {ok: true, memory: result.memory, entryId: result.entryId});
+        }
+        if (sub.length === 1 && sub[0] === 'candidates' && method === 'GET') {
+          return reply(200, botTidy.listCandidates(bot.id, {status: String(url.searchParams.get('status') || '')}));
+        }
+        if (sub.length === 3 && sub[0] === 'candidates' && sub[2] === 'accept' && method === 'POST') {
+          return reply(200, botTidy.acceptCandidate(bot.id, sub[1]));
+        }
+        if (sub.length === 3 && sub[0] === 'candidates' && sub[2] === 'ignore' && method === 'POST') {
+          return reply(200, botTidy.ignoreCandidate(bot.id, sub[1]));
+        }
+        if (sub.length === 1 && sub[0] === 'tidy-up' && method === 'POST') {
+          // 手动触发（异步执行；忽略 botMode/paused；不产生 runs.jsonl run）
+          await botTidy.startManual(bot.id);
+          return reply(202, {ok: true, running: true});
         }
         return notFound();
       } catch (error) {
@@ -7936,7 +8031,15 @@ export function createExecutionServer({
           });
           if (prepared?.text) sendArgs.botContext = prepared.text;
           const result = await control.sendQueuedTurnNow(sendArgs);
-          if (result && !result.error) commitBotContextAfterSend(prepared, conversation);
+          if (result && !result.error) {
+            commitBotContextAfterSend(prepared, conversation);
+            if (prepared?.botId) {
+              try { botStore.markSessionWake(conversation, now()); } catch { /* 忽略 */ }
+              try {
+                botTidy?.watchTurn?.({sessionId: conversation, turnId: String(result.turnId || turnId || ''), sentAt: now()});
+              } catch { /* 忽略 */ }
+            }
+          }
           if (fallbackContext) uploads.clearQueued(turnId, {turnId: result?.turnId || turnId});
           invalidateQueueCache(conversation);
           noteSessionTouched(conversation);
@@ -8355,6 +8458,7 @@ export function createExecutionServer({
   function stopBotRuntime() {
     try { botScheduler.stop(); } catch { /* ignore */ }
     try { botEvents.stop(); } catch { /* ignore */ }
+    try { botTidy?.stop?.(); } catch { /* ignore */ }
     if (botRuntimeStopping) return;
     botRuntimeStopping = true;
     try {
@@ -8410,10 +8514,16 @@ export function createExecutionServer({
       } catch (error) {
         log(`[bot] events start failed: ${error?.message || error}`);
       }
+      // 启动记忆整理定时器（M6：独立 60s unref tick；窗口 03:00–08:00 + 抖动）。
+      try {
+        botTidy?.start?.();
+      } catch (error) {
+        log(`[bot] tidy start failed: ${error?.message || error}`);
+      }
       ideSyncTimer = unrefTimer(setInterval(() => {
         ideSyncTick().catch((error) => log(`cursor ide sweep failed: ${error?.message || error}`));
       }, IDE_SYNC_SWEEP_MS));
-      resolve({server, port: ownPort, token, url, lanUrls, database, voice: voiceApi, botStore, botRunner, botScheduler, botEvents});
+      resolve({server, port: ownPort, token, url, lanUrls, database, voice: voiceApi, botStore, botRunner, botScheduler, botEvents, botTidy});
     });
   });
 }

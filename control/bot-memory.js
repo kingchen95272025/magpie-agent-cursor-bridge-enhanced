@@ -1243,6 +1243,51 @@ export function putMemory(botDir, options = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// tidy-up 应用（二期）：校验并发后原子替换 MEMORY.md 并写 kind:'tidy-up' 历史
+// ---------------------------------------------------------------------------
+
+// 由 control/bot-tidy.js 在写完侧文件（archive/topic 副本）后调用：
+// 1) 重读当前 MEMORY.md，与旧快照 hash 不一致 → 抛 409 changed（不写任何文件）；
+// 2) 上限校验（200 行 / 16000 字符，超限抛 memory_full，由调用方映射 tooLong）；
+// 3) 原子写 newRaw（不做 normalize，保留未改动行原文，保证 undo 锚点一致）；
+// 4) 写 memory-history.json：{by:{kind:'tidy-up'}, change:diff(old,new)}，
+//    含疑似密钥（记录被脱敏）时 undoable:false，否则 undoable:true。
+// 撤销走通用 undoHistoryEntry：只回滚 MEMORY.md（主题/归档副本保留），
+// 目标行被后续变更覆盖时返回 409 undo_superseded。
+export function applyTidyUpResult(botDir, {oldRaw = '', newRaw = '', now} = {}) {
+  const dir = normalizeBotDir(botDir);
+  const stamp = Number.isFinite(now) ? now : Date.now();
+  const before = String(oldRaw ?? '');
+  const after = String(newRaw ?? '');
+  const file = readFileIfExists(memoryFilePath(dir));
+  const currentRaw = file.exists ? file.raw : MEMORY_HEADER;
+  if (sha16(currentRaw) !== sha16(before)) {
+    throw new BotMemoryError(409, 'changed', '记忆在整理期间被修改，已放弃本次整理');
+  }
+  const parsed = parseMemory(after);
+  enforceLimits(after, parsed);
+  writeMemoryAtomic(dir, after);
+  const diff = diffLines(before, after);
+  const redacted = redactChangeRecords(diff);
+  const hasChanges = redacted.change.added.length + redacted.change.removed.length > 0;
+  const hasSecret = redacted.secret;
+  const historyEntry = appendHistory(dir, {
+    at: stamp,
+    by: {kind: 'tidy-up'},
+    change: redacted.change,
+    undoable: hasChanges && !hasSecret
+  }, {now: stamp});
+  return {
+    ok: true,
+    changed: hasChanges,
+    memory: after,
+    memoryHash: sha16(after),
+    hash: sha16(after),
+    historyEntry
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 撤销（undoHistoryEntry）
 // ---------------------------------------------------------------------------
 

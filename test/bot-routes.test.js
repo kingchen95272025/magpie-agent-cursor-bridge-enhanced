@@ -1015,3 +1015,175 @@ test('context-sources Bot 块：门控、注入指纹与刷新时间', async (t)
   assert.equal(plainRes.status, 200, plainRes.body);
   assert.equal(Object.hasOwn(server.json(plainRes), 'bot'), false);
 });
+
+test('记忆二期路由：tidy-up / candidates / GET 详情 tidyUp / PATCH 字段', async (t) => {
+  const layout = fakeRoot(t);
+  const workspace = tempWorkspace(t);
+  const base = makeAi();
+  const tidyCalls = [];
+  let connected = true;
+  let tidyGate = null;
+  let busy = false;
+  const {control} = makeControl();
+  control.sessionState = async ({sessionId} = {}) => ({
+    found: true,
+    sessionId,
+    runningTurnId: busy ? 'turn-busy' : ''
+  });
+  const ai = {
+    ...base.ai,
+    checkConnection: () => (connected
+      ? {ok: true, model: 'test-model'}
+      : {ok: false, code: 'not_connected', message: 'Magpie 尚未连接模型'}),
+    tidyUpMemory: async (args) => {
+      tidyCalls.push(args);
+      if (tidyGate) await tidyGate;
+      return {ops: []};
+    },
+    extractMemoryCandidates: async () => ({candidates: []})
+  };
+  const server = await startServer(t, {layout, control, ai});
+  const bot = await createBot(server, workspace, {name: '二期 Bot'});
+  const botDir = path.join(layout.root, 'bots', bot.id);
+
+  // GET 详情：bot 二期字段默认值 + tidyUp 状态块
+  let detail = server.json(await server.get(`/api/execution/bots/${bot.id}`));
+  assert.deepEqual(detail.bot.memoryTidy, {on: true, every: 'night', at: '03:00'});
+  assert.equal(detail.bot.memoryAutoCapture, false);
+  assert.deepEqual(detail.tidyUp, {
+    setting: {on: true, every: 'night', at: '03:00'},
+    last: null,
+    running: false,
+    failureCount: 0,
+    turnedOff: false
+  });
+
+  // PATCH memoryTidy / memoryAutoCapture；非法 → 400 invalid_request
+  const patched = await server.patch(`/api/execution/bots/${bot.id}`, {
+    memoryTidy: {on: true, every: 'week', at: '04:30'},
+    memoryAutoCapture: true
+  });
+  assert.equal(patched.status, 200, patched.body);
+  const patchedBody = server.json(patched);
+  assert.deepEqual(patchedBody.bot.memoryTidy, {on: true, every: 'week', at: '04:30'});
+  assert.equal(patchedBody.bot.memoryAutoCapture, true);
+  const badEvery = await server.patch(`/api/execution/bots/${bot.id}`, {memoryTidy: {every: 'month'}});
+  assert.equal(badEvery.status, 400, badEvery.body);
+  assert.equal(server.json(badEvery).code, 'invalid_request');
+  const badAt = await server.patch(`/api/execution/bots/${bot.id}`, {memoryTidy: {at: '25:00'}});
+  assert.equal(badAt.status, 400);
+  const badAuto = await server.patch(`/api/execution/bots/${bot.id}`, {memoryAutoCapture: 'yes'});
+  assert.equal(badAuto.status, 400);
+  assert.equal(server.json(badAuto).code, 'invalid_request');
+
+  // 手动 tidy-up：202 {ok:true, running:true}；完成后 running=false 且 last 更新
+  const tidyRes = await server.post(botMemoryPath(bot.id, '/tidy-up'), {});
+  assert.equal(tidyRes.status, 202, tidyRes.body);
+  assert.deepEqual(server.json(tidyRes), {ok: true, running: true});
+  await server.botTidy.waitForIdle();
+  detail = server.json(await server.get(`/api/execution/bots/${bot.id}`));
+  assert.equal(detail.tidyUp.running, false);
+  assert.equal(detail.tidyUp.last.status, 'noop');
+  assert.equal(detail.tidyUp.failureCount, 0);
+  assert.equal(tidyCalls.length, 1);
+  // 不产生 runs.jsonl run
+  assert.equal(server.botStore.readRuns({botId: bot.id}).length, 0);
+
+  // 运行中再次触发 → 409 tidy_running
+  let releaseGate;
+  tidyGate = new Promise((resolve) => { releaseGate = resolve; });
+  const gated = await server.post(botMemoryPath(bot.id, '/tidy-up'), {});
+  assert.equal(gated.status, 202, gated.body);
+  const conflict = await server.post(botMemoryPath(bot.id, '/tidy-up'), {});
+  assert.equal(conflict.status, 409, conflict.body);
+  assert.equal(server.json(conflict).code, 'tidy_running');
+  tidyGate = null;
+  releaseGate();
+  await server.botTidy.waitForIdle();
+
+  // Bot 忙 → 409 bot_busy（需有会话映射：ensure home；control.sessionState 报 runningTurnId）
+  const home = await server.post(`/api/execution/bots/${bot.id}/chats`, {home: true});
+  assert.equal(home.status, 200, home.body);
+  busy = true;
+  const busyRes = await server.post(botMemoryPath(bot.id, '/tidy-up'), {});
+  assert.equal(busyRes.status, 409, busyRes.body);
+  assert.equal(server.json(busyRes).code, 'bot_busy');
+  busy = false;
+
+  // 无模型 → 503 not_connected
+  connected = false;
+  const noModel = await server.post(botMemoryPath(bot.id, '/tidy-up'), {});
+  assert.equal(noModel.status, 503, noModel.body);
+  assert.equal(server.json(noModel).code, 'not_connected');
+  connected = true;
+  // 不存在 Bot → 404 bot_not_found
+  const missing = await server.post('/api/execution/bots/missing-bot/memory/tidy-up', {});
+  assert.equal(missing.status, 404);
+  assert.equal(server.json(missing).code, 'bot_not_found');
+
+  // 候选列表 / 采纳 / 忽略
+  fs.writeFileSync(path.join(botDir, 'memory-candidates.json'), JSON.stringify({
+    version: 1,
+    updatedAt: 100,
+    candidates: [
+      {
+        id: 'c-100-aaaa',
+        text: 'owner 决定：发布要等三平台 CI 全绿。',
+        date: '2027-01-02',
+        reason: '决定',
+        source: {chatId: 'home', title: 'Home Chat', at: 100},
+        createdAt: 100,
+        status: 'pending'
+      },
+      {
+        id: 'c-100-bbbb',
+        text: '备用候选事实。',
+        date: '',
+        reason: '',
+        source: {chatId: 'home', title: 'Home Chat', at: 100},
+        createdAt: 101,
+        status: 'pending'
+      }
+    ]
+  }));
+  const listRes = await server.get(botMemoryPath(bot.id, '/candidates'));
+  assert.equal(listRes.status, 200, listRes.body);
+  const listBody = server.json(listRes);
+  assert.equal(listBody.ok, true);
+  assert.equal(listBody.pending, 2);
+  assert.equal(listBody.pendingMax, 20);
+  assert.equal(listBody.candidates.length, 2);
+  assert.deepEqual(listBody.candidates.map((item) => item.id), ['c-100-bbbb', 'c-100-aaaa']);
+  assert.equal(server.json(await server.get(botMemoryPath(bot.id, '/candidates?status=pending'))).candidates.length, 2);
+  const badStatus = await server.get(botMemoryPath(bot.id, '/candidates?status=bogus'));
+  assert.equal(badStatus.status, 400);
+  assert.equal(server.json(badStatus).code, 'invalid_request');
+
+  const acceptRes = await server.post(botMemoryPath(bot.id, '/candidates/c-100-aaaa/accept'), {});
+  assert.equal(acceptRes.status, 200, acceptRes.body);
+  const acceptBody = server.json(acceptRes);
+  assert.equal(acceptBody.ok, true);
+  assert.equal(acceptBody.candidate.status, 'accepted');
+  assert.equal(acceptBody.entry.source, 'AI 提炼');
+  assert.equal(acceptBody.entry.date, '2027-01-02');
+  assert.match(acceptBody.memory, /- 2027-01-02：owner 决定：发布要等三平台 CI 全绿。 · from: AI 提炼/);
+  const historyRes = server.json(await server.get(botMemoryPath(bot.id, '/history')));
+  assert.equal(historyRes.entries[0].by.kind, 'ai');
+  assert.equal(historyRes.entries[0].by.source, 'AI 提炼');
+  // 重复采纳 → 409 candidate_not_pending；未知候选 → 404 candidate_not_found
+  const acceptAgain = await server.post(botMemoryPath(bot.id, '/candidates/c-100-aaaa/accept'), {});
+  assert.equal(acceptAgain.status, 409);
+  assert.equal(server.json(acceptAgain).code, 'candidate_not_pending');
+  const acceptMissing = await server.post(botMemoryPath(bot.id, '/candidates/c-0-dead/accept'), {});
+  assert.equal(acceptMissing.status, 404);
+  assert.equal(server.json(acceptMissing).code, 'candidate_not_found');
+  // 忽略 → ignored；列表 pending 归零
+  const ignoreRes = await server.post(botMemoryPath(bot.id, '/candidates/c-100-bbbb/ignore'), {});
+  assert.equal(ignoreRes.status, 200, ignoreRes.body);
+  assert.equal(server.json(ignoreRes).candidate.status, 'ignored');
+  const listAfter = server.json(await server.get(botMemoryPath(bot.id, '/candidates')));
+  assert.equal(listAfter.pending, 0);
+  // 鉴权：未携带令牌访问新路由被拒
+  const unauth = await request(server.port, {method: 'GET', path: botMemoryPath(bot.id, '/candidates')});
+  assert.equal(unauth.status, 403);
+});

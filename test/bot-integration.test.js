@@ -189,14 +189,14 @@ function readJsonFile(filePath) {
   try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { return null; }
 }
 
-async function startServer(t, {layout, control, now, runnerOptions, schedulerOptions, schedulerTickMs, voice, ghRunner, botEventsOptions, botEventsPollMs} = {}) {
+async function startServer(t, {layout, control, now, runnerOptions, schedulerOptions, schedulerTickMs, voice, ghRunner, botEventsOptions, botEventsPollMs, ai, botTidyOptions, botTidyTickMs} = {}) {
   const started = await createExecutionServer({
     home: layout.home,
     port: 0,
     host: '127.0.0.1',
     log: () => {},
     agentHost: control,
-    ai: makeAiStub(),
+    ai: ai || makeAiStub(),
     newSessionWaitMs: 0,
     ...(now ? {now} : {}),
     ...(voice ? {voice} : {}),
@@ -205,7 +205,9 @@ async function startServer(t, {layout, control, now, runnerOptions, schedulerOpt
     botSchedulerTickMs: schedulerTickMs === undefined ? 60000 : schedulerTickMs,
     ...(schedulerOptions ? {botSchedulerOptions: schedulerOptions} : {}),
     ...(botEventsOptions ? {botEventsOptions} : {}),
-    ...(botEventsPollMs !== undefined ? {botEventsPollMs} : {})
+    ...(botEventsPollMs !== undefined ? {botEventsPollMs} : {}),
+    ...(botTidyOptions ? {botTidyOptions} : {}),
+    ...(botTidyTickMs !== undefined ? {botTidyTickMs} : {})
   });
   t.after(() => new Promise((resolve) => {
     if (!started.server.listening) { resolve(); return; }
@@ -1405,4 +1407,102 @@ test('GitHub 轮询接线：git.ghApi → 规则匹配派发 → run 完成与�
   await server.botRunner.waitForIdle();
   assert.equal(second.dispatched, 0);
   assert.equal(calls.sendUserMessage.length, beforeSecond);
+});
+
+// ---------------------------------------------------------------------------
+// 记忆二期（M6）集成：自动 run 终态 → 候选提炼入队；tidy 定时器随服务启停
+// ---------------------------------------------------------------------------
+
+// 记忆二期集成测试用：完整 trace schema（含 tool_round_calls.arguments_json 与 model_configs）
+const TRACE_SCHEMA_SQL = `
+CREATE TABLE conversations(conversation_id TEXT PRIMARY KEY, active_run_id TEXT, updated_at_ms INTEGER NOT NULL);
+CREATE TABLE messages(conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, role TEXT NOT NULL, origin TEXT NOT NULL, payload_json TEXT NOT NULL, runtime_event_id TEXT, created_at_ms INTEGER NOT NULL, PRIMARY KEY(conversation_id, message_id));
+CREATE TABLE runs(run_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, failure_category TEXT, failure_summary TEXT, cursor_request_id TEXT);
+CREATE TABLE tool_rounds(round_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, status TEXT NOT NULL, assistant_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
+CREATE TABLE tool_round_calls(round_id TEXT NOT NULL, call_index INTEGER NOT NULL, call_id TEXT NOT NULL, name TEXT NOT NULL, arguments_json TEXT NOT NULL, status TEXT NOT NULL, result_content TEXT, result_is_error INTEGER, completed_at_ms INTEGER, PRIMARY KEY(round_id, call_index));
+CREATE TABLE model_configs(model_hash TEXT, model_id TEXT, display_name TEXT, context_window_tokens INTEGER, preset_context TEXT, preset_effort TEXT, preset_fast TEXT);
+CREATE TABLE llm_calls(call_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, conversation_id TEXT NOT NULL, model_id TEXT, display_name TEXT, status TEXT NOT NULL, duration_ms INTEGER, ttft_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, reasoning_tokens INTEGER, created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, finish_reason TEXT, error_kind TEXT, error_message TEXT, reasoning_effort TEXT, fast INTEGER);
+`;
+
+test('记忆二期集成：自动 run 终态触发候选提炼、tidyUp 状态与定时器启停', {skip: SKIP}, async (t) => {
+  const layout = fakeRoot(t);
+  const workspace = tempWorkspace(t);
+  sql(layout.dbPath, TRACE_SCHEMA_SQL);
+  seedConversation(layout.dbPath, {id: 'conv-cand-home', workspace, query: 'owner 说以后先跑测试再提交', updatedAt: T(1000)});
+  sql(layout.dbPath, `INSERT INTO messages(conversation_id, message_id, role, origin, payload_json, created_at_ms)
+    VALUES ('conv-cand-home', 'conv-cand-home:assistant-1', 'assistant', 'assistant',
+      ${S(JSON.stringify({role: 'assistant', content: {kind: 'assistant', text: '好的，已记住先跑测试再提交。'}}))}, ${T(1500)});`);
+  writeUiSettings(layout, {botMode: {enabled: true}});
+  const timers = {
+    intervals: 0,
+    cleared: 0,
+    setInterval() { timers.intervals += 1; return {unref() {}}; },
+    clearInterval() { timers.cleared += 1; },
+    setTimeout: (...args) => setTimeout(...args),
+    clearTimeout: (id) => clearTimeout(id)
+  };
+  const {control} = makeControl({sessions: ['conv-cand-home']});
+  const extractCalls = [];
+  const tidyCalls = [];
+  const ai = {
+    ...makeAiStub(),
+    checkConnection: () => ({ok: true, model: 'test-model'}),
+    tidyUpMemory: async (args) => {
+      tidyCalls.push(args);
+      return {ops: []};
+    },
+    extractMemoryCandidates: async (args) => {
+      extractCalls.push(args);
+      return {candidates: [{text: '以后先跑测试再提交。', date: '', reason: 'owner 偏好'}]};
+    }
+  };
+  const server = await startServer(t, {
+    layout,
+    control,
+    now: () => BASE,
+    ai,
+    botTidyOptions: {timers, tickMs: 60000}
+  });
+  assert.equal(timers.intervals, 1, 'listen 启动 botTidy 定时器');
+
+  const bot = await createBot(server, workspace, {memoryAutoCapture: true});
+  const home = await server.post(`/api/execution/bots/${bot.id}/chats`, {home: true});
+  assert.equal(server.json(home).chat.sessionId, 'conv-cand-home');
+  const rule = server.json(await server.post(automationsUrl(bot.id), {
+    name: '候选任务', kind: 'schedule', trigger: {cron: '0 9 * * *'}, prompt: '巡检'
+  })).automation;
+  const runRes = await server.post(automationsUrl(bot.id, `/${rule.id}/run`), {});
+  assert.equal(runRes.status, 200, runRes.body);
+  const run = await waitRunDone(server, server.json(runRes).runId);
+  assert.equal(run.status, 'completed');
+
+  // runner.finishRun → onRunFinished → botTidy.notifyTurnFinished（异步读转录后入队 60s 防抖）
+  await waitFor(async () => {
+    await server.botTidy.flushCandidates();
+    return extractCalls.length >= 1;
+  }, {label: '自动 run 候选提炼入队', timeoutMs: 5000});
+  await server.botTidy.waitForIdle();
+  assert.equal(extractCalls.length, 1);
+  const extractInput = extractCalls[0];
+  assert.match(extractInput.transcript, /以后先跑测试/);
+  const candidates = server.botStore.readMemoryCandidates(bot.id);
+  assert.equal(candidates.candidates.length, 1);
+  assert.equal(candidates.candidates[0].text, '以后先跑测试再提交。');
+  assert.equal(candidates.candidates[0].status, 'pending');
+
+  // 手动触发 tidy-up（假 AI 返回空 ops → noop）；不产生 runs.jsonl 新 run
+  const runsBefore = server.botStore.readRuns({botId: bot.id}).length;
+  const tidyRes = await server.post(`/api/execution/bots/${bot.id}/memory/tidy-up`, {});
+  assert.equal(tidyRes.status, 202, tidyRes.body);
+  await server.botTidy.waitForIdle();
+  assert.equal(tidyCalls.length, 1);
+  const detail = server.json(await server.get(`/api/execution/bots/${bot.id}`));
+  assert.equal(detail.tidyUp.running, false);
+  assert.equal(detail.tidyUp.last.status, 'noop');
+  assert.equal(detail.tidyUp.last.chats >= 1, true, 'tidy 输入包含最近会话');
+  assert.equal(server.botStore.readRuns({botId: bot.id}).length, runsBefore);
+
+  // 关闭服务：清理 botTidy 定时器
+  await new Promise((resolve) => server.server.close(resolve));
+  assert.ok(timers.cleared >= 1, 'close 清理 botTidy 定时器');
 });

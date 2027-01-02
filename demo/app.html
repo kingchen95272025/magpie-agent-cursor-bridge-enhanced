@@ -445,6 +445,48 @@
                     <button id="botMemAddBtn" class="cx-btn cx-bot-set-sm" type="button">添加</button>
                   </div>
                   <p class="cx-field-hint cx-bot-set-hint">新记忆插在最前；注入时按预算取最新条目，重复文本不会再次添加。删除与采纳可在「历史」里撤销。</p>
+                  <div class="cx-bot-mem-phase2 cx-bot-cand" id="botMemCandidates" hidden>
+                    <div class="cx-bot-cand-head">
+                      <span class="cx-bot-cand-title">待确认记忆（候选）</span>
+                      <span class="cx-bot-cand-count" id="botMemCandCount"></span>
+                    </div>
+                    <label class="cx-toggle-row cx-bot-set-toggle" for="botMemCaptureToggle">
+                      <span class="cx-toggle-copy"><strong>自动提炼候选记忆</strong><span>每轮对话结束后从会话中提炼候选记忆，只列在这里等你采纳，不会自动写入。会把本回合会话摘录、现有 MEMORY 与 SOUL 摘要发送给模型（受限额约束）。</span></span>
+                      <input id="botMemCaptureToggle" class="cx-switch" type="checkbox" aria-label="自动提炼候选记忆">
+                    </label>
+                    <div class="cx-bot-cand-list" id="botMemCandList"></div>
+                  </div>
+                  <div class="cx-bot-mem-phase2 cx-bot-tidy" id="botMemTidy" hidden>
+                    <div class="cx-bot-tidy-head">
+                      <span class="cx-bot-tidy-title">自动整理（tidy-up）</span>
+                      <button id="botMemTidyRun" class="cx-btn cx-bot-set-sm cx-bot-set-ai" type="button">立即整理</button>
+                    </div>
+                    <div class="cx-bot-tidy-off" id="botMemTidyOff" hidden>
+                      <span class="cx-bot-tidy-off-text" id="botMemTidyOffText">记忆整理连续失败已自动关闭；可在下方重新开启。</span>
+                      <button id="botMemTidyReenable" class="cx-btn cx-bot-set-sm" type="button">重新开启</button>
+                    </div>
+                    <label class="cx-toggle-row cx-bot-set-toggle" for="botMemTidyOn">
+                      <span class="cx-toggle-copy"><strong>定时自动整理记忆</strong><span>按设定时间整理长期记忆：合并重复、退役过时条目、移入主题与归档、补充新事实。会把 MEMORY、主题摘要、归档片段与最近 Bot 会话转录发送给模型用于整理（受输入限额与 10 分钟超时约束）；结果写入记忆历史，可整体撤销。</span></span>
+                      <input id="botMemTidyOn" class="cx-switch" type="checkbox" aria-label="定时自动整理记忆">
+                    </label>
+                    <div class="cx-bot-tidy-sched">
+                      <label class="cx-bot-tidy-field" for="botMemTidyEvery">
+                        <span class="cx-field-label">频率</span>
+                        <select id="botMemTidyEvery" class="cx-select">
+                          <option value="night">每晚</option>
+                          <option value="week">每周</option>
+                        </select>
+                      </label>
+                      <label class="cx-bot-tidy-field" for="botMemTidyAt">
+                        <span class="cx-field-label">时间（03:00–08:00 窗口）</span>
+                        <input id="botMemTidyAt" class="cx-select" type="time" step="60" value="03:00" autocomplete="off">
+                      </label>
+                      <button id="botMemTidySave" class="cx-btn cx-bot-set-sm" type="button">保存整理设置</button>
+                    </div>
+                    <p class="cx-field-hint cx-bot-set-hint">定时整理在 03:00–08:00 窗口内执行（按 Bot 错峰 ≤1 小时）；Bot 暂停、忙碌或无模型连接时会跳过；连续失败 10 次会自动关闭。撤销只恢复 MEMORY.md，主题与归档副本保留。</p>
+                    <div class="cx-bot-tidy-running" id="botMemTidyRunning" hidden>正在整理记忆… 通常需要几十秒到几分钟（最长 10 分钟），完成后自动刷新。</div>
+                    <div class="cx-bot-tidy-last" id="botMemTidyLast"></div>
+                  </div>
                   <div class="cx-bot-topics" id="botMemTopics"></div>
                 </div>
                 <div class="cx-bot-mem-panel" id="botMemPanelHistory" hidden>
@@ -825,9 +867,26 @@
     <div class="cx-modal-body">
       <div class="cx-bot-topic-meta-row" id="botTopicMeta"></div>
       <pre class="cx-bot-topic-pre" id="botTopicContent"></pre>
-      <p class="cx-field-hint cx-bot-set-hint">主题文件不直接注入全文，按预算附摘要；archive 不注入。主题的新建 / 编辑为二期能力，这里只读查看。</p>
+      <div class="cx-bot-topic-edit" id="botTopicEditBox" hidden>
+        <div class="cx-field" id="botTopicNameField" hidden>
+          <label class="cx-field-label" for="botTopicNameInput">主题名（小写字母、数字与连字符；自动补 .md）</label>
+          <input id="botTopicNameInput" class="cx-select" maxlength="48" placeholder="例如 release" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="cx-field">
+          <label class="cx-field-label" for="botTopicEditor">主题内容（≤16000 字符）</label>
+          <textarea id="botTopicEditor" class="cx-template-textarea cx-bot-topic-editor" rows="10" maxlength="16000" spellcheck="false" placeholder="例如 # 发布流程&#10;&#10;- 2027-01-02：…"></textarea>
+        </div>
+        <div class="cx-bot-topic-edit-foot">
+          <span class="cx-field-hint" id="botTopicEditCount">0 / 16000</span>
+        </div>
+        <p class="cx-field-error" id="botTopicError" hidden></p>
+      </div>
+      <p class="cx-field-hint cx-bot-set-hint" id="botTopicHint">主题文件不直接注入全文，按预算附摘要；archive 不注入。新建或编辑保存后，下一次 Bot 会话按变化注入；archive 为只读归档。</p>
     </div>
     <footer class="cx-modal-foot">
+      <button id="botTopicEditCancel" class="cx-btn" type="button" hidden>取消</button>
+      <button id="botTopicEdit" class="cx-btn" type="button" hidden>编辑</button>
+      <button id="botTopicEditSave" class="cx-btn cx-btn-primary" type="button" hidden>保存主题</button>
       <button id="botTopicDone" class="cx-btn cx-btn-primary" type="button">关闭</button>
     </footer>
   </section>

@@ -14871,12 +14871,27 @@
   ]);
   const BOT_MEMORY_TEXT_MAX = 500;
   const BOT_HISTORY_LIMIT = 30;
+  const BOT_TIDY_POLL_MS = 3000;
+  const BOT_TIDY_POLL_MAX = 200;
+  const BOT_TIDY_TOPIC_TEXT_MAX = 16000;
+  const BOT_TOPIC_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
+  const BOT_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const BOT_TIDY_STATUS = Object.freeze({
+    ok: {label: '已整理', kind: 'ok'},
+    noop: {label: '无需整理', kind: 'noop'},
+    failed: {label: '整理失败', kind: 'failed'},
+    changed: {label: '已放弃（记忆有变更）', kind: 'changed'},
+    timed_out: {label: '整理超时', kind: 'failed'}
+  });
 
   function freshBotAiSoulState() {
     return {seq: 0, mode: 'shorter', custom: '', preview: '', previewKey: '', loading: false, error: ''};
   }
   function freshBotAiMemoriesState() {
     return {loading: false, suggestions: [], error: '', done: false, adopting: ''};
+  }
+  function freshBotTidyPollState() {
+    return {seq: 0, timer: null, botId: '', polls: 0, failures: 0};
   }
   const botManageUi = {
     view: 'list',
@@ -14888,6 +14903,14 @@
     history: [],
     historyError: null,
     historyUndoable: 0,
+    candidates: [],
+    candidatesPending: 0,
+    candidatesError: null,
+    phase2: true,
+    candBusy: '',
+    tidyRunning: false,
+    tidyDraft: null,
+    tidyPoll: freshBotTidyPollState(),
     tab: 'memories',
     busy: {},
     aiSoul: freshBotAiSoulState(),
@@ -14910,12 +14933,13 @@
   function closeBotNestedDialogs() {
     closeBotAiSoulModal({force: true});
     closeBotAiMemoriesModal();
-    closeBotTopicModal();
+    closeBotTopicModal({force: true});
     closeBotMemoryEditModal({force: true});
     closeBotDeleteModal();
   }
 
   function resetBotManageState() {
+    stopBotTidyPoll();
     botManageUi.view = 'list';
     botManageUi.selectedId = '';
     botManageUi.seq += 1;
@@ -14925,6 +14949,14 @@
     botManageUi.history = [];
     botManageUi.historyError = null;
     botManageUi.historyUndoable = 0;
+    botManageUi.candidates = [];
+    botManageUi.candidatesPending = 0;
+    botManageUi.candidatesError = null;
+    botManageUi.phase2 = true;
+    botManageUi.candBusy = '';
+    botManageUi.tidyRunning = false;
+    botManageUi.tidyDraft = null;
+    botManageUi.tidyPoll = freshBotTidyPollState();
     botManageUi.tab = 'memories';
     botManageUi.busy = {};
     botManageUi.aiSoul = freshBotAiSoulState();
@@ -15090,6 +15122,15 @@
     const memInput = $('botMemAddInput');
     if (memInput) memInput.disabled = busy.addMemory === true;
     setButton('botMemAddBtn', busy.addMemory === true, '添加中…', '添加');
+    const captureToggle = $('botMemCaptureToggle');
+    if (captureToggle) captureToggle.disabled = busy.capture === true || !detail;
+    for (const id of ['botMemTidyOn', 'botMemTidyEvery', 'botMemTidyAt']) {
+      const node = $(id);
+      if (node) node.disabled = busy.tidySave === true || !detail;
+    }
+    setButton('botMemTidySave', busy.tidySave === true || !detail, '保存中…', '保存整理设置');
+    setButton('botMemTidyRun', busy.tidyRun === true || botManageUi.tidyRunning === true || !detail, '整理中…', '立即整理');
+    setButton('botMemTidyReenable', busy.tidyReenable === true || !detail, '开启中…', '重新开启');
     setButton('botSetOpenHome', busy.openHome === true, '打开中…', '打开 Home Chat');
     setButton('botSetResetHome', busy.resetHome === true, '处理中…', '新建 Home Chat');
     setButton('botSetRefreshContext', busy.refreshContext === true, '刷新中…', '刷新上下文');
@@ -15104,6 +15145,7 @@
   async function openBotSettings(botId) {
     const id = String(botId || '').trim();
     if (!id) return;
+    stopBotTidyPoll();
     botManageUi.selectedId = id;
     botManageUi.view = 'detail';
     botManageUi.detail = null;
@@ -15112,6 +15154,13 @@
     botManageUi.history = [];
     botManageUi.historyError = null;
     botManageUi.historyUndoable = 0;
+    botManageUi.candidates = [];
+    botManageUi.candidatesPending = 0;
+    botManageUi.candidatesError = null;
+    botManageUi.phase2 = true;
+    botManageUi.candBusy = '';
+    botManageUi.tidyRunning = false;
+    botManageUi.tidyDraft = null;
     botManageUi.tab = 'memories';
     botManageUi.busy = {};
     botManageUi.aiSoul = freshBotAiSoulState();
@@ -15124,10 +15173,11 @@
     if (content) content.hidden = true;
     const seq = ++botManageUi.seq;
     try {
-      const [detail, memory, history] = await Promise.all([
+      const [detail, memory, history, candidates] = await Promise.all([
         apiJson(`api/execution/bots/${encodeURIComponent(id)}`),
         apiJson(`api/execution/bots/${encodeURIComponent(id)}/memory`).catch((error) => ({__error: error})),
-        apiJson(`api/execution/bots/${encodeURIComponent(id)}/memory/history?limit=${BOT_HISTORY_LIMIT}`).catch((error) => ({__error: error}))
+        apiJson(`api/execution/bots/${encodeURIComponent(id)}/memory/history?limit=${BOT_HISTORY_LIMIT}`).catch((error) => ({__error: error})),
+        apiJson(`api/execution/bots/${encodeURIComponent(id)}/memory/candidates`).catch((error) => ({__error: error}))
       ]);
       if (seq !== botManageUi.seq || botManageUi.selectedId !== id) return;
       botManageUi.detail = detail;
@@ -15147,7 +15197,9 @@
         botManageUi.historyUndoable = 0;
         botManageUi.historyError = history?.__error || new Error('记忆历史接口不可用');
       }
+      applyBotCandidatesResult(candidates);
       renderBotSettings();
+      if (botManageUi.phase2 !== false && botTidyUpState().running === true) startBotTidyPoll(id);
     } catch (error) {
       if (seq !== botManageUi.seq || botManageUi.selectedId !== id) return;
       botManageUi.detail = null;
@@ -15273,6 +15325,8 @@
     }
     renderBotMemoryEntries();
     renderBotAiSuggestions();
+    renderBotCandidates();
+    renderBotTidySection();
     renderBotMemoryTopics();
     renderBotMemoryHistory();
     syncBotSettingsBusy();
@@ -15388,6 +15442,563 @@
     }
   }
 
+  // ---------- 记忆二期：候选记忆（memoryAutoCapture）与自动整理（tidy-up） ----------
+  function isBotMemoryPhase2Unavailable(error) {
+    return Number(error?.status) === 404 && (!error?.code || String(error.code) === 'not_found');
+  }
+
+  function normalizeBotMemoryTidy(raw) {
+    const value = raw && typeof raw === 'object' ? raw : {};
+    const every = value.every === 'week' ? 'week' : 'night';
+    const atText = String(value.at || '').trim();
+    const at = BOT_TIME_RE.test(atText) ? atText : '03:00';
+    const on = value.on === undefined ? true : value.on === true;
+    return {on, every, at};
+  }
+
+  function botTidyUpState() {
+    const detail = botManageUi.detail;
+    if (detail && detail.tidyUp && typeof detail.tidyUp === 'object') return detail.tidyUp;
+    const botSide = detail?.bot?.tidyUp;
+    return botSide && typeof botSide === 'object' ? botSide : {};
+  }
+
+  function botTidyStatusInfo(status) {
+    const key = String(status || '').trim();
+    if (BOT_TIDY_STATUS[key]) return BOT_TIDY_STATUS[key];
+    return {label: key || '已结束', kind: 'other'};
+  }
+
+  function botFormatDuration(ms) {
+    const value = Number(ms);
+    if (!Number.isFinite(value) || value < 0) return '';
+    if (value < 1000) return `${Math.round(value)} 毫秒`;
+    if (value < 60000) return `${(value / 1000).toFixed(1)} 秒`;
+    const totalSec = Math.round(value / 1000);
+    return `${Math.floor(totalSec / 60)} 分 ${totalSec % 60} 秒`;
+  }
+
+  function botTidyLine(kind, text) {
+    const line = String(text || '');
+    const row = el('div', 'cx-bot-tidy-line');
+    row.dataset.kind = kind;
+    row.title = line;
+    row.append(el('span', 'cx-bot-tidy-line-tag', kind === 'added' ? 'Added:' : 'Removed:'), el('span', 'cx-bot-tidy-line-text', line));
+    return row;
+  }
+
+  function botTidySkipText(item) {
+    if (typeof item === 'string') return item;
+    if (!item || typeof item !== 'object') return String(item ?? '');
+    return [String(item.op || ''), String(item.reason || '')].filter(Boolean).join(' · ') || '跳过';
+  }
+
+  function isPendingBotCandidate(item) {
+    if (!item || typeof item !== 'object') return false;
+    const status = item.status === undefined || item.status === null ? '' : String(item.status);
+    return !status || status === 'pending';
+  }
+
+  function applyBotCandidatesResult(result) {
+    if (!result) return;
+    if (result.__error) {
+      const error = result.__error;
+      if (isBotMemoryPhase2Unavailable(error)) {
+        botManageUi.phase2 = false;
+        botManageUi.candidates = [];
+        botManageUi.candidatesPending = 0;
+        botManageUi.candidatesError = null;
+      } else {
+        botManageUi.candidatesError = error;
+      }
+      return;
+    }
+    botManageUi.phase2 = true;
+    botManageUi.candidatesError = null;
+    botManageUi.candidates = Array.isArray(result.candidates) ? result.candidates : [];
+    const pending = Number(result.pending ?? result.pendingCount);
+    botManageUi.candidatesPending = Number.isFinite(pending)
+      ? pending
+      : botManageUi.candidates.filter(isPendingBotCandidate).length;
+  }
+
+  function renderBotCandidates() {
+    const phase2 = botManageUi.phase2 !== false;
+    const box = $('botMemCandidates');
+    if (!box) return;
+    box.hidden = !phase2;
+    if (!phase2) return;
+    const bot = botManageModel();
+    const toggle = $('botMemCaptureToggle');
+    if (toggle) {
+      toggle.checked = bot?.memoryAutoCapture === true;
+      toggle.disabled = botManageUi.busy.capture === true || !bot;
+    }
+    const all = Array.isArray(botManageUi.candidates) ? botManageUi.candidates : [];
+    const pending = all.filter(isPendingBotCandidate);
+    const pendingCount = Math.max(pending.length, Number(botManageUi.candidatesPending) || 0);
+    const countNode = $('botMemCandCount');
+    if (countNode) countNode.textContent = pendingCount ? `待确认 ${pendingCount} 条` : '暂无待确认';
+    const list = $('botMemCandList');
+    if (!list) return;
+    list.textContent = '';
+    if (botManageUi.candidatesError) {
+      const err = botManageUi.candidatesError;
+      list.append(el('div', 'cx-bot-mem-empty', `读取候选记忆失败：${String(err?.payload?.error || err?.message || err)}`));
+      return;
+    }
+    if (!pending.length) {
+      list.append(el('div', 'cx-bot-mem-empty', bot?.memoryAutoCapture === true
+        ? '暂无待确认的候选记忆；Bot 会在每轮对话结束时提炼候选，需你采纳才会写入。'
+        : '自动提炼未开启；开启后会在每轮对话结束时提炼候选记忆，需你采纳才会写入。'));
+      return;
+    }
+    const busy = String(botManageUi.candBusy || '');
+    for (const cand of pending) {
+      const cid = String(cand.id || '');
+      const row = el('div', 'cx-bot-mem-item cx-bot-cand-item');
+      row.dataset.candidateId = cid;
+      const main = el('div', 'cx-bot-mem-main');
+      const meta = el('div', 'cx-bot-mem-meta');
+      meta.append(el('span', 'cx-bot-mem-date', cand.date ? String(cand.date) : '无日期'));
+      const source = cand.source && typeof cand.source === 'object' ? cand.source : null;
+      const sourceLabel = source
+        ? [String(source.title || source.chatId || '').trim(), source.at ? botFormatTime(source.at) : ''].filter(Boolean).join(' · ')
+        : '';
+      const srcNode = el('span', 'cx-bot-mem-src', `来源：${sourceLabel || 'AI 提炼'}`);
+      srcNode.title = `来源：${sourceLabel || 'AI 提炼'}`;
+      meta.append(srcNode);
+      if (cand.reason) {
+        const reasonText = String(cand.reason);
+        const reasonNode = el('span', 'cx-bot-mem-src cx-bot-cand-reason', `理由：${reasonText}`);
+        reasonNode.title = `理由：${reasonText}`;
+        meta.append(reasonNode);
+      }
+      main.append(meta, el('div', 'cx-bot-mem-text', String(cand.text || '')));
+      const actions = el('div', 'cx-bot-cand-actions');
+      const ignoring = busy === `${cid}:ignore`;
+      const accepting = busy === `${cid}:accept`;
+      const ignoreBtn = document.createElement('button');
+      ignoreBtn.type = 'button';
+      ignoreBtn.className = 'cx-btn cx-bot-ai-dismiss';
+      ignoreBtn.textContent = ignoring ? '忽略中…' : '忽略';
+      ignoreBtn.disabled = Boolean(busy);
+      ignoreBtn.addEventListener('click', () => { void ignoreBotCandidate(cand); });
+      const acceptBtn = document.createElement('button');
+      acceptBtn.type = 'button';
+      acceptBtn.className = 'cx-btn cx-btn-primary cx-bot-ai-adopt';
+      acceptBtn.textContent = accepting ? '采纳中…' : '采纳';
+      acceptBtn.disabled = Boolean(busy);
+      acceptBtn.addEventListener('click', () => { void acceptBotCandidate(cand); });
+      actions.append(ignoreBtn, acceptBtn);
+      row.append(main, actions);
+      list.append(row);
+    }
+  }
+
+  function renderBotTidyLast(last, tidyUp) {
+    const box = $('botMemTidyLast');
+    if (!box) return;
+    box.textContent = '';
+    if (!last || typeof last !== 'object') {
+      box.append(el('div', 'cx-bot-tidy-empty', '还没有整理记录；到达设定时间会自动整理，也可以点「立即整理」。'));
+      return;
+    }
+    const card = el('div', 'cx-bot-tidy-last-card');
+    const head = el('div', 'cx-bot-tidy-last-head');
+    const info = botTidyStatusInfo(last.status);
+    const chip = el('span', 'cx-bot-chip', info.label);
+    chip.dataset.kind = info.kind;
+    head.append(chip);
+    if (last.at) head.append(el('span', 'cx-bot-tidy-last-at', botFormatTime(last.at)));
+    const metaParts = [];
+    const took = botFormatDuration(last.tookMs);
+    if (took) metaParts.push(`耗时 ${took}`);
+    if (last.chats !== undefined && last.chats !== null && Number.isFinite(Number(last.chats))) metaParts.push(`读取 ${Number(last.chats)} 个会话`);
+    if (metaParts.length) head.append(el('span', 'cx-bot-tidy-last-meta', metaParts.join(' · ')));
+    card.append(head);
+    if (last.error) card.append(el('div', 'cx-bot-tidy-last-error', `错误：${String(last.error)}`));
+    const learned = Array.isArray(last.learned) ? last.learned : [];
+    const replaced = Array.isArray(last.replaced) ? last.replaced : [];
+    const filed = Array.isArray(last.filed) ? last.filed : [];
+    const skipped = Array.isArray(last.skipped) ? last.skipped : [];
+    const moved = Number(last.moved) || 0;
+    const merged = Number(last.merged) || 0;
+    const metrics = el('div', 'cx-bot-tidy-metrics');
+    const addMetric = (label) => { if (label) metrics.append(el('span', 'cx-bot-tidy-metric', label)); };
+    if (learned.length) addMetric(`新增 ${learned.length} 条`);
+    if (replaced.length) addMetric(`替换/移出 ${replaced.length} 条`);
+    if (moved) addMetric(`移动 ${moved} 行`);
+    if (merged) addMetric(`合并 ${merged} 组`);
+    if (skipped.length) addMetric(`跳过 ${skipped.length} 条`);
+    if (metrics.childNodes.length) card.append(metrics);
+    else if (!last.error) card.append(el('div', 'cx-bot-tidy-more', '本轮没有变更'));
+    const detail = el('div', 'cx-bot-tidy-detail');
+    const addSec = (title) => {
+      const sec = el('div', 'cx-bot-tidy-sec');
+      sec.append(el('div', 'cx-bot-tidy-sec-title', title));
+      detail.append(sec);
+      return sec;
+    };
+    if (learned.length) {
+      const sec = addSec(`新增记忆（${learned.length}）`);
+      for (const line of learned.slice(0, 6)) sec.append(botTidyLine('added', line));
+      if (learned.length > 6) sec.append(el('div', 'cx-bot-tidy-more', `另 ${learned.length - 6} 条未展开`));
+    }
+    if (replaced.length) {
+      const sec = addSec(`替换/移出（${replaced.length}）`);
+      for (const line of replaced.slice(0, 6)) sec.append(botTidyLine('removed', line));
+      if (replaced.length > 6) sec.append(el('div', 'cx-bot-tidy-more', `另 ${replaced.length - 6} 条未展开`));
+    }
+    if (filed.length) {
+      const sec = addSec(`归档 / 主题（${filed.length}）`);
+      const chips = el('div', 'cx-bot-tidy-filed');
+      for (const item of filed.slice(0, 8)) {
+        const topic = String(item?.topic || '').trim();
+        const count = Number(item?.count) || 0;
+        const fileName = topic ? (topic.endsWith('.md') ? topic : `${topic}.md`) : '';
+        const text = fileName ? `memory/${fileName}${count ? ` × ${count}` : ''}` : `× ${count}`;
+        chips.append(el('span', 'cx-bot-chip', text));
+      }
+      if (filed.length > 8) chips.append(el('span', 'cx-bot-tidy-more', `另 ${filed.length - 8} 个`));
+      sec.append(chips);
+    }
+    if (skipped.length) {
+      const sec = addSec(`跳过（${skipped.length}）`);
+      for (const item of skipped.slice(0, 6)) {
+        const text = botTidySkipText(item);
+        const row = el('div', 'cx-bot-tidy-line');
+        row.title = text;
+        row.append(el('span', 'cx-bot-tidy-line-text', text));
+        sec.append(row);
+      }
+      if (skipped.length > 6) sec.append(el('div', 'cx-bot-tidy-more', `另 ${skipped.length - 6} 条未展开`));
+    }
+    if (detail.childNodes.length) card.append(detail);
+    const failureCount = Number(tidyUp?.failureCount) || 0;
+    if (failureCount > 0) card.append(el('div', 'cx-bot-tidy-failnote', `连续失败 ${failureCount} 次（达到 10 次将自动关闭）`));
+    box.append(card);
+  }
+
+  function renderBotTidySection() {
+    const phase2 = botManageUi.phase2 !== false;
+    const box = $('botMemTidy');
+    if (!box) return;
+    box.hidden = !phase2;
+    if (!phase2) return;
+    const bot = botManageModel();
+    const tidyUp = botTidyUpState();
+    const setting = botManageUi.tidyDraft || normalizeBotMemoryTidy(bot?.memoryTidy || tidyUp?.setting);
+    const onToggle = $('botMemTidyOn');
+    if (onToggle) onToggle.checked = setting.on === true;
+    const everySel = $('botMemTidyEvery');
+    if (everySel) everySel.value = setting.every === 'week' ? 'week' : 'night';
+    const atInput = $('botMemTidyAt');
+    if (atInput && document.activeElement !== atInput) atInput.value = setting.at || '';
+    const offBox = $('botMemTidyOff');
+    if (offBox) {
+      const turnedOff = tidyUp.turnedOff === true;
+      offBox.hidden = !turnedOff;
+      if (turnedOff) {
+        const offText = $('botMemTidyOffText');
+        if (offText) {
+          const failureCount = Number(tidyUp.failureCount) || 0;
+          offText.textContent = failureCount > 0
+            ? `记忆整理连续失败 ${failureCount} 次，已自动关闭；可在下方重新开启。`
+            : '记忆整理已自动关闭；可在下方重新开启。';
+        }
+      }
+    }
+    const runNote = $('botMemTidyRunning');
+    if (runNote) runNote.hidden = botManageUi.tidyRunning !== true;
+    renderBotTidyLast(tidyUp.last && typeof tidyUp.last === 'object' ? tidyUp.last : null, tidyUp);
+  }
+
+  async function reloadBotCandidates() {
+    const botId = botManageBotId();
+    if (!botId) return;
+    try {
+      const result = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory/candidates`).catch((error) => ({__error: error}));
+      if (botManageUi.selectedId !== botId) return;
+      applyBotCandidatesResult(result);
+      renderBotMemorySection();
+    } catch { /* 保留现有视图 */ }
+  }
+
+  async function acceptBotCandidate(cand) {
+    const botId = botManageBotId();
+    const cid = String(cand?.id || '').trim();
+    if (!botId || !cid || botManageUi.candBusy) return;
+    botManageUi.candBusy = `${cid}:accept`;
+    renderBotMemorySection();
+    try {
+      await apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory/candidates/${encodeURIComponent(cid)}/accept`, {method: 'POST'});
+      botManageUi.candBusy = '';
+      showCenterTip('已加入记忆', 'info');
+      await reloadBotMemory({history: true, candidates: true});
+    } catch (error) {
+      botManageUi.candBusy = '';
+      const code = String(error?.code || '');
+      if (code === 'memory_duplicate') {
+        showCenterTip('已在记忆中', 'info');
+        await reloadBotMemory({history: true, candidates: true});
+      } else if (code === 'memory_full') {
+        showCenterTip('记忆已满（200 条 / 16000 字符），请先删除或等待整理', 'error');
+      } else if (code === 'candidate_not_found' || code === 'candidate_not_pending') {
+        showCenterTip(code === 'candidate_not_pending' ? '候选已处理过，已刷新列表' : '候选已处理或不存在', 'info');
+        await reloadBotMemory({history: false, candidates: true});
+      } else if (isBotMemoryPhase2Unavailable(error)) {
+        botManageUi.phase2 = false;
+      } else {
+        showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+      }
+    } finally {
+      botManageUi.candBusy = '';
+      renderBotMemorySection();
+    }
+  }
+
+  async function ignoreBotCandidate(cand) {
+    const botId = botManageBotId();
+    const cid = String(cand?.id || '').trim();
+    if (!botId || !cid || botManageUi.candBusy) return;
+    botManageUi.candBusy = `${cid}:ignore`;
+    renderBotMemorySection();
+    try {
+      await apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory/candidates/${encodeURIComponent(cid)}/ignore`, {method: 'POST'});
+      botManageUi.candBusy = '';
+      showCenterTip('已忽略该候选', 'info');
+      await reloadBotCandidates();
+    } catch (error) {
+      botManageUi.candBusy = '';
+      const code = String(error?.code || '');
+      if (code === 'candidate_not_found' || code === 'candidate_not_pending') {
+        showCenterTip(code === 'candidate_not_pending' ? '候选已处理过，已刷新列表' : '候选已处理或不存在', 'info');
+        await reloadBotCandidates();
+      } else if (isBotMemoryPhase2Unavailable(error)) {
+        botManageUi.phase2 = false;
+      } else {
+        showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+      }
+    } finally {
+      botManageUi.candBusy = '';
+      renderBotMemorySection();
+    }
+  }
+
+  function syncBotMemoryTidyDraft() {
+    const on = $('botMemTidyOn')?.checked === true;
+    const every = $('botMemTidyEvery')?.value === 'week' ? 'week' : 'night';
+    const at = String($('botMemTidyAt')?.value || '').trim();
+    botManageUi.tidyDraft = {on, every, at};
+  }
+
+  async function toggleBotMemoryAutoCapture(checked) {
+    const botId = botManageBotId();
+    const bot = botManageModel();
+    if (!botId || !bot || botManageUi.busy.capture) return;
+    const next = checked === true;
+    botBusy('capture', true);
+    try {
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}`, {
+        method: 'PATCH',
+        body: {memoryAutoCapture: next}
+      });
+      if (botManageUi.detail) botManageUi.detail.bot = data?.bot || {...bot, memoryAutoCapture: next};
+      showCenterTip(next ? '已开启自动提炼候选记忆（仅生成候选，不自动写入）' : '已关闭自动提炼候选记忆', 'info');
+    } catch (error) {
+      const toggle = $('botMemCaptureToggle');
+      if (toggle) toggle.checked = bot.memoryAutoCapture === true;
+      if (isBotMemoryPhase2Unavailable(error)) botManageUi.phase2 = false;
+      else showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+    } finally {
+      botBusy('capture', false);
+      renderBotMemorySection();
+    }
+  }
+
+  async function reloadBotDetailQuiet(botId = botManageBotId()) {
+    if (!botId) return null;
+    try {
+      const detail = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}`);
+      if (botManageUi.selectedId !== botId) return null;
+      botManageUi.detail = detail;
+      renderBotMemorySection();
+      return detail;
+    } catch { return null; }
+  }
+
+  async function saveBotMemoryTidy() {
+    const botId = botManageBotId();
+    const bot = botManageModel();
+    if (!botId || !bot || botManageUi.busy.tidySave) return;
+    const on = $('botMemTidyOn')?.checked === true;
+    const every = $('botMemTidyEvery')?.value === 'week' ? 'week' : 'night';
+    const at = String($('botMemTidyAt')?.value || '').trim();
+    if (!BOT_TIME_RE.test(at)) {
+      showCenterTip('请填写 HH:MM 格式的时间（24 小时制，默认 03:00）', 'error');
+      try { $('botMemTidyAt')?.focus(); } catch { /* ignore */ }
+      return;
+    }
+    const memoryTidy = {on, every, at};
+    botBusy('tidySave', true);
+    try {
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}`, {method: 'PATCH', body: {memoryTidy}});
+      if (botManageUi.detail) botManageUi.detail.bot = data?.bot || {...bot, memoryTidy};
+      botManageUi.tidyDraft = null;
+      showCenterTip('已保存记忆整理设置', 'info');
+      await reloadBotDetailQuiet(botId);
+    } catch (error) {
+      if (isBotMemoryPhase2Unavailable(error)) botManageUi.phase2 = false;
+      else showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+    } finally {
+      botBusy('tidySave', false);
+      renderBotMemorySection();
+    }
+  }
+
+  async function reenableBotMemoryTidy() {
+    const botId = botManageBotId();
+    const bot = botManageModel();
+    if (!botId || !bot || botManageUi.busy.tidyReenable) return;
+    const draft = botManageUi.tidyDraft || normalizeBotMemoryTidy(bot.memoryTidy);
+    const memoryTidy = {on: true, every: draft.every === 'week' ? 'week' : 'night', at: BOT_TIME_RE.test(String(draft.at || '')) ? draft.at : normalizeBotMemoryTidy(bot.memoryTidy).at};
+    botBusy('tidyReenable', true);
+    try {
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}`, {method: 'PATCH', body: {memoryTidy}});
+      if (botManageUi.detail) {
+        botManageUi.detail.bot = data?.bot || {...bot, memoryTidy};
+        const tidyUp = botManageUi.detail.tidyUp;
+        if (tidyUp && typeof tidyUp === 'object') botManageUi.detail.tidyUp = {...tidyUp, turnedOff: false};
+      }
+      botManageUi.tidyDraft = null;
+      showCenterTip('已重新开启记忆整理', 'info');
+      await reloadBotDetailQuiet(botId);
+    } catch (error) {
+      showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+    } finally {
+      botBusy('tidyReenable', false);
+      renderBotMemorySection();
+    }
+  }
+
+  function stopBotTidyPoll() {
+    const poll = botManageUi.tidyPoll;
+    if (!poll) return;
+    if (poll.timer) {
+      clearTimeout(poll.timer);
+      poll.timer = null;
+    }
+    poll.seq += 1;
+    poll.botId = '';
+    poll.polls = 0;
+    poll.failures = 0;
+  }
+
+  function applyBotTidyDetail(detail) {
+    if (!detail) return;
+    botManageUi.detail = detail;
+  }
+
+  function notifyBotTidyFinished(detail) {
+    const last = detail?.tidyUp?.last && typeof detail.tidyUp.last === 'object' ? detail.tidyUp.last : null;
+    const status = String(last?.status || '');
+    if (status === 'ok') showCenterTip('记忆整理完成，已更新长期记忆', 'info');
+    else if (status === 'noop') showCenterTip('记忆整理完成：无需整理', 'info');
+    else if (status === 'changed') showCenterTip('记忆在整理期间有变更，本轮已放弃', 'info');
+    else if (status === 'failed' || status === 'timed_out') {
+      showCenterTip(`记忆整理失败：${String(last?.error || (status === 'timed_out' ? '整理超时' : '模型或写入失败'))}`, 'error');
+    } else showCenterTip('记忆整理已结束', 'info');
+  }
+
+  function startBotTidyPoll(botId = botManageBotId()) {
+    const id = String(botId || '').trim();
+    if (!id) return;
+    const poll = botManageUi.tidyPoll;
+    if (poll.timer) {
+      clearTimeout(poll.timer);
+      poll.timer = null;
+    }
+    poll.seq += 1;
+    const seq = poll.seq;
+    poll.botId = id;
+    poll.polls = 0;
+    poll.failures = 0;
+    botManageUi.tidyRunning = true;
+    renderBotMemorySection();
+    const tick = async () => {
+      if (poll.seq !== seq || botManageUi.selectedId !== id) return;
+      poll.polls += 1;
+      if (poll.polls > BOT_TIDY_POLL_MAX) {
+        poll.timer = null;
+        if (poll.seq !== seq || botManageUi.selectedId !== id) return;
+        botManageUi.tidyRunning = false;
+        renderBotMemorySection();
+        showCenterTip('整理仍在进行，请稍后重新打开查看结果', 'info');
+        await reloadBotDetailQuiet(id);
+        return;
+      }
+      let detail = null;
+      try {
+        detail = await apiJson(`api/execution/bots/${encodeURIComponent(id)}`);
+      } catch { detail = null; }
+      if (poll.seq !== seq || botManageUi.selectedId !== id) return;
+      if (detail) {
+        poll.failures = 0;
+        applyBotTidyDetail(detail);
+      } else {
+        poll.failures += 1;
+        if (poll.failures >= 5) {
+          poll.timer = null;
+          botManageUi.tidyRunning = false;
+          renderBotMemorySection();
+          showCenterTip('读取整理状态失败，请稍后重新打开查看结果', 'error');
+          return;
+        }
+      }
+      const stillRunning = detail ? botTidyUpState().running === true : true;
+      if (stillRunning) {
+        renderBotMemorySection();
+        poll.timer = setTimeout(() => { void tick(); }, BOT_TIDY_POLL_MS);
+        return;
+      }
+      poll.timer = null;
+      botManageUi.tidyRunning = false;
+      renderBotMemorySection();
+      if (detail) notifyBotTidyFinished(detail);
+      await reloadBotMemory({history: true, candidates: true});
+    };
+    poll.timer = setTimeout(() => { void tick(); }, BOT_TIDY_POLL_MS);
+  }
+
+  async function runBotTidyNow() {
+    const botId = botManageBotId();
+    if (!botId || botManageUi.busy.tidyRun || botManageUi.tidyRunning) return;
+    botBusy('tidyRun', true);
+    try {
+      await apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory/tidy-up`, {method: 'POST'});
+      showCenterTip('记忆整理已开始，完成后自动刷新', 'info');
+      startBotTidyPoll(botId);
+    } catch (error) {
+      const code = String(error?.code || '');
+      if (code === 'tidy_running') {
+        showCenterTip('记忆整理已在进行中，请稍候', 'info');
+        startBotTidyPoll(botId);
+      } else if (code === 'bot_busy') {
+        showCenterTip('Bot 正在运行，请等当前任务结束后再试', 'error');
+      } else if (code === 'not_connected') {
+        showCenterTip('AI 未连接模型，请先在桥接控制台完成连接', 'error');
+      } else if (isBotMemoryPhase2Unavailable(error)) {
+        botManageUi.phase2 = false;
+      } else {
+        showCenterTip(String(error?.payload?.error || error?.message || error), 'error');
+      }
+    } finally {
+      botBusy('tidyRun', false);
+      renderBotMemorySection();
+    }
+  }
+
   function renderBotMemoryTopics() {
     const box = $('botMemTopics');
     if (!box) return;
@@ -15395,7 +16006,17 @@
     if (botManageUi.memoryError) return;
     const topics = Array.isArray(botManageUi.memory?.topics) ? botManageUi.memory.topics : [];
     const head = el('div', 'cx-bot-topics-head');
-    head.append(el('span', 'cx-bot-topics-title', '记忆主题（memory/）'), el('span', 'cx-bot-topics-count', `${topics.length} 个文件`));
+    const tools = el('span', 'cx-bot-topics-tools');
+    tools.append(el('span', 'cx-bot-topics-count', `${topics.length} 个文件`));
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.id = 'botMemTopicNew';
+    addBtn.className = 'cx-bot-topic-add';
+    addBtn.textContent = '新建主题';
+    addBtn.title = '新建 memory/<topic>.md 主题文件';
+    addBtn.addEventListener('click', openBotNewTopic);
+    tools.append(addBtn);
+    head.append(el('span', 'cx-bot-topics-title', '记忆主题（memory/）'), tools);
     box.append(head);
     if (!topics.length) {
       box.append(el('div', 'cx-bot-topics-empty', '暂无主题文件'));
@@ -15415,7 +16036,7 @@
         const arrow = el('span', 'cx-bot-topic-arrow');
         arrow.append(svgIcon('chevron'));
         row.append(arrow);
-        row.title = `只读查看 memory/${topic.name || ''}`;
+        row.title = `查看 memory/${topic.name || ''}`;
         row.addEventListener('click', () => { void openBotTopic(topic.name); });
         list.append(row);
       }
@@ -15496,6 +16117,9 @@
         const secret = lineTexts.some((line) => line.includes('[line left out') || line.includes('疑似密钥'));
         note = secret ? '含密钥，不可撤销' : (by.kind === 'undo' ? '撤销记录不可再撤销' : '不可撤销');
       }
+      if (by.kind === 'tidy-up') {
+        row.append(el('div', 'cx-bot-hist-tidy-note', '撤销只恢复 MEMORY.md；主题文件与归档中的副本保留。若整理后记忆又变更过，则无法撤销'));
+      }
       if (note) {
         const noteNode = el('div', 'cx-bot-hist-note', note);
         noteNode.dataset.kind = undone ? 'undone' : 'locked';
@@ -15545,14 +16169,17 @@
     if (questions) questions.textContent = bot.questions === 'chat' ? '仅 Chat' : '同时进待办';
   }
 
-  async function reloadBotMemory({history = true} = {}) {
+  async function reloadBotMemory({history = true, candidates = true} = {}) {
     const botId = botManageBotId();
     if (!botId) return;
     try {
-      const [memory, hist] = await Promise.all([
+      const [memory, hist, cand] = await Promise.all([
         apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory`).catch((error) => ({__error: error})),
         history
           ? apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory/history?limit=${BOT_HISTORY_LIMIT}`).catch((error) => ({__error: error}))
+          : Promise.resolve(null),
+        candidates
+          ? apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory/candidates`).catch((error) => ({__error: error}))
           : Promise.resolve(null)
       ]);
       if (botManageUi.selectedId !== botId) return;
@@ -15569,6 +16196,7 @@
       } else if (hist?.__error) {
         botManageUi.historyError = hist.__error;
       }
+      if (cand) applyBotCandidatesResult(cand);
       renderBotMemorySection();
     } catch { /* 保留现有视图 */ }
   }
@@ -16040,7 +16668,15 @@
     }
   }
 
-  // ---------- 记忆主题（memory/*.md）只读查看 ----------
+  // ---------- 记忆主题（memory/*.md）查看 / 新建 / 编辑 ----------
+  function botTopicByteLength(text) {
+    const value = String(text || '');
+    try {
+      if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(value).length;
+    } catch { /* fall through */ }
+    return value.length;
+  }
+
   async function openBotTopic(name) {
     const botId = botManageBotId();
     const topicName = String(name || '').trim();
@@ -16055,7 +16691,13 @@
       content: '',
       bytes: Number(meta?.bytes) || 0,
       updatedAt: Number(meta?.updatedAt) || 0,
-      isArchive: meta?.isArchive === true
+      isArchive: meta?.isArchive === true || topicName === 'archive.md',
+      mode: 'view',
+      isNew: false,
+      nameInput: topicName.replace(/\.md$/, ''),
+      editContent: '',
+      busy: false,
+      editError: ''
     };
     botManageUi.topic = topic;
     renderBotTopicModal();
@@ -16077,32 +16719,206 @@
     }
   }
 
-  function closeBotTopicModal() {
+  function openBotNewTopic() {
+    const botId = botManageBotId();
+    if (!botId || botManageUi.memoryError) return;
+    const modal = $('botTopicModal');
+    if (!modal) return;
+    botManageUi.topic = {
+      name: '',
+      loading: false,
+      error: '',
+      content: '',
+      bytes: 0,
+      updatedAt: 0,
+      isArchive: false,
+      mode: 'edit',
+      isNew: true,
+      nameInput: '',
+      editContent: '',
+      busy: false,
+      editError: ''
+    };
+    renderBotTopicModal();
+    modal.hidden = false;
+    trackOverlayOpen('botTopicModal', closeBotTopicModal);
+    setTimeout(() => { try { $('botTopicNameInput')?.focus(); } catch { /* ignore */ } }, 30);
+  }
+
+  function closeBotTopicModal({force = false} = {}) {
     const modal = $('botTopicModal');
     if (!modal || modal.hidden) return;
+    if (botManageUi.topic?.busy && !force) return;
     modal.hidden = true;
     trackOverlayClosed('botTopicModal');
     botManageUi.topic = null;
   }
 
+  function setBotTopicEditError(message) {
+    const topic = botManageUi.topic;
+    if (topic) topic.editError = String(message || '');
+    const errorBox = $('botTopicError');
+    if (errorBox) {
+      errorBox.hidden = !message;
+      errorBox.textContent = String(message || '');
+    }
+  }
+
+  function updateBotTopicEditCount() {
+    const counter = $('botTopicEditCount');
+    if (!counter) return;
+    const topic = botManageUi.topic;
+    const text = String(topic?.editContent || '');
+    const over = text.length > BOT_TIDY_TOPIC_TEXT_MAX;
+    counter.textContent = `${text.length} / ${BOT_TIDY_TOPIC_TEXT_MAX}`;
+    counter.classList.toggle('is-over', over);
+  }
+
+  function startEditBotTopic() {
+    const topic = botManageUi.topic;
+    if (!topic || topic.isNew || topic.loading || topic.isArchive || topic.error || !topic.name) return;
+    topic.mode = 'edit';
+    topic.nameInput = String(topic.name).replace(/\.md$/, '');
+    topic.editContent = String(topic.content || '');
+    topic.busy = false;
+    topic.editError = '';
+    renderBotTopicModal();
+    setTimeout(() => { try { $('botTopicEditor')?.focus(); } catch { /* ignore */ } }, 30);
+  }
+
+  function cancelBotTopicEdit() {
+    const topic = botManageUi.topic;
+    if (!topic || topic.busy) return;
+    if (topic.isNew) {
+      closeBotTopicModal();
+      return;
+    }
+    topic.mode = 'view';
+    topic.editError = '';
+    renderBotTopicModal();
+  }
+
+  async function saveBotTopicEdit() {
+    const botId = botManageBotId();
+    const topic = botManageUi.topic;
+    if (!botId || !topic || topic.mode !== 'edit' || topic.busy) return;
+    let name = topic.name;
+    if (topic.isNew) {
+      const raw = String($('botTopicNameInput')?.value || '').trim().toLowerCase().replace(/\.md$/, '');
+      topic.nameInput = raw;
+      if (!BOT_TOPIC_NAME_RE.test(raw) || raw.length > 48) {
+        setBotTopicEditError('主题名只能包含小写字母、数字与连字符，且以字母或数字开头（≤48 字符）');
+        return;
+      }
+      if (raw === 'archive') {
+        setBotTopicEditError('archive 为保留的归档文件名，请换一个名称');
+        return;
+      }
+      name = `${raw}.md`;
+    }
+    const content = String($('botTopicEditor')?.value ?? topic.editContent ?? '');
+    topic.editContent = content;
+    if (content.length > BOT_TIDY_TOPIC_TEXT_MAX) {
+      setBotTopicEditError(`主题内容不能超过 ${BOT_TIDY_TOPIC_TEXT_MAX} 字符`);
+      return;
+    }
+    topic.busy = true;
+    topic.editError = '';
+    renderBotTopicModal();
+    try {
+      const data = await apiJson(`api/execution/bots/${encodeURIComponent(botId)}/memory/topics/${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        body: {content}
+      });
+      if (botManageUi.topic !== topic) return;
+      topic.busy = false;
+      topic.isNew = false;
+      topic.mode = 'view';
+      topic.name = String(data?.name || name);
+      topic.nameInput = topic.name.replace(/\.md$/, '');
+      topic.content = content;
+      topic.bytes = Number(data?.bytes) || botTopicByteLength(content);
+      topic.updatedAt = Number(data?.updatedAt) || Date.now();
+      topic.editError = '';
+      showCenterTip('已保存主题文件', 'info');
+      renderBotTopicModal();
+      await reloadBotMemory({history: false});
+    } catch (error) {
+      if (botManageUi.topic !== topic) return;
+      topic.busy = false;
+      const code = String(error?.code || '');
+      const message = code === 'invalid_topic_name' ? '主题名不合法（仅小写字母、数字与连字符，不能是 archive）'
+        : code === 'memory_secret_detected' ? '内容疑似包含密钥，未保存'
+        : code === 'memory_topic_full' ? `主题内容超过 ${BOT_TIDY_TOPIC_TEXT_MAX} 字符上限`
+        : code === 'memory_topic_limit' ? '主题文件数量已达上限（50 个）'
+        : code === 'not_found' ? '当前桥接版本不支持编辑主题'
+        : String(error?.payload?.error || error?.message || error);
+      topic.editError = message;
+      renderBotTopicModal();
+    }
+  }
+
   function renderBotTopicModal() {
     const topic = botManageUi.topic;
     if (!topic) return;
+    const editing = topic.mode === 'edit';
     const title = $('botTopicTitle');
-    if (title) title.textContent = `memory/${topic.name}`;
+    if (title) title.textContent = editing
+      ? (topic.isNew ? '新建记忆主题' : `编辑 memory/${topic.name}`)
+      : `memory/${topic.name}`;
     const meta = $('botTopicMeta');
     if (meta) {
       meta.textContent = '';
-      meta.append(el('span', 'cx-bot-chip', '只读查看'));
+      meta.append(el('span', 'cx-bot-chip', editing ? '编辑中' : '查看'));
       if (topic.isArchive) meta.append(el('span', 'cx-bot-chip', '归档 · 不注入'));
-      const info = [botFormatBytes(topic.bytes), topic.updatedAt ? `更新于 ${botFormatTime(topic.updatedAt)}` : ''].filter(Boolean).join(' · ');
-      if (info) meta.append(el('span', '', info));
+      if (!topic.isNew) {
+        const info = [botFormatBytes(topic.bytes), topic.updatedAt ? `更新于 ${botFormatTime(topic.updatedAt)}` : ''].filter(Boolean).join(' · ');
+        if (info) meta.append(el('span', '', info));
+      }
     }
     const content = $('botTopicContent');
     if (content) {
+      content.hidden = editing;
       content.textContent = topic.loading
         ? '正在读取…'
         : (topic.error ? `读取失败：${topic.error}` : (topic.content || '（空文件）'));
+    }
+    const editBox = $('botTopicEditBox');
+    if (editBox) editBox.hidden = !editing;
+    if (editing) {
+      const nameField = $('botTopicNameField');
+      if (nameField) nameField.hidden = !topic.isNew;
+      const nameInput = $('botTopicNameInput');
+      if (nameInput) {
+        nameInput.disabled = topic.busy;
+        if (document.activeElement !== nameInput) nameInput.value = String(topic.nameInput || '');
+      }
+      const editor = $('botTopicEditor');
+      if (editor) {
+        editor.disabled = topic.busy;
+        if (editor.value !== String(topic.editContent || '')) editor.value = String(topic.editContent || '');
+      }
+      updateBotTopicEditCount();
+    }
+    const errorBox = $('botTopicError');
+    if (errorBox) {
+      errorBox.hidden = !topic.editError;
+      errorBox.textContent = String(topic.editError || '');
+    }
+    const doneBtn = $('botTopicDone');
+    if (doneBtn) { doneBtn.hidden = editing; doneBtn.disabled = topic.busy; }
+    const editBtn = $('botTopicEdit');
+    if (editBtn) {
+      editBtn.hidden = editing || topic.loading || Boolean(topic.error) || !topic.name || topic.isArchive;
+      editBtn.disabled = topic.busy;
+    }
+    const cancelBtn = $('botTopicEditCancel');
+    if (cancelBtn) { cancelBtn.hidden = !editing; cancelBtn.disabled = topic.busy; }
+    const saveBtn = $('botTopicEditSave');
+    if (saveBtn) {
+      saveBtn.hidden = !editing;
+      saveBtn.disabled = topic.busy;
+      saveBtn.textContent = topic.busy ? '保存中…' : '保存主题';
     }
   }
 
@@ -34532,6 +35348,10 @@ ${projectName}` : ''}`;
       }
     });
     $('botSetBack')?.addEventListener('click', () => {
+      stopBotTidyPoll();
+      botManageUi.tidyRunning = false;
+      botManageUi.candBusy = '';
+      botManageUi.tidyDraft = null;
       botManageUi.view = 'list';
       botManageUi.selectedId = '';
       renderBotHubList();
@@ -34554,6 +35374,14 @@ ${projectName}` : ''}`;
       if (event.key === 'Enter') { event.preventDefault(); void addBotMemory(); }
     });
     $('botMemAiBtn')?.addEventListener('click', openBotAiMemoriesConfirm);
+    $('botMemTidyRun')?.addEventListener('click', () => { void runBotTidyNow(); });
+    $('botMemTidySave')?.addEventListener('click', () => { void saveBotMemoryTidy(); });
+    $('botMemTidyReenable')?.addEventListener('click', () => { void reenableBotMemoryTidy(); });
+    for (const id of ['botMemTidyOn', 'botMemTidyEvery', 'botMemTidyAt']) {
+      $(id)?.addEventListener('change', syncBotMemoryTidyDraft);
+    }
+    $('botMemTidyAt')?.addEventListener('input', syncBotMemoryTidyDraft);
+    $('botMemCaptureToggle')?.addEventListener('change', (event) => { void toggleBotMemoryAutoCapture(event.target?.checked === true); });
     $('botSetOpenHome')?.addEventListener('click', openCurrentBotHome);
     $('botSetResetHome')?.addEventListener('click', () => {
       const bot = botManageModel();
@@ -34586,9 +35414,30 @@ ${projectName}` : ''}`;
     $('botTopicBackdrop')?.addEventListener('click', closeBotTopicModal);
     $('botTopicClose')?.addEventListener('click', closeBotTopicModal);
     $('botTopicDone')?.addEventListener('click', closeBotTopicModal);
+    $('botTopicEdit')?.addEventListener('click', startEditBotTopic);
+    $('botTopicEditCancel')?.addEventListener('click', cancelBotTopicEdit);
+    $('botTopicEditSave')?.addEventListener('click', () => { void saveBotTopicEdit(); });
+    $('botTopicNameInput')?.addEventListener('input', (event) => {
+      const topic = botManageUi.topic;
+      if (!topic) return;
+      topic.nameInput = String(event.target?.value || '');
+      if (topic.editError) setBotTopicEditError('');
+    });
+    $('botTopicEditor')?.addEventListener('input', (event) => {
+      const topic = botManageUi.topic;
+      if (!topic) return;
+      topic.editContent = String(event.target?.value || '');
+      updateBotTopicEditCount();
+      if (topic.editError) setBotTopicEditError('');
+    });
     $('botTopicModal')?.addEventListener('keydown', (event) => {
       if (event.defaultPrevented) return;
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeBotTopicModal(); }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (botManageUi.topic?.mode === 'edit') cancelBotTopicEdit();
+        else closeBotTopicModal();
+      }
     });
     $('botMemoryEditBackdrop')?.addEventListener('click', () => closeBotMemoryEditModal());
     $('botMemoryEditClose')?.addEventListener('click', () => closeBotMemoryEditModal());
