@@ -77,7 +77,7 @@
 
 - `cursor-magpie-bridge` 原生二进制（Rust）：本机 TLS 代理（独立 CA）、Grok Build / Cursor Connect 与 protobuf 协议解析/转译、Agent 运行循环与工具调用编排、上下文压缩、检查点、`bridge.db` 存储与迁移、模型目录合成（`effective.json`）、网络代理与官方模型转发；
 - 引擎测试、迁移与性能基线（`cargo test`，见 [test-blueprint.md](test-blueprint.md)）；
-- 由 `cursor-byok-enhanced` 维护源码与引擎标签（如 `engine-0.2.76`）；桥接仓库的 `scripts/build-native*.sh` / `scripts/upload-engine-assets.sh` 按 `integrity.json` 配对构建并上传为桥接层的 GitHub Release 资产，用户侧 `install.js` 只下载与校验二进制，不直接面向用户发版。
+- 由 `cursor-byok-enhanced` 维护源码与引擎标签（如 `engine-0.2.77`）；桥接仓库的 `scripts/build-native*.sh` / `scripts/upload-engine-assets.sh` 按 `integrity.json` 配对构建并上传为桥接层的 GitHub Release 资产，用户侧 `install.js` 只下载与校验二进制，不直接面向用户发版。
 
 **不负责**
 
@@ -103,9 +103,9 @@
 
 | 维度 | 桥接层 | 引擎层 | App 端 |
 |---|---|---|---|
-| 版本节奏 | 独立发版 `v0.3.x`（当前 `v0.3.96`） | 独立标签 `engine-0.2.x`（当前 `0.2.76`） | 独立发版 `v0.2.x`（当前 `v0.2.8`） |
+| 版本节奏 | 独立发版 `v0.3.x`（当前 `v0.3.97`） | 独立标签 `engine-0.2.x`（当前 `0.2.77`） | 独立发版 `v0.2.x`（当前 `v0.2.8`） |
 | 配对方式 | `integrity.json`：`version` + `engineVersion` + 引擎各平台资产名/摘要 | 由桥接层按标签固定源码构建、作为桥接层 Release 资产分发 | App 的 `mygo.json` 版本 + 对桥接层页面的 `?shell=1` 参数兼容 |
-| 升级方式 | Magpie → Plugins（`github:...#v0.3.96`）或本机源码安装 | 随桥接层发版自动下载/校验/切换，用户无需单独安装 | GitHub Release 下载 APK（当前使用 debug key 签名，正式分发前配置自有 keystore） |
+| 升级方式 | Magpie → Plugins（`github:...#v0.3.97`）或本机源码安装 | 随桥接层发版自动下载/校验/切换，用户无需单独安装 | GitHub Release 下载 APK（当前使用 debug key 签名，正式分发前配置自有 keystore） |
 | 兼容承诺 | 网页端 / PWA / 旧版 App 默认行为不变；不带 `shell=1` 行为与之前完全一致 | 协议/字段保持向后兼容，引擎版本随桥接层锁定 | 旧版桥接（无 `shell=1`）自动降级，不阻塞使用 |
 
 ## 关键数据与凭据边界

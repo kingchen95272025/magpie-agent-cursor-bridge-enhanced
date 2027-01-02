@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.97（引擎 0.2.77：异步子代理完成唤醒修复，issue #75）
+
+- **修复（issue #75：异步后台子任务完成时主对话偶发静默中断）**：
+  - **现象**：`subagent=async` 下主对话并行启动多个后台审查任务（Task 子代理）并继续生成时，后台子代理完成后主对话突然停止生成，没有报错也没有最终回复；`engine.log` 依次出现 `superseded_same_transport`（取消原生成）、同一通知重判 `stale` 跳过、重发判 `duplicate`、后续完成 `parent transport already closed`。
+  - **根因**：引擎服务端唤醒路径 `TransportCommand::WakeBackgroundCompletion`（`cursor-byok-enhanced` `server/src/cursor/conversation/runtime.rs`）为唤醒父对话总是经 `start_generation` 替换当前 generation，替换会 `invalidate_generation(previous_run, "superseded_same_transport")` 并取消原 run；被唤醒完成通知的 origin 恰好就是该 run，新 generation 在 `spawn_run_request` 重评同一通知时被判 `stale` 并 consume，随后 `finish_consumed_stream` 以空 `turnEnded` 收流。
+  - **修复（引擎 0.2.77）**：唤醒时父 run 仍在 `Running` 则改为向该 generation 的 `runtime_actions` 注入 `RuntimeAction::BackgroundCompletion`（与活动流上到达的 `BackgroundTaskCompletionAction` 同一路径：中断当前模型轮 → 带通知继续 → 成功后去重），不替换 generation、不 invalidate 自身 origin；父 run 已停止生成但 `RunFinished` 未处理（`Finalizing`/`Ended`）时先将通知排入 `wake_pending`，由 turn-end 处理器启动下一 generation；其余情况（等待动作、prepare 中、无 run）保持原逻辑。`invalidate_generation` 的既有门禁（用户取消 / 新消息替换 → 旧代后台完成作废）不变。
+  - **测试与验证**：引擎 `server/tests/resume_and_cancel.rs` 新增 2 项集成测试（`wake_background_completion_during_active_parent_generation_is_not_discarded`、`consecutive_background_completion_wakes_during_generation_both_reach_the_model`）；`cargo fmt --all -- --check`、`cargo clippy -p cursor-server --all-targets -- -D warnings`、`cargo test -p cursor-server` 全绿（378 lib + 全集成套件 0 failed）。真实引擎二进制 + Connect 协议 + mock Magpie 网关端到端对拍（父对话生成中后台 Task 子代理完成）：0.2.77 父对话收到续写回复并带上完成通知（日志 `background completion injected into active parent generation`），0.2.76 复现空回复静默中断（`superseded_same_transport` + stale 跳过）。
+  - **引擎**：固定标签升级为 `engine-0.2.77`（commit `d85f8880bb00f0f262e28ff478319478761c5ffe`），五平台引擎重建并更新 `integrity.json`。
+- 版本号升至 0.3.97。
+
 ## 0.3.96（引擎 0.2.76：Bot 模式）
 
 - **引擎 0.2.76（Bot 模式引擎侧 M0，`cursor-byok-enhanced`）**：修复运行中转发用户消息路径 `server/src/cursor/compile/break_messages.rs::compile_user_message_action` 把 `prepend_user_messages` 与 `user.subagent_system_reminder` 合并进 `action_context` 时误用字面量 `"\\n\\n"` 导致各块以反斜杠加 n 相连的问题，改为真实换行 `join("\n\n")`（补 6 项单测：真实换行拼接、多段 prepend + reminder 段序保持、reminder 原样透传、空 / 纯空白过滤、`InjectContextAction` 不消费 reminder）；新增 `server/tests/bot_context.rs` 6 项契约测试（`subagentSystemReminder` 单字符串进入运行时上下文且不泄漏到 `turn_user.text`、`StartPlanAction` 不消费 reminder、子代理不继承父 reminder、转发用户消息的 reminder 下一模型轮次可见等）；新增 `docs/BOT-MODE.md` 说明引擎侧上下文注入契约；`cargo test --locked -p cursor-server` 598 passed / 0 failed / 7 ignored。

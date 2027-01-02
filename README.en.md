@@ -28,17 +28,17 @@
 | Name | Grok Build (Cursor) · Magpie Bridge (Enhanced) |
 | Also known as | `magpie-agent-cursor-bridge-enhanced`, `cursor-bridge`, Cursor Bridge plugin, Grok Build Bridge |
 | Type | Magpie plugin (local protocol-translation bridge) + localhost console + phone remote-control service |
-| Current version | v0.3.96 (engine 0.2.76) |
+| Current version | v0.3.97 (engine 0.2.77) |
 | Works with | Grok Build (Cursor) 3.28.x – 3.36.4 (Cursor has been renamed Grok Build) |
 | Platforms | macOS (Apple Silicon / Intel x64) · Windows 10/11 x64 · Linux x64 / arm64 |
 | Prerequisite | Magpie desktop with at least one configured model; no Cursor BYOK or Rust required (reuses Magpie's bundled Bun runtime) |
 | License | MIT (free and open source) |
-| Install | Magpie → Plugins → `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.96` |
+| Install | Magpie → Plugins → `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.97` |
 | Console | <http://127.0.0.1:3580> |
 | Remote control | default port `3590` (links and QR codes never contain the connection key) |
 | Companion app | Cursor Bridge (Android) v0.2.8 · Android 8.0+ / arm64-v8a |
 | Repository | <https://github.com/kingchen95272025/magpie-agent-cursor-bridge-enhanced> |
-| Engine | [cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) (pinned `engine-0.2.76`, derived from `leookun/cursor-byok` v1.0.1) |
+| Engine | [cursor-byok-enhanced](https://github.com/kingchen95272025/cursor-byok-enhanced) (pinned `engine-0.2.77`, derived from `leookun/cursor-byok` v1.0.1) |
 | Upstream | [nodlles/magpie-agent-cursor-bridge](https://github.com/nodlles/magpie-agent-cursor-bridge) v0.2.2 (this repo is the public enhanced fork) |
 | Magpie | Open-source local AI agent hub by yetone — <https://usemagpie.ai/zh/> · <https://github.com/yetone/magpie> |
 
@@ -58,7 +58,7 @@
 1. **Install Magpie and add a provider** — Magpie → Providers, add and test your API key; in **Magpie → Agents**, select "Grok Build (Cursor) · Magpie Bridge" and assign a model or routing group.
 2. **Install the plugin** — **Magpie → Plugins** → add the pinned address:
    ```text
-   github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.96
+   github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.97
    ```
    The first install or an upgrade initializes and starts the background service automatically.
 3. **Connect a model** — fully quit and reopen Grok Build, then pick a model with the `MAGPIE` badge in the model menu; or use the console's Connect model card (no restart needed).

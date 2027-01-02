@@ -28,7 +28,7 @@ else
   esac
   rust_target=""
 fi
-source_dir="$(engine_ensure_source engine-0.2.76 1a39532acba2145c32e9d8e1a0f95fcd96eb07ec)"
+source_dir="$(engine_ensure_source engine-0.2.77 d85f8880bb00f0f262e28ff478319478761c5ffe)"
 # Keep release artifacts in a persistent per-architecture target directory so
 # dependencies are compiled once, not on every release.
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
