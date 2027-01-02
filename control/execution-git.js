@@ -76,7 +76,7 @@ function pickEnv(environment, keys) {
 export function gitEnv(environment = process.env, plat = process.platform) {
   const proxy = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
   const keys = plat === 'win32'
-    ? ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'windir', 'ComSpec', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'USERNAME',
+    ? ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'windir', 'ComSpec', 'COMSPEC', 'PATHEXT', 'HOME', 'USERPROFILE', 'USERNAME',
        'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID', ...proxy]
     : ['PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID', ...proxy];
   return {

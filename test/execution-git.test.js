@@ -43,6 +43,17 @@ function gitIn(cwd, args, {allowFailure = false} = {}) {
   }
 }
 
+// Windows 上 git 输出与 fs.realpathSync 可能在 8.3 短路径 / 长路径、盘符大小写与
+// 斜杠方向上有差异；统一 realpathSync.native 归一后比较（语义仍是同一路径）。
+function samePath(a, b) {
+  const normalize = (value) => {
+    let out = String(value || '').replace(/\\/g, '/');
+    try { out = fs.realpathSync.native(out).replace(/\\/g, '/'); } catch { /* 保留原值 */ }
+    return IS_WIN ? out.toLowerCase() : out;
+  };
+  return normalize(a) === normalize(b);
+}
+
 function tempDir(t, prefix = 'exec-git-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
@@ -932,6 +943,11 @@ test('git and gh environments are whitelisted per platform', () => {
   assert.equal(win.SystemRoot, 'C:\\Windows');
   assert.equal(win.APPDATA, 'C:\\Users\\a\\AppData\\Roaming');
   assert.equal(win.SECRET, undefined);
+  assert.equal(win.HOME, undefined, '未注入 HOME 时不透传（保持正常 Windows 行为）');
+  assert.equal(win.USERPROFILE, undefined);
+  const winIsolated = gitEnv({PATH: 'C:\\Windows', HOME: 'C:\\home\\u', USERPROFILE: 'C:\\home\\u', USERNAME: 'u'}, 'win32');
+  assert.equal(winIsolated.HOME, 'C:\\home\\u');
+  assert.equal(winIsolated.USERPROFILE, 'C:\\home\\u');
 
   const gh = ghEnv({PATH: '/bin', GH_TOKEN: 'tok', GITHUB_TOKEN: 'tok2', SECRET: 'nope'}, 'linux');
   assert.equal(gh.GH_TOKEN, 'tok');
@@ -1181,27 +1197,28 @@ test('init inside an outer repository creates a nested repository rooted at the 
   writeFile(path.join(sub, 'work.txt'), 'wip\n');
   const svc = initSvcWithEnv(t);
   const realSub = fs.realpathSync(sub);
+  const realRepo = fs.realpathSync(repo);
 
   // 初始化前 status 会把子目录解析到外层仓库根（验证 init 后缓存被清理）
   const before = await svc.status(sub);
-  assert.equal(before.repo.root, fs.realpathSync(repo));
-  assert.equal(before.workspace, realSub);
+  assert.ok(samePath(before.repo.root, realRepo), `before.repo.root ${before.repo.root} 应等于 ${realRepo}`);
+  assert.ok(samePath(before.workspace, realSub), `before.workspace ${before.workspace} 应等于 ${realSub}`);
 
   const result = await svc.init(sub);
   assert.equal(result.ok, true);
   assert.equal(result.already, false);
   assert.equal(result.nested, true);
   assert.equal(result.initialCommit, false);
-  assert.equal(result.status.repo.root, realSub);
-  assert.equal(result.status.workspace, realSub);
-  assert.equal(gitIn(sub, ['rev-parse', '--show-toplevel']), realSub);
-  assert.equal(gitIn(repo, ['rev-parse', '--show-toplevel']), fs.realpathSync(repo));
+  assert.ok(samePath(result.status.repo.root, realSub), `result.status.repo.root ${result.status.repo.root} 应等于 ${realSub}`);
+  assert.ok(samePath(result.status.workspace, realSub), `result.status.workspace ${result.status.workspace} 应等于 ${realSub}`);
+  assert.ok(samePath(gitIn(sub, ['rev-parse', '--show-toplevel']), realSub), 'git 顶层目录应为子仓库');
+  assert.ok(samePath(gitIn(repo, ['rev-parse', '--show-toplevel']), realRepo), 'git 顶层目录应仍为外层仓库');
   assert.equal(fs.existsSync(path.join(sub, '.git')), true);
   // 外层仓库 HEAD 不受影响
   assert.equal(gitIn(repo, ['rev-list', '--count', 'HEAD']), '1');
   // 之后 status 直接识别嵌套仓库根
   const after = await svc.status(sub);
-  assert.equal(after.repo.root, realSub);
+  assert.ok(samePath(after.repo.root, realSub), `after.repo.root ${after.repo.root} 应等于 ${realSub}`);
 
   // 外层仓库内的空子目录 → 嵌套 init + 初始提交
   const emptySub = path.join(repo, 'empty-sub');
@@ -1210,7 +1227,7 @@ test('init inside an outer repository creates a nested repository rooted at the 
   const nestedEmpty = await svc.init(emptySub);
   assert.equal(nestedEmpty.nested, true);
   assert.equal(nestedEmpty.initialCommit, true);
-  assert.equal(nestedEmpty.status.repo.root, realEmptySub);
+  assert.ok(samePath(nestedEmpty.status.repo.root, realEmptySub), `nestedEmpty.status.repo.root ${nestedEmpty.status.repo.root} 应等于 ${realEmptySub}`);
   assert.equal(gitIn(emptySub, ['rev-list', '--count', 'HEAD']), '1');
   assert.equal(gitIn(emptySub, ['log', '-1', '--format=%s']), 'Initial commit');
 });

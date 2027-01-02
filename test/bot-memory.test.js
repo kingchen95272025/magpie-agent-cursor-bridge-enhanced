@@ -54,6 +54,12 @@ import {
 
 const DESC = 'One line per fact, newest first. Longer notes go in memory/<topic>.md.';
 
+// Windows 不支持 POSIX 权限位（0600/0700），文件模式断言只在类 Unix 平台执行。
+function assertMode(target, expected) {
+  if (process.platform === 'win32') return;
+  assert.equal(fs.statSync(target).mode & 0o777, expected, `mode of ${target}`);
+}
+
 const SAMPLE_MEMORY = [
   '# Memory',
   '',
@@ -761,7 +767,7 @@ test('writeMemoryAtomic writes 0600 files atomically and updates the in-process 
   assert.equal(result.memory, text);
   assert.equal(result.memoryHash, sha16(text));
   assert.equal(readMemFile(dir), text);
-  assert.equal(fs.statSync(memPath(dir)).mode & 0o777, 0o600);
+  assertMode(memPath(dir), 0o600);
   assert.equal(fs.readdirSync(dir).some((name) => name.includes('.tmp.')), false);
   const info = readMemory(dir);
   assert.equal(info.memoryHash, sha16(text));
@@ -835,7 +841,7 @@ test('addEntry creates the file and header when MEMORY.md is missing, and defaul
   assert.equal(result.entry.line, 5);
   assert.deepEqual(result.warnings, []);
   assert.equal(result.history.change.added[0].after, DESC);
-  assert.equal(fs.statSync(memPath(dir)).mode & 0o777, 0o600);
+  assertMode(memPath(dir), 0o600);
 });
 
 test('addEntry records AI adoptions with by.kind "ai" and manual actors in by.actor', (t) => {
@@ -1039,8 +1045,8 @@ test('archiveEntries moves lines to memory/archive.md with a " · moved" suffix'
     ].join('\n')
   );
   assert.equal(result.archiveBytes, Buffer.byteLength(archive, 'utf8'));
-  assert.equal(fs.statSync(archivePath).mode & 0o777, 0o600);
-  assert.equal(fs.statSync(path.join(dir, 'memory')).mode & 0o777, 0o700);
+  assertMode(archivePath, 0o600);
+  assertMode(path.join(dir, 'memory'), 0o700);
   const remaining = readMemory(dir).entries.map((entry) => entry.text);
   assert.deepEqual(remaining, [
     '发布前必须先在 darwin-arm64 本机实测通过，再构建其余平台。',
@@ -1262,8 +1268,8 @@ test('writeTopic/readTopic/listTopics manage topic files with normalized content
   assert.equal(typeof read.updatedAt, 'number');
   // 大小写不敏感查找
   assert.equal(readTopic(dir, 'ISSUES.md').content, '# Issues\n- item');
-  assert.equal(fs.statSync(path.join(dir, 'memory', 'issues.md')).mode & 0o777, 0o600);
-  assert.equal(fs.statSync(path.join(dir, 'memory')).mode & 0o777, 0o700);
+  assertMode(path.join(dir, 'memory', 'issues.md'), 0o600);
+  assertMode(path.join(dir, 'memory'), 0o700);
   // CRLF 规范化
   writeTopic(dir, 'crlf.md', '# W\r\n- a\r\n');
   assert.equal(readTopic(dir, 'crlf.md').content, '# W\n- a');

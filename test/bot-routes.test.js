@@ -1379,7 +1379,7 @@ test('POST /bots：git 初始化失败不阻断 Bot 创建（git_unavailable）'
   assert.equal(server.json(detail).bot.id, body.bot.id);
 });
 
-test('POST /api/execution/git/init：鉴权、参数、会话工作区与 git 不可用错误', async (t) => {
+test('POST /api/execution/git/init：鉴权、参数、会话工作区与 git 不可用错误', {skip: SKIP}, async (t) => {
   const layout = fakeRoot(t);
   seedDatabase(layout.dbPath, [
     {id: 'conv-giterr-empty', workspace: tempWorkspace(t)},

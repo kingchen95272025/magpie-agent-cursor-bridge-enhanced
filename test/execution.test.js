@@ -48,6 +48,11 @@ const SKIP = SQLITE ? false : '需要 sqlite3 可执行文件';
 const EXECUTION_SERVER_SOURCE = fs.readFileSync(path.join(repoRoot, 'control/execution-server.js'), 'utf8');
 const TOKEN_HEADER_NAME = /const TOKEN_HEADER = '([^']+)'/.exec(EXECUTION_SERVER_SOURCE)[1];
 
+// 静态断言读取 control/ 文件时统一按 LF 处理，避免 Windows 检出（CRLF）导致换行正则失败。
+function readControlText(rel) {
+  return fs.readFileSync(path.join(repoRoot, 'control', rel), 'utf8').replace(/\r\n/g, '\n');
+}
+
 const BASE = 1800000000000;
 const T = (offset) => BASE + offset;
 const PENDING_PROMPT = '做一件事：请认真完成这个较长的子代理任务描述，包含步骤与交付物。';
@@ -5415,9 +5420,9 @@ test('home draft follows the recent session choices and desktop gets a home butt
 });
 
 test('new session focus mode hides home bot/last/active blocks until leaving the draft', () => {
-  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
-  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
-  const js = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const html = readControlText('execution.html');
+  const css = readControlText('execution.css');
+  const js = readControlText('execution-ui.js');
 
   // 三栏（Bot / 上次会话 / 活跃会话）都在 #homeQuick 容器内：新建会话专注态通过首页根节点 class + CSS 整块隐藏
   assert.ok(html.indexOf('id="homeQuick"') < html.indexOf('id="homeBotBlock"'));
@@ -7948,9 +7953,9 @@ test('workspace panel non-git compat, bot default workspace and init Git wiring'
 });
 
 test('static review fixes: confirm z-index, mobile touch targets, unified Esc fallback, scroll locks and legacy memory fallback', () => {
-  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
-  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
-  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  const html = readControlText('execution.html');
+  const css = readControlText('execution.css');
+  const script = readControlText('execution-ui.js');
 
   // P1-1 确认弹窗置顶：高于同级 cx-modal（70~85）与 msg-sheet/annotate/pwa（145~150），低于 globalBusy(160)
   assert.match(css, /#confirmModal \{ z-index: 155; \}/);

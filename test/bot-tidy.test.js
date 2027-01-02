@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, {after} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
@@ -33,6 +33,13 @@ import {annotateBotFeed} from '../control/bot-notify.js';
 // ---------------------------------------------------------------------------
 // 测试辅助
 // ---------------------------------------------------------------------------
+
+// bot-tidy 的超时 / 防抖定时器按 unref 设计（不阻止进程退出）。本文件中只等待这类
+// 定时器的用例（如超时用例）在 Linux / Windows 上若没有其它 ref 句柄，事件循环会
+// 先耗尽并导致测试子进程提前退出、后续用例被取消；顶层保活定时器保证全部用例
+// 执行完毕，结束后在 after 钩子清理。
+const keepAlive = setInterval(() => {}, 1 << 30);
+after(() => clearInterval(keepAlive));
 
 const DESC = 'One line per fact, newest first. Longer notes go in memory/<topic>.md.';
 const DAY = 24 * 60 * 60 * 1000;
