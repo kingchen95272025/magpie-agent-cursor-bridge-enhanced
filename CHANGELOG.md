@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.98（引擎 0.2.77 不变：首页首屏一次加载）
+
+- **首页首屏聚合接口**（`control/execution-server.js`）：新增 `GET /api/execution/home`——overview（会话概览）+ 服务端设置（`settings` / `settingsVersion`）+ Bot 列表（含运行状态与待办计数）+ 待办快照（`notifications.pending`，与 `/api/execution/notifications` 同一口径并带 Bot 归属注解）一次计算返回；`GET /api/execution/bots` 的列表构建抽为 `botsListPayload()` 共用；之后的轮询仍走各自接口（overview etag / bots / notifications / settings）。
+- **首页首次加载一次渲染**（`control/execution-ui.js`）：`loadOverview()` 首次走 `/api/execution/home`，`applyHomeBootstrap()` 先把 Bot 列表、待办快照与服务端设置全部就位（期间拦掉 bots / notifications 的重复请求与设置单独拉取），overview 数据随后走正常渲染路径——首页三栏（Bot / 上次会话 / 活跃会话）一次画完，不再因 overview / settings / bots / notifications 四个接口逐个到达而计算跳动多次；旧服务端无聚合接口（404 / 405）时自动退回原流程。Bot 总开关增加本地缓存（`cx-bot-mode-v1`），服务端设置到达前按上次已知值显示。
+- **加载中预占位（骨架屏）**（`control/execution.html`、`control/execution.css`、`control/execution-ui.js`）：首屏数据到达前按本地缓存的显示设置（`homeSections` / `botMode`）摆出三栏骨架占位（Bot `botCount` 张、上次会话 1 张、活跃会话 `activeCount` 张），占位卡与真实卡同尺寸同布局；数据一次到达后整块替换，加载中的首页不再从空白逐步撑开。
+- **测试与验证**：`npm test` 1278 项 / 1248 通过 / 30 skipped / 0 失败（新增 `/api/execution/home` 聚合字段与一致性测试、首页聚合 + 骨架接线静态断言；F1 断言随 botMode 本地缓存更新；`demo/` 同步）。隔离执行服务 + Android 模拟器（App 0.2.10，tunnel-test）实测：首屏只发一次 `api/execution/home`（其余为 live / interactions 等独立轮询；bots / notifications 的刷新按 10 秒节流在之后才发生）；DOM 探针：load 时骨架已显示（`S:0:0:0:1`），约 5 秒后一次替换为真实三栏（`:1:1:3:1`），中间无跳变；限速网络下骨架屏（Bot 3 / 上次会话 1 / 活跃会话 3）视觉正常。
+- 版本号升至 0.3.98。
+
 ## 0.3.97（引擎 0.2.77：异步子代理完成唤醒修复，issue #75）
 
 - **修复（issue #75：异步后台子任务完成时主对话偶发静默中断）**：
