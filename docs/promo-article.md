@@ -1,6 +1,6 @@
 # Grok Build（Cursor）接入任意模型：Magpie + 桥接插件（Cursor 免费 / 自定义模型 / BYOK / 远程控制 / Android App）
 
-> 推广 / 外链文案（2027-01-01，对应 v0.3.95 / 引擎 0.2.75 / Cursor Bridge v0.2.6）。各平台发布时可按下方「平台短版」取用，请勿修改事实与免责声明。英文版见 [promo-article-en.md](promo-article-en.md)，GEO 说明见 [geo.md](geo.md)。
+> 推广 / 外链文案（2027-01-02，对应 v0.3.96 / 引擎 0.2.76 / Cursor Bridge v0.2.8）。各平台发布时可按下方「平台短版」取用，请勿修改事实与免责声明。英文版见 [promo-article-en.md](promo-article-en.md)，GEO 说明见 [geo.md](geo.md)。
 
 ## 一句话
 
@@ -18,7 +18,7 @@
 - **Cursor 自定义模型**：把 Magpie 里配置的模型与路由组接进 Cursor 模型菜单（约 15 秒同步），可改显示名、排序、隐藏与 Context / Effort / Fast 预设；Cursor CLI（`cursor-agent`）与 Grok CLI（`grok`）共用同一套模型。
 - **Cursor BYOK**：自带基于 `cursor-byok-enhanced` 的本地引擎，无需单独安装 Cursor BYOK，也不要同时开启 Cursor BYOK 接管；与 cc-switch 可并存，路由与计费统一由 Magpie 负责。
 - **Cursor 远程控制**：手机扫码看实时执行流、继续发消息、回答 AskQuestion、批准工具授权、管理消息队列、看工作区源代码控制与历史会话、语音对话；支持局域网 / Cloudflare 快速隧道 / 固定域名，支持 TOTP 动态密码与双因素。
-- **Cursor App**：配套 Android App「Cursor Bridge」v0.2.6（独立仓库），多设备管理、Keystore 凭据、系统通知与实况通知（Android 16 Live Update）。
+- **Cursor App**：配套 Android App「Cursor Bridge」v0.2.8（独立仓库），多设备管理、Keystore 凭据、系统通知与实况通知（Android 16 Live Update）。
 
 ## 正文（通用长版）
 
@@ -29,7 +29,7 @@ Cursor（现名 Grok Build）好用，但模型菜单基本被官方账号、订
 用法四步：
 
 1. 安装 Magpie，在「供应商」添加并测试你的模型，再到「Agents」为「Grok Build（Cursor）· Magpie Bridge」分配模型或路由组；
-2. 在 Magpie → Plugins 添加固定版本地址：`github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.95`；
+2. 在 Magpie → Plugins 添加固定版本地址：`github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.96`；
 3. 完全退出并重启 Grok Build（Cursor），在模型菜单选择带 `MAGPIE` 角标的模型（控制台「连接模型」卡片也能直接连，无需重启）；
 4. 需要手机远程控制时，打开控制台 `http://127.0.0.1:3580` →「远程控制」卡片 → 新增连接密钥 → 启动执行服务（默认端口 `3590`）→ 手机扫码输入密钥或动态密码；公网可选 Cloudflare 快速隧道（免账号）或固定域名隧道。
 
@@ -57,13 +57,13 @@ Cursor 已经改名 Grok Build，但模型菜单还是只认官方订阅。分�
 
 ### 掘金 / CSDN（技术向）
 
-标题：从 Cursor（Grok Build）协议转译到手机远程控制：Magpie 桥接插件 v0.3.95 实践
+标题：从 Cursor（Grok Build）协议转译到手机远程控制：Magpie 桥接插件 v0.3.96 实践
 
 要点：本地 MITM 代理 + Cursor Connect / protobuf 协议转译；Magpie 网关 `127.0.0.1:3425/v1`；控制台 `127.0.0.1:3580`；远程控制 `3590` + 连接密钥 / TOTP / Cloudflare 隧道；多任务子代理与虚拟 / 真实账号切换；macOS / Windows / Linux 全平台。正文接「通用长版」的技术段落，配控制台与手机端截图。
 
 ## 发布注意
 
-- 保持事实与版本一致：当前 v0.3.95（引擎 0.2.75）、Cursor Bridge v0.2.6、适配 Cursor 3.28.x ～ 3.36.4。
+- 保持事实与版本一致：当前 v0.3.96（引擎 0.2.76）、Cursor Bridge v0.2.8、适配 Cursor 3.28.x ～ 3.36.4。
 - 免责声明：社区增强版插件，与 Magpie 官方无关；Cursor 官方模型仍需真实账号与订阅；不要把插件描述为破解或绕过官方登录。
 - 每个平台正文末尾回链官网 / 英文页 / GitHub；英文社区用 [promo-article-en.md](promo-article-en.md)。
 - 发布记录与后续观察见 [docs/geo.md](geo.md)。

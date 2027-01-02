@@ -1,6 +1,6 @@
 # Use Cursor (Grok Build) for free with custom models — Magpie + Cursor Bridge plugin (Cursor free / custom models / BYOK / app / remote control)
 
-> English promo / backlink copy (2027-01-01, for v0.3.95 / engine 0.2.75 / Cursor Bridge v0.2.6). Chinese version: [promo-article.md](promo-article.md). GEO notes: [geo.md](geo.md). Disclose that you are the author/maintainer when posting.
+> English promo / backlink copy (2027-01-02, for v0.3.96 / engine 0.2.76 / Cursor Bridge v0.2.8). Chinese version: [promo-article.md](promo-article.md). GEO notes: [geo.md](geo.md). Disclose that you are the author/maintainer when posting.
 
 ## One-liner
 
@@ -17,7 +17,7 @@
 - **Cursor free** — Cursor (Grok Build) normally only uses its own account, subscription and official backend. A virtual account plus your Magpie models lets you chat, write code and call tools in Cursor without a Cursor account or subscription; the plugin is free and MIT-licensed. It does not modify or crack the Cursor app: official Cursor models still need a real account and subscription, and model costs depend on the provider or plan configured in Magpie (some offer free quotas).
 - **Cursor custom models** — Magpie's models and routing groups appear in Cursor's model menu within about 15 seconds, with editable display names, ordering, visibility, request format and default Context / Effort / Fast presets. Cursor CLI (`cursor-agent`) and Grok CLI (`grok`) share the same models.
 - **Cursor BYOK** — the plugin ships its own local engine based on `cursor-byok-enhanced` (derived from `leookun/cursor-byok` v1.0.1), so you do not need to install Cursor BYOK separately and should not enable Cursor BYOK takeover at the same time. `cc-switch` can coexist; Magpie handles routing and billing.
-- **Cursor app** — Cursor (Grok Build) is a desktop app for macOS, Windows and Linux; the companion Android app **Cursor Bridge** v0.2.6 (Android 8.0+, arm64-v8a) manages multiple computers, stores credentials in Android Keystore, and opens each machine's Cursor sessions full-screen with system and live notifications.
+- **Cursor app** — Cursor (Grok Build) is a desktop app for macOS, Windows and Linux; the companion Android app **Cursor Bridge** v0.2.8 (Android 8.0+, arm64-v8a) manages multiple computers, stores credentials in Android Keystore, and opens each machine's Cursor sessions full-screen with system and live notifications.
 - **Cursor remote control** — create a connection key and start the execution service (default port 3590), scan the QR code and sign in with the key or a TOTP code. Watch the live execution stream, send follow-up messages, answer AskQuestion, approve tool permissions, manage the message queue, browse workspace source control and history, and use voice chat. Links and QR codes never contain the key; public access uses a Cloudflare quick tunnel (no account) or a fixed domain.
 
 ## Long body (for Dev.to / Medium / blog posts)
@@ -29,7 +29,7 @@ How it works: a local loopback proxy (`127.0.0.1:58160`) intercepts Cursor's req
 Four steps:
 
 1. Install Magpie, add and test your provider in Magpie → Providers, then assign a model or routing group to "Grok Build (Cursor) · Magpie Bridge" in Magpie → Agents.
-2. In Magpie → Plugins, add the pinned address `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.95`.
+2. In Magpie → Plugins, add the pinned address `github:kingchen95272025/magpie-agent-cursor-bridge-enhanced#v0.3.96`.
 3. Fully quit and reopen Grok Build (Cursor) and pick a model with the `MAGPIE` badge (the console's Connect model card also works without a restart).
 4. For phone control, open the console at `http://127.0.0.1:3580` → Remote control card → add a connection key → start the execution service (default port `3590`) → scan the QR code and enter the key or a TOTP code. Public access: Cloudflare quick tunnel (no account) or a fixed domain.
 
@@ -59,7 +59,7 @@ Body: "Cursor's model menu only uses its own account/subscription. This plugin c
 
 ## Posting notes
 
-- Keep facts and versions accurate: v0.3.95 (engine 0.2.75), Cursor Bridge v0.2.6, tested with Cursor 3.28.x – 3.36.4.
+- Keep facts and versions accurate: v0.3.96 (engine 0.2.76), Cursor Bridge v0.2.8, tested with Cursor 3.28.x – 3.36.4.
 - Always disclose authorship/affiliation; follow each community's self-promotion rules.
 - Disclaimer: community-enhanced plugin, not affiliated with Magpie official; Cursor official models still require a real account and subscription; never describe the plugin as cracking or bypassing official login.
 - Backlink the website / English page / GitHub in the post or first comment; Chinese communities should use [promo-article.md](promo-article.md).

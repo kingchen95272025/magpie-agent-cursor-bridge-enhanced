@@ -308,7 +308,7 @@ Cursor 语音通话 = 「当前会话」的一种**输入输出形态**（语音
 | GitHub | `GET /api/execution/git/issues|issue`、GitHub Issue → 会话（0.3.90） | GitHub 事件源、结果回投 |
 | 命令与规则 | `GET /api/execution/commands`、`POST /api/execution/cursor/save|delete`、记忆卡、复盘、项目指南、`lib/ai-assist.js` | 记忆落盘、技能/命令、沉淀 |
 | 设置同步 | `execution-ui-settings.json`、`PUT /api/execution/settings`（多端同步） | bot 前端设置 |
-| App 端 | Android 壳 + 通知 feed + 下载 + 实况通知（`cursor-bridge-app` 0.2.7） | Bot 待办与提醒的移动端 |
+| App 端 | Android 壳 + 通知 feed + 下载 + 实况通知 + Bot 通知（`cursor-bridge-app` 0.2.8） | Bot 待办与提醒的移动端 |
 
 ## 7. 推荐方案：执行服务之上的 Bot 层
 
