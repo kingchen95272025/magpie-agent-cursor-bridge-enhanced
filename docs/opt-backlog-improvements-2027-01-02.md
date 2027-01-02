@@ -97,6 +97,6 @@
 
 ## 8. 提交
 
-- 桥接仓 `feat/bot-mode`：OPT_BRIDGE_SHA `feat(bot-mode): 处理遗留优化（ignored 候选去重/tidy-up 防护、history total、页内提醒 turnId 精确匹配、文档统一）`。
-- App 仓 `feat/bot-mode`：OPT_APP_SHA `feat(bot-mode): 处理 App 遗留优化（冷启动默认设备、前台/快照自动刷新、设置行整行点击）`。
+- 桥接仓 `feat/bot-mode`：`caea5c9` `feat(bot-mode): 处理遗留优化（ignored 候选去重与 tidy-up 防护、history total、页内提醒 turnId 精确匹配、文档统一）`。
+- App 仓 `feat/bot-mode`：`3b6be16` `feat(bot-mode): 处理 App 遗留优化（冷启动默认设备、前台/快照自动刷新、设置行整行点击）`。
 - `master` / `main` 未动；未构建发布。
