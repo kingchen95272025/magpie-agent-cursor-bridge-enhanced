@@ -7,7 +7,7 @@
 
 ## 1. 结论
 
-- **功能完成**：tidy-up 每晚自动整理（独立 60s 调度、窗口 03:00–08:00 + 抖动、校验/保护/应用/撤销、连续失败 10 次自动关闭并通知）、候选记忆提炼（回合终态 + 防抖 + 采纳/忽略，不自动写入）、记忆页二期 UI（整理设置/外发说明/上次摘要/立即整理/候选区/主题新建编辑）；只读记忆工具通道 spike 结论为**不可行（留待引擎侧支持）**，已写入 `docs/bot-memory-context-design.md §4.6` 末尾。
+- **功能完成**：tidy-up 每晚自动整理（独立 60s 调度、窗口 03:00–08:00 + 抖动、校验/保护/应用/撤销、连续失败 10 次自动关闭并通知）、候选记忆提炼（回合终态 + 防抖 + 采纳/忽略，不自动写入）、记忆页二期 UI（整理设置/外发说明/上次摘要/立即整理/候选区/主题新建编辑）；只读记忆工具通道 spike 结论为**不可行（留待引擎侧支持）**，已写入 `docs/bot-mode/bot-memory-context-design.md §4.6` 末尾。
 - **隔离验收**：API **42/42 PASS**（真实 AI 候选产出并采纳/忽略、手动 tidy-up 真实 `status=ok` → 撤销回滚 MEMORY、`archive.md` 保留、文件 0600）；Web 二期 UI 全部通过（W2 自定义 select picker 脚本适配后 8/8；console 1 条为故意触发密钥 409 的预期业务拒绝）。
 - **真实环境生效**：release 覆盖 10 文件（备份可回滚），重启后 supervisor 拉起 **新 pid 60103**；重启 tick 命中 03:00–08:00 窗口自动执行一次真实 tidy-up（`status=noop`、MEMORY 未变）；真实 API 38/38 PASS；真实公网 Web 全项通过（含真实 AI tidy-up `ok` → 历史 tidy-up 条目 → **真实 UI 撤销**）；真实 App 记忆页二期 4/4 PASS（只读）。
 - **测试**：桥接 `npm test` **1253 项 / 1223 通过 / 0 失败 / 30 skipped**；App 无改动。
@@ -50,7 +50,7 @@
 
 ### 2.3 只读记忆工具通道 spike（§4.6）
 
-**结论：不可行，留待引擎侧支持**——`control/agent-host.js` 仅暴露 SendAction/Interrupt/交互响应等，无工具 schema 注入或工具调用回流桥接的通道；skills/commands 只是发给 Cursor 的文本；MCP 是 Cursor/daemon 全局配置，无法按 Bot 会话动态注入或由 Bot 模式门控。需 `cursor-byok-enhanced` 提供自定义只读工具通道后再按 §4.6 约束实现 `bot_memory_search`/`bot_memory_read`。已写入 `docs/bot-memory-context-design.md §4.6` 末尾。
+**结论：不可行，留待引擎侧支持**——`control/agent-host.js` 仅暴露 SendAction/Interrupt/交互响应等，无工具 schema 注入或工具调用回流桥接的通道；skills/commands 只是发给 Cursor 的文本；MCP 是 Cursor/daemon 全局配置，无法按 Bot 会话动态注入或由 Bot 模式门控。需 `cursor-byok-enhanced` 提供自定义只读工具通道后再按 §4.6 约束实现 `bot_memory_search`/`bot_memory_read`。已写入 `docs/bot-mode/bot-memory-context-design.md §4.6` 末尾。
 
 ## 3. 隔离环境验收（13591）
 

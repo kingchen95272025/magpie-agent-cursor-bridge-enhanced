@@ -37,7 +37,7 @@
 
 ### 2.4 `memoryTidy` 默认值文档统一
 
-- `docs/bot-layer-frontend-integration-design.md`「默认关」→「默认开（`{on:true,every:'night',at:'03:00'}`，以 `docs/bot-memory-context-design.md` §6.1 为准）」（同文档 3 处同步）；全量 grep 其它 bot 文档无残留矛盾；`bot-memory-context-design.md` §5.5/§6.2–6.4 记录 ignored 去重、`<ignored_candidates>` 输入块与 `add` 拒绝/`ignored` 跳过原因。
+- `docs/bot-mode/bot-layer-frontend-integration-design.md`「默认关」→「默认开（`{on:true,every:'night',at:'03:00'}`，以 `docs/bot-mode/bot-memory-context-design.md` §6.1 为准）」（同文档 3 处同步）；全量 grep 其它 bot 文档无残留矛盾；`bot-memory-context-design.md` §5.5/§6.2–6.4 记录 ignored 去重、`<ignored_candidates>` 输入块与 `add` 拒绝/`ignored` 跳过原因。
 
 ## 3. App 改动（`cursor-bridge-app`）
 

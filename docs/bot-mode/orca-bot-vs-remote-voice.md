@@ -1,7 +1,7 @@
 # Orca bot 与 Cursor 语音通话调研：功能对照与复刻可行性方案
 
 > 状态：**调研与方案（2027-01-01）**，未立项、未实施。本文为产品与架构层面的调研结论与分期方案，不含代码改动。
-> 相关文档：[远程控制页语音能力](remote-voice-design.md) · [远程控制实现技术方案](remote-control-design.md) · [消息提醒（系统通知）重设计方案](notifications-design.md) · [实况通知调研与方案](live-notifications-design.md) · [三个项目关系说明](project-layers.md) · 返回 [文档中心](README.md)
+> 相关文档：[远程控制页语音能力](../remote-voice-design.md) · [远程控制实现技术方案](../remote-control-design.md) · [消息提醒（系统通知）重设计方案](../notifications-design.md) · [实况通知调研与方案](../live-notifications-design.md) · [三个项目关系说明](../project-layers.md) · 返回 [文档中心](../README.md)
 
 ## 目录
 
@@ -196,7 +196,7 @@ repo/                         # bot 自己的仓库克隆
 
 ## 4. Cursor 语音通话（当前项目已复刻）详细功能
 
-当前项目（0.3.71 起，见 [remote-voice-design.md](remote-voice-design.md)）对标的是 **Cursor / Grok Build 桌面端的语音能力**，两条独立通道：
+当前项目（0.3.71 起，见 [remote-voice-design.md](../remote-voice-design.md)）对标的是 **Cursor / Grok Build 桌面端的语音能力**，两条独立通道：
 
 | 能力 | 通道与实现 | 当前项目实现要点 |
 |---|---|---|

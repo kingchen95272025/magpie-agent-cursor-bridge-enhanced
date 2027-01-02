@@ -2,7 +2,7 @@
 
 > 状态：**详细设计（2027-01-01）**——一期（M1/M3）待实施、二期（记忆增强）设计完整但不在一期范围。适用分支：桥接层 `magpie-agent-cursor-bridge-enhanced` 的 `feat/bot-mode`（另有引擎仓 `cursor-byok-enhanced` 文档同步、App 无改动）。尚未实现代码，本文为实施蓝图。
 > 修订记录：**2027-01-01 初稿**（依据用户评审决策——完整 Orca 分层记忆结构、一期手动+AI 建议/二期自动整理、两层注入+会话指纹、Chat 独立+摘要衔接——与 Orca 1.4.271 实机调研 [Orca 调研](orca-bot-memory-context.md) 编写；承接 [Bot 模式端到端详细设计](bot-mode-e2e-design.md)（第二次修订已同步本规格的 v2 注入与记忆模型，旧值「30 条/2000 字、总长 8000」已在 E2E 废弃）。
-> 相关文档：[Bot 层前端深度兼容总体设计](bot-layer-frontend-integration-design.md) · [Bot 模式端到端全流程详细设计](bot-mode-e2e-design.md) · [Orca bot 记忆与上下文机制深挖调研](orca-bot-memory-context.md) · [Orca bot 与 Cursor 语音通话调研](orca-bot-vs-remote-voice.md) · 交互原型 `design/bot-layer/` · 返回 [文档中心](README.md)
+> 相关文档：[Bot 层前端深度兼容总体设计](bot-layer-frontend-integration-design.md) · [Bot 模式端到端全流程详细设计](bot-mode-e2e-design.md) · [Orca bot 记忆与上下文机制深挖调研](orca-bot-memory-context.md) · [Orca bot 与 Cursor 语音通话调研](orca-bot-vs-remote-voice.md) · 交互原型 `design/bot-layer/` · 返回 [文档中心](../README.md)
 
 ## 目录
 

@@ -1,7 +1,7 @@
 # Bot 层 · 静态交互原型
 
-> 阶段一交付物：把 [`docs/orca-bot-vs-remote-voice.md`](../../docs/orca-bot-vs-remote-voice.md) 里的「Bot 层」方案做成**可点击的静态交互原型**（自包含单文件、零外部依赖、`file://` 双击可开），用于继续讨论交互设计。
-> **已按总体设计 [`docs/bot-layer-frontend-integration-design.md`](../../docs/bot-layer-frontend-integration-design.md) 改造为「现有远程控制页外壳 + Bot 层融合」形态**：同一个侧栏 / 顶栏 / 首页 / 会话详情 / 设置弹窗 / ⋯ 功能菜单，Bot 只在既有位置做增量扩展（不另起壳、不新增一级导航）。
+> 阶段一交付物：把 [`docs/bot-mode/orca-bot-vs-remote-voice.md`](../../docs/bot-mode/orca-bot-vs-remote-voice.md) 里的「Bot 层」方案做成**可点击的静态交互原型**（自包含单文件、零外部依赖、`file://` 双击可开），用于继续讨论交互设计。
+> **已按总体设计 [`docs/bot-mode/bot-layer-frontend-integration-design.md`](../../docs/bot-mode/bot-layer-frontend-integration-design.md) 改造为「现有远程控制页外壳 + Bot 层融合」形态**：同一个侧栏 / 顶栏 / 首页 / 会话详情 / 设置弹窗 / ⋯ 功能菜单，Bot 只在既有位置做增量扩展（不另起壳、不新增一级导航）。
 > 本原型**不修改** `control/` 生产代码与 `test/` 测试；全部为虚构演示数据，不连接任何服务。
 
 ## 打开方式
@@ -26,7 +26,7 @@ design/bot-layer/index.html        # 直接双击（file://）即可
 
 ## 深度兼容现有远程控制页（已落地到原型）
 
-总体设计见 [`docs/bot-layer-frontend-integration-design.md`](../../docs/bot-layer-frontend-integration-design.md)。原型按设计改为**远程控制页外壳**（左侧 294px 悬浮侧栏卡、手机全屏抽屉、顶部浮卡与整页浮层，不另起壳、不新增一级导航）：
+总体设计见 [`docs/bot-mode/bot-layer-frontend-integration-design.md`](../../docs/bot-mode/bot-layer-frontend-integration-design.md)。原型按设计改为**远程控制页外壳**（左侧 294px 悬浮侧栏卡、手机全屏抽屉、顶部浮卡与整页浮层，不另起壳、不新增一级导航）：
 
 - **外壳（现有页结构）**：侧栏（品牌「远程控制 BETA」/ 搜索 / 新建会话 + 项目组 / 活跃会话 / **Bot 分组（新）** / 项目与会话）；顶栏（☰ · ⌂ · 标题或 crumb · 在线 · 语音对话（按开关）· 搜索 · **⋯ 功能菜单**）；首页（hero + **Bot 区块（新）** + 上次会话 + 活跃会话）；会话详情（概览卡 + 时间线 + **底部 askDock / approvalDock** + 参数工具行 composer）；**⋯ 功能菜单**（设置 / 工作区 / 项目指南 / **Bot** / **自动化** / 全局搜索 / 历史会话）；**设置弹窗**（首页组 + 功能菜单组 + **Bot 模式组**）。
 - **入口收敛在既有位置**：首页 Bot 区块（待办摘要条 → 待办页；Bot 卡片 → Home Chat；0 Bot 时显示引导卡；＋ 新建 Bot）、侧栏 Bot 分组（头部「待办 N」计数可点击 → 待办页；行 → Home Chat；＋ 新建 Bot）、功能菜单（Bot / 自动化）、会话概览卡（Chat 切换 / ⋯ → 切换 Chat、新建 Home Chat…、Bot 设置、渠道连接、暂停 Bot）。
@@ -69,7 +69,7 @@ design/bot-layer/index.html        # 直接双击（file://）即可
 
 ## 记忆与上下文（长期记忆 / 历史 / 主题 / 新建 Home Chat）
 
-对应 `docs/bot-memory-context-design.md` 的一期交互，原型为静态演示：
+对应 `docs/bot-mode/bot-memory-context-design.md` 的一期交互，原型为静态演示：
 
 - **Bot 设置 · 长期记忆（记忆 / 历史 页签）**
   - **记忆页**：统计行（`共 N 条 · M 字符 / 6000 注入预算`，字符按 `- 日期：文本 · from: 来源` 行估算）；条目卡显示日期 + 文本 + 来源小字（`from: …`），新的在前；底部添加输入框（`data-model="memDraft"` + `[data-act="addMemory"]`）新增 `{date:'2027-01-01', text, source:'手动添加'}` 并置顶，与现有条目文本归一化后相同则 toast「已在记忆中」且不新增。
@@ -102,7 +102,7 @@ design/bot-layer/index.html        # 直接双击（file://）即可
 
 ## 与方案文档的对应
 
-| 方案文档（`docs/orca-bot-vs-remote-voice.md`） | 原型中的落点 |
+| 方案文档（`docs/bot-mode/orca-bot-vs-remote-voice.md`） | 原型中的落点 |
 |---|---|
 | Bot 身份 / SOUL / 记忆 | 创建 Bot 向导（模板 + SOUL）、Bot 设置（SOUL 编辑与 AI 优化 + 字符计数、长期记忆「记忆 / 历史」页签、AI 整理外发确认与采纳去重、记忆主题只读查看、历史与撤销） |
 | Home Chat + 多 Chat | 会话概览卡 `Chat 切换`（Chat 列表 + 新建 Chat + 旧 Home Chat · 归档；手机端在 `⋯` 面板）、chatMore「新建 Home Chat…」（确认弹层归档旧 home，保留 SOUL 与记忆） |

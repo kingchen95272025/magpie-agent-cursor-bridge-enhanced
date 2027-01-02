@@ -1,7 +1,7 @@
 # Orca bot 记忆与上下文机制深挖调研
 
 > 状态：**只读调研（2027-01-01）**，不含任何代码或配置改动。本文为「Magpie Bridge 增强版」Bot 模式细化设计提供 Orca bot 记忆（Memory）与上下文（Context）的一手依据。
-> 相关文档：[Orca bot 与 Cursor 语音通话调研](orca-bot-vs-remote-voice.md) · [Bot 模式端到端详细设计](bot-mode-e2e-design.md) · [Bot 层前端接入设计](bot-layer-frontend-integration-design.md) · 交互原型 `design/bot-layer/` · 返回 [文档中心](README.md)
+> 相关文档：[Orca bot 与 Cursor 语音通话调研](orca-bot-vs-remote-voice.md) · [Bot 模式端到端详细设计](bot-mode-e2e-design.md) · [Bot 层前端接入设计](bot-layer-frontend-integration-design.md) · 交互原型 `design/bot-layer/` · 返回 [文档中心](../README.md)
 
 **调研环境**：Orca 1.4.271（`/Applications/Orca.app`）；本机数据目录 `~/Library/Application Support/orca/`；真实 bot 实例 `~/.orca/bots/bot`（cursor-bridge助手）、`~/.orca/bots/bot-3`（产品研发助理）；bot 定义包 `~/.orca/bot-definitions/magpie-issue-bot/`；会话数据 `agent-session-domain.db`（只读 SQL 查询）。
 
@@ -385,7 +385,7 @@ Your name is {name}. If SOUL.md names you differently, use {name}.
 
 ## 7. 对我方 Bot 模式的可借鉴点 vs 不适用点
 
-> 对照现状：`docs/bot-mode-e2e-design.md` §3.4（SOUL ≤4000 字符、MEMORY ≤16000 字符、单行 `- <文本>`）与 §6（`subagent_system_reminder` 单字符串；SOUL 全文 + MEMORY 最多 30 条/2000 字符 + 唤醒来源 + `<untrusted_event>`；AI 整理建议端点 `/api/execution/bots/ai/memories`）。
+> 对照现状：`docs/bot-mode/bot-mode-e2e-design.md` §3.4（SOUL ≤4000 字符、MEMORY ≤16000 字符、单行 `- <文本>`）与 §6（`subagent_system_reminder` 单字符串；SOUL 全文 + MEMORY 最多 30 条/2000 字符 + 唤醒来源 + `<untrusted_event>`；AI 整理建议端点 `/api/execution/bots/ai/memories`）。
 
 ### 7.1 可直接借鉴（按优先级）
 

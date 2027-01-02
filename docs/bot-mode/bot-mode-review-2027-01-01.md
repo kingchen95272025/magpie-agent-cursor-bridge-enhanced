@@ -100,9 +100,9 @@
 |---|---|---|
 | 桥接（`feat/bot-mode`） | `design/bot-layer/parts/{core,actions,scenes,data}.js`、`parts/app-scenes.css`、`index.html`（重建） | 原型交互与样式修订（§4.7） |
 | 桥接 | `design/bot-layer/README.md` | 按最终口径重写场景 / 设置 / AI / 外壳说明（128 → 131 行） |
-| 桥接 | `docs/bot-layer-frontend-integration-design.md` | 清理旧称与交叉矛盾、统一接口 / 设置键（304 → 393 行） |
-| 桥接 | `docs/bot-mode-e2e-design.md` | 12 条修订全部落地，新增 §5.12、§7.5、§12.1（711 → 828 行） |
-| 桥接 | `docs/bot-mode-review-2027-01-01.md`（本文）、`docs/README.md` | 复核与修订记录 |
+| 桥接 | `docs/bot-mode/bot-layer-frontend-integration-design.md` | 清理旧称与交叉矛盾、统一接口 / 设置键（304 → 393 行） |
+| 桥接 | `docs/bot-mode/bot-mode-e2e-design.md` | 12 条修订全部落地，新增 §5.12、§7.5、§12.1（711 → 828 行） |
+| 桥接 | `docs/bot-mode/bot-mode-review-2027-01-01.md`（本文）、`docs/README.md` | 复核与修订记录 |
 | 引擎（`feat/bot-mode`） | `docs/BOT-MODE.md` | reminder 单值契约、消费范围、break_messages M0 前置修复、自动化模式口径（+43/−19） |
 | App（`feat/bot-mode`） | `docs/bot-mode.md` | 4 类通知标签 / 不改签名 / `saveLocked` 补键 / 「通知」组插入位置 / 文案示例 / 测试（+95/−43） |
 

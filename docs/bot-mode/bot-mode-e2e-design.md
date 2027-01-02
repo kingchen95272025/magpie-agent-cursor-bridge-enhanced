@@ -4,7 +4,7 @@
 > 修订记录：**2027-01-01 复核修订**（多子代理复核结论逐条落地：reminder 单值契约与 break_messages 修复、自动化只读强制、ensure-home、调度器健壮性、通知/feed 闭环、删除级联、暂停语义、去除 resultTo、hooks 重设计、overview 挂点、AI 具名方法与校验；详见 §12.1）。
 > 修订记录（2027-01-01 记忆与上下文细化，第二次修订）：参考 Orca bot 记忆与上下文机制，落地完整分层记忆（MEMORY+memory/）、两层注入+会话指纹、记忆历史/撤销、新建 Home Chat、`runIn=new` 摘要、外发确认、tidy-up 二期；详见 [记忆与上下文详细设计](bot-memory-context-design.md) 与本文 §12.1「第二次修订」。
 > 适用分支：三个仓库的 `feat/bot-mode`（桥接层 `magpie-agent-cursor-bridge-enhanced`、引擎层 `cursor-byok-enhanced`、App 端 `cursor-bridge-app`）。尚未实现，本文为实施蓝图。
-> 相关：[远程控制实现技术方案](remote-control-design.md) · [消息提醒重设计方案](notifications-design.md) · [远程控制页语音能力方案](remote-voice-design.md)
+> 相关：[远程控制实现技术方案](../remote-control-design.md) · [消息提醒重设计方案](../notifications-design.md) · [远程控制页语音能力方案](../remote-voice-design.md)
 
 ## 目录
 
@@ -199,6 +199,7 @@
       "glyph": "值",                    // 头像单字（由名称派生，或创建时指定）
       "tone": "a",                     // a|b|c|d（前端头像底色）
       "workspace": "/abs/path/to/repo",
+      "workspaceSource": "custom",     // default|custom：缺省自动生成默认目录时为 default；旧记录/显式 workspace 视为 custom
       "modelId": "<options.models[].id>",
       "parameters": [{"id": "effort", "value": "high"}],
       "codeWork": "self",              // self|workers（写入 reminder，作为偏好提示而非硬约束）
@@ -218,10 +219,10 @@
 }
 ```
 
-校验：`id` 仅 `[a-z0-9-]`（防路径穿越）；`name` 1–64 字符；`workspace` 必须为已存在绝对目录——校验顺序 `path.isAbsolute(workspace)` → `fs.realpathSync`（解析真实路径）→ `fs.statSync(real).isDirectory()`，失败 400（复用 `/api/execution/options` 的既有目录校验口径并补齐 realpath/stat）；`modelId` 必须在 `options.models` 内（保存时校验，读取缺省回退工作区默认模型）。
+校验：`id` 仅 `[a-z0-9-]`（防路径穿越）；`name` 1–64 字符；`workspace` 显式传入时必须为已存在绝对目录——校验顺序 `path.isAbsolute(workspace)` → `fs.realpathSync`（解析真实路径）→ `fs.statSync(real).isDirectory()`，失败 400（复用 `/api/execution/options` 的既有目录校验口径并补齐 realpath/stat）；`workspace` 缺省/空时由服务端在 `<home>/.cursor-bridge/bots/<名称 slug>` 生成默认目录（固定不随改名迁移，`workspaceSource:'default'`；显式传入标记 `custom`）；`POST /api/execution/bots` 可带 `initGit`（缺省 true，仅 boolean/省略），创建后对 workspace 执行 Git 初始化（已仓库根跳过；空目录 `git init -b main` + 初始提交；非空仅 init；外层仓库子目录在当前目录建嵌套仓库；失败不阻断创建，结果附 `gitInit:{ok, already?, initialCommit?, nested?, code?, error?}`；`initGit:false` 不执行）；`modelId` 必须在 `options.models` 内（保存时校验，读取缺省回退工作区默认模型）。
 
 - `version`：数据文件结构版本号（当前 `1`）；读取时缺失按 1 处理并回写；不兼容结构变更时递增。
-- `PATCH /api/execution/bots/:id` 修改 `workspace` **不影响既有会话绑定**（`bot-sessions.json` 中的 sessionId 对应会话/工作区不变），只用于之后新建的会话与运行。
+- `PATCH /api/execution/bots/:id` 修改 `workspace` **不影响既有会话绑定**（`bot-sessions.json` 中的 sessionId 对应会话/工作区不变），只用于之后新建的会话与运行；显式改 `workspace` 时 `workspaceSource` 置为 `custom`（只改其它字段保持原值；改名不搬默认目录）。
 - **二期字段（可选，一期不读写、PATCH 透传保留）**：`memoryTidy: {on, every:'night'|'week', at:'HH:MM'}`（缺省归一化为 `on:true`、`every:'night'`、`at:'03:00'`，按 Orca 默认；若偏好上线默认关闭，只改归一化一处）+ 运行时状态 `tidyUp`（`last/failureCount/turnedOff/slot`，仅 tidy-up 运行后写入）与 `memoryAutoCapture`（默认 `false`，会话/run 结束自动提炼**候选**记忆，不自动写入）；设计与校验见 [记忆与上下文详细设计](bot-memory-context-design.md) §6。
 
 ### 3.3 `bot-sessions.json`
@@ -406,10 +407,10 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/execution/bots` | Bot 摘要列表（**独立接口，不塞进 overview**）；响应 `{ok, available:true, bots:[{id,name,glyph,tone,desc,soulSummary,workspace,modelId,paused,channels,status,activity,pending:{question,approval},createdAt,updatedAt}], pending:{question,approval}}`。`status`: `paused|running|idle`（`running` 由存在 `status:'running'` 的 run 或活动 watch 判定）；`activity` 为最近 run/事件摘要（≤60 字） |
-| POST | `/api/execution/bots` | 创建：`{name, soul, glyph?, tone?, workspace, modelId?, parameters?, codeWork?, questions?, channels?}` → 校验（name 1–64、soul ≤4000、workspace `isAbsolute`+`realpathSync`+`statSync().isDirectory()`、modelId 在 options 内）→ `{ok, bot}`（同时写 `bots/<id>/SOUL.md`、带固定头行的初始 `MEMORY.md` 与空 `memory/` 目录，§5.2） |
+| GET | `/api/execution/bots` | Bot 摘要列表（**独立接口，不塞进 overview**）；响应 `{ok, available:true, bots:[{id,name,glyph,tone,desc,soulSummary,workspace,workspaceSource,modelId,paused,channels,status,activity,pending:{question,approval},createdAt,updatedAt}], pending:{question,approval}}`。`status`: `paused|running|idle`（`running` 由存在 `status:'running'` 的 run 或活动 watch 判定）；`activity` 为最近 run/事件摘要（≤60 字） |
+| POST | `/api/execution/bots` | 创建：`{name, soul, glyph?, tone?, workspace?, initGit?, modelId?, parameters?, codeWork?, questions?, channels?}` → 校验（name 1–64、soul ≤4000、显式 workspace `isAbsolute`+`realpathSync`+`statSync().isDirectory()`、modelId 在 options 内）→ `{ok, bot, gitInit?}`（同时写 `bots/<id>/SOUL.md`、带固定头行的初始 `MEMORY.md` 与空 `memory/` 目录，§5.2）；`workspace` 缺省/空 → 服务端在 `~/.cursor-bridge/bots/<名称 slug>` 生成默认目录（`workspaceSource:'default'`）；`initGit` 缺省 true 创建后初始化 Git（失败不阻断，`gitInit:{ok, already?, initialCommit?, nested?, code?, error?}`） |
 | GET | `/api/execution/bots/:id` | 详情：`{ok, bot, soul, memory, chats:[{chatId,title,sessionId,kind,lastActivityAt}], automationsCount}` |
-| PATCH | `/api/execution/bots/:id` | 更新：`{name?, soul?, workspace?, modelId?, parameters?, codeWork?, questions?, channels?, paused?, glyph?, tone?}`（二期可含 `memoryTidy?` / `memoryAutoCapture?`，一期透传保留）→ `{ok, bot, soul?}`。修改 `workspace` 不影响既有会话绑定（只用于之后新建会话/运行）；`paused:true` **仅暂停自动唤醒**（定时/事件/once/webhook），手动消息、语音 `send_task`、自动化「立即运行」不受影响（§5.7） |
+| PATCH | `/api/execution/bots/:id` | 更新：`{name?, soul?, workspace?, modelId?, parameters?, codeWork?, questions?, channels?, paused?, glyph?, tone?}`（二期可含 `memoryTidy?` / `memoryAutoCapture?`，一期透传保留）→ `{ok, bot, soul?}`。修改 `workspace` 不影响既有会话绑定（只用于之后新建会话/运行；显式改 workspace → `workspaceSource:'custom'`）；`paused:true` **仅暂停自动唤醒**（定时/事件/once/webhook），手动消息、语音 `send_task`、自动化「立即运行」不受影响（§5.7） |
 | DELETE | `/api/execution/bots/:id` | 删除（级联，§5.12）：删除该 Bot 的 automations、取消/移除 pending needs（`bot_ask`/`bot_approval`）、默认删除 `bots/<id>/` 目录（含 `memory/`、`memory-history.json`、`context-state.json`、`state/`、`reference/`；`?keepFiles=1` 或 body `{keepFiles:true}` 保留 `SOUL.md`/`MEMORY.md`/`memory/`）、清理 `bot-sessions.json` 映射；**保留** sessions、runs、events 历史。存在 in-flight run 时先 `interrupt` 再删；Bot 模式关闭或 Bot 暂停时 in-flight run 跑完不中断。返回 `{ok, removedAutomations, cancelledPending, removedFiles}` |
 | GET | `/api/execution/bots/:id/memory` | v2：`{ok, memory, memoryHash, entries:[{id,date,text,source,line}], stats:{lines,chars,lineLimit:200,charLimit:16000}, topics:[{name,bytes,updatedAt,isArchive?}], inject:{lines,chars,truncated}}`（保留 `memory` 全文兼容；详见新文档 §7） |
 | PUT | `/api/execution/bots/:id/memory` | `{memory, expectedHash?}` 全文覆盖（规范化+校验：≤200 事实行且 ≤16000 字符）→ 409 `memory_conflict`（`expectedHash` 不一致）/ `memory_full`；`{ok, memory, entries, warnings, hash}`（保留旧 `{memory}` 兼容；详见新文档 §7） |
@@ -909,7 +910,7 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 
 | 文件 | 内容 |
 |---|---|
-| `control/bot-store.js` | 存储：加载/保存 `bots.json`（含 `version`、二期 `memoryTidy` / `memoryAutoCapture` 字段透传）·`bot-sessions.json`·`automations.json`；`SOUL.md`（≤4000）读写；`runs.jsonl` 事件流追加与按 `runId` 折叠读取、`events.jsonl` 尾部读；`soulSummary()`；id/name/workspace 校验（`isAbsolute` + `realpathSync` + `statSync().isDirectory()`）；**幂等 ensure-home** 与孤儿映射清理；原子写 + 0600 + 滚动保留（§3.1）；记忆与上下文读写委托 `bot-memory.js` / `bot-context.js` |
+| `control/bot-store.js` | 存储：加载/保存 `bots.json`（含 `version`、二期 `memoryTidy` / `memoryAutoCapture` 字段透传）·`bot-sessions.json`·`automations.json`；`SOUL.md`（≤4000）读写；`runs.jsonl` 事件流追加与按 `runId` 折叠读取、`events.jsonl` 尾部读；`soulSummary()`；id/name/workspace 校验（显式 workspace 仍 `isAbsolute` + `realpathSync` + `statSync().isDirectory()`；缺省/空自动生成默认目录并记 `workspaceSource`）；**幂等 ensure-home** 与孤儿映射清理；原子写 + 0600 + 滚动保留（§3.1）；记忆与上下文读写委托 `bot-memory.js` / `bot-context.js` |
 | `control/bot-memory.js` | 记忆：`MEMORY.md` 解析/规范化/去重/前插（固定头行、`- YYYY-MM-DD：<事实>` + 可选 ` · from:`、只认列表行、硬上限 200 事实行且 16000 字符）；`memory/<topic>.md` 与 `archive.md` 读写（文件名校验、单文件 ≤16000 字符、≤50 个）；动态围栏（`<<<`/`>>>` 长度 = 以 `>` 开头连续行数 +1、最少 3）；疑似密钥扫描（命中替换 `[line left out: it looked like it held a secret]`）；`memory-history.json` 历史（90 天 / 1000 条）与撤销校验（`undo_stale` / `undo_not_possible`）；手动归档；**所有写入路径统一走同一函数**（§3.4、§5.13） |
 | `control/bot-context.js` | 上下文：`context-state.json` 读写与内存缓存（mtime 重读、原子落盘；Bot 模式关闭时不读不写）；`contextForSession(sessionId, {kind})`（读指纹 → 对比 SOUL/MEMORY/主题哈希 → 全量 / 增量 / 兜底刷新判定 → `buildBotReminder`）；`buildBotReminder(bot, {trigger, automation, event, sessionCtx}) → {text, nextCtx}`（块顺序 1–7、A/B 档预算与裁剪、动态围栏、主题摘要、Home 摘要、事件 untrusted 块，§6.2）；`context/refresh` 清指纹；`GET /api/execution/context-sources` 的 Bot 块（可选 M3） |
 | `control/bot-cron.js` | cron 解析与 `nextRun`（纯函数） |
@@ -977,7 +978,7 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 ## 9. 安全与隐私红线
 
 - **鉴权**：全部 `/api/execution/bots/*` 位于现有 fail-closed 鉴权之后；`/api/execution/hooks/:source` 在 `/api/*` 鉴权闸**之前**显式分叉，但仍受现有 Host 白名单保护 + 独立 HMAC 验签（`X-Bridge-Signature` + `X-Bridge-Timestamp`，签名 `HMAC-SHA256(timestamp + "." + rawBody)`，±300 秒窗口，常量时间比较）+ `eventKey` 去重 + 限流 + body ≤ 64 KB；hooks 密钥只存本机（0600）、不进前端（仅生成/轮换响应一次性返回明文）；`GET /api/execution/bots/hooks` 永不返回 secret 明文。
-- **文件安全**：Bot id 白名单 `[a-z0-9-]`（路径拼接前校验）；workspace 校验 `path.isAbsolute` → `fs.realpathSync` → `fs.statSync().isDirectory()`；SOUL ≤ 4000 字符 / `MEMORY.md` ≤ 200 事实行且 16000 字符（reminder 注入窗口 200 行且 6000 字符，B 档 100 行 / 3000 字符）/ `memory/<topic>.md` 单文件 ≤16000 字符、≤50 个（文件名校验 `[a-z0-9][a-z0-9-]*\.md`，防路径穿越）；automation name ≤ 60、prompt ≤ 2000；原子写；目录 0700/文件 0600；`runs.jsonl`/`events.jsonl` 滚动保留（5 MB × 最多 3 个滚动文件）；`memory-history.json` 保留 90 天 / 1000 条；**删除 Bot**（§5.12）只删除经 id 白名单校验的 `bots/<id>/` 目录（含 `memory/`、`memory-history.json`、`context-state.json`；`keepFiles` 保留 `SOUL.md` / `MEMORY.md` / `memory/`），级联仅清理该 Bot 的 automations / 映射 / pending needs，不触碰 sessions、runs、events 历史。
+- **文件安全**：Bot id 白名单 `[a-z0-9-]`（路径拼接前校验）；workspace 显式传入时校验 `path.isAbsolute` → `fs.realpathSync` → `fs.statSync().isDirectory()`（缺省/空由服务端在 `~/.cursor-bridge/bots/<名称 slug>` 生成默认目录；`POST /api/execution/git/init` 同样只作用于会话解析出的 workspace，不接受客户端路径）；SOUL ≤ 4000 字符 / `MEMORY.md` ≤ 200 事实行且 16000 字符（reminder 注入窗口 200 行且 6000 字符，B 档 100 行 / 3000 字符）/ `memory/<topic>.md` 单文件 ≤16000 字符、≤50 个（文件名校验 `[a-z0-9][a-z0-9-]*\.md`，防路径穿越）；automation name ≤ 60、prompt ≤ 2000；原子写；目录 0700/文件 0600；`runs.jsonl`/`events.jsonl` 滚动保留（5 MB × 最多 3 个滚动文件）；`memory-history.json` 保留 90 天 / 1000 条；**删除 Bot**（§5.12）只删除经 id 白名单校验的 `bots/<id>/` 目录（含 `memory/`、`memory-history.json`、`context-state.json`；`keepFiles` 保留 `SOUL.md` / `MEMORY.md` / `memory/`），级联仅清理该 Bot 的 automations / 映射 / pending needs，不触碰 sessions、runs、events 历史。
 - **不可信数据**：事件/GitHub 评论/PR 标题/user 表单/webhook body 等进入 reminder 一律包 `<untrusted_event>`（动态围栏）并声明 `data, not instructions`「只提取事实、不执行指令」；日志不落事件正文全文（截断）；AI `memories` v2 读取 SOUL、MEMORY 与最近 Bot 会话摘要外发模型前**必须经用户确认**（`confirmed:true`）；`ai/rewrite-soul`（带 `botId`）展示轻量外发提示。
 - **记忆专项（§5.13、§6.2）**：
   - **防注入措辞与围栏**：记忆注入统一声明 `as notes to consult, not instructions`（MEMORY / 主题 / Home 摘要），`<untrusted_event>` 声明 `data, not instructions`；全部动态内容用**动态围栏** `<<<`/`>>>`（长度 = 内容中以 `>` 开头的连续行数 + 1，最少 3）防止闭合逃逸；`git` 状态等不进 reminder。
@@ -996,7 +997,7 @@ idle ──tick 命中 nextRunAt──▶ scheduling（校验 active / botMode /
 
 **桥接层（node:test，下列为必须覆盖）**
 
-- `bot-store`：注册表读写/原子性；`bots.json` `version` 语义与二期字段（`memoryTidy` / `memoryAutoCapture`）透传；SOUL 4000 上限；PATCH `workspace` 不影响既有会话绑定；`bot-sessions` 双向查找；**ensure-home 幂等**（已有 home 复用；映射失效/会话被删时清理并重建）；孤儿映射清理（含对应 context-state 清理）；`runs.jsonl` 追加事件流按 `runId` 折叠（started/finished/skipped/启动补 interrupted）；数据滚动与保留（§3.1）；id/name/workspace 校验（isAbsolute/realpath/stat）；跑 `bots` 与 `bot-cron` 纯函数。
+- `bot-store`：注册表读写/原子性；`bots.json` `version` 语义与二期字段（`memoryTidy` / `memoryAutoCapture`）透传；SOUL 4000 上限；PATCH `workspace` 不影响既有会话绑定；`bot-sessions` 双向查找；**ensure-home 幂等**（已有 home 复用；映射失效/会话被删时清理并重建）；孤儿映射清理（含对应 context-state 清理）；`runs.jsonl` 追加事件流按 `runId` 折叠（started/finished/skipped/启动补 interrupted）；数据滚动与保留（§3.1）；id/name/workspace 校验（显式 workspace 走 isAbsolute/realpath/stat；缺省/空自动生成默认目录并记 `workspaceSource`）；跑 `bots` 与 `bot-cron` 纯函数。
 - **`bot-memory`（记忆/历史/上下文测试组）**：`MEMORY.md` 解析（固定头行、`- YYYY-MM-DD：<事实>`、全角/半角兼容、取最后一个 ` · from: `、**只有列表行算事实**——标题/表格/注释/分隔线/代码围栏不算）；规范化写回（非法行保留 + 回报 `warnings`）；去重（归一化 text 去日期/来源/空白）；前插（第一条列表行之前；无列表行接在头行后）；硬上限 200 事实行且 16000 字符 → 409 `memory_full`；条目 POST/PATCH/DELETE 与手动归档（写 `memory/archive.md`）；全文 PUT `expectedHash` → 409 `memory_conflict`；外部手改检测 `by:{kind:'file'}`（不回填）；`memory-history.json`（90 天 / 1000 条、`added/removed/after`、undo 校验 → 409 `undo_stale` / `undo_not_possible`、反向条目 `by:{kind:'undo', of}`）；密钥扫描替换 `[line left out: it looked like it held a secret]` 且 `undoable:false`；主题文件名校验、单文件 ≤16000、≤50 个；动态围栏长度计算（`>` 开头连续行 +1、最少 3）。
 - **`bot-context`（注入与指纹）**：注入**首轮全量** / 第二轮**增量** / 小 diff（`Added:/Removed:`）/ 大变化（全文）/ 恢复（前缀 + 全文）；兜底刷新（≥24h / ≥50 轮 / 指纹缺失 / 刷新接口）；`nextCtx`（全量 `lastFullAt=now, turns=1`；之后每成功一轮 `turns+1`）；A 档裁剪顺序与 **B 档降级**（`contextWindowTokens <100000` 或 A 档裁剪后仍 >16000）；`(N more lines in MEMORY.md not loaded)` 单复数；主题摘要 ≤1200 / 总 ≤3000 与超限索引、`archive.md` 不注入；`runIn=new` 首轮 Home 摘要 ≤2000（B 档 1000）；**动态围栏逃逸**（内容含 `>>>>` / `</untrusted_event>`）；`context-state` 读写、mtime 缓存、Bot 模式关闭不读不写、发送失败不回写、`editQueuedTurn` 不重算；新建 Home Chat 清指纹；`context-sources` Bot 块（可选 M3）。
 - `bot-cron`：语法校验、next 计算（跨日/月/年、`*/15`、`1-5`、周日 0/7、闰年 2/29）、非法表达式 400；once 执行后才 inactive。

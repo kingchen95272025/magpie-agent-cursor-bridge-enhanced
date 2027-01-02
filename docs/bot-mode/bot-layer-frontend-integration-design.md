@@ -3,7 +3,7 @@
 > 状态：**总体设计（2027-01-01）**，配套静态交互原型 `design/bot-layer/`（已按本设计改造为「现有远程控制页外壳 + Bot 层融合」形态）。未改动 `control/` 生产代码。
 > 修订：2027-01-01 记忆与上下文细化（完整 Orca 分层记忆、两层注入 + 会话指纹、记忆 / 历史页签、AI 整理外发确认、新建 Home Chat）。
 > 实施级蓝图（数据/接口/调度器/时序/三仓库文件级改动/测试验收）见 **[Bot 模式端到端全流程打通详细设计](bot-mode-e2e-design.md)**；记忆与上下文完整契约见 **[记忆与上下文详细设计](bot-memory-context-design.md)**（§2 记忆模型、§3 注入、§4 上下文、§5 写入/历史、§6 tidy-up、§7 接口、§8 前端交互）。
-> 相关：[Orca bot 与语音通话调研](orca-bot-vs-remote-voice.md) · [Orca 记忆与上下文调研](orca-bot-memory-context.md) · [远程控制实现技术方案](remote-control-design.md) · [消息提醒重设计方案](notifications-design.md) · [远程控制页语音能力方案](remote-voice-design.md) · 原型说明 [`design/bot-layer/README.md`](../design/bot-layer/README.md)
+> 相关：[Orca bot 与语音通话调研](orca-bot-vs-remote-voice.md) · [Orca 记忆与上下文调研](orca-bot-memory-context.md) · [远程控制实现技术方案](../remote-control-design.md) · [消息提醒重设计方案](../notifications-design.md) · [远程控制页语音能力方案](../remote-voice-design.md) · 原型说明 [`design/bot-layer/README.md`](../../design/bot-layer/README.md)
 
 ## 目录
 
@@ -314,6 +314,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 | `GET /api/execution/notifications` | `pending[]` 增可选 `botId`、`botName`；`events[]` 增可选 `botId`、`botName`、`automationName`，`type` 新增 `bot_done` / `bot_failed`（自动化 run 终态；手动 Bot 会话运行仍为 `done` / `failed` + `botId` / `botName`）；`active[]` 增可选 `botId`、`botName`。**不新带头像字段**（头像由前端按 Bot 列表本地渲染）。botMode 关闭时服务端过滤全部 Bot 项；通知类型开关不在服务端过滤（由 Web `botNotify` 与 App `NotifyPrefs` 各自过滤） |
 | 通知事件关联与合成 | Bot 自动 run 用 `sendUserMessage` 返回的 `turnId` 关联 `bridge.db` run（`turnId` 记入 `runs.jsonl`，供 `bot-notify` 分类）；`timeout` / `cancelled` 由 `runs.jsonl` 终态合成 `botrun:<runId>` 事件；**抑制自动化 run 的通用 `done` / `failed`**，避免与 `bot_done` / `bot_failed` 重复 |
 | `GET / PUT /api/execution/settings` | 无新接口，仅新增键（见 §6）：`botMode`、`botNotify`、`homeSections.showBots`、`topMenu` 增 `bot` / `automation` |
+| `POST /api/execution/git/init` | **工作区面板非 Git 兼容**：body `{conversation}`（与 `/api/execution/git/status` 同一 `resolveGitWorkspace`，Bot 会话与普通会话通用、不接受客户端路径）→ 幂等初始化会话工作区为 Git 仓库；响应 `{ok, already, initialCommit, nested?, gitInit, status}`（`status` 与 `GET /api/execution/git/status` 同形，可直接回写面板），详见 §7.2「Bot 默认工作目录与 Git 初始化」 |
 | `GET /api/execution/context-sources` | **（可选，Phase 3 / E2E M3）** 会话属 Bot 时响应追加 `bot` 块：`{kind:'bot', soul:{chars,hash,injected}, memory:{lines,chars,truncated}, topics:[…], refreshedAt}`；前端 `loadContextSources` / `renderContextSources` 追加「Bot 上下文」组 |
 
 ### 7.2 新增接口（全部挂现有 `/api/execution/*` 鉴权）
@@ -324,16 +325,22 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/execution/bots` | **Bot 摘要独立列表**：`{ok, available:true, bots:[{id,name,glyph,tone,desc,soulSummary,workspace,modelId,paused,channels,status,activity,pending:{question,approval},createdAt,updatedAt}], pending:{question,approval}}`；`status`: `paused\|running\|idle` |
-| POST | `/api/execution/bots` | 创建：`{name, soul, glyph?, tone?, workspace, modelId?, parameters?, codeWork?, questions?, channels?}` → `{ok, bot}`（同时写 `bots/<id>/SOUL.md` 与空 `MEMORY.md`（含固定头行），初始化 `memory/` 目录） |
+| GET | `/api/execution/bots` | **Bot 摘要独立列表**：`{ok, available:true, bots:[{id,name,glyph,tone,desc,soulSummary,workspace,workspaceSource,modelId,paused,channels,status,activity,pending:{question,approval},createdAt,updatedAt}], pending:{question,approval}}`；`workspaceSource`: `default\|custom`；`status`: `paused\|running\|idle` |
+| POST | `/api/execution/bots` | 创建：`{name, soul, glyph?, tone?, workspace?, initGit?, modelId?, parameters?, codeWork?, questions?, channels?}` → `{ok, bot, gitInit?}`（同时写 `bots/<id>/SOUL.md` 与空 `MEMORY.md`（含固定头行），初始化 `memory/` 目录）。`workspace` 缺省/空 → 服务端在 `~/.cursor-bridge/bots/<名称 slug>` 建默认目录（`workspaceSource:'default'`）；显式传入仍按原校验（`workspaceSource:'custom'`）。`initGit` 缺省 `true`：创建后对 workspace 执行 Git 初始化，失败不阻断创建，结果附 `gitInit:{ok, already?, initialCommit?, nested?, code?, error?}`；`initGit:false` 不执行且不返回 `gitInit`（见下方「Bot 默认工作目录与 Git 初始化」） |
 | GET | `/api/execution/bots/:id` | 详情：`{ok, bot, soul, memory, chats:[…], automationsCount}` |
-| PATCH | `/api/execution/bots/:id` | 更新：`{name?, soul?, workspace?, modelId?, parameters?, codeWork?, questions?, channels?, paused?, glyph?, tone?}` |
+| PATCH | `/api/execution/bots/:id` | 更新：`{name?, soul?, workspace?, modelId?, parameters?, codeWork?, questions?, channels?, paused?, glyph?, tone?}`；显式改 `workspace` → `workspaceSource:'custom'`（改名不搬默认目录） |
 | DELETE | `/api/execution/bots/:id` | **级联删除**：删除该 Bot 的 automations、取消 / 移除待办（pending needs）、默认删除 `bots/<id>/`（**含 `memory/`、`memory-history.json`、`context-state.json`**）、清理 `bot-sessions.json` 映射；`?keepFiles=1` 或 body `{keepFiles:true}` 保留 SOUL / MEMORY / memory；**保留会话与运行历史**（sessions / runs / events）；in-flight 运行先 `interrupt` 再删；Bot 模式关闭 / 暂停时 in-flight 跑完不中断 |
 | GET | `/api/execution/bots/:id/chats` | `{ok, chats:[…], home}` |
 | POST | `/api/execution/bots/:id/chats` | `{title?}` 新建 Chat；**`{home:true}` 幂等 ensure-home**（已存在直接返回现有 Home Chat 的 `sessionId`，不存在则 `createSession` + `setSessionTitle` + 登记）；前端点开 Bot 前先调用，取消消息端点懒创建 |
 | POST | `/api/execution/bots/:id/chats/reset-home` | **新建 Home Chat**：`{home:true}` → `{ok, chat:{chatId,sessionId,title:'Home Chat'}, oldChatId}`；旧 Home 解除 home 映射但保留历史（`isOldHome:true` 可读）、新建会话设为 home（`setSessionTitle('Home Chat')`）、清理该 Bot 会话 `context-state`；SOUL / MEMORY / memory 保留 |
 | POST | `/api/execution/bots/:id/chats/:chatId/context/refresh` | **刷新上下文（可选）**：清该会话指纹 / 强制下次全量注入 → `{ok}`（见 §7.3） |
 | PATCH | `/api/execution/bots/:id/chats/:chatId` | 重命名 Chat（同步 `setSessionTitle`） |
+
+**Bot 默认工作目录与 Git 初始化（后端约定）**
+
+- **默认工作目录**：`POST /api/execution/bots` 未显式指定 `workspace`（缺省 / `null` / 空串 / 纯空白）时，服务端在 `<home>/.cursor-bridge/bots/<子目录名>` 创建独立空目录并固定（改名不搬目录；删除 Bot 不删 workspace）。子目录名 = Bot 名称 slug：保留 Unicode 字母/数字（含中文），其余空白/符号折叠为 `-` 并去首尾 `-`，按字符截断 ≤40；空/全非法回退 `bot-<id前8>`；与已有目录或 `bots.json` 现有 workspace 冲突（大小写不敏感）依次追加 `-2`、`-3`…（总长 ≤40）。`workspaceSource`: `'default' | 'custom'`（旧记录缺省视为 `'custom'`；PATCH 显式改 workspace → `'custom'`；客户端不可直接指定）。
+- **创建时 Git 初始化（`initGit`，缺省 `true`）**：仅接受 boolean / 省略（否则 400 `invalid_request`）；不写入 `bots.json` 或 Bot 记录。创建成功后对 `bot.workspace` 执行：已是仓库根 → 跳过（`already:true`）；否则 `git init -b main`（若位于外层仓库子目录，则在当前目录建独立嵌套仓库，`nested:true`）；空目录（忽略 `.git`）→ 初始提交（缺失时写 repo 级 `user.name`/`user.email` 兜底、`.gitignore` = `.DS_Store` + `Thumbs.db`、`git add -A`、`git commit --no-verify --allow-empty -m "Initial commit"`）；非空目录 → 仅 init 不自动提交（`initialCommit:false`）。git 不可用 / 失败 → `gitInit:{ok:false, code, error}`，不阻断 Bot 创建。
+- **工作区面板非 Git 兼容**：`POST /api/execution/git/init`（body `{conversation}`，与 `/api/execution/git/status` 同一 `resolveGitWorkspace` 解析，Bot 会话与普通会话通用、不接受客户端路径；`write` 限流）→ 同上的 init 行为（空目录提交、非空仅 init、已仓库根幂等、外层子目录嵌套）；响应 `{ok, already, initialCommit, nested?, gitInit:{ok, already, initialCommit, nested?}, status}`，其中 `status` 与 `GET /api/execution/git/status` 同形（前端可直接回写面板）；错误沿用 `sendGitRouteError`（`workspace_not_found` 404、`git_unavailable` 424、`git_failed` 409 等，不再返回 `not_a_repo`）。
 
 **长期记忆（Bot 专属；完整契约见 [记忆与上下文详细设计](bot-memory-context-design.md) §7）**
 
@@ -376,7 +383,7 @@ main.cx-app[data-pane="home|list|detail"][data-sidebar="shown|hidden"]
 - 实现：`lib/ai-assist.js` 的 `createAiAssist` 目前没有导出通用 `complete`，本次新增 5 个**具名方法**（`generateBot` / `rewriteSoul` / `suggestMemories` / `generateAutomation` / `polishPrompt`，内部复用私有 `complete`）；沿用 ai-assist 的 Magpie 网关与连接校验。
 - 错误码：`400`（参数非法）/ `409`（`confirm_required`、`empty_input` 等，详见 [记忆与上下文详细设计](bot-memory-context-design.md) §7.4）/ `499`（客户端已断开，沿用 `abortError`）/ `504`（模型超时）；其余沿用 ai-assist 既有 `502` / `503` 错误码；失败时前端提示「AI 生成失败，可手动填写」并保留手动模板 / 表单路径。
 - 接入现有 `enforceWorkspaceRate(res, 'ai')` 限流。
-- 字段校验：automation `name ≤ 60`、`prompt ≤ 2000`；SOUL ≤ 4000 字；MEMORY 文件硬上限 **200 事实行且 16000 字符**（reminder 注入窗口 ≤200 行且 ≤6000 字符；B 档 ≤100 行 / 3000；总长 16000 / 降级 8000，见 §7.3）；Bot `workspace` 校验 `isAbsolute + realpathSync + statSync().isDirectory()`；`questions` / `codeWork` 仅为偏好提示（写入 reminder，不改变工具权限）；记忆建议 v2 输入 = SOUL（≤4000）+ MEMORY 注入窗口（≤6000）+ **现算**最近 ≤5 个 Bot Chat 转录摘录（单 chat ≤1500、总 ≤6000，复用 `sessionTranscriptFor` / `clipSummaryTranscript`，不依赖持久化会话摘要），界面先弹**外发确认弹层**（会读取 SOUL、MEMORY 与最近 Bot 会话摘要并发送给模型；`confirmed:true` 才调用，未确认 409 `confirm_required`）；`rewrite-soul` 展示轻量外发提示；`ai/generate` 仅发送用户输入，无需确认。
+- 字段校验：automation `name ≤ 60`、`prompt ≤ 2000`；SOUL ≤ 4000 字；MEMORY 文件硬上限 **200 事实行且 16000 字符**（reminder 注入窗口 ≤200 行且 ≤6000 字符；B 档 ≤100 行 / 3000；总长 16000 / 降级 8000，见 §7.3）；Bot `workspace` 显式传入时校验 `isAbsolute + realpathSync + statSync().isDirectory()`（缺省/空自动生成默认目录，见 §7.2「Bot 默认工作目录与 Git 初始化」）；`questions` / `codeWork` 仅为偏好提示（写入 reminder，不改变工具权限）；记忆建议 v2 输入 = SOUL（≤4000）+ MEMORY 注入窗口（≤6000）+ **现算**最近 ≤5 个 Bot Chat 转录摘录（单 chat ≤1500、总 ≤6000，复用 `sessionTranscriptFor` / `clipSummaryTranscript`，不依赖持久化会话摘要），界面先弹**外发确认弹层**（会读取 SOUL、MEMORY 与最近 Bot 会话摘要并发送给模型；`confirmed:true` 才调用，未确认 409 `confirm_required`）；`rewrite-soul` 展示轻量外发提示；`ai/generate` 仅发送用户输入，无需确认。
 
 **Hooks（事件入站 + 管理）与渠道**
 
