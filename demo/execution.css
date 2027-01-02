@@ -2650,6 +2650,12 @@ body.cx-voice-full { overflow: hidden; }
 
 /* 首页快捷入口：上次会话 / 活跃会话 */
 .cx-home-quick { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+/* 首页首屏骨架占位：与真实三栏同结构同卡高，数据到达后整块替换 */
+.cx-home-skeleton { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.cx-home-skeleton[hidden] { display: none; }
+.cx-home-skel-card { cursor: default; pointer-events: none; gap: 7px; justify-content: center; }
+.cx-home-skel-title { width: 46%; height: 14px; }
+.cx-home-skel-meta { width: 68%; height: 11px; margin-left: 15px; }
 .cx-home-block { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .cx-home-block-head { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 4px; }
 .cx-home-block-title { font-size: 12px; font-weight: 700; color: var(--cx-muted); letter-spacing: .02em; }

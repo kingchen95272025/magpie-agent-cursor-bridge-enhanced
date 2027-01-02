@@ -5108,6 +5108,33 @@ export function createExecutionServer({
     return {byBot, total, runningBotIds};
   }
 
+  // 首页首屏 / GET /bots 共用的 Bot 列表：每个 Bot 附 soulSummary、运行状态与
+  // 待办计数（/api/execution/bots 与 /api/execution/home 同一口径）。
+  async function botsListPayload() {
+    const pendingCounts = await botPendingCountsByBot();
+    const bots = botStore.listBots().map((bot) => {
+      let soulSummary = '';
+      try { soulSummary = botStore.soulSummary(bot.id); } catch { soulSummary = ''; }
+      let botRuns = [];
+      try { botRuns = botStore.readRuns({botId: bot.id, limit: 20}); } catch { botRuns = []; }
+      const runtime = botRuntimeSummaryFor(bot, botRuns, pendingCounts.runningBotIds);
+      const pending = pendingCounts.byBot.get(bot.id) || {question: 0, approval: 0};
+      return {
+        ...bot,
+        soulSummary,
+        status: runtime.status,
+        activity: runtime.activity,
+        pending: {question: pending.question, approval: pending.approval}
+      };
+    });
+    return {
+      ok: true,
+      available: true,
+      bots,
+      pending: {question: pendingCounts.total.question, approval: pendingCounts.total.approval}
+    };
+  }
+
   // GET /bots 的 status / activity（§4.2）：running 由在途自动 run、running 状态 run
   // 或活动 watch（runningBotIds 来自 overview active 的 Bot 会话）判定；
   // activity 为最近 run/事件摘要（≤60 字）。
@@ -5326,28 +5353,7 @@ export function createExecutionServer({
       if (method === 'GET') {
         if (!allow('read')) return true;
         try {
-          const pendingCounts = await botPendingCountsByBot();
-          const bots = botStore.listBots().map((bot) => {
-            let soulSummary = '';
-            try { soulSummary = botStore.soulSummary(bot.id); } catch { soulSummary = ''; }
-            let botRuns = [];
-            try { botRuns = botStore.readRuns({botId: bot.id, limit: 20}); } catch { botRuns = []; }
-            const runtime = botRuntimeSummaryFor(bot, botRuns, pendingCounts.runningBotIds);
-            const pending = pendingCounts.byBot.get(bot.id) || {question: 0, approval: 0};
-            return {
-              ...bot,
-              soulSummary,
-              status: runtime.status,
-              activity: runtime.activity,
-              pending: {question: pending.question, approval: pending.approval}
-            };
-          });
-          return reply(200, {
-            ok: true,
-            available: true,
-            bots,
-            pending: {question: pendingCounts.total.question, approval: pendingCounts.total.approval}
-          });
+          return reply(200, await botsListPayload());
         } catch (error) {
           return replyError(error);
         }
@@ -6068,6 +6074,101 @@ export function createExecutionServer({
       if (url.pathname === '/api/execution/bots' || url.pathname.startsWith('/api/execution/bots/')) {
         await handleBotRoutes(req, res, url, {hostHeader, access});
         return;
+      }
+
+      // 首页首屏的 pending 快照：与 /api/execution/notifications 同一口径（运行中
+      // 主会话的等待回答 / 工具授权交互，去重 + Bot 归属注解；botMode 关闭时经
+      // annotateBotFeed 过滤 Bot 项）。
+      function pendingInteractionsSnapshot(data) {
+        const sessionMap = new Map();
+        for (const project of Array.isArray(data.allProjects) ? data.allProjects : []) {
+          for (const session of Array.isArray(project?.sessions) ? project.sessions : []) {
+            if (!session?.id) continue;
+            sessionMap.set(String(session.id), {
+              title: String(session.title || ''),
+              projectName: String(project.name || ''),
+              running: Boolean(session.running)
+            });
+          }
+        }
+        const pending = [];
+        const seenInteractions = new Set();
+        for (const active of Array.isArray(data.active) ? data.active : []) {
+          const id = String(active?.id || '').trim();
+          if (!id || !CONVERSATION_ID.test(id)) continue;
+          const watch = interactionsWatchFor(id);
+          const list = Array.isArray(watch?.interactions) ? watch.interactions : [];
+          for (const item of list) {
+            const key = String(item?.interactionId || '').trim();
+            if (!key || seenInteractions.has(key)) continue;
+            const target = String(item?.ownerConversationId || id).trim();
+            const info = sessionMap.get(target) || sessionMap.get(id) || {};
+            const entry = notificationPendingItem(item, {
+              conversationId: id,
+              conversationTitle: info.title || String(active?.title || ''),
+              projectName: info.projectName || String(active?.projectName || '')
+            });
+            if (!entry) continue;
+            seenInteractions.add(key);
+            pending.push(entry);
+          }
+        }
+        if (!pending.length) return pending;
+        try {
+          const annotated = annotateBotFeed({
+            feed: {pending, events: [], active: []},
+            botModeEnabled: () => botStore.botModeEnabled(),
+            bots: botStore.listBots(),
+            botSessions: readBotSessionsJson(),
+            runs: [],
+            automations: botStore.listAutomations(),
+            sessions: sessionMap,
+            resolveTurnId: () => '',
+            window: null,
+            synthesizeEvents: false,
+            now: () => Math.floor(Number(now()) || Date.now())
+          });
+          if (annotated && Array.isArray(annotated.pending)) return annotated.pending;
+        } catch (error) {
+          log(`home pending annotate failed: ${error?.message || error}`);
+        }
+        return pending;
+      }
+
+      // 首页首屏聚合（GET /api/execution/home）：overview + 服务端设置 + Bot 列表 +
+      // 待办快照一次返回，页面据此一次渲染首页三栏——不再分别等 overview /
+      // settings / bots / notifications 四个接口逐个到达而多次重排。之后的轮询
+      // 仍走各自的接口（overview etag / bots / notifications / settings）。
+      if (req.method === 'GET' && url.pathname === '/api/execution/home') {
+        const stamp = now();
+        const settingsSnapshot = settingsStore.snapshot();
+        const settingsVersion = settingsSnapshot.version;
+        const host = hostIdentity(enforcement.settings);
+        try {
+          const snapshot = await overviewSnapshot();
+          const data = snapshot.data || {};
+          let bots = {ok: true, available: false, bots: [], pending: {question: 0, approval: 0}};
+          try { bots = await botsListPayload(); } catch (error) { log(`home bots failed: ${error?.message || error}`); }
+          let pending = [];
+          try { pending = pendingInteractionsSnapshot(data); } catch (error) { log(`home pending failed: ${error?.message || error}`); }
+          return sendJson(res, 200, {
+            ok: true,
+            etag: snapshot.etag,
+            now: stamp,
+            mode: snapshot.mode,
+            settingsVersion,
+            settings: settingsSnapshot.settings || {},
+            host,
+            exists: data.exists,
+            selected: data.selected,
+            projects: annotateBotProjects(data.projects),
+            active: annotateBotSessions(data.active),
+            bots,
+            notifications: {ok: true, pending}
+          });
+        } catch (error) {
+          return sendJson(res, 500, {ok: false, error: `读取首页数据失败：${error.message}`});
+        }
       }
 
       if (req.method === 'GET' && url.pathname === '/api/execution/overview') {

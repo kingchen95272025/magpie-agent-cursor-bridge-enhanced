@@ -62,6 +62,8 @@
   // 首页快捷区块（上次会话 / 活跃会话）显示开关与活跃会话数量；默认显示两个区块、
   // 活跃会话展示 3 个，可配置 1–10 个，超出部分点「更多」展开。
   const HOME_SECTIONS_STORAGE = 'cx-home-sections-v1';
+  // Bot 总开关的本地缓存：服务端设置到达前（首页骨架）先按上次已知值摆出 Bot 区块。
+  const BOT_MODE_STORAGE = 'cx-bot-mode-v1';
   const HOME_SECTIONS_DEFAULT = Object.freeze({showLast: true, showActive: true, showBots: true, activeCount: 3, botCount: 3});
   const HOME_SECTIONS_COUNT_MIN = 1;
   const HOME_SECTIONS_COUNT_MAX = 10;
@@ -2094,8 +2096,12 @@
     topMenu: loadTopMenu(),
     // 消息内 URL 链接预览（⑬-1）：{enabled}，服务端 ui settings 同步
     linkPreview: loadLinkPreview(),
-    // Bot 模式（M3-F1）：总开关（ui settings botMode，默认关闭）+ Bot 列表缓存
-    botMode: {enabled: false},
+    // Bot 模式（M3-F1）：总开关（ui settings botMode，默认关闭；上次已知值本地缓存）+ Bot 列表缓存
+    botMode: loadBotModeLocal(),
+    // 首页首屏聚合（/api/execution/home）：idle/loading/done/unsupported；
+    // applying 期间拦掉各面触发的重复请求（bots / notifications）。
+    homeBoot: 'idle',
+    homeBootApplying: false,
     // Bot 通知 4 类开关（M2，ui settings botNotify，默认全开；仅 Bot 模式开启时生效）
     botNotify: {autoDone: true, autoFailed: true, ask: true, approval: true},
     bots: [],
@@ -2881,7 +2887,12 @@
     if (data.mode !== undefined) state.mode = data.mode;
     if (data.settingsVersion !== undefined) {
       state.serverSettingsVersion = Number(data.settingsVersion) || 0;
-      if (!state.settingsSynced || state.settingsVersion !== state.serverSettingsVersion) checkSettingsRevision();
+      if (state.homeBoot === 'idle' || state.homeBoot === 'loading') {
+        // 首页聚合接口会带回同一份设置与会话数据，等它一起应用：否则设置先到
+        // 先把首页渲染一次，聚合到达后再渲染一次。
+      } else if (!state.settingsSynced || state.settingsVersion !== state.serverSettingsVersion) {
+        checkSettingsRevision();
+      }
     }
     if (data.ok !== false) {
       const hadError = Boolean(state.error || state.tokenStale);
@@ -3204,10 +3215,20 @@
     loop.timer = null;
     loop.loading = true;
     try {
+      // 首次加载走首页聚合接口（overview + 设置 + Bot 列表 + 待办一次返回，首页
+      // 三栏一次渲染）；之后轮询仍走带 etag 的 overview。旧服务端没有聚合接口
+      // （404）时退回原流程。
+      const bootHome = state.homeBoot === 'idle' || state.homeBoot === 'loading';
+      if (bootHome) state.homeBoot = 'loading';
       const params = new URLSearchParams();
       const etag = state.caches.overview?.etag || '';
       if (etag) params.set('etag', etag);
-      const response = await apiFetch(`api/execution/overview${params.toString() ? `?${params}` : ''}`, {headers: authHeaders()});
+      const overviewUrl = `api/execution/overview${params.toString() ? `?${params}` : ''}`;
+      let response = await apiFetch(bootHome ? 'api/execution/home' : overviewUrl, {headers: authHeaders()});
+      if (bootHome && (response.status === 404 || response.status === 405)) {
+        state.homeBoot = 'unsupported';
+        response = await apiFetch(overviewUrl, {headers: authHeaders()});
+      }
       let data = null;
       try { data = await response.json(); } catch { /* handled below */ }
       if (!response.ok || !data || data.ok === false) {
@@ -3215,6 +3236,10 @@
         error.status = response.status;
         error.stale = response.status === 403;
         throw error;
+      }
+      if (bootHome) {
+        if (data.bots) applyHomeBootstrap(data);
+        state.homeBoot = 'done';
       }
       applyEnvelope(data);
       loop.failures = 0;
@@ -3233,7 +3258,11 @@
         void sweepEphemeralSessions();
       }
       maybeRefreshBotsOnOverview();
+      if (bootHome && state.homeBoot === 'done') {
+        try { applyBotNeedsSurface(); } catch { /* optional */ }
+      }
     } catch (error) {
+      if (state.homeBoot === 'loading') state.homeBoot = 'idle';
       if (error?.name === 'AbortError') return;
       if (state.awaitingAccess) return;
       loop.failures = (loop.failures || 0) + 1;
@@ -4789,6 +4818,7 @@
       render(data);
     } else {
       updateComposer();
+      renderHomeSkeleton();
     }
     scheduleJump();
     // 从左侧栏进入的会话：返回时回到左侧栏（重新打开抽屉），而不是停在首页。
@@ -5632,6 +5662,7 @@
       const changed = state.botMode?.enabled !== normalized.enabled;
       if (changed) {
         state.botMode = normalized;
+        saveBotModeLocal();
         applyBotModeChange();
       }
       updateDisplayControls();
@@ -5899,6 +5930,32 @@
     if (!state.settingsSynced || state.settingsVersion !== state.serverSettingsVersion) fetchAndApplySettings();
   }
 
+  // 首次同步：把本地浏览器里已改过、服务端还没有的设置搬上服务器（原
+  // fetchAndApplySettings 的迁移段；首页聚合路径也从这里走）。返回最新版本号。
+  async function migrateSettingsIfNeeded(settings, version) {
+    if (state.settingsMigrated) return version;
+    const missing = {};
+    for (const key of SERVER_SETTING_KEYS) {
+      if (Object.hasOwn(settings, key) || settingsPending.has(key)) continue;
+      const local = localSettingValue(key);
+      if (local !== undefined) missing[key] = local;
+    }
+    if (!Object.keys(missing).length) {
+      state.settingsMigrated = true;
+      return version;
+    }
+    try {
+      const result = await apiJson('api/execution/settings/migrate', {method: 'POST', body: {settings: missing}});
+      state.settingsMigrated = true;
+      const migrated = result?.settings && typeof result.settings === 'object' && !Array.isArray(result.settings) ? result.settings : settings;
+      const migratedApplied = applyServerSettings(migrated);
+      if (migratedApplied.has('layout') && state.data) renderSessions(state.data);
+      return Number(result?.version) || version;
+    } catch {
+      return version;
+    }
+  }
+
   async function fetchAndApplySettings() {
     if (state.settingsFetching) {
       state.settingsQueued = true;
@@ -5919,24 +5976,7 @@
       let version = Number(data?.version) || 0;
       const applied = applyServerSettings(settings);
       if (applied.has('layout') && state.data) renderSessions(state.data);
-      if (!state.settingsMigrated) {
-        const missing = {};
-        for (const key of SERVER_SETTING_KEYS) {
-          if (Object.hasOwn(settings, key) || settingsPending.has(key)) continue;
-          const local = localSettingValue(key);
-          if (local !== undefined) missing[key] = local;
-        }
-        if (Object.keys(missing).length) {
-          const result = await apiJson('api/execution/settings/migrate', {method: 'POST', body: {settings: missing}});
-          state.settingsMigrated = true;
-          const migrated = result?.settings && typeof result.settings === 'object' && !Array.isArray(result.settings) ? result.settings : settings;
-          const migratedApplied = applyServerSettings(migrated);
-          if (migratedApplied.has('layout') && state.data) renderSessions(state.data);
-          version = Number(result?.version) || version;
-        } else {
-          state.settingsMigrated = true;
-        }
-      }
+      version = await migrateSettingsIfNeeded(settings, version);
       state.settingsVersion = version;
       state.serverSettingsVersion = Math.max(state.serverSettingsVersion, version);
       state.settingsSynced = true;
@@ -15249,12 +15289,53 @@
   function refreshHomeSections() {
     if (state.pane !== 'home') return;
     if (state.data) renderHomeSections(state.data);
+    else renderHomeSkeleton();
+  }
+
+  // 首页骨架占位（首屏数据到达前）：按本地缓存的上次显示设置（homeSections /
+  // botMode）摆出三栏的占位卡，卡高与真实卡一致；首屏数据一次到达后整块替换，
+  // 加载中的首页不再从空白逐步撑开、计算多次。
+  function homeSkeletonBlock(title, count) {
+    const block = el('section', 'cx-home-block cx-home-skel-block');
+    const head = el('div', 'cx-home-block-head');
+    head.append(el('span', 'cx-home-block-title', title));
+    const cards = el('div', 'cx-home-cards');
+    for (let i = 0; i < count; i += 1) {
+      const card = el('div', 'cx-home-card cx-home-skel-card');
+      card.setAttribute('aria-hidden', 'true');
+      card.append(el('span', 'cx-skeleton-line cx-home-skel-title'), el('span', 'cx-skeleton-line cx-home-skel-meta'));
+      cards.append(card);
+    }
+    block.append(head, cards);
+    return block;
+  }
+
+  function renderHomeSkeleton() {
+    const host = $('homeSkeleton');
+    if (!host) return;
+    if (state.pane !== 'home' || state.data) {
+      host.hidden = true;
+      return;
+    }
+    const settings = normalizeHomeSections(state.homeSections);
+    host.textContent = '';
+    const botsOn = state.botMode?.enabled === true;
+    if (botsOn && settings.showBots !== false) host.append(homeSkeletonBlock('Bot', settings.botCount));
+    if (settings.showLast !== false) host.append(homeSkeletonBlock('上次会话', 1));
+    if (settings.showActive !== false) host.append(homeSkeletonBlock('活跃会话', settings.activeCount));
+    host.hidden = !host.childElementCount;
+    if (!host.hidden) {
+      const quick = $('homeQuick');
+      if (quick) quick.hidden = false;
+    }
   }
 
   function renderHomeSections(data = state.data) {
     const quick = $('homeQuick');
     if (!quick) return;
     if (state.pane !== 'home') return;
+    const skeleton = $('homeSkeleton');
+    if (skeleton) skeleton.hidden = true;
     const settings = normalizeHomeSections(state.homeSections);
     const nowMs = Date.now() + state.clockOffset;
     const candidates = homeSessionCandidates(data);
@@ -15407,6 +15488,18 @@
     return {enabled: source.enabled === true || source.botsEnabled === true};
   }
 
+  function loadBotModeLocal() {
+    try {
+      const raw = localStorage.getItem(BOT_MODE_STORAGE);
+      if (raw) return normalizeBotMode(JSON.parse(raw));
+    } catch { /* storage is optional */ }
+    return {enabled: false};
+  }
+
+  function saveBotModeLocal() {
+    try { localStorage.setItem(BOT_MODE_STORAGE, JSON.stringify(state.botMode)); } catch { /* optional */ }
+  }
+
   // Bot 通知开关（M2 / E2E §5.11）：{autoDone, autoFailed, ask, approval}，默认全开。
   // 规则与服务端 normalizeExecutionUiBotNotify 一致：仅显式 false 关闭，其余缺省 / 非法回默认全开。
   function normalizeBotNotify(raw) {
@@ -15489,42 +15582,79 @@
     return {state: 'idle', meta: summary || '空闲'};
   }
 
-  async function loadBots() {
-    if (state.botMode?.enabled !== true) return;
-    const seq = ++botsLoadSeq;
-    botsRefreshAt = Date.now();
-    state.botsLoading = true;
+  // 首页首屏一次应用（GET /api/execution/home）：Bot 列表、待办快照与服务端设置
+  // 先全部就位，overview 数据随后走正常渲染路径——首页三栏一次画完，不再因
+  // overview / settings / bots / notifications 多个接口逐个到达而多次重排。
+  function applyHomeBootstrap(data) {
+    const at = Date.now();
+    state.homeBootApplying = true;
+    try {
+      if (data.bots) applyBotsPayload(data.bots, {render: false, at});
+      if (data.notifications) setBotPendingSnapshot(data.notifications.pending, at);
+      const settings = data.settings && typeof data.settings === 'object' && !Array.isArray(data.settings) ? data.settings : null;
+      if (settings) {
+        const version = Number(data.settingsVersion) || 0;
+        state.settingsVersion = version;
+        state.serverSettingsVersion = Math.max(Number(state.serverSettingsVersion) || 0, version);
+        state.settingsSynced = true;
+        applyServerSettings(settings);
+        void migrateSettingsIfNeeded(settings, version).then((next) => {
+          if (!next || next === version) return;
+          state.settingsVersion = next;
+          state.serverSettingsVersion = Math.max(Number(state.serverSettingsVersion) || 0, next);
+        });
+      }
+    } finally {
+      state.homeBootApplying = false;
+    }
+  }
+
+  function applyBotsPayload(data, {render = true, at = Date.now()} = {}) {
     let next = [];
     let available = true;
-    try {
-      const data = await apiJson('api/execution/bots');
-      if (data && data.available === false) {
-        available = false;
-        next = [];
-      } else if (data && Array.isArray(data.bots)) {
-        available = true;
-        next = data.bots.filter((bot) => bot && bot.id);
-      } else {
-        available = false;
-        next = [];
-      }
-    } catch {
+    if (data && data.available === false) {
+      available = false;
+      next = [];
+    } else if (data && Array.isArray(data.bots)) {
+      available = true;
+      next = data.bots.filter((bot) => bot && bot.id);
+    } else {
       available = false;
       next = [];
     }
-    if (seq !== botsLoadSeq) return;
-    state.botsLoading = false;
-    if (state.botMode?.enabled !== true) return;
     const signature = (list) => JSON.stringify((list || []).map((bot) => [
       bot.id, bot.name, bot.glyph, bot.tone, Boolean(bot.paused), String(bot.soulSummary || ''),
       bot.workspace || '', bot.workspaceSource || '', bot.modelId || '', bot.codeWork || '', bot.questions || ''
     ]));
     const changed = available !== state.botsAvailable || signature(next) !== signature(state.bots);
+    state.botsLoading = false;
     state.botsAvailable = available;
     state.bots = next;
     state.botsLoaded = true;
+    botsRefreshAt = at;
     updateDisplayControls();
-    if (changed) refreshBotSurfaces();
+    if (changed && render && state.botMode?.enabled === true) refreshBotSurfaces();
+    return changed;
+  }
+
+  async function loadBots() {
+    if (state.botMode?.enabled !== true) return;
+    if (state.homeBootApplying) return;
+    const seq = ++botsLoadSeq;
+    botsRefreshAt = Date.now();
+    state.botsLoading = true;
+    let data = null;
+    try {
+      data = await apiJson('api/execution/bots');
+    } catch {
+      data = null;
+    }
+    if (seq !== botsLoadSeq) return;
+    if (state.botMode?.enabled !== true) {
+      state.botsLoading = false;
+      return;
+    }
+    applyBotsPayload(data);
   }
 
   function maybeRefreshBotsOnOverview() {
@@ -15549,6 +15679,7 @@
     const changed = state.botMode?.enabled !== normalized.enabled;
     if (changed) {
       state.botMode = normalized;
+      saveBotModeLocal();
       applyBotModeChange();
     }
     updateDisplayControls();
@@ -15600,6 +15731,7 @@
     }
     refreshBotSummarySurface();
     syncComposerPlaceholder();
+    renderHomeSkeleton();
   }
 
   // ---------- 首页 / 侧栏 Bot 入口渲染 ----------
@@ -21074,8 +21206,19 @@
     void loadBotCounts();
   }
 
+  // 待办快照（/api/execution/notifications 的 pending 与首页聚合接口同一口径）：
+  // 只留 Bot 会话的等待回答 / 工具授权项。
+  function setBotPendingSnapshot(pending, at = Date.now()) {
+    const list = Array.isArray(pending) ? pending : [];
+    botCountsUi.pending = list.filter((item) => item && item.botId && (item.kind === 'ask_question' || item.kind === 'exec_approval'));
+    botCountsUi.loaded = true;
+    botCountsUi.fetchedAt = at;
+    botCountsUi.unavailable = false;
+  }
+
   async function loadBotCounts({force = false} = {}) {
     if (state.botMode?.enabled !== true || state.botsAvailable === false) return;
+    if (state.homeBootApplying) return;
     if (botCountsUi.loading) return;
     if (!force && botCountsUi.loaded && Date.now() - botCountsUi.fetchedAt < BOT_REFRESH_MIN_MS) return;
     const seq = ++botCountsUi.seq;
@@ -21083,11 +21226,7 @@
     try {
       const data = await apiJson('api/execution/notifications');
       if (seq !== botCountsUi.seq || state.botMode?.enabled !== true) return;
-      const pending = Array.isArray(data?.pending) ? data.pending : [];
-      botCountsUi.pending = pending.filter((item) => item && item.botId && (item.kind === 'ask_question' || item.kind === 'exec_approval'));
-      botCountsUi.loaded = true;
-      botCountsUi.fetchedAt = Date.now();
-      botCountsUi.unavailable = false;
+      setBotPendingSnapshot(data?.pending);
     } catch {
       if (seq !== botCountsUi.seq) return;
       botCountsUi.loaded = true;
@@ -37756,6 +37895,7 @@ ${projectName}` : ''}`;
   initPageNotice();
   wire();
   renderNotice(null);
+  renderHomeSkeleton();
   startSession();
   registerPwaServiceWorker();
 })();

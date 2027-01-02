@@ -7082,7 +7082,8 @@ test('bot mode F1 wiring: settings toggle, home/sidebar entries, create and hub 
   assert.match(script, /'topMenu', 'botMode', 'botNotify'\]/);
   assert.match(script, /queueSettingSync\('botMode'/);
   assert.match(script, /function normalizeBotMode/);
-  assert.match(script, /botMode: \{enabled: false\}/);
+  assert.match(script, /botMode: loadBotModeLocal\(\)/);
+  assert.match(script, /function loadBotModeLocal\(\)[\s\S]*?return \{enabled: false\};/);
   // 首页 Bot 区块 / 侧栏 Bot 分组 / Bot 列表与新建 Bot 弹窗
   for (const id of [
     'homeBotBlock', 'homeBotAdd', 'homeBotList', 'sidebarBots', 'sidebarBotAdd', 'sidebarBotsList',
@@ -8346,4 +8347,53 @@ test('voice input covers all text inputs: embedded mic badges, target-aware writ
   const overlayCloseSource = scriptSource.slice(overlayClosedStart, overlayReconcileStart);
   assert.match(overlayOpenSource, /overlays\.push\(\{id, close\}\);\s*overlayStackVersion \+= 1;\s*scheduleVoiceBadgeRefresh\(\);/);
   assert.match(overlayCloseSource, /overlays\.splice\(index, 1\);\s*overlayStackVersion \+= 1;\s*scheduleVoiceBadgeRefresh\(\);/);
+});
+
+
+test('execution home API returns overview, settings, bots and pending in one response', {skip: SKIP}, async (t) => {
+  const layout = fakeServer(t);
+  const {server, port} = await createExecutionServer({home: layout.home, port: 0, log: () => {}});
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const token = await authToken(port);
+  const headers = {'x-magpiebridge-token': token};
+  const homeRes = await request(port, {path: '/api/execution/home', headers});
+  assert.equal(homeRes.status, 200);
+  const home = JSON.parse(homeRes.body);
+  assert.equal(home.ok, true);
+  assert.equal(typeof home.etag, 'string');
+  assert.ok(Array.isArray(home.projects));
+  assert.ok(Array.isArray(home.active));
+  assert.equal(typeof home.settingsVersion, 'number');
+  assert.equal(typeof home.settings, 'object');
+  assert.ok(home.bots && typeof home.bots === 'object');
+  assert.equal(typeof home.bots.available, 'boolean');
+  assert.ok(Array.isArray(home.bots.bots));
+  assert.ok(home.notifications && Array.isArray(home.notifications.pending));
+  // 与各自接口同一口径：overview 的 etag 与版本、settings 的版本一致。
+  const overview = JSON.parse((await request(port, {path: '/api/execution/overview', headers})).body);
+  assert.equal(home.etag, overview.etag);
+  assert.equal(home.settingsVersion, overview.settingsVersion);
+  const settings = JSON.parse((await request(port, {path: '/api/execution/settings', headers})).body);
+  assert.equal(home.settingsVersion, settings.version);
+});
+
+test('home first load uses the aggregated home API with a skeleton placeholder', () => {
+  const html = fs.readFileSync(path.join(repoRoot, 'control/execution.html'), 'utf8');
+  const css = fs.readFileSync(path.join(repoRoot, 'control/execution.css'), 'utf8');
+  const script = fs.readFileSync(path.join(repoRoot, 'control/execution-ui.js'), 'utf8');
+  assert.match(html, /id="homeSkeleton"[^>]*hidden/);
+  assert.match(css, /\.cx-home-skeleton \{ display: flex/);
+  assert.match(css, /\.cx-home-skel-card \{ cursor: default; pointer-events: none; gap: 7px; justify-content: center; \}/);
+  assert.match(script, /apiFetch\(bootHome \? 'api\/execution\/home' : overviewUrl/);
+  assert.match(script, /function applyHomeBootstrap\(data\)/);
+  assert.match(script, /function applyBotsPayload\(data/);
+  assert.match(script, /function setBotPendingSnapshot\(pending/);
+  assert.match(script, /function renderHomeSkeleton\(\)/);
+  assert.match(script, /function loadBotModeLocal\(\)/);
+  assert.match(script, /if \(state\.homeBoot === 'idle' \|\| state\.homeBoot === 'loading'\) \{/);
+  // 聚合应用期间拦掉各面触发的重复请求
+  assert.match(script, /if \(state\.homeBootApplying\) return;/);
+  // 首次聚合完成后不再各自触发 bots / notifications 请求（节流时间戳就位）
+  assert.match(script, /botsRefreshAt = at;/);
+  assert.match(script, /botCountsUi\.fetchedAt = at;/);
 });
